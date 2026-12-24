@@ -6,9 +6,10 @@
 
 mod capture;
 pub mod capture_test;
+mod target;
 mod x11_nvenc;
 
-pub use capture::{probe, KmsFailure, Probed};
+pub use capture::{h265_enabled, probe, KmsFailure, Probed};
 
 use super::{
     annex_b::unit_has_parameter_sets,
@@ -20,12 +21,13 @@ use super::{
 };
 use crate::protocol::{SnapshotRequest, VideoCodec, VideoConfig};
 use crate::session::worker::{FailureSlot, ServiceReplier, Wire, Worker, WorkerFailure};
-use capture::{Capture, Pull, Rate};
+use capture::Pull;
 use std::{
     error::Error,
     thread,
     time::{Duration, Instant},
 };
+use target::Capture;
 
 /// How long a capture open waits for a scanout. The display is gone for
 /// 2 seconds or more while the KVM re-plugs it with a new EDID.
@@ -154,11 +156,15 @@ impl KmsPipeline {
         wire: &mut Wire,
     ) -> Result<Box<dyn Capture>, KmsFailure> {
         let target = self.target.as_ref().expect("configure sets the target");
-        let rate = Rate {
-            fps: quality.effective_fps() as i32,
-            kbps: quality.effective_kbps(self.default_kbps) as i32,
-        };
-        wait_for_scanout(wire, || target.open(codec, rate, GOP_FRAMES))
+        let fps = quality.effective_fps();
+        wait_for_scanout(wire, || {
+            target.open(
+                codec,
+                fps as i32,
+                quality.effective_kbps(self.default_kbps) as i32,
+                GOP_FRAMES,
+            )
+        })
     }
 
     /// Retargets the live capture in place. False when there is none, or it
@@ -173,7 +179,7 @@ impl KmsPipeline {
             return Ok(false);
         };
         let dims = live.capture.size();
-        let set_rate = |fps, kbps| live.capture.set_rate(Rate { fps, kbps });
+        let set_rate = |fps, kbps| live.capture.set_rate(fps, kbps);
         let kept = self.retarget(set_rate, config, quality, dims, wire);
         if matches!(kept, Ok(true)) {
             live.config = config;

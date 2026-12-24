@@ -1,20 +1,22 @@
 //! The displays capture can bind to. Capture and the KVM's display picker
 //! use the same display names on each platform: the GDI device name on
 //! Windows, the CGDirectDisplayID on macOS, and "card-connector" DRM names
-//! on Linux.
+//! on Linux, or "x11-output" for an output that NVIDIA's X server runs.
 
 #[cfg(target_os = "linux")]
 mod drm;
 mod layout;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod select;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(target_os = "linux")]
-pub use drm::{Area, CaptureTarget, Display};
 pub use layout::{adopted_size, apply_layout, apply_mode, SETS_MODE};
+#[cfg(target_os = "linux")]
+pub use linux::{Area, CaptureTarget, Display, EDID_BASE_BLOCK};
 #[cfg(target_os = "macos")]
 pub use macos::Display;
 pub use select::DisplaySelector;

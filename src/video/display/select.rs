@@ -167,7 +167,11 @@ pub(super) fn kvm_display_names() -> HashSet<String> {
     Display::all()
         .unwrap_or_default()
         .into_iter()
-        .filter(|display| display.monitor().is_some_and(super::is_jetkvm_monitor_name))
+        .filter(|display| {
+            display
+                .monitor()
+                .is_some_and(|name| super::is_jetkvm_monitor_name(&name))
+        })
         .map(|display| display.name())
         .collect()
 }

@@ -207,14 +207,14 @@ fn quality_config(codec: VideoCodec, (width, height): (usize, usize), kbps: u32)
 }
 
 fn capture(options: Options) -> Result<(), Box<dyn Error>> {
-    let probed = probe().map_err(|why| format!("KMS capture probe failed: {why}"))?;
-    eprintln!(
-        "capture-test: probe found {} ({:?}, H.264 with {})",
-        probed.target,
-        probed.target.backend(),
-        probed.encoder
-    );
     let display = capture_display(options.display.as_deref())?;
+    let probed =
+        probe(Some(display.name())).map_err(|why| format!("KMS capture probe failed: {why}"))?;
+    let backend = probed.target.backend();
+    eprintln!(
+        "capture-test: probe found {} ({backend:?}, H.264 with {})",
+        probed.target, probed.encoder
+    );
     let size = (display.width(), display.height());
     eprintln!(
         "capture-test: capturing {} at {}x{} for {:?} into {}",

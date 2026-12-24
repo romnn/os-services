@@ -37,7 +37,7 @@ pub fn supported() -> bool {
     cfg!(any(target_os = "macos", windows))
 }
 #[cfg(target_os = "linux")]
-pub use linux::on_x11 as supported;
+pub use linux::{on_x11, on_x11 as supported};
 
 /// Prepares the target for the service when the KVM allows it. On macOS
 /// the user must allow the program to read other applications, and this

@@ -32,9 +32,6 @@ class CursorGL {
     if (context != EGL_NO_CONTEXT) {
       eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context);
       glDeleteTextures(1, &cursor_texture);
-      glDeleteTextures(1, &pixmap_texture);
-      if (pixmap_image != EGL_NO_IMAGE_KHR)
-        destroy_image(display, pixmap_image);
       glDeleteFramebuffers(1, &fbo);
       glDeleteProgram(program);
       eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -126,39 +123,26 @@ class CursorGL {
     return glGetError() == GL_NO_ERROR;
   }
 
-  // Creates a GLES 3 context on the GPU of the X server that DISPLAY names,
-  // for the pixmap `pixmap` of that server, and makes it current. EGL opens
-  // its own connection to the server, so the ID of the pixmap is enough.
-  bool init_x11(uint32_t pixmap) {
+  // Creates a GLES 3 context on the GPU of the X server that DISPLAY names
+  // and makes it current. EGL opens its own connection to the server.
+  bool init_x11() {
     auto platform = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
     if (!platform)
       return fail("EGL entry points");
     display = platform(EGL_PLATFORM_X11_EXT, EGL_DEFAULT_DISPLAY, nullptr);
     if (display == EGL_NO_DISPLAY)
       return fail("EGL display for the X server");
-    if (!init_context(3))
-      return false;
-    const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
-    pixmap_image = create_image(display, EGL_NO_CONTEXT, EGL_NATIVE_PIXMAP_KHR,
-                                reinterpret_cast<EGLClientBuffer>(uintptr_t(pixmap)), attrs);
-    if (pixmap_image == EGL_NO_IMAGE_KHR)
-      return fail("eglCreateImageKHR for the pixmap");
-    glGenTextures(1, &pixmap_texture);
-    glBindTexture(GL_TEXTURE_2D, pixmap_texture);
-    texture_params();
-    // A desktop with a fractional scale has a screen larger than its display.
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    bind_image(GL_TEXTURE_2D, pixmap_image);
-    return glGetError() == GL_NO_ERROR || fail("glEGLImageTargetTexture2DOES");
+    return init_context(3);
   }
 
-  // Draws the pixmap over the whole of `target`, a texture of this context of
+  // Draws `source`, a texture of this context of source_width x
+  // source_height, over the whole of `target`, a texture of this context of
   // width x height, with the cursor on top when it is visible. The cursor has
-  // its size and place in the pixmap's own pixels.
-  bool draw_pixmap(GLuint target, int width, int height, int pixmap_width, int pixmap_height,
-                   const drmtap_cursor_info &cursor) {
+  // its size and place in the pixels of `source`.
+  bool draw_texture(GLuint source, int source_width, int source_height, GLuint target,
+                    int width, int height, const drmtap_cursor_info &cursor) {
     return make_current() &&
-           draw(pixmap_texture, target, width, height, cursor, pixmap_width, pixmap_height);
+           draw(source, target, width, height, cursor, source_width, source_height);
   }
 
   // Reads `target` into `out` as XRGB8888 rows of width * 4 bytes.
@@ -206,9 +190,6 @@ class CursorGL {
   PFNEGLDESTROYIMAGEKHRPROC destroy_image = nullptr;
   PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind_image = nullptr;
   GLuint program = 0, fbo = 0, cursor_texture = 0;
-  // The X pixmap that init_x11 imported.
-  EGLImageKHR pixmap_image = EGL_NO_IMAGE_KHR;
-  GLuint pixmap_texture = 0;
   uint32_t cursor_width = 0, cursor_height = 0;
   std::vector<uint32_t> cached;
 
@@ -289,6 +270,10 @@ class CursorGL {
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisableVertexAttribArray(0); glDisableVertexAttribArray(1);
   }
+
+ public:
+  // A buffer of another API as a texture of the context of `owner`, which is
+  // current when the import is made and when it is destroyed.
   struct Imported {
     CursorGL *owner;
     GLuint texture = 0;
@@ -328,6 +313,20 @@ class CursorGL {
         }
       }
       return import(desc);
+    }
+    // A pixmap of the X server of init_x11. The texture shows what the pixmap
+    // holds at each draw.
+    bool load_pixmap(uint32_t pixmap) {
+      const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+      image = owner->create_image(owner->display, EGL_NO_CONTEXT, EGL_NATIVE_PIXMAP_KHR,
+                                  reinterpret_cast<EGLClientBuffer>(uintptr_t(pixmap)), attrs);
+      if (image == EGL_NO_IMAGE_KHR)
+        return fail("eglCreateImageKHR for the pixmap");
+      glGenTextures(1, &texture); glBindTexture(GL_TEXTURE_2D, texture); texture_params();
+      // A desktop with a fractional scale has a screen larger than its display.
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      owner->bind_image(GL_TEXTURE_2D, image);
+      return glGetError() == GL_NO_ERROR || fail("glEGLImageTargetTexture2DOES");
     }
     // All planes of a scanout live in its one dma-buf.
     bool load_dmabuf(const drmtap_dmabuf_desc &scanout) {

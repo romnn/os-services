@@ -267,7 +267,7 @@ fn wait_for_capture(
             None => match capture_allowed() {
                 Ok(()) => {
                     if schedule.checks_passed(Instant::now()) {
-                        probe.start();
+                        probe.start(link.capture_display());
                     }
                     continue;
                 }
@@ -346,10 +346,10 @@ impl ProbeSchedule {
 struct Probe(Option<std::thread::JoinHandle<Result<CaptureBackend, CaptureFailure>>>);
 
 impl Probe {
-    fn start(&mut self) {
+    fn start(&mut self, pick: Option<String>) {
         let thread = std::thread::Builder::new()
             .name("capture-probe".into())
-            .spawn(probe_capture)
+            .spawn(move || probe_capture(pick))
             .expect("spawn capture probe thread");
         self.0 = Some(thread);
     }
@@ -387,27 +387,12 @@ const PROBE_PANICKED: CaptureFailure = CaptureFailure::EncoderUnavailable;
 /// frame, so the grant is checked before a probe, on the session thread,
 /// which may show the system's request.
 fn capture_allowed() -> Result<(), CaptureFailure> {
-    #[cfg(target_os = "linux")]
-    if crate::supervisor::linux::helper() == crate::supervisor::linux::Helper::Older
-        && !captures_x11()
-    {
-        return Err(CaptureFailure::HelperOlder);
-    }
     #[cfg(target_os = "macos")]
     if !crate::macos::screen_recording::granted() {
         crate::macos::screen_recording::request_once();
         return Err(CaptureFailure::ScreenRecordingNotGranted);
     }
     Ok(())
-}
-
-/// Whether capture reads the X server, which takes no helper.
-#[cfg(target_os = "linux")]
-fn captures_x11() -> bool {
-    let displays = display::Display::all().unwrap_or_default();
-    displays
-        .iter()
-        .any(|display| matches!(display.target(), display::CaptureTarget::X11 { .. }))
 }
 
 /// Whether the display capture would use is present and awake. Re-plugging
@@ -431,17 +416,19 @@ fn capture_display_present(
 
 /// The capture backend and the capabilities to register, or why there is
 /// none yet. The answer changes while the session is open: a grant arrives,
-/// a display comes back.
-fn probe_capture() -> Result<CaptureBackend, CaptureFailure> {
+/// a display comes back. On Linux, the display that the user picked (`pick`)
+/// decides where the probe looks.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn probe_capture(pick: Option<String>) -> Result<CaptureBackend, CaptureFailure> {
     #[cfg(target_os = "linux")]
     {
         // The probe grabs a live scanout, which is absent while the KVM
         // re-plugs the display; a later probe finds it.
         let video::kms::Probed { target, encoder } =
-            video::kms::probe().map_err(CaptureFailure::Kms)?;
+            video::kms::probe(pick).map_err(CaptureFailure::Kms)?;
         eprintln!("KMS capture available on {target} with {encoder}");
         Ok(CaptureBackend {
-            capabilities: protocol::VideoCapabilities::new(target.h265_enabled()),
+            capabilities: protocol::VideoCapabilities::new(video::kms::h265_enabled(&target)),
             encoder_label: encoder,
         })
     }

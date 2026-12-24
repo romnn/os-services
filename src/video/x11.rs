@@ -1,17 +1,25 @@
-//! The X server of NVIDIA's proprietary driver, which leaves every DRM plane
-//! empty: its displays, and copies of what they show. It needs no privilege,
-//! unlike a grab of the scanout.
+//! The X server of NVIDIA's proprietary driver, which runs its outputs
+//! without DRM and leaves their connectors with no scanout: its outputs, and
+//! copies of what one of them shows. It needs no privilege, unlike a grab of
+//! the scanout.
 //!
 //! The server copies the screen into a pixmap on the GPU, from which
-//! `kms_nvenc.cpp` encodes it. The hardware cursor is not in the copy, so it
+//! `x11_nvenc.h` encodes it. The hardware cursor is not in the copy, so it
 //! comes beside it.
 
-use super::display::Area;
-use std::error::Error;
+use super::display::{Area, EDID_BASE_BLOCK};
+use crate::services::accessibility::on_x11;
+use std::{
+    error::Error,
+    sync::{Mutex, PoisonError},
+};
 use x11rb::{
-    connection::{Connection, RequestConnection as _},
+    connection::Connection,
     protocol::{
-        randr::{self, ConnectionExt as _, ModeInfo, NotifyMask, Rotation},
+        randr::{
+            self, ConnectionExt as _, GetScreenResourcesCurrentReply, ModeInfo, Notify,
+            NotifyEvent, NotifyMask, Rotation,
+        },
         sync::{self, ConnectionExt as _},
         xfixes::{ConnectionExt as _, CursorNotifyMask},
         xproto::{AtomEnum, ConnectionExt as _, CreateGCAux, Gcontext, Pixmap, SubwindowMode},
@@ -20,105 +28,180 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-/// How the name of the RandR provider that draws the screen starts when it
-/// is NVIDIA's proprietary driver.
+/// How the name of a RandR provider starts when it is NVIDIA's proprietary
+/// driver.
 const NVIDIA_PROVIDER: &[u8] = b"NVIDIA";
-/// The base block of an EDID, in 4-byte units. It holds the monitor's name.
-const EDID_LONGS: u32 = 32;
 
 /// An output of the X screen with a monitor.
-#[derive(Clone, Debug, PartialEq)]
 pub struct Output {
     /// The name RandR gives it, such as "DP-2".
     pub name: String,
-    /// The size of its mode, the way up that the user sees it. Zero while the
-    /// output is off.
-    pub size: (u32, u32),
-    /// The part of the X screen it shows.
-    pub area: Area,
-    pub refresh_hz: u32,
     pub primary: bool,
     pub edid: Vec<u8>,
+    /// None while the output is off.
+    pub shown: Option<Shown>,
 }
 
-/// The outputs of the X screen that DISPLAY names, or None without an X
-/// server on NVIDIA's driver.
-pub fn outputs() -> Result<Option<Vec<Output>>, Box<dyn Error>> {
-    // Without DISPLAY there is no X session, which is no error.
-    if std::env::var_os("DISPLAY").is_none() {
-        return Ok(None);
+/// What an output shows while it is on. The events of the X server about
+/// the output and its CRTC tell when it no longer does.
+#[derive(Clone, Copy)]
+pub struct Shown {
+    output: randr::Output,
+    crtc: randr::Crtc,
+    /// The part of the X screen.
+    pub area: Area,
+    /// The size of the mode, the way up that the user sees it.
+    pub size: (u32, u32),
+    pub refresh_hz: u32,
+}
+
+impl Shown {
+    /// Whether `event` tells that the output no longer shows this.
+    ///
+    /// The server tells about a CRTC only when its mode, place, rotation,
+    /// transform or outputs changed, so each such event ends it. Its values
+    /// cannot decide: the event has the size of the mode and not of the
+    /// area, so that another scale of the screen sends the same event as
+    /// before. The server tells about an output also when only the primary
+    /// output changed, so that event ends it when it names another CRTC.
+    fn ended_by(&self, event: &NotifyEvent) -> bool {
+        match event.sub_code {
+            Notify::CRTC_CHANGE => event.u.as_cc().crtc == self.crtc,
+            Notify::OUTPUT_CHANGE => {
+                let change = event.u.as_oc();
+                change.output == self.output && change.crtc != self.crtc
+            }
+            _ => false,
+        }
     }
+}
+
+/// The outputs that NVIDIA's X server runs in this X11 session. There are
+/// none in another session, under another driver, and when the server cannot
+/// be asked; the log then says why, once for each reason.
+pub fn outputs() -> Vec<Output> {
+    static LOGGED: Mutex<String> = Mutex::new(String::new());
+    // A connection to Xwayland can start it, so a Wayland session is not
+    // asked.
+    if !on_x11() {
+        return Vec::new();
+    }
+    list_outputs().unwrap_or_else(|error| {
+        let error = error.to_string();
+        let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+        if *logged != error {
+            eprintln!("the X server that DISPLAY names lists no displays: {error}");
+            *logged = error;
+        }
+        Vec::new()
+    })
+}
+
+fn list_outputs() -> Result<Vec<Output>, Box<dyn Error>> {
     let (connection, screen) = x11rb::connect(None)?;
     let root = connection.setup().roots[screen].root;
-    if !draws_with_nvidia(&connection, root)? {
-        return Ok(None);
-    }
-    list_outputs(&connection, root).map(Some)
-}
-
-/// Whether NVIDIA's driver draws the screen. The provider that does comes
-/// first in RandR's list. Xwayland has no provider.
-fn draws_with_nvidia(connection: &RustConnection, root: u32) -> Result<bool, Box<dyn Error>> {
-    if connection
-        .extension_information(randr::X11_EXTENSION_NAME)?
-        .is_none()
-    {
-        return Ok(false);
-    }
-    connection.randr_query_version(1, 5)?.reply()?;
-    let providers = connection.randr_get_providers(root)?.reply()?;
-    let Some(&first) = providers.providers.first() else {
-        return Ok(false);
-    };
-    let provider = connection
-        .randr_get_provider_info(first, providers.timestamp)?
-        .reply()?;
-    Ok(provider.name.starts_with(NVIDIA_PROVIDER))
-}
-
-fn list_outputs(connection: &RustConnection, root: u32) -> Result<Vec<Output>, Box<dyn Error>> {
+    let nvidia = nvidia_outputs(&connection, root)?;
     let resources = connection
         .randr_get_screen_resources_current(root)?
         .reply()?;
     let primary = connection.randr_get_output_primary(root)?.reply()?.output;
     let edid = connection.intern_atom(false, b"EDID")?.reply()?.atom;
     let mut outputs = Vec::new();
-    for output in resources.outputs {
+    for output in nvidia {
         let info = connection
             .randr_get_output_info(output, resources.config_timestamp)?
             .reply()?;
         if info.connection != randr::Connection::CONNECTED {
             continue;
         }
+        // The length of a property is asked for in units of 4 bytes.
+        let length = EDID_BASE_BLOCK as u32 / 4;
         let edid = connection
-            .randr_get_output_property(output, edid, AtomEnum::ANY, 0, EDID_LONGS, false, false)?
+            .randr_get_output_property(output, edid, AtomEnum::ANY, 0, length, false, false)?
             .reply()?;
-        let mut listed = Output {
+        outputs.push(Output {
             name: String::from_utf8_lossy(&info.name).into_owned(),
-            size: (0, 0),
-            area: Area::default(),
-            refresh_hz: 0,
             primary: output == primary,
             edid: edid.data,
-        };
-        if info.crtc != x11rb::NONE {
-            let crtc = connection
-                .randr_get_crtc_info(info.crtc, resources.config_timestamp)?
-                .reply()?;
-            if let Some(mode) = resources.modes.iter().find(|mode| mode.id == crtc.mode) {
-                listed.size = shown_size(mode, crtc.rotation);
-                listed.refresh_hz = refresh_hz(mode);
-                listed.area = Area {
-                    x: crtc.x.into(),
-                    y: crtc.y.into(),
-                    width: crtc.width.into(),
-                    height: crtc.height.into(),
-                };
-            }
-        }
-        outputs.push(listed);
+            shown: shown(&connection, &resources, output, info.crtc)?,
+        });
     }
     Ok(outputs)
+}
+
+/// The outputs that NVIDIA's driver runs when it also draws the screen. Only
+/// then is their picture nowhere but in the X screen, where NVENC can read
+/// it. The provider that draws the screen comes first in RandR's list, and
+/// Xwayland has none. The outputs of another provider, such as an Intel
+/// panel beside an NVIDIA GPU, have a scanout in DRM.
+fn nvidia_outputs(
+    connection: &RustConnection,
+    root: u32,
+) -> Result<Vec<randr::Output>, Box<dyn Error>> {
+    connection.randr_query_version(1, 5)?.reply()?;
+    let providers = connection.randr_get_providers(root)?.reply()?;
+    let Some(&first) = providers.providers.first() else {
+        return Ok(Vec::new());
+    };
+    let provider = connection
+        .randr_get_provider_info(first, providers.timestamp)?
+        .reply()?;
+    if provider.name.starts_with(NVIDIA_PROVIDER) {
+        Ok(provider.outputs)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// What `output` shows on `crtc`; None while it is off.
+fn shown(
+    connection: &RustConnection,
+    resources: &GetScreenResourcesCurrentReply,
+    output: randr::Output,
+    crtc: randr::Crtc,
+) -> Result<Option<Shown>, Box<dyn Error>> {
+    if crtc == x11rb::NONE {
+        return Ok(None);
+    }
+    let info = connection
+        .randr_get_crtc_info(crtc, resources.config_timestamp)?
+        .reply()?;
+    let Some(mode) = resources.modes.iter().find(|mode| mode.id == info.mode) else {
+        return Ok(None);
+    };
+    Ok(Some(Shown {
+        output,
+        crtc,
+        area: Area {
+            x: info.x.into(),
+            y: info.y.into(),
+            width: info.width.into(),
+            height: info.height.into(),
+        },
+        size: shown_size(mode, info.rotation),
+        refresh_hz: refresh_hz(mode),
+    }))
+}
+
+/// What the output with this RandR name shows; None while it is off, or
+/// when the screen has no such output.
+fn shown_by_name(
+    connection: &RustConnection,
+    root: u32,
+    name: &str,
+) -> Result<Option<Shown>, Box<dyn Error>> {
+    let resources = connection
+        .randr_get_screen_resources_current(root)?
+        .reply()?;
+    for &output in &resources.outputs {
+        let info = connection
+            .randr_get_output_info(output, resources.config_timestamp)?
+            .reply()?;
+        if info.name == name.as_bytes() {
+            return shown(connection, &resources, output, info.crtc);
+        }
+    }
+    Ok(None)
 }
 
 /// The size of a mode after the rotation of its display.
@@ -161,13 +244,13 @@ pub struct Cursor<'a> {
 pub struct Screen {
     connection: RustConnection,
     root: u32,
-    output: Output,
+    shown: Shown,
     pixmap: Pixmap,
     gc: Gcontext,
     /// Triggers when the GPU has finished a copy.
     fence: sync::Fence,
-    /// The output is off, or shows another mode or part of the screen.
-    output_changed: bool,
+    /// The output shows something else, somewhere else or nothing.
+    ended: bool,
     /// None until it is read, and when the server shows another one.
     cursor: Option<CursorImage>,
     /// Where the pointer was at the last copy, on the X screen.
@@ -186,18 +269,14 @@ impl Screen {
         connection.randr_query_version(1, 5)?.reply()?;
         connection.xfixes_query_version(5, 0)?.reply()?;
         connection.sync_initialize(3, 1)?.reply()?;
-        connection.randr_select_input(
-            root,
-            NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE,
-        )?;
+        // The server is asked for the changes before the output is read, so
+        // that it tells every change that comes after the read.
+        connection.randr_select_input(root, NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE)?;
         connection.xfixes_select_cursor_input(root, CursorNotifyMask::DISPLAY_CURSOR)?;
-        let Some(output) = list_outputs(&connection, root)?
-            .into_iter()
-            .find(|output| output.name == name && output.size != (0, 0))
-        else {
+        let Some(shown) = shown_by_name(&connection, root, name)? else {
             return Ok(None);
         };
-        let Area { width, height, .. } = output.area;
+        let Area { width, height, .. } = shown.area;
         let pixmap = connection.generate_id()?;
         connection
             .create_pixmap(depth, pixmap, root, width as u16, height as u16)?
@@ -213,18 +292,18 @@ impl Screen {
         Ok(Some(Self {
             connection,
             root,
-            output,
+            shown,
             pixmap,
             gc,
             fence,
-            output_changed: false,
+            ended: false,
             cursor: None,
             pointer: (0, 0),
         }))
     }
 
-    pub fn output(&self) -> &Output {
-        &self.output
+    pub fn shown(&self) -> &Shown {
+        &self.shown
     }
 
     /// The pixmap that `copy` fills, which has the size of the output's area.
@@ -233,8 +312,8 @@ impl Screen {
     }
 
     /// Copies what the output shows into the pixmap, and returns when the GPU
-    /// has finished. False when the output changed: the pixmap then holds no
-    /// picture of it, and this capture never has one again.
+    /// has finished. False when the output no longer shows it: the pixmap
+    /// then holds no picture of it, and this capture never has one again.
     pub fn copy(&mut self) -> Result<bool, Box<dyn Error>> {
         let connection = &self.connection;
         let Area {
@@ -242,7 +321,7 @@ impl Screen {
             y,
             width,
             height,
-        } = self.output.area;
+        } = self.shown.area;
         let (x, y, width, height) = (x as i16, y as i16, width as u16, height as u16);
         connection.copy_area(self.root, self.pixmap, self.gc, x, y, 0, 0, width, height)?;
         connection.sync_trigger_fence(self.fence)?;
@@ -254,7 +333,7 @@ impl Screen {
         let pointer = connection.query_pointer(self.root)?.reply()?;
         self.pointer = (pointer.root_x.into(), pointer.root_y.into());
         self.take_events()?;
-        if self.output_changed {
+        if self.ended {
             return Ok(false);
         }
         let connection = &self.connection;
@@ -274,8 +353,8 @@ impl Screen {
     pub fn cursor(&self) -> Option<Cursor<'_>> {
         let image = self.cursor.as_ref()?;
         Some(Cursor {
-            x: self.pointer.0 - image.hotspot.0 - self.output.area.x,
-            y: self.pointer.1 - image.hotspot.1 - self.output.area.y,
+            x: self.pointer.0 - image.hotspot.0 - self.shown.area.x,
+            y: self.pointer.1 - image.hotspot.1 - self.shown.area.y,
             width: image.width,
             height: image.height,
             pixels: &image.pixels,
@@ -285,18 +364,13 @@ impl Screen {
     /// Takes the events that arrived. An error of a request without an answer,
     /// such as the copy, is one of them.
     fn take_events(&mut self) -> Result<(), Box<dyn Error>> {
-        let mut screen_changed = false;
         while let Some(event) = self.connection.poll_for_event()? {
             match event {
                 Event::Error(error) => return Err(format!("the X server: {error:?}").into()),
-                Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => screen_changed = true,
+                Event::RandrNotify(event) => self.ended |= self.shown.ended_by(&event),
                 Event::XfixesCursorNotify(_) => self.cursor = None,
                 _ => {}
             }
-        }
-        if screen_changed {
-            let outputs = list_outputs(&self.connection, self.root)?;
-            self.output_changed |= !outputs.contains(&self.output);
         }
         Ok(())
     }
@@ -305,6 +379,7 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x11rb::protocol::randr::{CrtcChange, OutputChange, NOTIFY_EVENT};
 
     /// 3840x2160 at 60 Hz in the timing of CTA-861.
     fn mode() -> ModeInfo {
@@ -336,5 +411,77 @@ mod tests {
         };
         assert_eq!(refresh_hz(&ntsc), 60);
         assert_eq!(refresh_hz(&ModeInfo::default()), 0);
+    }
+
+    /// Output 70 on CRTC 60, which shows a screen of 6144x3456 at 3840x2160.
+    fn shown() -> Shown {
+        Shown {
+            output: 70,
+            crtc: 60,
+            area: Area {
+                x: 0,
+                y: 0,
+                width: 6144,
+                height: 3456,
+            },
+            size: (3840, 2160),
+            refresh_hz: 60,
+        }
+    }
+
+    fn crtc_change(crtc: randr::Crtc) -> NotifyEvent {
+        // The size in the event is the mode's, whatever the area: an event
+        // for another scale of the screen is the same as the one before.
+        let change = CrtcChange {
+            crtc,
+            rotation: Rotation::ROTATE0,
+            width: 3840,
+            height: 2160,
+            ..CrtcChange::default()
+        };
+        NotifyEvent {
+            response_type: NOTIFY_EVENT,
+            sub_code: Notify::CRTC_CHANGE,
+            sequence: 0,
+            u: change.into(),
+        }
+    }
+
+    fn output_change(output: randr::Output, crtc: randr::Crtc) -> NotifyEvent {
+        let change = OutputChange {
+            output,
+            crtc,
+            ..OutputChange::default()
+        };
+        NotifyEvent {
+            response_type: NOTIFY_EVENT,
+            sub_code: Notify::OUTPUT_CHANGE,
+            sequence: 0,
+            u: change.into(),
+        }
+    }
+
+    #[test]
+    fn a_change_of_its_crtc_ends_what_an_output_shows() {
+        assert!(shown().ended_by(&crtc_change(60)));
+        // Another display moved.
+        assert!(!shown().ended_by(&crtc_change(61)));
+    }
+
+    #[test]
+    fn an_output_that_leaves_its_crtc_no_longer_shows_its_picture() {
+        // Switched off, and moved to another CRTC.
+        assert!(shown().ended_by(&output_change(70, x11rb::NONE)));
+        assert!(shown().ended_by(&output_change(70, 61)));
+        // Another output took the CRTC it left.
+        assert!(!shown().ended_by(&output_change(71, 61)));
+    }
+
+    #[test]
+    fn a_new_primary_output_ends_nothing() {
+        // The server tells about the old and the new primary output, each
+        // with the CRTC it keeps.
+        assert!(!shown().ended_by(&output_change(70, 60)));
+        assert!(!shown().ended_by(&output_change(71, 61)));
     }
 }
