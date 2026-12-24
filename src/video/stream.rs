@@ -350,10 +350,10 @@ pub(crate) fn wait_for_video_enabled(
     Ok(Some(config))
 }
 
-/// Waits for the KVM display, sets its mode when that is due, places it
-/// relative to any other display, and waits for it again: both can change
-/// the size the desktop gives the display, so capture binds only to the
-/// display as it is afterwards. A display that the KVM has just presented
+/// Waits for the display to capture, sets the mode of the KVM display when
+/// that is due, places the KVM display relative to any other, and waits
+/// again: both can change the size the desktop gives the display, so capture
+/// binds only to the display as it is afterwards. A display that the KVM has just presented
 /// (`presented`) is also given the time to take the mode that the desktop
 /// adopts for it. A desktop that refuses the mode or the placement is
 /// streamed as it is.
@@ -365,11 +365,11 @@ fn place_display(
     worker: &Worker,
     link: &mut ControlLink,
 ) -> Result<Option<Display>, Box<dyn Error>> {
-    let Some(name) = wait_for_display(selector, worker, link)?.map(|display| display.name()) else {
+    if wait_for_display(selector, worker, link)?.is_none() {
         return Ok(None);
-    };
+    }
     set_due_mode(mode_due, config);
-    if let Err(error) = display::apply_layout(&name, config) {
+    if let Err(error) = display::apply_layout(config) {
         eprintln!("requested display layout not applied: {error}");
     }
     let Some(display) = wait_for_display(selector, worker, link)? else {
