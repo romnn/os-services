@@ -18,6 +18,14 @@ build = "build.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["openssl"]
+# What encrypts the direct connection to a viewer: one of these two. OpenSSL is
+# in the program already, for the update check on Linux. The other is Rust
+# alone: --no-default-features --features rust-crypto.
+openssl = ["str0m/openssl"]
+rust-crypto = ["str0m/rust-crypto"]
+
 [build-dependencies]
 cc = "1.4"
 
@@ -39,6 +47,15 @@ getrandom = { version = "0.3", features = ["std"] }
 # The image that answers video.snapshot. The bundled FFmpeg has only the
 # video encoders.
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+
+# The direct connection to a viewer (`--serve`): the WebSocket that sets it
+# up, the WebRTC peer, and the wait for both. str0m comes from a fork that
+# keeps its bandwidth estimate and its resends prompt at the bitrates of a 4K
+# desktop.
+[target.'cfg(target_os = "linux")'.dependencies.str0m]
+git = "https://github.com/romnn/str0m"
+rev = "25c796f0360614ed182775353a0e55e19d532b1f"
+default-features = false
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["accctrl", "aclapi", "d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgiformat", "dxgitype", "handleapi", "jobapi2", "libloaderapi", "processenv", "processthreadsapi", "sddl", "securitybaseapi", "softpub", "synchapi", "timeapi", "unknwnbase", "winbase", "wincrypt", "winerror", "wingdi", "wintrust", "winuser"] }
@@ -74,6 +91,9 @@ object = { version = "0.41", default-features = false, features = ["read_core", 
 # connection on zbus's own small runtime, without tokio; `zbus::block_on`
 # waits for each call.
 zbus = { version = "6", default-features = false, features = ["default-rt"] }
+mio = { version = "1", features = ["net", "os-poll"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+base64 = "0.22"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.25"
@@ -95,6 +115,8 @@ wayland-client = "0.31"
 # See vendor/nusb/UPSTREAM.md.
 [patch.crates-io]
 nusb = { path = "vendor/nusb" }
+# The fork of str0m needs the matching one of its DTLS crate.
+dimpl = { git = "https://github.com/romnn/dimpl", rev = "8527a98032b76c3ccc6f455bc5256162b44d32a0" }
 
 [profile.release]
 lto = true

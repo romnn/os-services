@@ -1,0 +1,118 @@
+//! Who may connect. The connection itself asks for no password: the user's
+//! tailnet authenticates every computer on it and encrypts what they send.
+//! So the service listens only on an address that nothing outside the
+//! tailnet can use, and takes only connections that come from inside.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use tungstenite::{
+    handshake::server::{ErrorResponse, Request, Response},
+    http::{header::ORIGIN, StatusCode},
+};
+
+/// The path a viewer opens, which is a JetKVM's.
+const PATH: &str = "/webrtc/signaling/client";
+
+/// The addresses Tailscale gives to the computers of a tailnet:
+/// 100.64.0.0/10 and fd7a:115c:a1e0::/48.
+fn in_tailnet(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.to_bits() >> 22 == Ipv4Addr::new(100, 64, 0, 0).to_bits() >> 22,
+        IpAddr::V6(ip) => {
+            let prefix = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0);
+            ip.to_bits() >> 80 == prefix.to_bits() >> 80
+        }
+    }
+}
+
+/// Whether the service may listen on this address: one of the tailnet, or a
+/// loopback address to try it on one computer.
+pub fn may_listen_on(ip: IpAddr) -> bool {
+    in_tailnet(ip) || ip.is_loopback()
+}
+
+/// Whether a connection from `peer` to `local` is taken. Another user of
+/// this computer reaches its tailnet address too, and comes from that same
+/// address, so that is refused.
+pub fn may_connect(peer: IpAddr, local: IpAddr) -> bool {
+    if local.is_loopback() {
+        return peer.is_loopback();
+    }
+    in_tailnet(peer) && peer.to_canonical() != local.to_canonical()
+}
+
+/// Refuses what is not a viewer. A web page can open a WebSocket to any
+/// address its browser reaches, and the browser names the page in `Origin`,
+/// which a viewer does not send.
+pub fn check(request: &Request, response: Response) -> Result<Response, ErrorResponse> {
+    let status = if request.uri().path() != PATH {
+        StatusCode::NOT_FOUND
+    } else if request.headers().contains_key(ORIGIN) {
+        StatusCode::FORBIDDEN
+    } else {
+        return Ok(response);
+    };
+    let mut refusal = ErrorResponse::new(None);
+    *refusal.status_mut() = status;
+    Err(refusal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn listens_only_where_the_tailnet_protects_it() {
+        for allowed in [
+            "100.64.0.1",
+            "100.127.255.254",
+            "fd7a:115c:a1e0::1",
+            "127.0.0.1",
+            "::1",
+        ] {
+            assert!(may_listen_on(ip(allowed)), "{allowed}");
+        }
+        for refused in [
+            "0.0.0.0",
+            "::",
+            "192.168.1.2",
+            "100.63.0.1",
+            "100.128.0.1",
+            "fd7a::1",
+        ] {
+            assert!(!may_listen_on(ip(refused)), "{refused}");
+        }
+    }
+
+    #[test]
+    fn takes_only_other_computers_of_the_tailnet() {
+        let local = ip("100.64.0.1");
+        assert!(may_connect(ip("100.64.0.2"), local));
+        assert!(may_connect(ip("::ffff:100.64.0.2"), local));
+        // Other users of this computer, and computers outside the tailnet.
+        assert!(!may_connect(local, local));
+        assert!(!may_connect(ip("192.168.1.2"), local));
+        assert!(!may_connect(ip("127.0.0.1"), local));
+        // Trying it on one computer.
+        assert!(may_connect(ip("127.0.0.1"), ip("127.0.0.1")));
+    }
+
+    #[test]
+    fn refuses_web_pages_and_other_paths() {
+        let answer = |path: &str, origin: Option<&str>| {
+            let mut request = Request::builder().uri(path);
+            if let Some(origin) = origin {
+                request = request.header(ORIGIN, origin);
+            }
+            check(&request.body(()).unwrap(), Response::new(()))
+                .map_err(|refusal| refusal.status().as_u16())
+                .map(|_| ())
+        };
+        assert_eq!(answer(PATH, None), Ok(()));
+        assert_eq!(answer(PATH, Some("http://example.com")), Err(403));
+        assert_eq!(answer("/", None), Err(404));
+    }
+}

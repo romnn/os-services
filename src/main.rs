@@ -7,6 +7,8 @@
 )]
 
 mod approval;
+#[cfg(target_os = "linux")]
+mod direct;
 #[cfg(target_os = "macos")]
 mod macos;
 mod protocol;

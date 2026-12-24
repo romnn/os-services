@@ -9,7 +9,8 @@ pub mod capture_test;
 mod target;
 mod x11_nvenc;
 
-pub use capture::{h265_enabled, probe, KmsFailure, Probed};
+pub use capture::{h265_enabled, probe, KmsFailure, Probed, Pull};
+pub use target::Capture;
 
 use super::{
     annex_b::unit_has_parameter_sets,
@@ -21,13 +22,11 @@ use super::{
 };
 use crate::protocol::{SnapshotRequest, VideoCodec, VideoConfig};
 use crate::session::worker::{FailureSlot, ServiceReplier, Wire, Worker, WorkerFailure};
-use capture::Pull;
 use std::{
     error::Error,
     thread,
     time::{Duration, Instant},
 };
-use target::Capture;
 
 /// How long a capture open waits for a scanout. The display is gone for
 /// 2 seconds or more while the KVM re-plugs it with a new EDID.
@@ -42,7 +41,7 @@ const REOPEN_ATTEMPTS: u8 = 3;
 /// each 9 minutes at 120 fps. A scheduled IDR of a detailed desktop (about
 /// 500 KB at 1080p) takes a KVM's USB link longer to send than a viewer waits
 /// before it counts a freeze.
-const GOP_FRAMES: i32 = u16::MAX as i32;
+pub const GOP_FRAMES: i32 = u16::MAX as i32;
 /// How long the worker waits for a command while no capture is live, before
 /// it steps again to ping.
 const IDLE_WAIT: Duration = Duration::from_millis(50);
