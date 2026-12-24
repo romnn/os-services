@@ -11,6 +11,7 @@
 // for NVENC, so the sender starts on a machine without the NVIDIA driver.
 // The NVIDIA driver scans out through DRM KMS only under Wayland; its X
 // server leaves every DRM plane empty, and the grab then finds no scanout.
+// There, the pipeline in x11_nvenc.h encodes copies of the X screen.
 
 #include <stdio.h>
 
@@ -94,6 +95,11 @@ class StageTimer {
     if (enabled)
       frame_started = last = Clock::now();
   }
+  // A frame whose capture began at `captured_us` of the clock.
+  void begin_frame(uint64_t captured_us) {
+    if (enabled)
+      frame_started = last = Clock::time_point(std::chrono::microseconds(captured_us));
+  }
   void mark(Stage stage) {
     if (!enabled)
       return;
@@ -141,10 +147,11 @@ class StageTimer {
   std::vector<double> samples[COUNT];
 };
 
+// The half of a pipeline after its source: KmsNvenc and X11Nvenc each draw
+// their picture into `target`, and the rest is the same for both.
 struct NvencPipeline {
-  KmsCapture capture;
   CursorGL gl;
-  // The owned texture each scanout is drawn into, with the cursor on top.
+  // The owned texture each picture is drawn into, with the cursor on top.
   GLuint target = 0;
   CudaFunctions *cu = nullptr;
   CUgraphicsResource resource = nullptr;
@@ -154,46 +161,50 @@ struct NvencPipeline {
   AVCodecContext *encoder = nullptr;
   AVPacket *packet = nullptr;
   AVFrame *frame = nullptr;
+  // The size of the target and of the stream.
+  int width = 0;
+  int height = 0;
   int kbs = 0;
   int fps = 0;
   int gop = 0;
   std::string encoder_name;
+  StageTimer stages;
+
+  ~NvencPipeline() {
+    if (resource) {
+      gl.make_current();
+      CudaScope scope(cu, cuda_context);
+      cu->cuGraphicsUnregisterResource(resource);
+    }
+    avcodec_free_context(&encoder);
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    av_buffer_unref(&frames_ref);
+    av_buffer_unref(&device_ref);
+    if (cu)
+      cuda_free_functions(&cu);
+    if (target && gl.make_current())
+      glDeleteTextures(1, &target);
+  }
+};
+
+// A pipeline that encodes the scanout of a DRM connector.
+struct KmsNvenc : NvencPipeline {
+  KmsCapture capture;
   KmsCursor hw_cursor;
   // The last frame went without the cursor; the log says why once.
   bool cursor_missing = false;
-  StageTimer stages;
 };
 
-void destroy(NvencPipeline *self) {
-  if (!self)
-    return;
-  if (self->resource) {
-    self->gl.make_current();
-    CudaScope scope(self->cu, self->cuda_context);
-    self->cu->cuGraphicsUnregisterResource(self->resource);
-  }
-  avcodec_free_context(&self->encoder);
-  av_packet_free(&self->packet);
-  av_frame_free(&self->frame);
-  av_buffer_unref(&self->frames_ref);
-  av_buffer_unref(&self->device_ref);
-  if (self->cu)
-    cuda_free_functions(&self->cu);
-  if (self->target && self->gl.make_current())
-    glDeleteTextures(1, &self->target);
-  self->capture.close();
-  delete self;
-}
-
-// The RGBA texture the scanout is drawn into. CUDA registers only textures
+// The RGBA texture the picture is drawn into. CUDA registers only textures
 // with a sized internal format, which needs a GLES 3 context.
 bool make_target(NvencPipeline *self) {
   glGenTextures(1, &self->target);
   glBindTexture(GL_TEXTURE_2D, self->target);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8_OES, self->capture.width,
-               self->capture.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8_OES, self->width, self->height, 0,
+               GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
   GLenum error = glGetError();
   if (error == GL_NO_ERROR)
     return true;
@@ -202,7 +213,7 @@ bool make_target(NvencPipeline *self) {
 }
 
 // FFmpeg's CUDA device on the GPU behind the GL context, a pool of RGB0
-// frames of the scanout's size, and the texture registered for copies.
+// frames of the stream's size, and the texture registered for copies.
 KmsOpenFailure build_cuda(NvencPipeline *self) {
   if (cuda_load_functions(&self->cu, nullptr) < 0) {
     LOG_ERROR("libcuda.so.1 is not loadable; the NVIDIA driver is missing");
@@ -215,8 +226,12 @@ KmsOpenFailure build_cuda(NvencPipeline *self) {
   if (!cuda_ok(self->cu,
                self->cu->cuGLGetDevices(&count, devices, 4,
                                         CU_GL_DEVICE_LIST_ALL),
-               "cuGLGetDevices"))
+               "cuGLGetDevices")) {
+    if (getenv("CUDA_VISIBLE_DEVICES"))
+      LOG_ERROR("CUDA_VISIBLE_DEVICES is set, and may hide the GPU that shows "
+                "the display");
     return KMS_ENCODER_UNAVAILABLE;
+  }
   if (count == 0) {
     LOG_ERROR("no CUDA device behind the capture GPU's GL context");
     return KMS_ENCODER_UNAVAILABLE;
@@ -239,8 +254,8 @@ KmsOpenFailure build_cuda(NvencPipeline *self) {
   frames->format = AV_PIX_FMT_CUDA;
   // The texture holds R, G, B, A bytes, which NVENC reads as RGB0.
   frames->sw_format = AV_PIX_FMT_RGB0;
-  frames->width = self->capture.width;
-  frames->height = self->capture.height;
+  frames->width = self->width;
+  frames->height = self->height;
   if ((ret = av_hwframe_ctx_init(self->frames_ref)) < 0) {
     log_av_error("CUDA frames init", ret);
     return KMS_PIPELINE_FAILED;
@@ -265,8 +280,8 @@ KmsOpenFailure build_encoder(NvencPipeline *self) {
     return KMS_ENCODER_UNAVAILABLE;
   }
   self->encoder = avcodec_alloc_context3(codec);
-  self->encoder->width = self->capture.width;
-  self->encoder->height = self->capture.height;
+  self->encoder->width = self->width;
+  self->encoder->height = self->height;
   self->encoder->pix_fmt = AV_PIX_FMT_CUDA;
   self->encoder->sw_pix_fmt = AV_PIX_FMT_RGB0;
   self->encoder->time_base = av_make_q(1, 1000000);
@@ -305,6 +320,16 @@ KmsOpenFailure build_encoder(NvencPipeline *self) {
   return KMS_OPENED;
 }
 
+// Builds what follows the target, once the source has made it.
+KmsOpenFailure build(NvencPipeline *self) {
+  KmsOpenFailure failure = build_cuda(self);
+  if (failure == KMS_OPENED)
+    failure = build_encoder(self);
+  self->packet = av_packet_alloc();
+  self->frame = av_frame_alloc();
+  return failure;
+}
+
 // Copies the drawn texture into `frame`. Mapping the texture orders the copy
 // after the GL work on it.
 bool copy_target(NvencPipeline *self, AVFrame *frame) {
@@ -329,14 +354,49 @@ bool copy_target(NvencPipeline *self, AVFrame *frame) {
     copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
     copy.dstDevice = CUdeviceptr(frame->data[0]);
     copy.dstPitch = size_t(frame->linesize[0]);
-    copy.WidthInBytes = size_t(self->capture.width) * 4;
-    copy.Height = size_t(self->capture.height);
+    copy.WidthInBytes = size_t(self->width) * 4;
+    copy.Height = size_t(self->height);
     copied = cuda_ok(cu, cu->cuMemcpy2D(&copy), "cuMemcpy2D");
   }
   bool unmapped =
       cuda_ok(cu, cu->cuGraphicsUnmapResources(1, &self->resource, nullptr),
               "cuGraphicsUnmapResources");
   return copied && unmapped;
+}
+
+// Copies the drawn texture into a frame, encodes it, and gives each finished
+// access unit to `callback`.
+int32_t submit(NvencPipeline *self, uint64_t pts_us, bool force_idr,
+               KmsPacketCallback callback, const void *obj) {
+  int ret = av_hwframe_get_buffer(self->frames_ref, self->frame, 0);
+  if (ret < 0) {
+    log_av_error("CUDA frame", ret);
+    return -3;
+  }
+  if (!copy_target(self, self->frame)) {
+    av_frame_unref(self->frame);
+    return -4;
+  }
+  self->stages.mark(StageTimer::COPY);
+  self->frame->pts = int64_t(pts_us);
+  self->frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+  ret = avcodec_send_frame(self->encoder, self->frame);
+  av_frame_unref(self->frame);
+  if (ret < 0) {
+    log_av_error("encoder submit", ret);
+    return -7;
+  }
+  while ((ret = avcodec_receive_packet(self->encoder, self->packet)) >= 0) {
+    callback(self->packet->data, self->packet->size,
+             (self->packet->flags & AV_PKT_FLAG_KEY) ? 1 : 0, pts_us, obj);
+    av_packet_unref(self->packet);
+  }
+  self->stages.mark(StageTimer::ENCODE);
+  self->stages.end_frame();
+  if (ret == AVERROR(EAGAIN) || ret >= 0)
+    return KMS_PULL_ENCODED;
+  log_av_error("encoder receive", ret);
+  return -8;
 }
 
 } // namespace
@@ -348,7 +408,7 @@ extern "C" {
 void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
                             const char *encoder_name, int32_t framerate,
                             int32_t kbs, int32_t gop, int32_t *failure) {
-  auto self = new NvencPipeline();
+  auto self = new KmsNvenc();
   self->kbs = kbs;
   self->fps = framerate;
   self->gop = gop;
@@ -358,7 +418,7 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
   KmsFrame first;
   *failure = self->capture.open(device, connector_id, first);
   if (*failure != KMS_OPENED) {
-    destroy(self);
+    delete self;
     return nullptr;
   }
   self->hw_cursor.open(device, self->capture.crtc_id);
@@ -367,7 +427,10 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
   // import or encoder this machine cannot do should fail the open, not frame
   // one. Drawing the first frame proves that EGL imports the scanout.
   const char *node = self->capture.lib->render_node(self->capture.ctx);
-  if (!self->capture.adopt(first.desc)) {
+  const bool adopted = self->capture.adopt(first.desc);
+  self->width = self->capture.width;
+  self->height = self->capture.height;
+  if (!adopted) {
     *failure = KMS_PIPELINE_FAILED;
   } else if (!self->gl.init(node, 3) || !make_target(self)) {
     LOG_ERROR(std::string("EGL on ") + (node ? node : "no render node") +
@@ -391,23 +454,19 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
   }
   self->capture.release(first);
   if (*failure == KMS_OPENED)
-    *failure = build_cuda(self);
-  if (*failure == KMS_OPENED)
-    *failure = build_encoder(self);
+    *failure = build(self);
   if (*failure != KMS_OPENED) {
-    destroy(self);
+    delete self;
     return nullptr;
   }
-  self->packet = av_packet_alloc();
-  self->frame = av_frame_alloc();
   self->capture.start_pacing(self->fps);
   return self;
 }
 
 int32_t kms_nvenc_dimensions(void *handle, int32_t *width, int32_t *height) {
-  auto self = static_cast<NvencPipeline *>(handle);
-  *width = self->capture.width;
-  *height = self->capture.height;
+  auto self = static_cast<KmsNvenc *>(handle);
+  *width = self->width;
+  *height = self->height;
   return 0;
 }
 
@@ -418,8 +477,7 @@ int32_t kms_nvenc_dimensions(void *handle, int32_t *width, int32_t *height) {
 // reconfiguration, so the stream goes on at the new rate with no keyframe.
 // The frame rate the session budgets bits by is fixed at open, so a new
 // frame rate returns -1 and the caller builds a new encoder.
-int32_t kms_nvenc_set_rate(void *handle, int32_t framerate, int32_t kbs) {
-  auto self = static_cast<NvencPipeline *>(handle);
+static int32_t set_rate(NvencPipeline *self, int32_t framerate, int32_t kbs) {
   if (kbs <= 0 || framerate != self->fps)
     return -1;
   self->kbs = kbs;
@@ -429,9 +487,13 @@ int32_t kms_nvenc_set_rate(void *handle, int32_t framerate, int32_t kbs) {
   return 0;
 }
 
+int32_t kms_nvenc_set_rate(void *handle, int32_t framerate, int32_t kbs) {
+  return set_rate(static_cast<KmsNvenc *>(handle), framerate, kbs);
+}
+
 int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
                        const void *obj, int32_t force_idr) {
-  auto self = static_cast<NvencPipeline *>(handle);
+  auto self = static_cast<KmsNvenc *>(handle);
   self->stages.begin_frame();
   self->capture.wait_for_frame();
   self->stages.mark(StageTimer::PACE);
@@ -470,42 +532,14 @@ int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
     return other_modifier ? KMS_PULL_SCANOUT_CHANGED : -6;
   }
 
-  ret = av_hwframe_get_buffer(self->frames_ref, self->frame, 0);
-  if (ret < 0) {
-    log_av_error("CUDA frame", ret);
-    return -3;
-  }
-  if (!copy_target(self, self->frame)) {
-    av_frame_unref(self->frame);
-    return -4;
-  }
-  self->stages.mark(StageTimer::COPY);
-  self->frame->pts = int64_t(pts_us);
-  self->frame->pict_type = force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-  ret = avcodec_send_frame(self->encoder, self->frame);
-  av_frame_unref(self->frame);
-  if (ret < 0) {
-    log_av_error("encoder submit", ret);
-    return -7;
-  }
-  while ((ret = avcodec_receive_packet(self->encoder, self->packet)) >= 0) {
-    callback(self->packet->data, self->packet->size,
-             (self->packet->flags & AV_PKT_FLAG_KEY) ? 1 : 0, pts_us, obj);
-    av_packet_unref(self->packet);
-  }
-  self->stages.mark(StageTimer::ENCODE);
-  self->stages.end_frame();
-  if (ret == AVERROR(EAGAIN) || ret >= 0)
-    return KMS_PULL_ENCODED;
-  log_av_error("encoder receive", ret);
-  return -8;
+  return submit(self, pts_us, force_idr != 0, callback, obj);
 }
 
 // Reads the current scanout into `out` (KmsCapture::snapshot), with the
 // cursor when `pointer` is not 0. A cursor that cannot be read is left out.
 int32_t kms_nvenc_snapshot(void *handle, uint8_t *out, size_t len,
                            int32_t pointer) {
-  auto self = static_cast<NvencPipeline *>(handle);
+  auto self = static_cast<KmsNvenc *>(handle);
   drmtap_cursor_info cursor = {};
   if (pointer && self->hw_cursor.read(self->capture, cursor) < 0)
     cursor = {};
@@ -514,11 +548,13 @@ int32_t kms_nvenc_snapshot(void *handle, uint8_t *out, size_t len,
 
 // The encoder the pipeline opened.
 const char *kms_nvenc_encoder_name(void *handle) {
-  return static_cast<NvencPipeline *>(handle)->encoder_name.c_str();
+  return static_cast<KmsNvenc *>(handle)->encoder_name.c_str();
 }
 
 void kms_nvenc_destroy(void *handle) {
-  destroy(static_cast<NvencPipeline *>(handle));
+  delete static_cast<KmsNvenc *>(handle);
 }
 
 } // extern "C"
+
+#include "x11_nvenc.h"

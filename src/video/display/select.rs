@@ -168,9 +168,8 @@ pub(super) fn kvm_display_names() -> HashSet<String> {
         .unwrap_or_default()
         .into_iter()
         .filter(|display| {
-            std::fs::read(format!("/sys/class/drm/{}/edid", display.name()))
-                .ok()
-                .and_then(|edid| super::edid_monitor_name(&edid))
+            display
+                .monitor()
                 .is_some_and(|name| super::is_jetkvm_monitor_name(&name))
         })
         .map(|display| display.name())

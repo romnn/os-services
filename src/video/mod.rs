@@ -18,6 +18,8 @@ pub mod ram;
 pub mod snapshot;
 pub mod stream;
 pub mod telemetry;
+#[cfg(target_os = "linux")]
+pub mod x11;
 
 pub use capture_failure::CaptureFailure;
 #[cfg(target_os = "linux")]
@@ -45,6 +47,27 @@ const RECOVERY_IDR_HOLDOFF: Duration = Duration::from_millis(700);
 /// request by itself.
 pub fn within_idr_holdoff(last_idr: Option<Instant>) -> bool {
     last_idr.is_some_and(|at| at.elapsed() < RECOVERY_IDR_HOLDOFF)
+}
+
+/// The size of a stream for a display of `size`: the display's own, or the
+/// largest one of its shape within what `video.capabilities` advertises.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn fit_advertised(size: (usize, usize)) -> (usize, usize) {
+    use crate::protocol::{CAPTURE_MAX_HEIGHT, CAPTURE_MAX_WIDTH};
+
+    let (width, height) = size;
+    let max_width = CAPTURE_MAX_WIDTH as usize;
+    let max_height = CAPTURE_MAX_HEIGHT as usize;
+    if width <= max_width && height <= max_height {
+        return size;
+    }
+    let (width, height) = if max_width * height <= max_height * width {
+        (max_width, height * max_width / width)
+    } else {
+        (width * max_height / height, max_height)
+    };
+    // NV12 chroma samples cover two pixels on each axis.
+    ((width & !1).max(2), (height & !1).max(2))
 }
 
 /// The quality fields of a video.config. `kbps` overrides the default

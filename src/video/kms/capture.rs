@@ -4,14 +4,15 @@
 //! driver, EGL imports it and CUDA hands it to NVENC. A VAAPI driver without
 //! an H.264 encoder converts the frame, and OpenH264 encodes it on the CPU.
 
+use super::target::{probe_targets, Capture};
 use crate::protocol::VideoCodec;
-use crate::video::display::{find_online, Display, DisplaySelector};
+use crate::video::display::CaptureTarget;
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
 use std::path::Path;
 
-type PacketCallback = extern "C" fn(*const u8, i32, i32, u64, *const c_void);
+pub(super) type PacketCallback = extern "C" fn(*const u8, i32, i32, u64, *const c_void);
 
 extern "C" {
     fn kms_vaapi_new_encoder(
@@ -164,10 +165,16 @@ pub enum KmsFailure {
     /// render group fixes it; without it, only the active desktop session's
     /// user has access.
     RenderNodeDenied = 8,
+    /// The installed capture helper is older than the one this build
+    /// carries, and the service grabs no scanout with it: a display that is
+    /// read from DRM has no video until an administrator replaces the
+    /// helper. kms_capture.h has no such value, because the service checks
+    /// it.
+    HelperOlder,
 }
 
 impl KmsFailure {
-    fn from_code(code: i32) -> Self {
+    pub(super) fn from_code(code: i32) -> Self {
         match code {
             1 => Self::LibraryUnavailable,
             2 => Self::DeviceUnavailable,
@@ -185,7 +192,10 @@ impl KmsFailure {
     /// scanout that can come back, then the most specific pipeline error.
     fn rank(self) -> u8 {
         match self {
-            Self::LibraryUnavailable | Self::HelperUnavailable | Self::RenderNodeDenied => 5,
+            Self::LibraryUnavailable
+            | Self::HelperUnavailable
+            | Self::RenderNodeDenied
+            | Self::HelperOlder => 5,
             Self::NoScanout => 4,
             Self::EncoderUnavailable => 3,
             Self::FormatUnsupported => 2,
@@ -214,6 +224,10 @@ impl fmt::Display for KmsFailure {
             Self::RenderNodeDenied => {
                 "this account may not open the GPU's render node; add it to the render group"
             }
+            Self::HelperOlder => {
+                "the installed capture helper is older than this service; update it in the \
+                 dialog, or with the command in this log"
+            }
         })
     }
 }
@@ -239,7 +253,7 @@ pub enum Pull {
 }
 
 impl Pull {
-    fn from_code(code: i32) -> Self {
+    pub(super) fn from_code(code: i32) -> Self {
         match code {
             0 => Self::Encoded,
             1 => Self::Idle,
@@ -262,11 +276,17 @@ pub struct KmsEncoder {
 // The handle is used only from the worker thread that owns the pipeline.
 unsafe impl Send for KmsEncoder {}
 
-struct CallbackState<'a> {
-    callback: &'a mut dyn FnMut(&[u8], bool, u64),
+pub(super) struct CallbackState<'a> {
+    pub(super) callback: &'a mut dyn FnMut(&[u8], bool, u64),
 }
 
-extern "C" fn trampoline(data: *const u8, len: i32, key: i32, pts_us: u64, obj: *const c_void) {
+pub(super) extern "C" fn trampoline(
+    data: *const u8,
+    len: i32,
+    key: i32,
+    pts_us: u64,
+    obj: *const c_void,
+) {
     let state = unsafe { &mut *(obj as *mut CallbackState) };
     let unit = unsafe { std::slice::from_raw_parts(data, len as usize) };
     (state.callback)(unit, key != 0, pts_us);
@@ -309,26 +329,25 @@ impl KmsEncoder {
             height: height as u32,
         })
     }
+}
 
-    /// The encoder the pipeline opened: `Backend::encoder`, or openh264.
-    pub fn encoder_name(&self) -> String {
+impl Capture for KmsEncoder {
+    fn size(&self) -> (usize, usize) {
+        (self.width as usize, self.height as usize)
+    }
+
+    fn encoder_name(&self) -> String {
         unsafe { CStr::from_ptr((self.functions.encoder_name)(self.handle)) }
             .to_string_lossy()
             .into_owned()
     }
 
-    /// Changes the frame rate and bitrate of the running encoder and keeps
-    /// its stream. False when the encoder cannot change them in place.
-    pub fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
+    fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
         unsafe { (self.functions.set_rate)(self.handle, framerate, kbps) == 0 }
     }
 
-    /// Pulls one scanout frame and encodes it; `callback` receives each
-    /// finished access unit with its keyframe flag and capture time.
-    pub fn next(&mut self, force_idr: bool, mut callback: impl FnMut(&[u8], bool, u64)) -> Pull {
-        let mut state = CallbackState {
-            callback: &mut callback,
-        };
+    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(&[u8], bool, u64)) -> Pull {
+        let mut state = CallbackState { callback };
         let code = unsafe {
             (self.functions.next)(
                 self.handle,
@@ -340,16 +359,13 @@ impl KmsEncoder {
         Pull::from_code(code)
     }
 
-    pub fn snapshot_size(&self) -> (usize, usize) {
+    fn snapshot_size(&self) -> (usize, usize) {
         let (mut width, mut height) = (0, 0);
         unsafe { (self.functions.snapshot_dimensions)(self.handle, &mut width, &mut height) };
         (width as usize, height as usize)
     }
 
-    /// Reads the current scanout as XRGB8888 rows of `width` * 4 bytes, with
-    /// the pointer on top when `pointer` is true. None when the read failed;
-    /// the log says why.
-    pub fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
+    fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
         let (width, height) = self.snapshot_size();
         let mut pixels = vec![0; width * height * 4];
         let code = unsafe {
@@ -371,32 +387,33 @@ impl Drop for KmsEncoder {
 }
 
 /// Opens a small pipeline that only proves the machine can capture.
-fn probe_encoder(card: &str, codec: VideoCodec) -> Result<KmsEncoder, KmsFailure> {
-    KmsEncoder::new(Backend::for_card(card), card, 0, codec, 30, 2000, 30)
+fn probe_encoder(
+    target: &CaptureTarget,
+    codec: VideoCodec,
+) -> Result<Box<dyn Capture>, KmsFailure> {
+    target.open(codec, 30, 2000, 30)
 }
 
-/// A DRM card the pipeline works on, and the H.264 encoder it opened.
+/// A target the pipeline works on, and the H.264 encoder it opened.
 pub struct Probed {
-    pub card: String,
+    pub target: CaptureTarget,
     pub encoder: String,
 }
 
-/// The DRM card the pipeline works on, or why none does. Opening a probe
-/// builds the whole pipeline down to the encoder. The probe runs again
-/// before each video registration: access to the GPU can change while the
-/// process runs, and a pipeline that no longer builds must not be offered
-/// to the KVM.
-pub fn probe() -> Result<Probed, KmsFailure> {
+/// The first target the pipeline works on, or why none does: of the display
+/// that capture selects when the user picked `pick`, or else of the machine.
+/// Opening a probe builds the whole pipeline down to the encoder. The probe
+/// runs again before each video registration: access to the GPU can change
+/// while the process runs, and a pipeline that no longer builds must not be
+/// offered to the KVM.
+pub fn probe(pick: Option<String>) -> Result<Probed, KmsFailure> {
     let mut reason = KmsFailure::DeviceUnavailable;
-    for card in probe_order(capture_card()) {
-        if !Path::new(&card).exists() {
-            continue;
-        }
-        match probe_encoder(&card, VideoCodec::H264) {
+    for target in probe_targets(pick) {
+        match probe_encoder(&target, VideoCodec::H264) {
             Ok(encoder) => {
                 return Ok(Probed {
                     encoder: encoder.encoder_name(),
-                    card,
+                    target,
                 })
             }
             Err(why) if why.rank() > reason.rank() => reason = why,
@@ -406,18 +423,9 @@ pub fn probe() -> Result<Probed, KmsFailure> {
     Err(reason)
 }
 
-/// The card of the display that capture selects when the user has picked
-/// none: the display whose EDID the KVM presents. Capture and its encoder
-/// run on the GPU of that card.
-fn capture_card() -> Option<String> {
-    let displays = Display::all().ok()?;
-    let display = DisplaySelector::new(None).select(displays).ok()??;
-    Some(display.device())
-}
-
 /// The cards to probe, in order: the card capture uses, when it is known,
 /// then the cards a machine usually has.
-fn probe_order(capture_card: Option<String>) -> Vec<String> {
+pub(super) fn probe_order(capture_card: Option<String>) -> Vec<String> {
     let mut cards: Vec<String> = capture_card.into_iter().collect();
     for card in ["/dev/dri/card1", "/dev/dri/card0", "/dev/dri/card2"] {
         if !cards.iter().any(|known| known == card) {
@@ -429,29 +437,8 @@ fn probe_order(capture_card: Option<String>) -> Vec<String> {
 
 /// Whether to offer H.265: when its encoder opens, as on Windows and macOS.
 /// The KVM asks for H.265 only when the browser needs it.
-pub fn h265_enabled(card: &str) -> bool {
-    probe_encoder(card, VideoCodec::H265).is_ok()
-}
-
-/// The DRM connector behind the display selected for capture, and the
-/// backend its card encodes with.
-pub struct CaptureTarget {
-    pub device: String,
-    pub connector: u32,
-    pub backend: Backend,
-}
-
-impl CaptureTarget {
-    pub fn for_display(name: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let display =
-            find_online(name)?.ok_or_else(|| format!("capture display {name} is unavailable"))?;
-        let device = display.device();
-        Ok(Self {
-            backend: Backend::for_card(&device),
-            device,
-            connector: display.connector(),
-        })
-    }
+pub fn h265_enabled(target: &CaptureTarget) -> bool {
+    probe_encoder(target, VideoCodec::H265).is_ok()
 }
 
 #[cfg(test)]

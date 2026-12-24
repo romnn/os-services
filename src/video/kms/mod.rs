@@ -1,16 +1,19 @@
 //! The Linux pipeline. Scanout frames go from the display engine into the
 //! GPU's encoder (VAAPI, or NVENC through CUDA on NVIDIA's driver) without
 //! touching a CPU core, and the worker pulls them itself: the streaming
-//! thread submits nothing.
+//! thread submits nothing. NVIDIA's X server has no scanout to grab, so there
+//! the frames are copies of the X screen (`x11_nvenc`).
 
 mod capture;
 pub mod capture_test;
+mod target;
+mod x11_nvenc;
 
-pub use capture::{h265_enabled, probe, Backend, CaptureTarget, KmsFailure, Probed};
+pub use capture::{h265_enabled, probe, KmsFailure, Probed};
 
 use super::{
     annex_b::unit_has_parameter_sets,
-    display::Display,
+    display::{CaptureTarget, Display},
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
     within_idr_holdoff, Captured, Configured, EncoderRequest, FramePacer, Pipeline, QualityTarget,
@@ -18,12 +21,13 @@ use super::{
 };
 use crate::protocol::{SnapshotRequest, VideoCodec, VideoConfig};
 use crate::session::worker::{FailureSlot, ServiceReplier, Wire, Worker, WorkerFailure};
-use capture::{KmsEncoder, Pull};
+use capture::Pull;
 use std::{
     error::Error,
     thread,
     time::{Duration, Instant},
 };
+use target::Capture;
 
 /// How long a capture open waits for a scanout. The display is gone for
 /// 2 seconds or more while the KVM re-plugs it with a new EDID.
@@ -50,7 +54,7 @@ const STILL_SAMPLE: Duration = Duration::from_millis(50);
 /// The capture that is streaming, with the configuration it was announced
 /// under.
 struct Live {
-    capture: KmsEncoder,
+    capture: Box<dyn Capture>,
     config: VideoConfig,
 }
 
@@ -104,13 +108,13 @@ impl KmsPipeline {
     /// one, with the recovery budget reset.
     fn start(
         &mut self,
-        capture: KmsEncoder,
+        capture: Box<dyn Capture>,
         config: VideoConfig,
         quality: QualityTarget,
         wire: &mut Wire,
     ) -> Result<(), WorkerFailure> {
         self.quality = quality;
-        self.announce(&capture, config, wire)?;
+        self.announce(&*capture, config, wire)?;
         self.live = Some(Live { capture, config });
         self.force_idr = false;
         self.reopen_attempts = 0;
@@ -120,11 +124,11 @@ impl KmsPipeline {
 
     fn announce(
         &self,
-        capture: &KmsEncoder,
+        capture: &dyn Capture,
         config: VideoConfig,
         wire: &mut Wire,
     ) -> Result<(), WorkerFailure> {
-        let dims = (capture.width as usize, capture.height as usize);
+        let dims = capture.size();
         wire.announce_stream(
             config,
             self.codec,
@@ -150,14 +154,11 @@ impl KmsPipeline {
         quality: QualityTarget,
         codec: VideoCodec,
         wire: &mut Wire,
-    ) -> Result<KmsEncoder, KmsFailure> {
+    ) -> Result<Box<dyn Capture>, KmsFailure> {
         let target = self.target.as_ref().expect("configure sets the target");
         let fps = quality.effective_fps();
         wait_for_scanout(wire, || {
-            KmsEncoder::new(
-                target.backend,
-                &target.device,
-                target.connector,
+            target.open(
                 codec,
                 fps as i32,
                 quality.effective_kbps(self.default_kbps) as i32,
@@ -177,7 +178,7 @@ impl KmsPipeline {
         let Some(mut live) = self.live.take() else {
             return Ok(false);
         };
-        let dims = (live.capture.width as usize, live.capture.height as usize);
+        let dims = live.capture.size();
         let set_rate = |fps, kbps| live.capture.set_rate(fps, kbps);
         let kept = self.retarget(set_rate, config, quality, dims, wire);
         if matches!(kept, Ok(true)) {
@@ -215,7 +216,7 @@ impl KmsPipeline {
     fn pull(&mut self, live: &mut Live, wire: &mut Wire) -> (Pull, Written) {
         let codec = self.codec;
         let mut written = Written::default();
-        let pull = live.capture.next(self.force_idr, |unit, key, pts_us| {
+        let pull = live.capture.next(self.force_idr, &mut |unit, key, pts_us| {
             let started = Instant::now();
             let parameter_sets = unit_has_parameter_sets(codec, unit);
             match wire.write_access_unit(unit, pts_us, key, parameter_sets) {
@@ -269,7 +270,7 @@ impl KmsPipeline {
                 return;
             }
         };
-        if self.announce(&capture, config, wire).is_err() {
+        if self.announce(&*capture, config, wire).is_err() {
             return;
         }
         self.live = Some(Live { capture, config });
@@ -341,12 +342,7 @@ impl KmsPipeline {
             let (width, height) = capture.snapshot_size();
             let pixels = capture.snapshot(true);
             failed = pixels.is_none();
-            Picture::bgrx(
-                pixels?,
-                (width, height),
-                width * 4,
-                (capture.width as usize, capture.height as usize),
-            )
+            Picture::bgrx(pixels?, (width, height), width * 4, capture.size())
         });
         if failed {
             self.snapshots.read_failed();
@@ -362,7 +358,7 @@ impl Pipeline for KmsPipeline {
     ) -> Result<Configured, WorkerFailure> {
         let target = CaptureTarget::for_display(&request.display)
             .map_err(|err| self.fault.record(err.to_string()))?;
-        let backend = target.backend;
+        let backend = target.backend();
         self.target = Some(target);
         let default_kbps =
             |codec| crate::video::bitrate::default_kbps(codec, request.width, request.height);

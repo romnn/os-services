@@ -79,7 +79,7 @@ pub fn apply_layout(display_name: &str, config: VideoConfig) -> Result<(), Box<d
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use crate::video::display::Display;
+    use crate::video::display::{CaptureTarget, Display};
     use std::process::Command;
 
     /// The Linux sender sets no mode. The KVM then presents a monitor that
@@ -112,26 +112,28 @@ mod platform {
             .find(|display| display.name() == display_name)
             .ok_or("selected display is unavailable")?;
         for connector in [target.connector(), reference.connector()] {
-            if displays
-                .iter()
-                .filter(|d| d.connector() == connector)
-                .count()
-                != 1
+            if connector.is_some()
+                && displays
+                    .iter()
+                    .filter(|d| d.connector() == connector)
+                    .count()
+                    != 1
             {
                 return Err("X11 layout has ambiguous connector identifiers across GPUs".into());
             }
         }
         let properties = Command::new("xrandr").arg("--props").output()?;
         let properties = String::from_utf8_lossy(&properties.stdout);
-        let target_output = xrandr_output(&properties, target.connector())
+        let target_output = output_name(&properties, target)
             .ok_or("desktop does not support X11 display layout changes")?;
-        let reference_output = xrandr_output(&properties, reference.connector())
-            .ok_or("reference display has no X11 output")?;
+        let reference_output =
+            output_name(&properties, reference).ok_or("reference display has no X11 output")?;
         let mut command = Command::new("xrandr");
         command.args(["--output", target_output]);
         match layout {
             DisplayLayout::Mirror => {
-                let size = format!("{}x{}", reference.width(), reference.height());
+                let area = reference.area();
+                let size = format!("{}x{}", area.width, area.height);
                 command.args(["--same-as", reference_output, "--scale-from", &size]);
             }
             DisplayLayout::Extend => {
@@ -146,6 +148,14 @@ mod platform {
             return Err(format!("xrandr could not place {display_name}: {message}").into());
         }
         Ok(())
+    }
+
+    /// The name xrandr has for a display.
+    fn output_name<'a>(properties: &'a str, display: &'a Display) -> Option<&'a str> {
+        match display.target() {
+            CaptureTarget::Drm { connector, .. } => xrandr_output(properties, *connector),
+            CaptureTarget::X11 { output } => Some(output),
+        }
     }
 
     /// The xrandr output whose CONNECTOR_ID property is `connector`, when
