@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,11 @@ class StageTimer {
   void begin_frame() {
     if (enabled)
       frame_started = last = Clock::now();
+  }
+  // A frame whose capture began at `captured_us` of the clock.
+  void begin_frame(uint64_t captured_us) {
+    if (enabled)
+      frame_started = last = Clock::time_point(std::chrono::microseconds(captured_us));
   }
   // The time since the last mark belongs to `stage`.
   void mark(const char *stage) {
