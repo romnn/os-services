@@ -26,6 +26,7 @@ use x11rb::{
         Event,
     },
     rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
 };
 
 /// The types of the messages.
@@ -136,7 +137,7 @@ impl Session {
         if !on_x11() {
             return Err("only an X11 session takes input".into());
         }
-        self.control(&mut Desktop::open(None)?)
+        self.control(Desktop::open(None)?)
     }
 
     fn abandoned(&self) -> bool {
@@ -144,7 +145,7 @@ impl Session {
     }
 
     /// Enters the viewer's input until the viewer is gone.
-    fn control(&self, desktop: &mut Desktop) -> Result<(), Box<dyn Error>> {
+    fn control(&self, mut desktop: Desktop) -> Result<(), Box<dyn Error>> {
         loop {
             let order = match desktop.keys_left() {
                 Some(Duration::ZERO) => {
@@ -155,7 +156,10 @@ impl Session {
                 None => self.orders.recv().map_err(Into::into),
             };
             if self.abandoned() {
-                return desktop.release_all();
+                desktop.release_all()?;
+                // A server that sees the connection end does not read what
+                // is left in it, so the thread waits for an answer.
+                return Ok(desktop.connection.sync()?);
             }
             match order {
                 Ok(Order::Enter(message)) => desktop.enter(&message)?,
@@ -356,11 +360,8 @@ fn place(area: Area, x: u32, y: u32) -> (i16, i16) {
 mod tests {
     use super::*;
     use std::thread;
-    use x11rb::{
-        protocol::xproto::{
-            ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, WindowClass,
-        },
-        wrapper::ConnectionExt as _,
+    use x11rb::protocol::xproto::{
+        ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, WindowClass,
     };
 
     #[test]
@@ -429,7 +430,6 @@ mod tests {
         }
 
         fn arrived(&self) -> String {
-            self.connection.sync().unwrap();
             let mut seen = String::new();
             while let Some(event) = self.connection.poll_for_event().unwrap() {
                 seen += &match event {
@@ -470,7 +470,7 @@ mod tests {
         let mut desktop = Desktop::open(Some(&name)).unwrap();
         check_keys(&observer, &mut desktop);
         check_mouse(&observer, &mut desktop);
-        check_ends(&observer, &mut desktop);
+        check_ends(&observer, &name);
     }
 
     fn check_keys(observer: &Observer, desktop: &mut Desktop) {
@@ -497,12 +497,16 @@ mod tests {
         let released = observer.connection.ungrab_server().unwrap();
         released.check().unwrap();
 
-        // Keys that X does not have, of which the table knows the first, and
-        // messages cut short do nothing.
+        // The mouse and messages cut short say nothing about the keyboard.
         let heard = desktop.keyboard_heard;
+        desktop.enter(&pointer_report(0, 0, 0)).unwrap();
         desktop.enter(&[KEYPRESS_REPORT, A]).unwrap();
         desktop.enter(&[]).unwrap();
         assert_eq!(desktop.keyboard_heard, heard);
+        desktop.enter(&[KEYPRESS_KEEP_ALIVE]).unwrap();
+        assert!(desktop.keyboard_heard > heard);
+
+        // Keys that X does not have, of which the table knows the first.
         desktop.enter(&[KEYPRESS_REPORT, 0x32, 1]).unwrap();
         desktop.enter(&[KEYPRESS_REPORT, 0xFF, 1]).unwrap();
         observer.expect("");
@@ -538,26 +542,40 @@ mod tests {
         observer.expect("-b2");
     }
 
-    fn check_ends(observer: &Observer, desktop: &mut Desktop) {
+    fn check_ends(observer: &Observer, name: &str) {
         // The viewer goes silent: the key goes up by itself, Shift does not.
         // Then it leaves.
         let (input, session) = Input::new();
+        let desktop = Desktop::open(Some(name)).unwrap();
         thread::scope(|scope| {
-            let desktop = &mut *desktop;
-            let thread = scope.spawn(move || session.control(desktop).unwrap());
+            scope.spawn(move || session.control(desktop).unwrap());
             input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
             input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
             observer.expect("+50 +38 -38");
-            assert!(!thread.is_finished());
             drop(input);
             observer.expect("-50");
         });
+
+        // The last releases arrive although the connection ends after them.
+        // The server can see either first, so one time proves nothing.
+        for _ in 0..50 {
+            let (input, session) = Input::new();
+            let desktop = Desktop::open(Some(name)).unwrap();
+            thread::scope(|scope| {
+                scope.spawn(move || session.control(desktop).unwrap());
+                input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
+                observer.expect("+50");
+                drop(input);
+                observer.expect("-50");
+            });
+        }
 
         // What a viewer sent before it left is not entered afterwards.
         let (input, session) = Input::new();
         input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
         input.enter(vec![KEYPRESS_REPORT, A, 0]).unwrap();
         drop(input);
+        let desktop = Desktop::open(Some(name)).unwrap();
         session.control(desktop).unwrap();
         observer.expect("");
     }
