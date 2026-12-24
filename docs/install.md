@@ -69,11 +69,13 @@ The service starts at sign-in through the systemd user unit and the autostart en
 
 ### Video encoders on Linux
 
-On Linux, the GPU encodes the video with VAAPI (Intel and AMD) or NVENC (NVIDIA, Wayland only). If the computer has no H.264 encoder, for example on Fedora, the service shows a dialog that tells you what to install. Until then, the KVM shows its HDMI capture.
+On Linux, the GPU encodes the video with VAAPI (Intel and AMD) or NVENC (NVIDIA). If the computer has no H.264 encoder, for example on Fedora, the service shows a dialog that tells you what to install. Until then, the KVM shows its HDMI capture.
 
 ### NVIDIA
 
-On the NVIDIA proprietary driver, the service sends video only in a Wayland session. In an X11 session, the KVM shows its HDMI capture.
+On the NVIDIA proprietary driver, the service sends video in Wayland and X11 sessions. In an X11 session, it copies the picture from the X server and does not use the capture helper.
+
+The GPU that shows the display also encodes the video. If `CUDA_VISIBLE_DEVICES` is set and leaves out that GPU, start the service without the variable.
 
 ## Screen elements
 

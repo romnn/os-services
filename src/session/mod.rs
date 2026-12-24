@@ -387,8 +387,11 @@ const PROBE_PANICKED: CaptureFailure = CaptureFailure::EncoderUnavailable;
 /// frame, so the grant is checked before a probe, on the session thread,
 /// which may show the system's request.
 fn capture_allowed() -> Result<(), CaptureFailure> {
+    // Only the capture of a scanout uses the helper.
     #[cfg(target_os = "linux")]
-    if crate::supervisor::linux::helper() == crate::supervisor::linux::Helper::Older {
+    if crate::supervisor::linux::helper() == crate::supervisor::linux::Helper::Older
+        && !matches!(video::x11::outputs(), Ok(Some(_)))
+    {
         return Err(CaptureFailure::HelperOlder);
     }
     #[cfg(target_os = "macos")]
@@ -426,11 +429,11 @@ fn probe_capture() -> Result<CaptureBackend, CaptureFailure> {
     {
         // The probe grabs a live scanout, which is absent while the KVM
         // re-plugs the display; a later probe finds it.
-        let video::kms::Probed { card, encoder } =
+        let video::kms::Probed { target, encoder } =
             video::kms::probe().map_err(CaptureFailure::Kms)?;
-        eprintln!("KMS capture available on {card} with {encoder}");
+        eprintln!("KMS capture available on {target} with {encoder}");
         Ok(CaptureBackend {
-            capabilities: protocol::VideoCapabilities::new(video::kms::h265_enabled(&card)),
+            capabilities: protocol::VideoCapabilities::new(target.h265_enabled()),
             encoder_label: encoder,
         })
     }

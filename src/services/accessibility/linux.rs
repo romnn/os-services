@@ -739,7 +739,7 @@ pub fn display_bounds(display: &Display) -> Result<Bounds, String> {
     let name = display.name();
     let (x, y) = display.origin();
     let connector = Output {
-        connector: Some(display.connector()),
+        connector: display.connector(),
         name: name
             .split_once('-')
             .map_or(&*name, |(_, output)| output)

@@ -13,7 +13,7 @@
 //! goes to stderr, so a reopen and the size it opened at show there. The
 //! NVENC pipeline also prints its per-stage frame times every 5 seconds.
 
-use super::{probe, Backend, KmsPipeline};
+use super::{probe, KmsPipeline};
 use crate::protocol::{
     codec::Message, DisplayLayout, Transmit, VideoCodec, VideoConfig, VIDEO_SERVICE, VIDEO_STATUS,
 };
@@ -208,10 +208,11 @@ fn quality_config(codec: VideoCodec, (width, height): (usize, usize), kbps: u32)
 
 fn capture(options: Options) -> Result<(), Box<dyn Error>> {
     let probed = probe().map_err(|why| format!("KMS capture probe failed: {why}"))?;
-    let backend = Backend::for_card(&probed.card);
     eprintln!(
-        "capture-test: probe found {} ({backend:?}, H.264 with {})",
-        probed.card, probed.encoder
+        "capture-test: probe found {} ({:?}, H.264 with {})",
+        probed.target,
+        probed.target.backend(),
+        probed.encoder
     );
     let display = capture_display(options.display.as_deref())?;
     let size = (display.width(), display.height());
