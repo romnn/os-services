@@ -387,10 +387,9 @@ const PROBE_PANICKED: CaptureFailure = CaptureFailure::EncoderUnavailable;
 /// frame, so the grant is checked before a probe, on the session thread,
 /// which may show the system's request.
 fn capture_allowed() -> Result<(), CaptureFailure> {
-    // Only the capture of a scanout uses the helper.
     #[cfg(target_os = "linux")]
     if crate::supervisor::linux::helper() == crate::supervisor::linux::Helper::Older
-        && !matches!(video::x11::outputs(), Ok(Some(_)))
+        && !captures_x11()
     {
         return Err(CaptureFailure::HelperOlder);
     }
@@ -400,6 +399,15 @@ fn capture_allowed() -> Result<(), CaptureFailure> {
         return Err(CaptureFailure::ScreenRecordingNotGranted);
     }
     Ok(())
+}
+
+/// Whether capture reads the X server, which takes no helper.
+#[cfg(target_os = "linux")]
+fn captures_x11() -> bool {
+    let displays = display::Display::all().unwrap_or_default();
+    displays
+        .iter()
+        .any(|display| matches!(display.target(), display::CaptureTarget::X11 { .. }))
 }
 
 /// Whether the display capture would use is present and awake. Re-plugging

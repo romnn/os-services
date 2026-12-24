@@ -79,7 +79,7 @@ pub fn apply_layout(display_name: &str, config: VideoConfig) -> Result<(), Box<d
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    use crate::video::display::Display;
+    use crate::video::display::{CaptureTarget, Display};
     use std::process::Command;
 
     /// The Linux sender sets no mode. The KVM then presents a monitor that
@@ -132,7 +132,8 @@ mod platform {
         command.args(["--output", target_output]);
         match layout {
             DisplayLayout::Mirror => {
-                let size = format!("{}x{}", reference.width(), reference.height());
+                let area = reference.area();
+                let size = format!("{}x{}", area.width, area.height);
                 command.args(["--same-as", reference_output, "--scale-from", &size]);
             }
             DisplayLayout::Extend => {
@@ -151,9 +152,10 @@ mod platform {
 
     /// The name xrandr has for a display.
     fn output_name<'a>(properties: &'a str, display: &'a Display) -> Option<&'a str> {
-        display
-            .x11_output()
-            .or_else(|| xrandr_output(properties, display.connector()?))
+        match display.target() {
+            CaptureTarget::Drm { connector, .. } => xrandr_output(properties, *connector),
+            CaptureTarget::X11 { output } => Some(output),
+        }
     }
 
     /// The xrandr output whose CONNECTOR_ID property is `connector`, when

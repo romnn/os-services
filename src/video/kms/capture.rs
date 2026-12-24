@@ -6,7 +6,8 @@
 
 use super::x11_nvenc::X11Encoder;
 use crate::protocol::VideoCodec;
-use crate::video::display::{find_online, Display, DisplaySelector};
+use crate::video::display::{find_online, CaptureTarget, Display, DisplaySelector};
+use crate::video::x11;
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
@@ -260,9 +261,9 @@ pub struct Rate {
 }
 
 /// An open capture of one display, and its encoder.
-pub trait Capture: Send {
+pub trait Capture {
     /// The size of the stream.
-    fn size(&self) -> (u32, u32);
+    fn size(&self) -> (usize, usize);
     /// The encoder the pipeline opened: `Backend::encoder`, or openh264.
     fn encoder_name(&self) -> String;
     /// Changes the rate of the running encoder and keeps its stream. False
@@ -344,8 +345,8 @@ impl KmsEncoder {
 }
 
 impl Capture for KmsEncoder {
-    fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
+    fn size(&self) -> (usize, usize) {
+        (self.width as usize, self.height as usize)
     }
 
     fn encoder_name(&self) -> String {
@@ -398,42 +399,20 @@ impl Drop for KmsEncoder {
     }
 }
 
-/// What a capture opens: a DRM connector and the backend its card encodes
-/// with, or a display of NVIDIA's X server.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CaptureTarget {
-    Kms {
-        device: String,
-        /// 0 for the first display of the card.
-        connector: u32,
-        backend: Backend,
-    },
-    /// The name that RandR gives the display.
-    X11(String),
-}
-
 impl CaptureTarget {
-    /// The first display of a DRM card.
-    fn card(device: String) -> Self {
-        Self::Kms {
-            backend: Backend::for_card(&device),
-            device,
-            connector: 0,
-        }
-    }
-
     pub fn for_display(name: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let display =
             find_online(name)?.ok_or_else(|| format!("capture display {name} is unavailable"))?;
-        if let Some(output) = display.x11_output() {
-            return Ok(Self::X11(output.to_owned()));
+        Ok(display.target().clone())
+    }
+
+    /// The encoders that take the target's frames.
+    pub fn backend(&self) -> Backend {
+        match self {
+            Self::Drm { device, .. } => Backend::for_card(device),
+            // Only NVIDIA's X server gives targets.
+            Self::X11 { .. } => Backend::Nvenc,
         }
-        let device = display.device().ok_or("the display has no DRM card")?;
-        Ok(Self::Kms {
-            backend: Backend::for_card(&device),
-            device,
-            connector: display.connector().unwrap_or(0),
-        })
     }
 
     pub fn open(
@@ -443,23 +422,16 @@ impl CaptureTarget {
         gop: i32,
     ) -> Result<Box<dyn Capture>, KmsFailure> {
         Ok(match self {
-            Self::Kms {
+            Self::Drm { device, connector } => Box::new(KmsEncoder::new(
+                self.backend(),
                 device,
-                connector,
-                backend,
-            } => Box::new(KmsEncoder::new(
-                *backend, device, *connector, codec, rate, gop,
+                *connector,
+                codec,
+                rate,
+                gop,
             )?),
-            Self::X11(output) => Box::new(X11Encoder::new(output, codec, rate, gop)?),
+            Self::X11 { output } => Box::new(X11Encoder::new(output, codec, rate, gop)?),
         })
-    }
-
-    /// The encoders that the target's frames go to.
-    pub fn backend(&self) -> Backend {
-        match self {
-            Self::Kms { backend, .. } => *backend,
-            Self::X11(_) => Backend::Nvenc,
-        }
     }
 
     /// Opens a small pipeline that only proves the machine can capture.
@@ -481,8 +453,8 @@ impl CaptureTarget {
 impl fmt::Display for CaptureTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Kms { device, .. } => f.write_str(device),
-            Self::X11(output) => write!(f, "X11 display {output}"),
+            Self::Drm { device, .. } => f.write_str(device),
+            Self::X11 { output } => write!(f, "the X output {output}"),
         }
     }
 }
@@ -512,17 +484,21 @@ pub fn probe() -> Result<Probed, KmsFailure> {
             Err(_) => {}
         }
     }
+    if let Err(error) = x11::outputs() {
+        eprintln!("no capture from the X server: {error}");
+    }
     Err(reason)
 }
 
-/// The displays of NVIDIA's X server when there is one, or else the DRM
-/// cards that exist.
+/// The outputs of NVIDIA's X server when capture finds the displays there, or
+/// else the first connector of each DRM card.
 fn probe_targets() -> Vec<CaptureTarget> {
-    let displays = Display::all().unwrap_or_default();
-    let x11: Vec<_> = displays
-        .iter()
-        .filter_map(Display::x11_output)
-        .map(|output| CaptureTarget::X11(output.to_owned()))
+    let x11: Vec<_> = Display::all()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(Display::is_online)
+        .map(|display| display.target().clone())
+        .filter(|target| matches!(target, CaptureTarget::X11 { .. }))
         .collect();
     if !x11.is_empty() {
         return x11;
@@ -530,7 +506,10 @@ fn probe_targets() -> Vec<CaptureTarget> {
     probe_order(capture_card())
         .into_iter()
         .filter(|card| Path::new(card).exists())
-        .map(CaptureTarget::card)
+        .map(|device| CaptureTarget::Drm {
+            device,
+            connector: 0,
+        })
         .collect()
 }
 
@@ -540,7 +519,10 @@ fn probe_targets() -> Vec<CaptureTarget> {
 fn capture_card() -> Option<String> {
     let displays = Display::all().ok()?;
     let display = DisplaySelector::new(None).select(displays).ok()??;
-    display.device()
+    match display.target() {
+        CaptureTarget::Drm { device, .. } => Some(device.clone()),
+        CaptureTarget::X11 { .. } => None,
+    }
 }
 
 /// The cards to probe, in order: the card capture uses, when it is known,

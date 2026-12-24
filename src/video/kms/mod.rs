@@ -8,11 +8,11 @@ mod capture;
 pub mod capture_test;
 mod x11_nvenc;
 
-pub use capture::{probe, CaptureTarget, KmsFailure, Probed};
+pub use capture::{probe, KmsFailure, Probed};
 
 use super::{
     annex_b::unit_has_parameter_sets,
-    display::Display,
+    display::{CaptureTarget, Display},
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
     within_idr_holdoff, Captured, Configured, EncoderRequest, FramePacer, Pipeline, QualityTarget,
@@ -126,7 +126,7 @@ impl KmsPipeline {
         config: VideoConfig,
         wire: &mut Wire,
     ) -> Result<(), WorkerFailure> {
-        let dims = stream_size(capture);
+        let dims = capture.size();
         wire.announce_stream(
             config,
             self.codec,
@@ -172,7 +172,7 @@ impl KmsPipeline {
         let Some(mut live) = self.live.take() else {
             return Ok(false);
         };
-        let dims = stream_size(&*live.capture);
+        let dims = live.capture.size();
         let set_rate = |fps, kbps| live.capture.set_rate(Rate { fps, kbps });
         let kept = self.retarget(set_rate, config, quality, dims, wire);
         if matches!(kept, Ok(true)) {
@@ -336,7 +336,7 @@ impl KmsPipeline {
             let (width, height) = capture.snapshot_size();
             let pixels = capture.snapshot(true);
             failed = pixels.is_none();
-            Picture::bgrx(pixels?, (width, height), width * 4, stream_size(&**capture))
+            Picture::bgrx(pixels?, (width, height), width * 4, capture.size())
         });
         if failed {
             self.snapshots.read_failed();
@@ -475,11 +475,6 @@ impl Pipeline for KmsPipeline {
             Duration::ZERO
         }
     }
-}
-
-fn stream_size(capture: &dyn Capture) -> (usize, usize) {
-    let (width, height) = capture.size();
-    (width as usize, height as usize)
 }
 
 /// Runs `open` until it finds a scanout. The scanout is briefly absent while

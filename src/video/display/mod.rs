@@ -13,7 +13,7 @@ mod select;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use drm::Display;
+pub use drm::{Area, CaptureTarget, Display};
 pub use layout::{adopted_size, apply_layout, apply_mode, SETS_MODE};
 #[cfg(target_os = "macos")]
 pub use macos::Display;

@@ -156,6 +156,9 @@ struct NvencPipeline {
   AVCodecContext *encoder = nullptr;
   AVPacket *packet = nullptr;
   AVFrame *frame = nullptr;
+  // The size of the target and of the stream.
+  int width = 0;
+  int height = 0;
   int kbs = 0;
   int fps = 0;
   int gop = 0;
@@ -197,8 +200,8 @@ bool make_target(NvencPipeline *self) {
   glBindTexture(GL_TEXTURE_2D, self->target);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8_OES, self->capture.width,
-               self->capture.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8_OES, self->width, self->height, 0,
+               GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
   GLenum error = glGetError();
   if (error == GL_NO_ERROR)
     return true;
@@ -222,8 +225,8 @@ KmsOpenFailure build_cuda(NvencPipeline *self) {
                                         CU_GL_DEVICE_LIST_ALL),
                "cuGLGetDevices")) {
     if (getenv("CUDA_VISIBLE_DEVICES"))
-      LOG_ERROR("CUDA_VISIBLE_DEVICES hides the GPU that shows the display; "
-                "start the service without it");
+      LOG_ERROR("CUDA_VISIBLE_DEVICES is set, and may hide the GPU that shows "
+                "the display");
     return KMS_ENCODER_UNAVAILABLE;
   }
   if (count == 0) {
@@ -248,8 +251,8 @@ KmsOpenFailure build_cuda(NvencPipeline *self) {
   frames->format = AV_PIX_FMT_CUDA;
   // The texture holds R, G, B, A bytes, which NVENC reads as RGB0.
   frames->sw_format = AV_PIX_FMT_RGB0;
-  frames->width = self->capture.width;
-  frames->height = self->capture.height;
+  frames->width = self->width;
+  frames->height = self->height;
   if ((ret = av_hwframe_ctx_init(self->frames_ref)) < 0) {
     log_av_error("CUDA frames init", ret);
     return KMS_PIPELINE_FAILED;
@@ -274,8 +277,8 @@ KmsOpenFailure build_encoder(NvencPipeline *self) {
     return KMS_ENCODER_UNAVAILABLE;
   }
   self->encoder = avcodec_alloc_context3(codec);
-  self->encoder->width = self->capture.width;
-  self->encoder->height = self->capture.height;
+  self->encoder->width = self->width;
+  self->encoder->height = self->height;
   self->encoder->pix_fmt = AV_PIX_FMT_CUDA;
   self->encoder->sw_pix_fmt = AV_PIX_FMT_RGB0;
   self->encoder->time_base = av_make_q(1, 1000000);
@@ -338,8 +341,8 @@ bool copy_target(NvencPipeline *self, AVFrame *frame) {
     copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
     copy.dstDevice = CUdeviceptr(frame->data[0]);
     copy.dstPitch = size_t(frame->linesize[0]);
-    copy.WidthInBytes = size_t(self->capture.width) * 4;
-    copy.Height = size_t(self->capture.height);
+    copy.WidthInBytes = size_t(self->width) * 4;
+    copy.Height = size_t(self->height);
     copied = cuda_ok(cu, cu->cuMemcpy2D(&copy), "cuMemcpy2D");
   }
   bool unmapped =
@@ -411,7 +414,10 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
   // import or encoder this machine cannot do should fail the open, not frame
   // one. Drawing the first frame proves that EGL imports the scanout.
   const char *node = self->capture.lib->render_node(self->capture.ctx);
-  if (!self->capture.adopt(first.desc)) {
+  const bool adopted = self->capture.adopt(first.desc);
+  self->width = self->capture.width;
+  self->height = self->capture.height;
+  if (!adopted) {
     *failure = KMS_PIPELINE_FAILED;
   } else if (!self->gl.init(node, 3) || !make_target(self)) {
     LOG_ERROR(std::string("EGL on ") + (node ? node : "no render node") +
@@ -450,8 +456,8 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
 
 int32_t kms_nvenc_dimensions(void *handle, int32_t *width, int32_t *height) {
   auto self = static_cast<NvencPipeline *>(handle);
-  *width = self->capture.width;
-  *height = self->capture.height;
+  *width = self->width;
+  *height = self->height;
   return 0;
 }
 
@@ -539,22 +545,22 @@ void kms_nvenc_destroy(void *handle) {
 
 // Builds the pipeline for the X pixmap `pixmap`, of pixmap_width x
 // pixmap_height, whose picture it encodes at width x height. On failure
-// returns nullptr and stores why in `failure` (a KmsOpenFailure). The other
-// functions that take a handle work for it too, except next and snapshot.
+// returns nullptr and stores why in `failure` (a KmsOpenFailure). Besides the
+// x11_nvenc functions, only set_rate and destroy take its handle.
 void *x11_nvenc_new_encoder(uint32_t pixmap, int32_t pixmap_width,
                             int32_t pixmap_height, int32_t width,
                             int32_t height, const char *encoder_name,
                             int32_t framerate, int32_t kbs, int32_t gop,
                             int32_t *failure) {
   auto self = new NvencPipeline();
+  self->width = width;
+  self->height = height;
+  self->pixmap_width = pixmap_width;
+  self->pixmap_height = pixmap_height;
   self->kbs = kbs;
   self->fps = framerate;
   self->gop = gop;
   self->encoder_name = encoder_name;
-  self->capture.width = width;
-  self->capture.height = height;
-  self->pixmap_width = pixmap_width;
-  self->pixmap_height = pixmap_height;
   *failure = KMS_OPENED;
   if (!self->gl.init_x11(pixmap) || !make_target(self))
     *failure = KMS_PIPELINE_FAILED;
@@ -571,38 +577,46 @@ void *x11_nvenc_new_encoder(uint32_t pixmap, int32_t pixmap_width,
   return self;
 }
 
-// Encodes the picture the pixmap holds, captured at `pts_us`, with `cursor` on
-// top when it is visible. The cursor has its size and place in the pixmap's
-// pixels. The X server has finished drawing into the pixmap.
-int32_t x11_nvenc_encode(void *handle, const drmtap_cursor_info *cursor,
-                         uint64_t pts_us, KmsPacketCallback callback,
-                         const void *obj, int32_t force_idr) {
+// Draws the picture the pixmap holds, scaled to the stream, with a cursor of
+// premultiplied ARGB `pixels` on top, or none when `pixels` is null. The
+// cursor has its size and place in the pixmap's pixels. The X server has
+// finished drawing into the pixmap.
+int32_t x11_nvenc_draw(void *handle, int32_t x, int32_t y, uint32_t width,
+                       uint32_t height, uint32_t *pixels) {
   auto self = static_cast<NvencPipeline *>(handle);
   self->stages.begin_frame();
-  if (!self->gl.draw_pixmap(self->target, self->capture.width,
-                            self->capture.height, self->pixmap_width,
-                            self->pixmap_height, *cursor)) {
+  drmtap_cursor_info cursor = {};
+  cursor.x = x;
+  cursor.y = y;
+  cursor.width = width;
+  cursor.height = height;
+  cursor.pixels = pixels;
+  cursor.visible = pixels != nullptr;
+  if (!self->gl.draw_pixmap(self->target, self->width, self->height,
+                            self->pixmap_width, self->pixmap_height, cursor)) {
     LOG_ERROR("drawing the X screen failed");
     return -6;
   }
   self->stages.mark(StageTimer::DRAW);
-  return submit(self, pts_us, force_idr != 0, callback, obj);
+  return 0;
 }
 
-// Reads the picture the pixmap holds into `out`, which holds `len` bytes, as
-// XRGB8888 rows of the stream's width * 4 bytes.
-int32_t x11_nvenc_snapshot(void *handle, const drmtap_cursor_info *cursor,
-                           uint8_t *out, size_t len) {
+// Encodes the picture drawn last, captured at `pts_us`.
+int32_t x11_nvenc_encode(void *handle, uint64_t pts_us,
+                         KmsPacketCallback callback, const void *obj,
+                         int32_t force_idr) {
+  return submit(static_cast<NvencPipeline *>(handle), pts_us, force_idr != 0,
+                callback, obj);
+}
+
+// Reads the picture drawn last into `out`, which holds the stream's width *
+// height * 4 bytes, as XRGB8888.
+int32_t x11_nvenc_read(void *handle, uint8_t *out) {
   auto self = static_cast<NvencPipeline *>(handle);
-  const int width = self->capture.width, height = self->capture.height;
-  if (len < size_t(width) * height * 4 ||
-      !self->gl.draw_pixmap(self->target, width, height, self->pixmap_width,
-                            self->pixmap_height, *cursor) ||
-      !self->gl.read_target(self->target, width, height, out)) {
-    LOG_ERROR("reading the X screen failed");
-    return -1;
-  }
-  return 0;
+  if (self->gl.read_target(self->target, self->width, self->height, out))
+    return 0;
+  LOG_ERROR("reading the X screen failed");
+  return -1;
 }
 
 } // extern "C"
