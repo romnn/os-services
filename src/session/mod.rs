@@ -285,7 +285,7 @@ fn wait_for_capture(
                 last_reason = Some(reason);
                 false
             }
-            Some(Err(_)) => probed,
+            Some(Err(reason)) => probed && !reason.waits_for_helper(),
             None => false,
         };
         schedule.failed(Instant::now(), same_failure);

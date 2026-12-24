@@ -329,26 +329,25 @@ impl KmsEncoder {
             height: height as u32,
         })
     }
+}
 
-    /// The encoder the pipeline opened: `Backend::encoder`, or openh264.
-    pub fn encoder_name(&self) -> String {
+impl Capture for KmsEncoder {
+    fn size(&self) -> (usize, usize) {
+        (self.width as usize, self.height as usize)
+    }
+
+    fn encoder_name(&self) -> String {
         unsafe { CStr::from_ptr((self.functions.encoder_name)(self.handle)) }
             .to_string_lossy()
             .into_owned()
     }
 
-    /// Changes the frame rate and bitrate of the running encoder and keeps
-    /// its stream. False when the encoder cannot change them in place.
-    pub fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
+    fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
         unsafe { (self.functions.set_rate)(self.handle, framerate, kbps) == 0 }
     }
 
-    /// Pulls one scanout frame and encodes it; `callback` receives each
-    /// finished access unit with its keyframe flag and capture time.
-    pub fn next(&mut self, force_idr: bool, mut callback: impl FnMut(&[u8], bool, u64)) -> Pull {
-        let mut state = CallbackState {
-            callback: &mut callback,
-        };
+    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(&[u8], bool, u64)) -> Pull {
+        let mut state = CallbackState { callback };
         let code = unsafe {
             (self.functions.next)(
                 self.handle,
@@ -360,16 +359,13 @@ impl KmsEncoder {
         Pull::from_code(code)
     }
 
-    pub fn snapshot_size(&self) -> (usize, usize) {
+    fn snapshot_size(&self) -> (usize, usize) {
         let (mut width, mut height) = (0, 0);
         unsafe { (self.functions.snapshot_dimensions)(self.handle, &mut width, &mut height) };
         (width as usize, height as usize)
     }
 
-    /// Reads the current scanout as XRGB8888 rows of `width` * 4 bytes, with
-    /// the pointer on top when `pointer` is true. None when the read failed;
-    /// the log says why.
-    pub fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
+    fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
         let (width, height) = self.snapshot_size();
         let mut pixels = vec![0; width * height * 4];
         let code = unsafe {

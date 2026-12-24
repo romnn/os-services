@@ -86,15 +86,11 @@ void *x11_nvenc_new_encoder(uint32_t pixmap, int32_t pixmap_width,
     *failure = KMS_PIPELINE_FAILED;
   }
   if (*failure == KMS_OPENED)
-    *failure = build_cuda(self);
-  if (*failure == KMS_OPENED)
-    *failure = build_encoder(self);
+    *failure = build(self);
   if (*failure != KMS_OPENED) {
     delete self;
     return nullptr;
   }
-  self->packet = av_packet_alloc();
-  self->frame = av_frame_alloc();
   return self;
 }
 
@@ -108,7 +104,9 @@ int32_t x11_nvenc_next(void *handle, const X11Cursor *cursor, uint64_t pts_us,
                        KmsPacketCallback callback, const void *obj,
                        int32_t force_idr) {
   auto self = static_cast<X11Nvenc *>(handle);
-  self->stages.begin_frame();
+  // The server's copy, which came before this call, is this source's grab.
+  self->stages.begin_frame(pts_us);
+  self->stages.mark(StageTimer::GRAB);
   if (!self->draw(cursor))
     return -6;
   self->stages.mark(StageTimer::DRAW);

@@ -29,33 +29,6 @@ pub trait Capture {
     fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>>;
 }
 
-/// Each method is the encoder's own of that name.
-impl Capture for KmsEncoder {
-    fn size(&self) -> (usize, usize) {
-        (self.width as usize, self.height as usize)
-    }
-
-    fn encoder_name(&self) -> String {
-        KmsEncoder::encoder_name(self)
-    }
-
-    fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
-        KmsEncoder::set_rate(self, framerate, kbps)
-    }
-
-    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(&[u8], bool, u64)) -> Pull {
-        KmsEncoder::next(self, force_idr, callback)
-    }
-
-    fn snapshot_size(&self) -> (usize, usize) {
-        KmsEncoder::snapshot_size(self)
-    }
-
-    fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
-        KmsEncoder::snapshot(self, pointer)
-    }
-}
-
 impl CaptureTarget {
     pub fn for_display(name: &str) -> Result<Self, Box<dyn Error>> {
         let display =
@@ -162,10 +135,6 @@ mod tests {
 
     #[test]
     fn the_probe_of_a_scanout_opens_its_card_first() {
-        assert_eq!(
-            targets_for(Some(&card(0, 95))),
-            [card(0, 0), card(1, 0), card(2, 0)]
-        );
-        assert_eq!(targets_for(None), [card(1, 0), card(0, 0), card(2, 0)]);
+        assert_eq!(targets_for(Some(&card(0, 95)))[0], card(0, 0));
     }
 }

@@ -63,13 +63,16 @@ impl Shown {
     /// cannot decide: the event has the size of the mode and not of the
     /// area, so that another scale of the screen sends the same event as
     /// before. The server tells about an output also when only the primary
-    /// output changed, so that event ends it when it names another CRTC.
+    /// output changed, so that event ends it when it names another CRTC or a
+    /// monitor that is gone, whose CRTC can go on without it.
     fn ended_by(&self, event: &NotifyEvent) -> bool {
         match event.sub_code {
             Notify::CRTC_CHANGE => event.u.as_cc().crtc == self.crtc,
             Notify::OUTPUT_CHANGE => {
                 let change = event.u.as_oc();
-                change.output == self.output && change.crtc != self.crtc
+                let shows =
+                    change.crtc == self.crtc && change.connection == randr::Connection::CONNECTED;
+                change.output == self.output && !shows
             }
             _ => false,
         }
@@ -183,8 +186,8 @@ fn shown(
     }))
 }
 
-/// What the output with this RandR name shows; None while it is off, or
-/// when the screen has no such output.
+/// What the output with this RandR name shows; None while it is off or has
+/// no monitor, or when the screen has no such output.
 fn shown_by_name(
     connection: &RustConnection,
     root: u32,
@@ -197,7 +200,7 @@ fn shown_by_name(
         let info = connection
             .randr_get_output_info(output, resources.config_timestamp)?
             .reply()?;
-        if info.name == name.as_bytes() {
+        if info.name == name.as_bytes() && info.connection == randr::Connection::CONNECTED {
             return shown(connection, &resources, output, info.crtc);
         }
     }
@@ -451,6 +454,7 @@ mod tests {
         let change = OutputChange {
             output,
             crtc,
+            connection: randr::Connection::CONNECTED,
             ..OutputChange::default()
         };
         NotifyEvent {
@@ -475,6 +479,12 @@ mod tests {
         assert!(shown().ended_by(&output_change(70, 61)));
         // Another output took the CRTC it left.
         assert!(!shown().ended_by(&output_change(71, 61)));
+        // Unplugged, while the CRTC goes on.
+        let mut unplugged = output_change(70, 60);
+        let mut change = unplugged.u.as_oc();
+        change.connection = randr::Connection::DISCONNECTED;
+        unplugged.u = change.into();
+        assert!(shown().ended_by(&unplugged));
     }
 
     #[test]

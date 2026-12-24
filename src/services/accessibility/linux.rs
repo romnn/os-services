@@ -737,7 +737,7 @@ struct Output {
 /// of the X screen.
 pub fn display_bounds(display: &Display) -> Result<Bounds, String> {
     let name = display.name();
-    let (x, y) = display.origin();
+    let area = display.area();
     let connector = Output {
         connector: display.connector(),
         name: name
@@ -745,10 +745,10 @@ pub fn display_bounds(display: &Display) -> Result<Bounds, String> {
             .map_or(&*name, |(_, output)| output)
             .to_owned(),
         bounds: Bounds {
-            x,
-            y,
-            width: display.width() as i32,
-            height: display.height() as i32,
+            x: area.x,
+            y: area.y,
+            width: area.width as i32,
+            height: area.height as i32,
         },
     };
     let outputs = Screen::connect()?

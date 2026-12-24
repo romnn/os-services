@@ -16,6 +16,18 @@ pub enum CaptureFailure {
     ScreenRecordingNotGranted,
 }
 
+impl CaptureFailure {
+    /// Whether the user is asked to update the capture helper. The probe
+    /// finds that before it opens anything and writes nothing to the log.
+    pub fn waits_for_helper(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        let waits = *self == Self::Kms(super::kms::KmsFailure::HelperOlder);
+        #[cfg(not(target_os = "linux"))]
+        let waits = false;
+        waits
+    }
+}
+
 impl fmt::Display for CaptureFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

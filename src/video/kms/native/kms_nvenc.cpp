@@ -95,6 +95,11 @@ class StageTimer {
     if (enabled)
       frame_started = last = Clock::now();
   }
+  // A frame whose capture began at `captured_us` of the clock.
+  void begin_frame(uint64_t captured_us) {
+    if (enabled)
+      frame_started = last = Clock::time_point(std::chrono::microseconds(captured_us));
+  }
   void mark(Stage stage) {
     if (!enabled)
       return;
@@ -315,6 +320,16 @@ KmsOpenFailure build_encoder(NvencPipeline *self) {
   return KMS_OPENED;
 }
 
+// Builds what follows the target, once the source has made it.
+KmsOpenFailure build(NvencPipeline *self) {
+  KmsOpenFailure failure = build_cuda(self);
+  if (failure == KMS_OPENED)
+    failure = build_encoder(self);
+  self->packet = av_packet_alloc();
+  self->frame = av_frame_alloc();
+  return failure;
+}
+
 // Copies the drawn texture into `frame`. Mapping the texture orders the copy
 // after the GL work on it.
 bool copy_target(NvencPipeline *self, AVFrame *frame) {
@@ -439,15 +454,11 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
   }
   self->capture.release(first);
   if (*failure == KMS_OPENED)
-    *failure = build_cuda(self);
-  if (*failure == KMS_OPENED)
-    *failure = build_encoder(self);
+    *failure = build(self);
   if (*failure != KMS_OPENED) {
     delete self;
     return nullptr;
   }
-  self->packet = av_packet_alloc();
-  self->frame = av_frame_alloc();
   self->capture.start_pacing(self->fps);
   return self;
 }
