@@ -1,8 +1,8 @@
 # Connect without a KVM
 
-On Linux, the service can send the screen straight to a viewer over [Tailscale](https://tailscale.com), without a KVM in between. The computer and the viewer then need no hardware, and the video is not limited by what a KVM can carry.
+On Linux, a viewer can show and control the screen straight over [Tailscale](https://tailscale.com), without a KVM in between. The computer and the viewer then need no hardware, and the video is not limited by what a KVM can carry.
 
-This is experimental: the viewer shows the screen, and cannot control the computer yet. Use [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) as the viewer.
+This is experimental. Use [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) as the viewer.
 
 1. Let your user capture the screen: run the last two commands of [Install on Linux](install.md#linux), then sign out and in again. Under NVIDIA's X server this is not needed.
 
@@ -20,9 +20,21 @@ This is experimental: the viewer shows the screen, and cannot control the comput
 
 The service runs until you stop it with Ctrl+C. It shows the primary display, or the first one where the desktop names none. It serves one viewer at a time, and a new one takes the place of the one before.
 
+## Keyboard and mouse
+
+| Desktop | Keyboard | Mouse |
+| --- | --- | --- |
+| X11 under NVIDIA's driver | Yes | Yes |
+| X11 under another driver | Yes | Not yet |
+| Wayland | Not yet | Not yet |
+
+A key does what the same key on the computer's own keyboard does, in the layout of the whole desktop. A layout that is set for one keyboard only does not apply. When the viewer or its connection is gone, the service releases every key and button that it holds: at once when the viewer leaves, and after about 4 seconds when nothing comes from it any more.
+
+Typing a text, as the viewer does to paste, does not work yet.
+
 ## Who can connect
 
-**Every computer of the tailnet that can reach the port sees the screen.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
+**Every computer of the tailnet that can reach the port sees and controls the desktop.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
 
 The service refuses:
 

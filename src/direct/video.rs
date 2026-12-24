@@ -4,7 +4,7 @@
 //! the network orders it.
 
 use crate::protocol::VideoCodec;
-use crate::video::display::Display;
+use crate::video::display::{Area, Display};
 use crate::video::kms::{Capture, KmsFailure, Pull, GOP_FRAMES};
 use crate::video::FIRST_FRAME_TIMEOUT;
 use mio::Waker;
@@ -35,7 +35,10 @@ pub enum Output {
         codec: VideoCodec,
         width: usize,
         height: usize,
+        area: Option<Area>,
     },
+    /// The capture ended. Another one opens, unless the stream ends.
+    Closed,
     /// What fills an order: one picture, unless the encoder held one back.
     Pictures(Vec<Picture>),
 }
@@ -131,7 +134,11 @@ impl Stream {
             match self.fill(&mut order, capture.as_mut(), waker) {
                 Filled::ViewerLeft => return Ok(()),
                 Filled::Nothing => return Err(format!("no picture from {}", display.name()).into()),
-                Filled::UntilCaptureEnded => thread::sleep(REOPEN_DELAY),
+                Filled::UntilCaptureEnded => {
+                    let _ = self.output.send(Output::Closed);
+                    let _ = waker.wake();
+                    thread::sleep(REOPEN_DELAY);
+                }
             }
         }
     }
@@ -159,6 +166,7 @@ impl Stream {
                         codec,
                         width,
                         height,
+                        area: capture.area(),
                     };
                     return Ok(self.output.send(opened).ok().map(|()| capture));
                 }
