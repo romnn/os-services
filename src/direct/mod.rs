@@ -2,11 +2,13 @@
 //! WebRTC video. The service takes the place of a JetKVM, so a viewer
 //! connects to it the same way.
 //!
-//! Three threads share the work. One takes connections, so that nobody who
+//! Four threads share the work. One takes connections, so that nobody who
 //! connects can hold up the current viewer. One owns the network connection
-//! of the viewer (`viewer`), and one the capture and its encoder (`video`).
+//! of the viewer (`viewer`), one the capture and its encoder (`video`), and
+//! one enters keyboard and mouse input (`input`).
 
 mod access;
+mod input;
 mod signaling;
 mod video;
 mod viewer;
@@ -79,12 +81,14 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
         let waker = waker.clone();
         move || accept(&listener.into(), &sender, &waker)
     });
-    // The scope ends once the video thread has: `streams` is gone by then,
-    // and with it the last capture.
+    // The scope ends once both threads have: `streams` and `inputs` are gone
+    // by then, and with them the last capture and every key that is held.
     let (streams, wanted) = mpsc::channel();
+    let (inputs, sessions) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(|| video::run(wanted, &waker));
-        serve_viewers(&udp, &mut poll, &arrivals, streams, shutdown)
+        scope.spawn(|| input::run(sessions));
+        serve_viewers(&udp, &mut poll, &arrivals, streams, inputs, shutdown)
     })
 }
 
@@ -93,6 +97,7 @@ fn serve_viewers(
     poll: &mut Poll,
     arrivals: &mpsc::Receiver<Connection>,
     streams: mpsc::Sender<video::Stream>,
+    inputs: mpsc::Sender<input::Session>,
     shutdown: &AtomicBool,
 ) -> Result<(), Box<dyn Error>> {
     let mut next = None;
@@ -109,7 +114,7 @@ fn serve_viewers(
         eprintln!("direct: {peer} connected");
         poll.registry()
             .register(connection.socket.get_mut(), SIGNALS, Interest::READABLE)?;
-        let served = viewer::Viewer::new(connection, udp, &streams)
+        let served = viewer::Viewer::new(connection, udp, &streams, &inputs)
             .and_then(|viewer| viewer.run(poll, arrivals, &mut next, shutdown));
         if let Err(error) = served {
             eprintln!("direct: {peer} disconnected: {error}");

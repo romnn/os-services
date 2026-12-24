@@ -3,6 +3,7 @@
 //! encoder, so packets leave when they are due and answers are read at once.
 
 use super::{
+    input::{self, Input},
     signaling::{self, Signal},
     video::{Order, Output, Picture, Stream, Video},
     Connection, SHUTDOWN_POLL,
@@ -29,7 +30,7 @@ use str0m::{
     format::{Codec, PayloadParams},
     media::{MediaKind, MediaTime, Mid, Pt},
     net::{Protocol, Receive},
-    Candidate, Event, IceConnectionState, Input, Rtc,
+    Candidate, Event, IceConnectionState, Rtc,
 };
 use tungstenite::Message;
 
@@ -48,6 +49,13 @@ const SETUP: Duration = Duration::from_secs(10);
 /// How long a viewer has to read that another one takes its place, and to
 /// leave. It is enough to send the message again once.
 const DISMISSAL: Duration = Duration::from_secs(2);
+/// What the viewer holds is released when nothing came from it for this long.
+/// It sends more often even while nothing happens, and the connection counts
+/// as lost much later.
+const SILENCE: Duration = Duration::from_secs(4);
+/// How many packets are read before the thread looks after the rest of its
+/// work: whoever sends without a pause must not keep a released key down.
+const PACKETS_AT_ONCE: usize = 256;
 /// The largest datagram str0m sends or takes.
 const DATAGRAM: usize = 2_000;
 /// The answer to the viewer's HID handshake: its type and version.
@@ -59,6 +67,8 @@ pub struct Viewer<'a> {
     address: SocketAddr,
     /// Takes the viewer's stream to the video thread.
     streams: &'a mpsc::Sender<Stream>,
+    /// Takes its input to the input thread.
+    inputs: &'a mpsc::Sender<input::Session>,
     rtc: Rtc,
     phase: Phase,
     track: Option<Mid>,
@@ -67,6 +77,10 @@ pub struct Viewer<'a> {
     keyframe: bool,
     /// The channel for the viewer's calls, once it is open.
     calls: Option<ChannelId>,
+    /// The channel for its keyboard and mouse.
+    hid: Option<ChannelId>,
+    /// When something last came from it; None once that is too long ago.
+    heard: Option<Instant>,
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
     payload: Option<Pt>,
@@ -75,8 +89,8 @@ pub struct Viewer<'a> {
 enum Phase {
     /// The viewer connects, until this deadline.
     Setup { until: Instant },
-    /// It sees the screen.
-    Showing(Video),
+    /// It sees and controls the screen.
+    Showing { video: Video, input: Input },
     /// Another viewer takes its place. This one gets to know that, until
     /// this deadline: otherwise it connects again, and the two replace each
     /// other for as long as they run.
@@ -88,6 +102,7 @@ impl<'a> Viewer<'a> {
         connection: Connection,
         udp: &'a UdpSocket,
         streams: &'a mpsc::Sender<Stream>,
+        inputs: &'a mpsc::Sender<input::Session>,
     ) -> Result<Self, Box<dyn Error>> {
         let address = udp.local_addr()?;
         let now = Instant::now();
@@ -109,12 +124,15 @@ impl<'a> Viewer<'a> {
             udp,
             address,
             streams,
+            inputs,
             rtc,
             phase: Phase::Setup { until: now + SETUP },
             track: None,
             bandwidth: FIRST_ESTIMATE,
             keyframe: false,
             calls: None,
+            hid: None,
+            heard: None,
             size: None,
             payload: None,
         };
@@ -139,6 +157,7 @@ impl<'a> Viewer<'a> {
     ) -> Result<(), Box<dyn Error>> {
         self.signal(signaling::metadata())?;
         let mut events = Events::with_capacity(16);
+        let mut more_packets = false;
         while !shutdown.load(Ordering::Relaxed) {
             let due = self.drain()?;
             if !self.rtc.is_alive() {
@@ -161,11 +180,17 @@ impl<'a> Viewer<'a> {
                 _ => {}
             }
             self.order_picture();
+            if self.heard.is_some_and(|heard| heard.elapsed() >= SILENCE) {
+                self.heard = None;
+                self.release_input()?;
+            }
             let mut wait = due.saturating_duration_since(Instant::now());
             wait = wait.min(SHUTDOWN_POLL);
             // The system's wait for the sockets rounds up to a millisecond,
             // in which a fast connection sends ten packets.
-            if wait < Duration::from_millis(1) {
+            if more_packets {
+                wait = Duration::ZERO;
+            } else if wait < Duration::from_millis(1) {
                 thread::sleep(wait);
                 wait = Duration::ZERO;
             }
@@ -177,7 +202,7 @@ impl<'a> Viewer<'a> {
             }
             // An event comes once for all that waits, so each source is read
             // until it is empty.
-            self.read_packets()?;
+            more_packets = self.read_packets()?;
             self.read_signals()?;
             self.send_pictures()?;
             if let Phase::Leaving { until, told: false } = self.phase {
@@ -185,7 +210,8 @@ impl<'a> Viewer<'a> {
                 self.phase = Phase::Leaving { until, told };
                 self.drain()?;
             }
-            self.rtc.handle_input(Input::Timeout(Instant::now()))?;
+            self.rtc
+                .handle_input(str0m::Input::Timeout(Instant::now()))?;
         }
         Ok(())
     }
@@ -223,7 +249,12 @@ impl<'a> Viewer<'a> {
                 self.calls = Some(id);
                 self.report_size()?;
             }
-            Event::ChannelData(data) => self.on_message(&data)?,
+            Event::ChannelOpen(id, label) if label == "hidrpc" => self.hid = Some(id),
+            Event::ChannelClose(id) if self.hid == Some(id) => {
+                self.hid = None;
+                self.release_input()?;
+            }
+            Event::ChannelData(data) => self.on_message(data)?,
             _ => {}
         }
         Ok(())
@@ -246,7 +277,9 @@ impl<'a> Viewer<'a> {
         }
         let (video, stream) = Video::new(codecs);
         self.streams.send(stream)?;
-        self.phase = Phase::Showing(video);
+        let (input, session) = Input::new();
+        self.inputs.send(session)?;
+        self.phase = Phase::Showing { video, input };
         Ok(())
     }
 
@@ -264,18 +297,28 @@ impl<'a> Viewer<'a> {
         payload
     }
 
-    fn on_message(&mut self, message: &ChannelData) -> Result<(), Box<dyn Error>> {
-        let answer = if !message.binary {
+    fn on_message(&mut self, message: ChannelData) -> Result<(), Box<dyn Error>> {
+        let answer = if self.hid != Some(message.id) {
             self.answer(&message.data)
         } else if message.data.first() == HID_HANDSHAKE.first() {
             Some(HID_HANDSHAKE.to_vec())
         } else {
-            None
+            if let Phase::Showing { input, .. } = &self.phase {
+                input.enter(message.data)?;
+            }
+            return Ok(());
         };
         if let (Some(answer), Some(mut channel)) = (answer, self.rtc.channel(message.id)) {
             channel.write(message.binary, &answer)?;
         }
         Ok(())
+    }
+
+    fn release_input(&self) -> Result<(), Box<dyn Error>> {
+        match &self.phase {
+            Phase::Showing { input, .. } => input.release_all(),
+            _ => Ok(()),
+        }
     }
 
     /// Answers a JSON-RPC call; one that only a KVM has gets the error a KVM
@@ -321,18 +364,20 @@ impl<'a> Viewer<'a> {
         }
     }
 
-    fn read_packets(&mut self) -> Result<(), Box<dyn Error>> {
+    /// Reads the packets that arrived. Returns whether there can be more.
+    fn read_packets(&mut self) -> Result<bool, Box<dyn Error>> {
         let mut buffer = [0; DATAGRAM];
-        loop {
+        for _ in 0..PACKETS_AT_ONCE {
             let (length, source) = match self.udp.recv_from(&mut buffer) {
                 Ok(received) => received,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(error) => return Err(error.into()),
             };
             // Only the computer that opened the WebSocket takes part.
             if source.ip() != self.connection.peer {
                 continue;
             }
+            self.heard = Some(Instant::now());
             let Ok(contents) = buffer[..length].try_into() else {
                 continue;
             };
@@ -343,9 +388,10 @@ impl<'a> Viewer<'a> {
                 contents,
             };
             self.rtc
-                .handle_input(Input::Receive(Instant::now(), packet))?;
+                .handle_input(str0m::Input::Receive(Instant::now(), packet))?;
             self.drain()?;
         }
+        Ok(true)
     }
 
     fn read_signals(&mut self) -> Result<(), Box<dyn Error>> {
@@ -384,14 +430,16 @@ impl<'a> Viewer<'a> {
     }
 
     fn send_pictures(&mut self) -> Result<(), Box<dyn Error>> {
-        while let Phase::Showing(video) = &mut self.phase {
+        while let Phase::Showing { video, input } = &mut self.phase {
             match video.next()? {
                 None => break,
                 Some(Output::Opened {
                     codec,
                     width,
                     height,
+                    area,
                 }) => {
+                    input.show(area)?;
                     self.payload = self.payload(codec);
                     self.size = Some((width, height));
                     self.report_size()?;
@@ -423,7 +471,7 @@ impl<'a> Viewer<'a> {
     /// encoded costs nothing; one that is encoded already is needed by all
     /// that follow.
     fn order_picture(&mut self) {
-        let (Phase::Showing(video), Some(track)) = (&mut self.phase, self.track) else {
+        let (Phase::Showing { video, .. }, Some(track)) = (&mut self.phase, self.track) else {
             return;
         };
         if video.ordered {
