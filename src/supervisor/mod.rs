@@ -35,9 +35,13 @@ pub mod windows;
 use crate::{approval::PinStore, protocol::Fingerprint};
 use std::{error::Error, ffi::OsString};
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 const USAGE: &str = "usage: ipkvm-os-services [--run | --install-service | --uninstall-service | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
+#[cfg(target_os = "linux")]
+const USAGE: &str = "usage: ipkvm-os-services [--run | --serve <address:port> | \
+                     --install-service | --uninstall-service | --approve-kvm <fingerprint> | \
+                     --forget-kvm <fingerprint> | --version]";
 #[cfg(windows)]
 const USAGE: &str = "usage: ipkvm-os-services [--run | --stop | --install-service | \
                      --uninstall-service | --approve-kvm <fingerprint> | \
@@ -57,6 +61,10 @@ pub enum Action {
     Open,
     /// Serve the KVM until stopped. The registered service runs this.
     Run,
+    /// Serve a viewer over the network at this address, without a KVM, until
+    /// stopped.
+    #[cfg(target_os = "linux")]
+    Serve(std::net::SocketAddr),
     /// Ask this user's running sender to end its session and exit, and wait
     /// until it has. The registration stays, so the service starts again at
     /// the next sign-in.
@@ -98,6 +106,11 @@ impl Action {
         match args[..] {
             [] => Ok(Self::Open),
             ["--run"] => Ok(Self::Run),
+            #[cfg(target_os = "linux")]
+            ["--serve", address] => address
+                .parse()
+                .map(Self::Serve)
+                .map_err(|_| format!("{address} is not an address and a port")),
             [VERSION_FLAG] => Ok(Self::Version),
             #[cfg(windows)]
             ["--stop"] => Ok(Self::Stop),
@@ -132,6 +145,8 @@ impl Action {
                 result
             }
             Self::Run => Ok(()),
+            #[cfg(target_os = "linux")]
+            Self::Serve(address) => crate::direct::run(address),
             Self::Version => {
                 println!("{}", crate::protocol::SENDER_VERSION);
                 Ok(())

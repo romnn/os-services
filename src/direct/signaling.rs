@@ -1,0 +1,77 @@
+//! The messages that set a connection up, in the form a JetKVM and its
+//! viewers use: JSON on the WebSocket, with the session descriptions in
+//! base64.
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde_json::{json, Value};
+use std::error::Error;
+
+/// A message from the viewer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Signal {
+    /// The viewer's session description.
+    Offer(String),
+    /// One address the viewer can be reached at, in the form of an SDP
+    /// candidate line.
+    Candidate(String),
+    /// Nothing this service acts on.
+    Other,
+}
+
+pub fn decode(text: &str) -> Result<Signal, Box<dyn Error>> {
+    let message: Value = serde_json::from_str(text)?;
+    let field = |pointer| message.pointer(pointer).and_then(Value::as_str);
+    match field("/type") {
+        Some("offer") => {
+            let encoded = field("/data/sd").ok_or("the offer has no session description")?;
+            let description: Value = serde_json::from_slice(&STANDARD.decode(encoded)?)?;
+            let sdp = description["sdp"].as_str();
+            Ok(Signal::Offer(sdp.ok_or("the offer has no sdp")?.to_owned()))
+        }
+        Some("new-ice-candidate") => Ok(field("/data/candidate")
+            // The empty one says that no more follow.
+            .filter(|candidate| !candidate.is_empty())
+            .map_or(Signal::Other, |candidate| {
+                Signal::Candidate(candidate.to_owned())
+            })),
+        _ => Ok(Signal::Other),
+    }
+}
+
+/// The first message to a viewer, which waits for it.
+pub fn metadata() -> String {
+    let version = crate::protocol::SENDER_VERSION;
+    json!({"type": "device-metadata", "data": {"deviceVersion": version}}).to_string()
+}
+
+pub fn answer(sdp: &str) -> String {
+    let description = json!({"type": "answer", "sdp": sdp}).to_string();
+    json!({"type": "answer", "data": STANDARD.encode(description)}).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_what_a_viewer_sends() {
+        let sd = STANDARD.encode(r#"{"type":"offer","sdp":"v=0\r\n"}"#);
+        let offer = json!({"type": "offer", "data": {"sd": sd}}).to_string();
+        assert_eq!(decode(&offer).unwrap(), Signal::Offer("v=0\r\n".into()));
+
+        let candidate = |line: &str| {
+            let data = json!({"candidate": line, "sdpMid": "0"});
+            json!({"type": "new-ice-candidate", "data": data}).to_string()
+        };
+        let line = "candidate:1 1 udp 1 100.64.0.2 5000 typ host";
+        assert_eq!(
+            decode(&candidate(line)).unwrap(),
+            Signal::Candidate(line.into())
+        );
+        assert_eq!(decode(&candidate("")).unwrap(), Signal::Other);
+        assert_eq!(decode(r#"{"type":"ping"}"#).unwrap(), Signal::Other);
+
+        assert!(decode("not json").is_err());
+        assert!(decode(r#"{"type":"offer","data":{}}"#).is_err());
+    }
+}

@@ -5,6 +5,9 @@
   "clipboard-win": [
     "clipboard-win-BSL-1.0.txt"
   ],
+  "crc-catalog": [
+    "crc-catalog-MIT.txt"
+  ],
   "dispatch2": [
     "objc2-MIT.txt"
   ],
