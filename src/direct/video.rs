@@ -1,19 +1,18 @@
-//! The thread that captures and encodes the screen for a viewer. It owns the
-//! capture and its encoder; the network thread tells it what the network
-//! takes.
+//! The thread that captures and encodes the screen, for one viewer after the
+//! other. It owns the capture and its encoder, whose setup can take seconds,
+//! so the network thread never waits for it. A picture is taken only when
+//! the network orders it.
 
 use crate::protocol::VideoCodec;
 use crate::video::display::{CaptureTarget, Display};
 use crate::video::kms::{Capture, KmsFailure, Pull, GOP_FRAMES};
+use crate::video::FIRST_FRAME_TIMEOUT;
 use mio::Waker;
 use std::{
     error::Error,
-    sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc, Arc,
-    },
+    sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The pictures of a second. The capture takes no more than the display
@@ -22,120 +21,107 @@ const FPS: i32 = 60;
 /// How long to wait before a display that changed is captured again.
 const REOPEN_DELAY: Duration = Duration::from_millis(100);
 
+/// The network's order for the next picture.
+#[derive(Clone, Copy)]
+pub struct Order {
+    pub kbps: i32,
+    pub keyframe: bool,
+}
+
 /// What the thread hands to the network.
 pub enum Output {
-    /// The size of the pictures that follow.
-    Size { width: usize, height: usize },
-    /// One encoded picture.
-    Picture {
+    /// The capture opened: what the pictures that follow are.
+    Opened {
         codec: VideoCodec,
-        data: Vec<u8>,
-        captured_us: u64,
+        width: usize,
+        height: usize,
     },
+    Picture(Picture),
 }
 
-/// What the network asks of the thread.
-struct Orders {
-    stop: AtomicBool,
-    /// Capture nothing: the pictures before are still on their way out.
-    hold: AtomicBool,
-    keyframe: AtomicBool,
-    kbps: AtomicU32,
+/// One encoded picture.
+pub struct Picture {
+    pub data: Vec<u8>,
+    pub captured_us: u64,
 }
 
-/// The running thread; dropping it ends the capture.
+/// The network's end of a viewer's video. The capture ends once it is
+/// dropped.
 pub struct Video {
-    orders: Arc<Orders>,
+    orders: mpsc::Sender<Order>,
     output: mpsc::Receiver<Output>,
-    thread: Option<thread::JoinHandle<()>>,
+    /// Whether the last order still waits for its picture.
+    pub ordered: bool,
+}
+
+/// The thread's end of a viewer's video.
+pub struct Stream {
+    /// What the viewer can decode, the better codec first.
+    codecs: Vec<VideoCodec>,
+    orders: mpsc::Receiver<Order>,
+    output: mpsc::Sender<Output>,
 }
 
 impl Video {
-    /// Starts to encode at `kbps` with the first of `codecs` that the GPU
-    /// has an encoder for. `waker` announces each output.
-    pub fn start(codecs: Vec<VideoCodec>, kbps: u32, waker: Arc<Waker>) -> Self {
-        let orders = Arc::new(Orders {
-            stop: AtomicBool::new(false),
-            hold: AtomicBool::new(false),
-            keyframe: AtomicBool::new(false),
-            kbps: AtomicU32::new(kbps),
-        });
-        // One picture waits at most: with more, the oldest would be late.
-        let (sender, output) = mpsc::sync_channel(1);
-        let worker = Worker {
-            orders: orders.clone(),
-            output: sender,
-            waker,
-        };
-        let thread = thread::spawn(move || {
-            if let Err(error) = worker.run(&codecs) {
-                eprintln!("direct: video ended: {error}");
-            }
-        });
-        Self {
+    /// A viewer's video in one of `codecs`, and the stream that the thread
+    /// has to serve for it.
+    pub fn new(codecs: Vec<VideoCodec>) -> (Self, Stream) {
+        let (orders, ordered) = mpsc::channel();
+        let (sender, output) = mpsc::channel();
+        let video = Self {
             orders,
             output,
-            thread: Some(thread),
-        }
+            ordered: false,
+        };
+        let stream = Stream {
+            codecs,
+            orders: ordered,
+            output: sender,
+        };
+        (video, stream)
     }
 
-    /// The next output, if there is one; an error once the thread has ended.
-    pub fn next(&self) -> Result<Option<Output>, Box<dyn Error>> {
+    pub fn order(&mut self, order: Order) {
+        // `next` tells when the thread has given up the stream.
+        let _ = self.orders.send(order);
+        self.ordered = true;
+    }
+
+    /// The next output, if there is one; an error once the capture ended.
+    pub fn next(&mut self) -> Result<Option<Output>, Box<dyn Error>> {
         match self.output.try_recv() {
-            Ok(output) => Ok(Some(output)),
+            Ok(output) => {
+                self.ordered &= !matches!(output, Output::Picture(_));
+                Ok(Some(output))
+            }
             Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(mpsc::TryRecvError::Disconnected) => Err("the capture ended".into()),
         }
     }
+}
 
-    pub fn request_keyframe(&self) {
-        self.orders.keyframe.store(true, Ordering::Relaxed);
-    }
-
-    pub fn set_kbps(&self, kbps: u32) {
-        self.orders.kbps.store(kbps, Ordering::Relaxed);
-    }
-
-    /// Skips every picture until it is called with false.
-    pub fn hold(&self, hold: bool) {
-        let held = self.orders.hold.swap(hold, Ordering::Relaxed);
-        if held && !hold {
-            self.wake();
+/// Serves the streams one after the other. `waker` tells the network of
+/// each picture, and of the end of a stream.
+pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
+    for stream in streams {
+        if let Err(error) = stream.serve(waker) {
+            eprintln!("direct: video ended: {error}");
         }
-    }
-
-    fn wake(&self) {
-        if let Some(thread) = &self.thread {
-            thread.thread().unpark();
-        }
+        drop(stream);
+        let _ = waker.wake();
     }
 }
 
-impl Drop for Video {
-    fn drop(&mut self) {
-        self.orders.stop.store(true, Ordering::Relaxed);
-        self.wake();
-        // The thread can wait for room for an output.
-        while self.output.recv().is_ok() {}
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-struct Worker {
-    orders: Arc<Orders>,
-    output: mpsc::SyncSender<Output>,
-    waker: Arc<Waker>,
-}
-
-impl Worker {
-    fn run(&self, codecs: &[VideoCodec]) -> Result<(), Box<dyn Error>> {
+impl Stream {
+    /// Captures the display until the viewer is gone.
+    fn serve(&self, waker: &Waker) -> Result<(), Box<dyn Error>> {
+        let Ok(mut order) = self.orders.recv() else {
+            return Ok(());
+        };
         let display = display()?;
-        let target = display.target();
-        while !self.stopped() {
-            let (codec, capture) = self
-                .open(target, codecs)
+        loop {
+            let (codec, mut capture) = self
+                .open(display.target(), order.kbps)
                 .map_err(|failure| failure.to_string())?;
             let (width, height) = capture.size();
             eprintln!(
@@ -143,25 +129,37 @@ impl Worker {
                 display.name(),
                 capture.encoder_name(),
             );
-            let sent = self.stream(codec, capture);
+            let opened = Output::Opened {
+                codec,
+                width,
+                height,
+            };
+            if self.output.send(opened).is_err() {
+                return Ok(());
+            }
+            let filled = self.fill(&mut order, capture.as_mut(), waker);
             // A display that changed is captured again, but not one that
             // gave no picture at all.
-            if sent == 0 && !self.stopped() {
-                return Err(format!("no picture from {}", display.name()).into());
+            match filled {
+                Filled::ViewerLeft => return Ok(()),
+                Filled::CaptureEnded { pictures: 0 } => {
+                    return Err(format!("no picture from {}", display.name()).into())
+                }
+                Filled::CaptureEnded { .. } => thread::sleep(REOPEN_DELAY),
             }
-            thread::sleep(REOPEN_DELAY);
         }
-        Ok(())
     }
 
+    /// Opens the display with the first codec that the GPU has an encoder
+    /// for.
     fn open(
         &self,
         target: &CaptureTarget,
-        codecs: &[VideoCodec],
+        kbps: i32,
     ) -> Result<(VideoCodec, Box<dyn Capture>), KmsFailure> {
         let mut failure = KmsFailure::EncoderUnavailable;
-        for &codec in codecs {
-            match target.open(codec, FPS, self.kbps(), GOP_FRAMES) {
+        for &codec in &self.codecs {
+            match target.open(codec, FPS, kbps, GOP_FRAMES) {
                 Ok(capture) => return Ok((codec, capture)),
                 Err(error) => failure = error,
             }
@@ -173,61 +171,173 @@ impl Worker {
         Err(failure)
     }
 
-    /// Encodes until the capture ends; returns how many pictures went out.
-    fn stream(&self, codec: VideoCodec, mut capture: Box<dyn Capture>) -> usize {
-        let (width, height) = capture.size();
-        self.send(Output::Size { width, height });
-        let mut kbps = self.kbps();
-        let mut sent = 0;
-        while !self.stopped() {
-            if self.orders.hold.load(Ordering::Relaxed) {
-                thread::park();
-                continue;
+    /// Fills orders from a capture that was opened at the bitrate of the
+    /// first. An order that the capture did not fill stays in `order`, for
+    /// the next capture.
+    fn fill(&self, order: &mut Order, capture: &mut dyn Capture, waker: &Waker) -> Filled {
+        let mut kbps = order.kbps;
+        let mut pictures = 0;
+        loop {
+            if order.kbps != kbps && !capture.set_rate(FPS, order.kbps) {
+                return Filled::CaptureEnded { pictures };
             }
-            let wanted = self.kbps();
-            if wanted != kbps {
-                if !capture.set_rate(FPS, wanted) {
-                    break;
+            kbps = order.kbps;
+            let taken = take(capture, order.keyframe);
+            if taken.is_empty() {
+                return Filled::CaptureEnded { pictures };
+            }
+            pictures += taken.len();
+            for picture in taken {
+                if self.output.send(Output::Picture(picture)).is_err() {
+                    return Filled::ViewerLeft;
                 }
-                kbps = wanted;
             }
-            let keyframe = self.orders.keyframe.swap(false, Ordering::Relaxed);
-            let pull = capture.next(keyframe, &mut |data, _, captured_us| {
-                sent += 1;
-                self.send(Output::Picture {
-                    codec,
-                    data: data.to_vec(),
-                    captured_us,
-                });
-            });
-            if !matches!(pull, Pull::Encoded | Pull::Idle) {
-                eprintln!("direct: the capture ended: {pull:?}");
-                break;
+            let _ = waker.wake();
+            match self.orders.recv() {
+                Ok(next) => *order = next,
+                Err(_) => return Filled::ViewerLeft,
             }
         }
-        sent
     }
+}
 
-    fn kbps(&self) -> i32 {
-        self.orders.kbps.load(Ordering::Relaxed) as i32
-    }
+/// Why no more orders are filled.
+enum Filled {
+    ViewerLeft,
+    CaptureEnded { pictures: usize },
+}
 
-    fn stopped(&self) -> bool {
-        self.orders.stop.load(Ordering::Relaxed)
+/// Captures until a picture is encoded, which is one picture unless the
+/// encoder held one back. Empty when the capture ended, or gave no picture
+/// for too long.
+fn take(capture: &mut dyn Capture, keyframe: bool) -> Vec<Picture> {
+    let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    let mut pictures = Vec::new();
+    while pictures.is_empty() {
+        let pull = capture.next(keyframe, &mut |data, _, captured_us| {
+            pictures.push(Picture {
+                data: data.to_vec(),
+                captured_us,
+            });
+        });
+        let ended = !matches!(pull, Pull::Encoded | Pull::Idle);
+        if ended || Instant::now() >= deadline {
+            eprintln!("direct: the capture ended: {pull:?}");
+            break;
+        }
     }
-
-    /// Waits for room. The receiver outlives this thread, so neither call
-    /// has an error to act on.
-    fn send(&self, output: Output) {
-        let _ = self.output.send(output);
-        let _ = self.waker.wake();
-    }
+    pictures
 }
 
 /// The display to show: the primary one, or else the first with a picture.
 fn display() -> Result<Display, Box<dyn Error>> {
     let displays = Display::all()?;
     let online = displays.into_iter().filter(Display::is_online);
-    let display = online.max_by_key(Display::is_primary);
+    let display = online.min_by_key(|display| !display.is_primary());
     Ok(display.ok_or("no display shows a picture")?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers the pulls in turn and records what it was asked for.
+    struct Fake {
+        pulls: Vec<Pull>,
+        asked: Vec<String>,
+    }
+
+    impl Capture for Fake {
+        fn size(&self) -> (usize, usize) {
+            (1920, 1080)
+        }
+
+        fn encoder_name(&self) -> String {
+            "fake".into()
+        }
+
+        fn set_rate(&mut self, _: i32, kbps: i32) -> bool {
+            self.asked.push(format!("rate {kbps}"));
+            true
+        }
+
+        fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(&[u8], bool, u64)) -> Pull {
+            self.asked.push(format!("picture, keyframe {force_idr}"));
+            let pull = self.pulls.remove(0);
+            if pull == Pull::Encoded {
+                callback(&[0], force_idr, 0);
+            }
+            pull
+        }
+
+        fn snapshot_size(&self) -> (usize, usize) {
+            self.size()
+        }
+
+        fn snapshot(&mut self, _: bool) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    #[test]
+    fn each_picture_is_ordered_and_an_unfilled_order_stays() {
+        let poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let (mut video, stream) = Video::new(vec![VideoCodec::H265]);
+        let mut capture = Fake {
+            pulls: vec![
+                Pull::Encoded,
+                Pull::Idle,
+                Pull::Encoded,
+                Pull::ScanoutChanged,
+            ],
+            asked: Vec::new(),
+        };
+        let mut order = |kbps, keyframe| {
+            video.order(Order { kbps, keyframe });
+        };
+        order(7_000, false);
+        order(28_000, true);
+        order(28_000, true);
+
+        let mut first = stream.orders.recv().unwrap();
+        let filled = stream.fill(&mut first, &mut capture, &waker);
+
+        assert!(matches!(filled, Filled::CaptureEnded { pictures: 2 }));
+        // The capture opened at the first rate, so only the change is set,
+        // and the keyframe is asked for until there is one.
+        assert_eq!(
+            capture.asked,
+            [
+                "picture, keyframe false",
+                "rate 28000",
+                "picture, keyframe true",
+                "picture, keyframe true",
+                "picture, keyframe true",
+            ]
+        );
+        // The next capture fills the order that this one did not.
+        assert!(first.keyframe);
+    }
+
+    #[test]
+    fn the_capture_ends_with_its_viewer() {
+        let poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let (mut video, stream) = Video::new(vec![VideoCodec::H265]);
+        let mut capture = Fake {
+            pulls: vec![Pull::Encoded],
+            asked: Vec::new(),
+        };
+        video.order(Order {
+            kbps: 7_000,
+            keyframe: false,
+        });
+        drop(video);
+
+        let mut order = stream.orders.recv().unwrap();
+        let filled = stream.fill(&mut order, &mut capture, &waker);
+
+        assert!(matches!(filled, Filled::ViewerLeft));
+    }
 }

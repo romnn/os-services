@@ -28,7 +28,7 @@ use tungstenite::WebSocket;
 
 /// How long a connection has to complete the WebSocket handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-/// How often the thread looks for a shutdown while no viewer is connected.
+/// The longest that the network thread waits before it looks for a shutdown.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 
 const WAKE: Token = Token(0);
@@ -74,9 +74,25 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
         let waker = waker.clone();
         move || accept(&listener, &sender, &waker)
     });
-    let mut arrived = None;
+    // The scope ends once the video thread has: `streams` is gone by then,
+    // and with it the last capture.
+    let (streams, wanted) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| video::run(wanted, &waker));
+        serve_viewers(&udp, &mut poll, &arrivals, streams, shutdown)
+    })
+}
+
+fn serve_viewers(
+    udp: &UdpSocket,
+    poll: &mut Poll,
+    arrivals: &mpsc::Receiver<Connection>,
+    streams: mpsc::Sender<video::Stream>,
+    shutdown: &AtomicBool,
+) -> Result<(), Box<dyn Error>> {
+    let mut next = None;
     while !shutdown.load(Ordering::Relaxed) {
-        let mut connection: Connection = match arrived.take() {
+        let mut connection = match next.take() {
             Some(connection) => connection,
             None => match arrivals.recv_timeout(SHUTDOWN_POLL) {
                 Ok(connection) => connection,
@@ -88,11 +104,10 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
         eprintln!("direct: {peer} connected");
         poll.registry()
             .register(connection.socket.get_mut(), SIGNALS, Interest::READABLE)?;
-        let served = viewer::Viewer::new(connection, &udp, waker.clone())
-            .and_then(|viewer| viewer.run(&mut poll, &arrivals, shutdown));
-        match served {
-            Ok(next) => arrived = next,
-            Err(error) => eprintln!("direct: {peer} disconnected: {error}"),
+        let served = viewer::Viewer::new(connection, udp, &streams)
+            .and_then(|viewer| viewer.run(poll, arrivals, &mut next, shutdown));
+        if let Err(error) = served {
+            eprintln!("direct: {peer} disconnected: {error}");
         }
     }
     Ok(())

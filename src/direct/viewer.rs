@@ -4,11 +4,11 @@
 
 use super::{
     signaling::{self, Signal},
-    video::{Output, Video},
-    Connection,
+    video::{Order, Output, Stream, Video},
+    Connection, SHUTDOWN_POLL,
 };
 use crate::protocol::VideoCodec;
-use mio::{net::UdpSocket, Events, Poll, Waker};
+use mio::{net::UdpSocket, Events, Poll};
 use serde_json::{json, Value};
 use std::{
     error::Error,
@@ -16,7 +16,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -27,9 +27,9 @@ use str0m::{
     channel::{ChannelData, ChannelId},
     crypto::dtls::SrtpProfile,
     format::{Codec, PayloadParams},
-    media::{MediaKind, MediaTime, Mid},
+    media::{MediaKind, MediaTime, Mid, Pt},
     net::{Protocol, Receive},
-    Candidate, Event, Input, Rtc,
+    Candidate, Event, IceConnectionState, Input, Rtc,
 };
 use tungstenite::Message;
 
@@ -43,10 +43,11 @@ const LEAST_KBPS: f64 = 1_000.0;
 const MOST_KBPS: f64 = 50_000.0;
 /// No new picture while the ones before need longer than this to leave.
 const MOST_QUEUED: Duration = Duration::from_millis(20);
-/// The longest the thread waits before it looks for a shutdown.
-const LONGEST_WAIT: Duration = Duration::from_millis(250);
-/// How long a viewer has to read that another one takes its place.
-const DISMISSAL: Duration = Duration::from_secs(1);
+/// How long a viewer has to connect.
+const SETUP: Duration = Duration::from_secs(10);
+/// How long a viewer has to read that another one takes its place, and to
+/// leave. It is enough to send the message again once.
+const DISMISSAL: Duration = Duration::from_secs(2);
 /// The largest datagram str0m sends or takes.
 const DATAGRAM: usize = 2_000;
 /// The answer to the viewer's HID handshake: its type and version.
@@ -56,24 +57,41 @@ pub struct Viewer<'a> {
     connection: Connection,
     udp: &'a UdpSocket,
     address: SocketAddr,
-    waker: Arc<Waker>,
+    /// Takes the viewer's stream to the video thread.
+    streams: &'a mpsc::Sender<Stream>,
     rtc: Rtc,
+    phase: Phase,
     track: Option<Mid>,
-    video: Option<Video>,
     bandwidth: Bitrate,
+    /// Whether the viewer needs a keyframe to go on.
+    keyframe: bool,
     /// The channel for the viewer's calls, once it is open.
     calls: Option<ChannelId>,
+    /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
+    payload: Option<Pt>,
+}
+
+enum Phase {
+    /// The viewer connects, until this deadline.
+    Setup { until: Instant },
+    /// It sees the screen.
+    Showing(Video),
+    /// Another viewer takes its place. This one gets to know that, until
+    /// this deadline: otherwise it connects again, and the two replace each
+    /// other for as long as they run.
+    Leaving { until: Instant, told: bool },
 }
 
 impl<'a> Viewer<'a> {
     pub fn new(
         connection: Connection,
         udp: &'a UdpSocket,
-        waker: Arc<Waker>,
+        streams: &'a mpsc::Sender<Stream>,
     ) -> Result<Self, Box<dyn Error>> {
         let address = udp.local_addr()?;
-        let mut rtc = Rtc::builder()
+        let now = Instant::now();
+        let rtc = Rtc::builder()
             .set_ice_lite(true)
             // The cheapest to encrypt on a computer; a viewer asks first for
             // the cheapest on a KVM.
@@ -85,51 +103,72 @@ impl<'a> Viewer<'a> {
             // The mean of three seconds is too old to follow a network that
             // got slower.
             .set_bwe_smoothing(false)
-            .build(Instant::now());
-        rtc.add_local_candidate(Candidate::host(address, "udp")?);
-        let most = Bitrate::bps((MOST_KBPS * 1000.0 / ENCODER_SHARE) as u64);
-        rtc.bwe().set_bitrate(Bitrate::ZERO, most);
-        Ok(Self {
+            .build(now);
+        let mut viewer = Self {
             connection,
             udp,
             address,
-            waker,
+            streams,
             rtc,
+            phase: Phase::Setup { until: now + SETUP },
             track: None,
-            video: None,
             bandwidth: FIRST_ESTIMATE,
+            keyframe: false,
             calls: None,
             size: None,
-        })
+            payload: None,
+        };
+        // str0m takes one change at a time, each followed by a drain.
+        let candidate = Candidate::host(address, "udp")?;
+        viewer.rtc.add_local_candidate(candidate);
+        viewer.drain()?;
+        let most = Bitrate::bps((MOST_KBPS * 1000.0 / ENCODER_SHARE) as u64);
+        viewer.rtc.bwe().set_bitrate(Bitrate::ZERO, most);
+        Ok(viewer)
     }
 
-    /// Serves the viewer until it leaves or until `shutdown`. When another one
-    /// arrives, returns that one, to be served in its place.
+    /// Serves the viewer until it leaves, until it has made room for the one
+    /// from `arrivals`, or until `shutdown`. The other one ends up in `next`,
+    /// however this one ends.
     pub fn run(
         mut self,
         poll: &mut Poll,
         arrivals: &mpsc::Receiver<Connection>,
+        next: &mut Option<Connection>,
         shutdown: &AtomicBool,
-    ) -> Result<Option<Connection>, Box<dyn Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         self.signal(signaling::metadata())?;
         let mut events = Events::with_capacity(16);
         while !shutdown.load(Ordering::Relaxed) {
-            if let Ok(arrived) = arrivals.try_recv() {
-                self.dismiss()?;
-                return Ok(Some(arrived));
-            }
             let due = self.drain()?;
             if !self.rtc.is_alive() {
                 return Err("the connection was lost".into());
             }
+            if next.is_none() {
+                *next = arrivals.try_recv().ok();
+                if next.is_some() {
+                    let until = Instant::now() + DISMISSAL;
+                    self.phase = Phase::Leaving { until, told: false };
+                }
+            }
+            match self.phase {
+                Phase::Setup { until } if Instant::now() >= until => {
+                    return Err("it did not connect in time".into())
+                }
+                Phase::Leaving { until, .. } if Instant::now() >= until => {
+                    return Err("another viewer takes its place".into())
+                }
+                _ => {}
+            }
+            let mut wait = due.saturating_duration_since(Instant::now());
+            wait = wait.min(self.order_picture()).min(SHUTDOWN_POLL);
             // The system's wait for the sockets rounds up to a millisecond,
             // in which a fast connection sends ten packets.
-            let mut wait = due.saturating_duration_since(Instant::now());
             if wait < Duration::from_millis(1) {
                 thread::sleep(wait);
                 wait = Duration::ZERO;
             }
-            match poll.poll(&mut events, Some(wait.min(LONGEST_WAIT))) {
+            match poll.poll(&mut events, Some(wait)) {
                 Err(error) if error.kind() != io::ErrorKind::Interrupted => {
                     return Err(error.into())
                 }
@@ -140,23 +179,13 @@ impl<'a> Viewer<'a> {
             self.read_packets()?;
             self.read_signals()?;
             self.send_pictures()?;
+            if let Phase::Leaving { until, told: false } = self.phase {
+                let told = self.notify("otherSessionConnected", &Value::Null)?;
+                self.phase = Phase::Leaving { until, told };
+                self.drain()?;
+            }
             self.rtc.handle_input(Input::Timeout(Instant::now()))?;
-            self.pace_video();
         }
-        Ok(None)
-    }
-
-    /// Tells the viewer that another one takes its place. A viewer that does
-    /// not know connects again, and the two replace each other for as long as
-    /// they run, so its WebSocket stays open until it has read the message.
-    fn dismiss(mut self) -> Result<(), Box<dyn Error>> {
-        self.notify("otherSessionConnected", &Value::Null)?;
-        self.drain()?;
-        let socket = self.connection.socket;
-        thread::spawn(move || {
-            thread::sleep(DISMISSAL);
-            drop(socket);
-        });
         Ok(())
     }
 
@@ -182,16 +211,12 @@ impl<'a> Viewer<'a> {
                 self.start_video()?;
             }
             Event::Connected => self.start_video()?,
-            Event::KeyframeRequest(_) => {
-                if let Some(video) = &self.video {
-                    video.request_keyframe();
-                }
+            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                return Err("the connection was lost".into())
             }
+            Event::KeyframeRequest(_) => self.keyframe = true,
             Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
                 self.bandwidth = estimate;
-                if let Some(video) = &self.video {
-                    video.set_kbps(encoder_kbps(estimate));
-                }
             }
             Event::ChannelOpen(id, label) if label == "rpc" => {
                 self.calls = Some(id);
@@ -207,7 +232,8 @@ impl<'a> Viewer<'a> {
     /// known, which come in either order. The codecs are those the viewer can
     /// decode, the better one first.
     fn start_video(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.track.is_none() || !self.rtc.is_connected() {
+        let setup = matches!(self.phase, Phase::Setup { .. });
+        if !setup || self.track.is_none() || !self.rtc.is_connected() {
             return Ok(());
         }
         let codecs: Vec<_> = [VideoCodec::H265, VideoCodec::H264]
@@ -217,13 +243,14 @@ impl<'a> Viewer<'a> {
         if codecs.is_empty() {
             return Err("the viewer takes neither H.265 nor H.264".into());
         }
-        let kbps = encoder_kbps(self.bandwidth);
-        self.video = Some(Video::start(codecs, kbps, self.waker.clone()));
+        let (video, stream) = Video::new(codecs);
+        self.streams.send(stream)?;
+        self.phase = Phase::Showing(video);
         Ok(())
     }
 
     /// How the viewer wants pictures of this codec marked, if it takes them.
-    fn payload(&mut self, codec: VideoCodec) -> Option<str0m::media::Pt> {
+    fn payload(&mut self, codec: VideoCodec) -> Option<Pt> {
         let wanted = match codec {
             VideoCodec::H264 => Codec::H264,
             VideoCodec::H265 => Codec::H265,
@@ -279,16 +306,18 @@ impl<'a> Viewer<'a> {
         if self.size.is_none() {
             return Ok(());
         }
-        self.notify("videoInputState", &self.video_state())
+        self.notify("videoInputState", &self.video_state())?;
+        Ok(())
     }
 
-    /// Sends a JSON-RPC notification, once the viewer has its channel.
-    fn notify(&mut self, method: &str, params: &Value) -> Result<(), Box<dyn Error>> {
+    /// Sends a JSON-RPC notification. False when the viewer has no channel
+    /// yet, or no room in it.
+    fn notify(&mut self, method: &str, params: &Value) -> Result<bool, Box<dyn Error>> {
         let event = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        if let Some(mut channel) = self.calls.and_then(|id| self.rtc.channel(id)) {
-            channel.write(false, event.to_string().as_bytes())?;
+        match self.calls.and_then(|id| self.rtc.channel(id)) {
+            Some(mut channel) => Ok(channel.write(false, event.to_string().as_bytes())?),
+            None => Ok(false),
         }
-        Ok(())
     }
 
     fn read_packets(&mut self) -> Result<(), Box<dyn Error>> {
@@ -325,6 +354,7 @@ impl<'a> Viewer<'a> {
                     Signal::Offer(sdp) => {
                         let offer = SdpOffer::from_sdp_string(&sdp)?;
                         let answer = self.rtc.sdp_api().accept_offer(offer)?;
+                        self.drain()?;
                         self.signal(signaling::answer(&answer.to_sdp_string()))?;
                     }
                     // A viewer offers every address it has. Only the one it
@@ -332,6 +362,7 @@ impl<'a> Viewer<'a> {
                     Signal::Candidate(line) => match Candidate::from_sdp_string(&line) {
                         Ok(candidate) if candidate.addr().ip() == self.connection.peer => {
                             self.rtc.add_remote_candidate(candidate);
+                            self.drain()?;
                         }
                         _ => {}
                     },
@@ -352,24 +383,25 @@ impl<'a> Viewer<'a> {
     }
 
     fn send_pictures(&mut self) -> Result<(), Box<dyn Error>> {
-        while let Some(output) = self.video.as_ref().map_or(Ok(None), Video::next)? {
-            match output {
-                Output::Size { width, height } => {
+        while let Phase::Showing(video) = &mut self.phase {
+            match video.next()? {
+                None => break,
+                Some(Output::Opened {
+                    codec,
+                    width,
+                    height,
+                }) => {
+                    self.payload = self.payload(codec);
                     self.size = Some((width, height));
                     self.report_size()?;
                 }
-                Output::Picture {
-                    codec,
-                    data,
-                    captured_us,
-                } => {
-                    let payload = self.payload(codec);
-                    if let (Some(payload), Some(writer)) =
-                        (payload, self.track.and_then(|track| self.rtc.writer(track)))
-                    {
-                        let time = MediaTime::from_micros(captured_us);
-                        writer.write(payload, Instant::now(), time, data)?;
-                    }
+                Some(Output::Picture(picture)) => {
+                    let time = MediaTime::from_micros(picture.captured_us);
+                    let writer = self.track.and_then(|track| self.rtc.writer(track));
+                    let (writer, payload) = writer
+                        .zip(self.payload)
+                        .ok_or("the viewer takes no more video")?;
+                    writer.write(payload, Instant::now(), time, picture.data)?;
                 }
             }
             self.drain()?;
@@ -377,26 +409,38 @@ impl<'a> Viewer<'a> {
         Ok(())
     }
 
-    /// Lets the video thread capture only while the pictures before leave
-    /// quickly. Skipping a picture before it is encoded costs nothing; one
-    /// that is encoded already is needed by all that follow.
-    fn pace_video(&mut self) {
-        let (Some(video), Some(track)) = (&self.video, self.track) else {
-            return;
+    /// Orders the next picture as soon as the one before is encoded and what
+    /// waits to be sent leaves quickly. Skipping a picture before it is
+    /// encoded costs nothing; one that is encoded already is needed by all
+    /// that follow. Returns how long there is nothing more to order.
+    fn order_picture(&mut self) -> Duration {
+        let (Phase::Showing(video), Some(track)) = (&mut self.phase, self.track) else {
+            return Duration::MAX;
         };
+        if video.ordered {
+            return Duration::MAX;
+        }
         let mut api = self.rtc.direct_api();
         let queued = api
             .stream_tx_by_mid(track, None)
             .and_then(|stream| stream.queue_info().map(|queue| queue.byte_size()));
         let bytes_a_second = self.bandwidth.as_f64() / 8.0;
         let leaves_in = queued.unwrap_or(0) as f64 / bytes_a_second.max(1.0);
-        video.hold(leaves_in > MOST_QUEUED.as_secs_f64());
+        let wait = Duration::from_secs_f64(leaves_in).saturating_sub(MOST_QUEUED);
+        if wait > Duration::ZERO {
+            return wait;
+        }
+        video.order(Order {
+            kbps: encoder_kbps(self.bandwidth),
+            keyframe: std::mem::take(&mut self.keyframe),
+        });
+        Duration::MAX
     }
 }
 
 /// The encoder's bitrate for a connection of this bandwidth.
-fn encoder_kbps(bandwidth: Bitrate) -> u32 {
-    (bandwidth.as_f64() / 1000.0 * ENCODER_SHARE).clamp(LEAST_KBPS, MOST_KBPS) as u32
+fn encoder_kbps(bandwidth: Bitrate) -> i32 {
+    (bandwidth.as_f64() / 1000.0 * ENCODER_SHARE).clamp(LEAST_KBPS, MOST_KBPS) as i32
 }
 
 #[cfg(test)]
@@ -404,7 +448,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_encoder_leaves_room_on_the_network() {
+    fn the_encoder_gets_its_share_within_bounds() {
         assert_eq!(encoder_kbps(Bitrate::mbps(20)), 14_000);
         assert_eq!(encoder_kbps(Bitrate::kbps(100)), 1_000);
         assert_eq!(encoder_kbps(Bitrate::mbps(500)), 50_000);

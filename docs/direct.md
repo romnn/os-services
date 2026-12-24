@@ -4,19 +4,21 @@ On Linux, the service can send the screen straight to a viewer over [Tailscale](
 
 This is experimental: the viewer shows the screen, and cannot control the computer yet. Use [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) as the viewer.
 
-1. On the computer to show, start the service with its Tailscale address and a free port:
+1. Let your user capture the screen: run the last two commands of [Install on Linux](install.md#linux), then sign out and in again. Under NVIDIA's X server this is not needed.
+
+2. On the computer to show, start the service with its Tailscale address and a free port:
 
    ```sh
    ipkvm-os-services --serve "$(tailscale ip -4):8080"
    ```
 
-2. On another computer of the tailnet, connect to it:
+3. On another computer of the tailnet, connect to it:
 
    ```sh
    jetkvm-desktop <address>:8080
    ```
 
-The service runs until you stop it with Ctrl+C. It shows the primary display. It serves one viewer at a time, and a new one takes the place of the one before.
+The service runs until you stop it with Ctrl+C. It shows the primary display, or the first one where the desktop names none. It serves one viewer at a time, and a new one takes the place of the one before.
 
 ## Who can connect
 
