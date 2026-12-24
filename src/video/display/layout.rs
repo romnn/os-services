@@ -9,7 +9,7 @@
 
 use super::{find_online, online_names, select};
 use crate::protocol::{DisplayLayout, VideoConfig};
-use std::error::Error;
+use std::{collections::HashSet, error::Error};
 
 /// Whether this sender sets the mode of the KVM display. It tells the KVM
 /// in `video.capabilities`.
@@ -67,10 +67,21 @@ pub fn adopted_size(display_name: &str, config: VideoConfig) -> Option<(usize, u
     Some((config.width as usize, config.height as usize))
 }
 
-/// Places the display named `display_name` next to, or as a mirror of, the
-/// primary other display.
-pub fn apply_layout(display_name: &str, config: VideoConfig) -> Result<(), Box<dyn Error>> {
-    platform::apply_layout(display_name, config.layout)
+/// Places the KVM display next to, or as a mirror of, the primary other
+/// display, also when capture uses another display.
+pub fn apply_layout(config: VideoConfig) -> Result<(), Box<dyn Error>> {
+    match only_kvm_display(online_names(), &select::kvm_display_names()) {
+        Some(name) => platform::apply_layout(&name, config.layout),
+        None => Ok(()),
+    }
+}
+
+/// The KVM display among the online ones. None when there are several: the
+/// sender cannot tell which one this KVM presents.
+fn only_kvm_display(online: Vec<String>, kvm_names: &HashSet<String>) -> Option<String> {
+    let mut presented = online.into_iter().filter(|name| kvm_names.contains(name));
+    let first = presented.next()?;
+    presented.next().is_none().then_some(first)
 }
 
 /// X11 placement through xrandr. GNOME's mutter re-applies its stored layout
@@ -458,5 +469,29 @@ DP-1 connected 2560x1440+1920+0
     fn an_ambiguous_connector_id_names_no_output() {
         let twice = format!("{PROPERTIES}DP-2 connected\n\tCONNECTOR_ID: 95\n");
         assert_eq!(xrandr_output(&twice, 95), None);
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::only_kvm_display;
+
+    /// The layout is the KVM display's: the user's own monitors stay where
+    /// they are, also when one of them is captured.
+    #[test]
+    fn only_a_single_kvm_display_is_placed() {
+        let names =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|&name| name.into()).collect() };
+        let place = |online: &[&str], kvm: &[&str]| {
+            only_kvm_display(names(online), &names(kvm).into_iter().collect())
+        };
+        assert_eq!(
+            place(&["DP-1", "HDMI-1"], &["HDMI-1"]).as_deref(),
+            Some("HDMI-1")
+        );
+        assert_eq!(place(&["DP-1", "DP-2"], &[]), None);
+        // The desktop can still list the KVM display of before.
+        assert_eq!(place(&["DP-1"], &["HDMI-1"]), None);
+        assert_eq!(place(&["HDMI-1", "HDMI-2"], &["HDMI-1", "HDMI-2"]), None);
     }
 }
