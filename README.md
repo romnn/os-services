@@ -29,7 +29,7 @@ The service and the [IP-KVM OS Services protocol](PROTOCOL.md) are vendor-neutra
   |---|---|---|
   | Windows 11 | x64 | Intel Quick Sync, NVIDIA NVENC or AMD AMF |
   | macOS 12.3 or later | Apple silicon | VideoToolbox |
-  | Linux with KMS | x64 | VAAPI (Intel or AMD graphics), or NVENC (NVIDIA proprietary driver, Wayland only). If the VAAPI driver has no H.264 encoder, the CPU encodes with OpenH264. |
+  | Linux with KMS | x64 | VAAPI (Intel or AMD graphics), or NVENC (NVIDIA proprietary driver). If the VAAPI driver has no H.264 encoder, the CPU encodes with OpenH264. |
 - For video, a display on the computer: the KVM's display over HDMI, or a display of the computer itself, such as a laptop panel or a monitor. The service sends the picture of a display, so a computer with no display gets no video.
 
 ## Install

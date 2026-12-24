@@ -171,9 +171,9 @@ When the service sends no video, the KVM shows its HDMI capture. The clipboard, 
 <details>
 <summary><code>video not available: no display is being scanned out</code></summary>
 
-**Cause:** The display is off or asleep. Or the computer has no display: no HDMI cable goes to the KVM, and the computer has no panel or monitor. Or the desktop is an X11 session on the NVIDIA proprietary driver, which does not use KMS.
+**Cause:** The display is off or asleep. Or the computer has no display: no HDMI cable goes to the KVM, and the computer has no panel or monitor.
 
-**Fix:** Wake the display. Video starts again automatically. On a computer with no display, connect the HDMI cable of the KVM or a monitor. On NVIDIA graphics, the service sends video only in a Wayland session. See [NVIDIA](install.md#nvidia).
+**Fix:** Wake the display. Video starts again automatically. On a computer with no display, connect the HDMI cable of the KVM or a monitor.
 
 </details>
 

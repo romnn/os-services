@@ -10,15 +10,22 @@ pub enum CaptureFailure {
     /// The KMS capture pipeline would not open.
     #[cfg(target_os = "linux")]
     Kms(super::kms::KmsFailure),
-    /// The installed capture helper is older than the one this build
-    /// carries. Video stays unregistered until an administrator replaces
-    /// it, so the KVM keeps HDMI capture.
-    #[cfg(target_os = "linux")]
-    HelperOlder,
     /// macOS has not granted this build Screen Recording. Video stays
     /// unregistered until it does, so the KVM keeps HDMI capture.
     #[cfg(target_os = "macos")]
     ScreenRecordingNotGranted,
+}
+
+impl CaptureFailure {
+    /// Whether the user is asked to update the capture helper. The probe
+    /// finds that before it opens anything and writes nothing to the log.
+    pub fn waits_for_helper(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        let waits = *self == Self::Kms(super::kms::KmsFailure::HelperOlder);
+        #[cfg(not(target_os = "linux"))]
+        let waits = false;
+        waits
+    }
 }
 
 impl fmt::Display for CaptureFailure {
@@ -28,11 +35,6 @@ impl fmt::Display for CaptureFailure {
             Self::EncoderUnavailable => f.write_str("no hardware H.264 encoder is available"),
             #[cfg(target_os = "linux")]
             Self::Kms(failure) => failure.fmt(f),
-            #[cfg(target_os = "linux")]
-            Self::HelperOlder => f.write_str(
-                "the installed capture helper is older than this service; update it in the \
-                 dialog, or with the command in this log",
-            ),
             #[cfg(target_os = "macos")]
             Self::ScreenRecordingNotGranted => {
                 f.write_str("this build has no Screen Recording grant; if it is listed, re-add it")

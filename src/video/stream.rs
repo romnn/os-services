@@ -95,22 +95,7 @@ fn request(
 
 fn capture_size(size: (usize, usize)) -> (usize, usize) {
     #[cfg(target_os = "macos")]
-    {
-        use crate::protocol::{CAPTURE_MAX_HEIGHT, CAPTURE_MAX_WIDTH};
-
-        let (width, height) = size;
-        let max_width = CAPTURE_MAX_WIDTH as usize;
-        let max_height = CAPTURE_MAX_HEIGHT as usize;
-        if width > max_width || height > max_height {
-            let (width, height) = if max_width * height <= max_height * width {
-                (max_width, height * max_width / width)
-            } else {
-                (width * max_height / height, max_height)
-            };
-            // NV12 chroma samples cover two pixels on each axis.
-            return ((width & !1).max(2), (height & !1).max(2));
-        }
-    }
+    let size = super::fit_advertised(size);
     size
 }
 
