@@ -80,6 +80,7 @@ For more detail, see [Install IP-KVM OS Services](docs/install.md) and [Troubles
 | Document | Contents |
 |---|---|
 | [Install](docs/install.md) | Per-OS install, update and removal |
+| [Connect without a KVM](docs/direct.md) | The screen straight to a viewer over Tailscale (Linux, experimental) |
 | [Troubleshooting](docs/troubleshooting.md) | Logs and common problems |
 | [Security](SECURITY.md) | Vulnerability reports |
 
