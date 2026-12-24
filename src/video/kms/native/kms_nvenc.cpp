@@ -272,6 +272,17 @@ KmsOpenFailure build_cuda(NvencPipeline *self) {
   return KMS_OPENED;
 }
 
+// Gives the encoder its bitrate. No stretch of the stream is much above it:
+// what the network cannot take waits in a queue on the way, and the picture
+// is late by as much. The encoder may spend the bits of two pictures at once,
+// and a picture that needs more loses detail, which the next ones restore.
+void set_bit_rate(NvencPipeline *self) {
+  const int64_t rate = int64_t(self->kbs) * 1000;
+  self->encoder->bit_rate = rate;
+  self->encoder->rc_max_rate = rate;
+  self->encoder->rc_buffer_size = int(rate * 2 / self->fps);
+}
+
 KmsOpenFailure build_encoder(NvencPipeline *self) {
   const AVCodec *codec =
       avcodec_find_encoder_by_name(self->encoder_name.c_str());
@@ -286,11 +297,7 @@ KmsOpenFailure build_encoder(NvencPipeline *self) {
   self->encoder->sw_pix_fmt = AV_PIX_FMT_RGB0;
   self->encoder->time_base = av_make_q(1, 1000000);
   self->encoder->framerate = av_make_q(self->fps, 1);
-  // VBR with a generous peak, as the VAAPI encoder: the average targets kbs,
-  // and bursts may use up to 2.5x during scrolling and motion.
-  self->encoder->bit_rate = int64_t(self->kbs) * 1000;
-  self->encoder->rc_max_rate = peak_bit_rate(self->kbs);
-  self->encoder->rc_buffer_size = int(peak_bit_rate(self->kbs));
+  set_bit_rate(self);
   self->encoder->gop_size = self->gop;
   self->encoder->max_b_frames = 0;
   self->encoder->color_range = AVCOL_RANGE_MPEG;
@@ -300,10 +307,13 @@ KmsOpenFailure build_encoder(NvencPipeline *self) {
   self->encoder->hw_frames_ctx = av_buffer_ref(self->frames_ref);
   // The fastest preset with ultra-low-latency tuning, and every picture out
   // of the encoder before the next goes in. A forced keyframe is an IDR, so
-  // a viewer can start decoding at it.
+  // a viewer can start decoding at it. The encoder looks at each picture at a
+  // quarter of its size first: without that, it learns too late how much a
+  // picture needs, and exceeds the bitrate all the same.
   const char *options[][2] = {
       {"preset", "p1"}, {"tune", "ull"}, {"zerolatency", "1"},
-      {"delay", "0"},   {"rc", "vbr"},   {"forced-idr", "1"},
+      {"delay", "0"},   {"rc", "vbr"},   {"multipass", "qres"},
+      {"forced-idr", "1"},
   };
   for (auto &option : options) {
     int ret = av_opt_set(self->encoder->priv_data, option[0], option[1], 0);
@@ -481,9 +491,7 @@ static int32_t set_rate(NvencPipeline *self, int32_t framerate, int32_t kbs) {
   if (kbs <= 0 || framerate != self->fps)
     return -1;
   self->kbs = kbs;
-  self->encoder->bit_rate = int64_t(kbs) * 1000;
-  self->encoder->rc_max_rate = peak_bit_rate(kbs);
-  self->encoder->rc_buffer_size = int(peak_bit_rate(kbs));
+  set_bit_rate(self);
   return 0;
 }
 
