@@ -28,7 +28,7 @@ The service runs until you stop it with Ctrl+C. It shows the primary display, or
 | X11 under another driver | Yes | Not yet |
 | Wayland | Not yet | Not yet |
 
-A key does what the same key on the computer's own keyboard does, in the layout of the whole desktop. A layout that is set for one keyboard only does not apply. When the viewer or its connection is gone, the service releases every key and button that it holds, after 4 seconds at the latest.
+A key does what the same key on the computer's own keyboard does, in the layout of the whole desktop. A layout that is set for one keyboard only does not apply. When the viewer or its connection is gone, the service releases every key and button that it holds: at once when the viewer leaves, and after about 4 seconds when nothing comes from it any more.
 
 Typing a text, as the viewer does to paste, does not work yet.
 

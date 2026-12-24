@@ -180,12 +180,17 @@ impl<'a> Viewer<'a> {
                 _ => {}
             }
             self.order_picture();
-            if self.heard.is_some_and(|heard| heard.elapsed() >= SILENCE) {
-                self.heard = None;
-                self.release_input()?;
-            }
             let mut wait = due.saturating_duration_since(Instant::now());
             wait = wait.min(SHUTDOWN_POLL);
+            if let Some(heard) = self.heard {
+                let left = SILENCE.saturating_sub(heard.elapsed());
+                if left.is_zero() {
+                    self.heard = None;
+                    self.release_input()?;
+                } else {
+                    wait = wait.min(left);
+                }
+            }
             // The system's wait for the sockets rounds up to a millisecond,
             // in which a fast connection sends ten packets.
             if more_packets {
@@ -377,7 +382,6 @@ impl<'a> Viewer<'a> {
             if source.ip() != self.connection.peer {
                 continue;
             }
-            self.heard = Some(Instant::now());
             let Ok(contents) = buffer[..length].try_into() else {
                 continue;
             };
@@ -387,8 +391,12 @@ impl<'a> Viewer<'a> {
                 destination: self.address,
                 contents,
             };
-            self.rtc
-                .handle_input(str0m::Input::Receive(Instant::now(), packet))?;
+            let now = Instant::now();
+            let input = str0m::Input::Receive(now, packet);
+            if self.rtc.accepts(&input) {
+                self.heard = Some(now);
+            }
+            self.rtc.handle_input(input)?;
             self.drain()?;
         }
         Ok(true)
@@ -444,6 +452,8 @@ impl<'a> Viewer<'a> {
                     self.size = Some((width, height));
                     self.report_size()?;
                 }
+                // The display can have another place in the X screen next.
+                Some(Output::Closed) => input.show(None)?,
                 Some(Output::Pictures(pictures)) => {
                     for picture in pictures {
                         self.send_picture(picture)?;

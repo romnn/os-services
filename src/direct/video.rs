@@ -37,6 +37,8 @@ pub enum Output {
         height: usize,
         area: Option<Area>,
     },
+    /// The capture ended. Another one opens, unless the stream ends.
+    Closed,
     /// What fills an order: one picture, unless the encoder held one back.
     Pictures(Vec<Picture>),
 }
@@ -132,7 +134,11 @@ impl Stream {
             match self.fill(&mut order, capture.as_mut(), waker) {
                 Filled::ViewerLeft => return Ok(()),
                 Filled::Nothing => return Err(format!("no picture from {}", display.name()).into()),
-                Filled::UntilCaptureEnded => thread::sleep(REOPEN_DELAY),
+                Filled::UntilCaptureEnded => {
+                    let _ = self.output.send(Output::Closed);
+                    let _ = waker.wake();
+                    thread::sleep(REOPEN_DELAY);
+                }
             }
         }
     }

@@ -12,7 +12,7 @@ use keycode::KeyMap;
 use std::{
     collections::BTreeSet,
     error::Error,
-    sync::mpsc,
+    sync::{mpsc, Arc, Weak},
     time::{Duration, Instant},
 };
 use x11rb::{
@@ -49,32 +49,52 @@ const BUTTONS: [u8; 5] = [1, 3, 2, 8, 9];
 const WHEEL: [[u8; 2]; 2] = [[4, 5], [7, 6]];
 
 /// How long a key stays down without a word about the keyboard, which the
-/// viewer sends every 50 ms while a key is held. One lost packet arrives
-/// again within this time. The X server repeats a held key by itself, so a
-/// longer time would type on for longer when the connection fails.
+/// viewer sends every 50 ms while a key is held. The X server repeats a held
+/// key by itself, so with a longer time a connection that fails would type on
+/// for longer.
 const KEY_TIMEOUT: Duration = Duration::from_millis(250);
 /// How many messages can wait. The X server is stuck when there are more.
 const MOST_WAITING: usize = 64;
 
-/// The network's end of a viewer's input. What the viewer holds is released
-/// once it is dropped.
-pub struct Input(mpsc::SyncSender<Order>);
+/// The network's end of a viewer's input. Once it is dropped, what the
+/// viewer holds is released, and what still waits is not entered.
+pub struct Input {
+    /// Tells the thread that the viewer is there. The channel does not: it
+    /// hands out what waits in it before it says that its sender is gone.
+    /// This goes first when both are dropped.
+    _viewer: Arc<()>,
+    orders: mpsc::SyncSender<Order>,
+}
 
 /// The thread's end of a viewer's input.
-pub struct Session(mpsc::Receiver<Order>);
+pub struct Session {
+    orders: mpsc::Receiver<Order>,
+    viewer: Weak<()>,
+}
 
 enum Order {
     /// Enter what this HID message says.
     Enter(Vec<u8>),
-    /// The viewer sees this part of the X screen, if it is known.
+    /// The viewer sees this part of the X screen. None while it sees none,
+    /// or a display whose place is not known: the mouse does nothing then,
+    /// since a click could hit anything.
     Show(Option<Area>),
     ReleaseAll,
 }
 
 impl Input {
     pub fn new() -> (Self, Session) {
-        let (sender, receiver) = mpsc::sync_channel(MOST_WAITING);
-        (Self(sender), Session(receiver))
+        let (sender, orders) = mpsc::sync_channel(MOST_WAITING);
+        let viewer = Arc::new(());
+        let session = Session {
+            orders,
+            viewer: Arc::downgrade(&viewer),
+        };
+        let input = Self {
+            _viewer: viewer,
+            orders: sender,
+        };
+        (input, session)
     }
 
     pub fn enter(&self, message: Vec<u8>) -> Result<(), Box<dyn Error>> {
@@ -90,7 +110,7 @@ impl Input {
     }
 
     fn send(&self, order: Order) -> Result<(), Box<dyn Error>> {
-        match self.0.try_send(order) {
+        match self.orders.try_send(order) {
             Err(mpsc::TrySendError::Full(_)) => Err("the X server takes no input".into()),
             // The thread said why the desktop takes no input. The viewer
             // still sees the screen.
@@ -109,25 +129,40 @@ pub fn run(sessions: mpsc::Receiver<Session>) {
 }
 
 impl Session {
-    /// Enters the viewer's input until the viewer is gone.
     fn serve(&self) -> Result<(), Box<dyn Error>> {
+        if self.abandoned() {
+            return Ok(());
+        }
         if !on_x11() {
             return Err("only an X11 session takes input".into());
         }
-        let mut desktop = Desktop::open(None)?;
+        self.control(&mut Desktop::open(None)?)
+    }
+
+    fn abandoned(&self) -> bool {
+        self.viewer.strong_count() == 0
+    }
+
+    /// Enters the viewer's input until the viewer is gone.
+    fn control(&self, desktop: &mut Desktop) -> Result<(), Box<dyn Error>> {
         loop {
-            let order = match desktop.keys_expire() {
-                Some(at) => self
-                    .0
-                    .recv_timeout(at.saturating_duration_since(Instant::now())),
-                None => self.0.recv().map_err(Into::into),
+            let order = match desktop.keys_left() {
+                Some(Duration::ZERO) => {
+                    desktop.release_keys()?;
+                    continue;
+                }
+                Some(left) => self.orders.recv_timeout(left),
+                None => self.orders.recv().map_err(Into::into),
             };
+            if self.abandoned() {
+                return desktop.release_all();
+            }
             match order {
                 Ok(Order::Enter(message)) => desktop.enter(&message)?,
-                Ok(Order::Show(area)) => desktop.area = area,
+                Ok(Order::Show(area)) => desktop.show(area)?,
                 Ok(Order::ReleaseAll) => desktop.release_all()?,
-                Err(mpsc::RecvTimeoutError::Timeout) => desktop.release_keys()?,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return desktop.release_all(),
+                // Either the keys are due, or the viewer has just left.
+                Err(_) => {}
             }
         }
     }
@@ -165,39 +200,43 @@ impl Desktop {
         })
     }
 
+    fn show(&mut self, area: Option<Area>) -> Result<(), Box<dyn Error>> {
+        self.area = area;
+        if area.is_none() {
+            self.hold_buttons(0)?;
+        }
+        self.finish()
+    }
+
     /// Enters what a HID message says; a message of another type is ignored.
     fn enter(&mut self, message: &[u8]) -> Result<(), Box<dyn Error>> {
-        if let [KEYBOARD_REPORT | KEYPRESS_REPORT | KEYPRESS_KEEP_ALIVE, ..] = message {
-            self.keyboard_heard = Instant::now();
-        }
-        match *message {
-            [KEYBOARD_REPORT, modifiers, ref keys @ ..] => {
+        match (message, self.area) {
+            (&[KEYBOARD_REPORT, modifiers, ref keys @ ..], _) => {
+                self.keyboard_heard = Instant::now();
                 let modifiers = (0..8).filter(|bit| modifiers & (1 << bit) != 0);
-                let keys = keys.iter().copied().filter(|&usage| usage != 0);
-                let held = modifiers.map(|bit| FIRST_MODIFIER + bit).chain(keys);
-                self.hold_keys(held.collect())?;
+                let held = modifiers.map(|bit| FIRST_MODIFIER + bit);
+                self.hold_keys(held.chain(keys.iter().copied()).collect())?;
             }
-            [KEYPRESS_REPORT, usage, pressed] => {
-                let mut held = self.keys.clone();
+            (&[KEYPRESS_REPORT, usage, pressed], _) => {
+                self.keyboard_heard = Instant::now();
                 if pressed != 0 {
-                    held.insert(usage);
+                    self.press(usage)?;
                 } else {
-                    held.remove(&usage);
+                    self.release(usage)?;
                 }
-                self.hold_keys(held)?;
             }
-            [POINTER_REPORT, x0, x1, x2, x3, y0, y1, y2, y3, buttons] => {
-                // Without a place for the pointer, a click could hit anything.
-                let Some(area) = self.area else {
-                    return Ok(());
-                };
+            (&[KEYPRESS_KEEP_ALIVE], _) => {
+                self.keyboard_heard = Instant::now();
+                return Ok(());
+            }
+            (&[POINTER_REPORT, x0, x1, x2, x3, y0, y1, y2, y3, buttons], Some(area)) => {
                 let x = u32::from_be_bytes([x0, x1, x2, x3]);
                 let y = u32::from_be_bytes([y0, y1, y2, y3]);
                 let (x, y) = place(area, x, y);
                 self.fake(MOTION_NOTIFY_EVENT, 0, x, y)?;
                 self.hold_buttons(buttons)?;
             }
-            [WHEEL_REPORT, vertical, horizontal] => {
+            (&[WHEEL_REPORT, vertical, horizontal], Some(_)) => {
                 for (notches, buttons) in [vertical, horizontal].into_iter().zip(WHEEL) {
                     let notches = notches as i8;
                     let button = buttons[usize::from(notches < 0)];
@@ -207,17 +246,17 @@ impl Desktop {
                     }
                 }
             }
-            _ => {}
+            _ => return Ok(()),
         }
         self.finish()
     }
 
-    /// When the keys that are down are released unless the viewer says
+    /// How long the keys that are down stay down unless the viewer says
     /// something about the keyboard. It is silent about modifiers, so these
     /// alone stay.
-    fn keys_expire(&self) -> Option<Instant> {
-        let mut keys = self.keys.range(..FIRST_MODIFIER);
-        keys.next().map(|_| self.keyboard_heard + KEY_TIMEOUT)
+    fn keys_left(&self) -> Option<Duration> {
+        self.keys.range(..FIRST_MODIFIER).next()?;
+        Some(KEY_TIMEOUT.saturating_sub(self.keyboard_heard.elapsed()))
     }
 
     /// Releases every key but the modifiers.
@@ -235,18 +274,41 @@ impl Desktop {
     /// Makes `held` the keys that are down. The modifiers, which have the
     /// last usages, go down before the other keys and up after them.
     fn hold_keys(&mut self, held: BTreeSet<u8>) -> Result<(), Box<dyn Error>> {
-        for &usage in self.keys.difference(&held) {
-            self.fake_key(KEY_RELEASE_EVENT, usage)?;
+        for usage in &self.keys - &held {
+            self.release(usage)?;
         }
-        for &usage in held
-            .iter()
-            .rev()
-            .filter(|&usage| !self.keys.contains(usage))
-        {
-            self.fake_key(KEY_PRESS_EVENT, usage)?;
+        for &usage in held.iter().rev() {
+            self.press(usage)?;
         }
-        self.keys = held;
         Ok(())
+    }
+
+    /// Presses a key that is up, if X has it.
+    fn press(&mut self, usage: u8) -> Result<(), Box<dyn Error>> {
+        match self.keycode(usage) {
+            Some(keycode) if self.keys.insert(usage) => self.fake(KEY_PRESS_EVENT, keycode, 0, 0),
+            _ => Ok(()),
+        }
+    }
+
+    /// Releases a key that is down.
+    fn release(&mut self, usage: u8) -> Result<(), Box<dyn Error>> {
+        match self.keycode(usage) {
+            Some(keycode) if self.keys.remove(&usage) => {
+                self.fake(KEY_RELEASE_EVENT, keycode, 0, 0)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The X keycode of a key. The table has the keycodes of the evdev
+    /// driver, which X servers on Linux use, and 0 for a key without one.
+    fn keycode(&self, usage: u8) -> Option<u8> {
+        let key = KeyMap::from_usb_code(KEYBOARD_PAGE, usage.into()).ok()?;
+        let setup = self.connection.setup();
+        let known = setup.min_keycode..=setup.max_keycode;
+        let keycode = u8::try_from(key.xkb).ok()?;
+        known.contains(&keycode).then_some(keycode)
     }
 
     fn hold_buttons(&mut self, held: u8) -> Result<(), Box<dyn Error>> {
@@ -259,18 +321,6 @@ impl Desktop {
         }
         self.buttons = held;
         Ok(())
-    }
-
-    /// Presses or releases a key, unless X has no keycode for it. The table
-    /// has the keycodes of the evdev driver, which X servers on Linux use.
-    fn fake_key(&self, event: u8, usage: u8) -> Result<(), Box<dyn Error>> {
-        let keycode = KeyMap::from_usb_code(KEYBOARD_PAGE, usage.into())
-            .ok()
-            .and_then(|key| u8::try_from(key.xkb).ok());
-        match keycode {
-            Some(keycode) => self.fake(event, keycode, 0, 0),
-            None => Ok(()),
-        }
     }
 
     fn fake(&self, event: u8, detail: u8, x: i16, y: i16) -> Result<(), Box<dyn Error>> {
@@ -363,37 +413,46 @@ mod tests {
             Self { connection, root }
         }
 
-        /// Gives the server the time to handle the input of the other
-        /// connection.
-        fn wait(&self) {
-            thread::sleep(Duration::from_millis(50));
-            self.connection.sync().unwrap();
+        /// Checks what arrives, such as "+38" for the press of a key and
+        /// "-b1" for the release of a button, and that nothing else does.
+        #[track_caller]
+        fn expect(&self, expected: &str) {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut seen = self.arrived();
+            while seen.len() < expected.len() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+                seen += &self.arrived();
+            }
+            thread::sleep(Duration::from_millis(20));
+            seen += &self.arrived();
+            assert_eq!(seen.trim_end(), expected);
         }
 
-        /// What arrived since the last call, such as "+38" for the press of
-        /// a key and "-b1" for the release of a button.
-        fn seen(&self) -> String {
-            self.wait();
-            let mut seen = Vec::new();
+        fn arrived(&self) -> String {
+            self.connection.sync().unwrap();
+            let mut seen = String::new();
             while let Some(event) = self.connection.poll_for_event().unwrap() {
-                match event {
-                    Event::KeyPress(key) => seen.push(format!("+{}", key.detail)),
-                    Event::KeyRelease(key) => seen.push(format!("-{}", key.detail)),
-                    Event::ButtonPress(button) => seen.push(format!("+b{}", button.detail)),
-                    Event::ButtonRelease(button) => seen.push(format!("-b{}", button.detail)),
-                    _ => {}
-                }
+                seen += &match event {
+                    Event::KeyPress(key) => format!("+{} ", key.detail),
+                    Event::KeyRelease(key) => format!("-{} ", key.detail),
+                    Event::ButtonPress(button) => format!("+b{} ", button.detail),
+                    Event::ButtonRelease(button) => format!("-b{} ", button.detail),
+                    _ => continue,
+                };
             }
-            seen.join(" ")
+            seen
         }
 
         fn pointer(&self) -> (i16, i16) {
-            self.wait();
             let at = self.connection.query_pointer(self.root).unwrap();
             let at = at.reply().unwrap();
             (at.root_x, at.root_y)
         }
     }
+
+    const A: u8 = 0x04;
+    const B: u8 = 0x05;
+    const SHIFT: u8 = 0xE1;
 
     fn pointer_report(x: u32, y: u32, buttons: u8) -> Vec<u8> {
         let mut report = vec![POINTER_REPORT];
@@ -409,71 +468,97 @@ mod tests {
         let name = std::env::var("IPKVM_TEST_DISPLAY").unwrap();
         let observer = Observer::open(&name);
         let mut desktop = Desktop::open(Some(&name)).unwrap();
-        let (a, b, shift) = (0x04, 0x05, 0xE1);
-        let mut sends = |message: &[u8], seen: &str| {
+        check_keys(&observer, &mut desktop);
+        check_mouse(&observer, &mut desktop);
+        check_ends(&observer, &mut desktop);
+    }
+
+    fn check_keys(observer: &Observer, desktop: &mut Desktop) {
+        let mut sends = |message: &[u8], seen| {
             desktop.enter(message).unwrap();
-            assert_eq!(observer.seen(), seen, "after {message:?}");
+            observer.expect(seen);
         };
 
         // A key goes down once, however often the viewer says so.
-        sends(&[KEYPRESS_REPORT, a, 1], "+38");
-        sends(&[KEYPRESS_REPORT, a, 1], "");
-        sends(&[KEYPRESS_REPORT, a, 0], "-38");
+        sends(&[KEYPRESS_REPORT, A, 1], "+38");
+        sends(&[KEYPRESS_REPORT, A, 1], "");
+        sends(&[KEYPRESS_REPORT, A, 0], "-38");
 
         // A report replaces what is held, and keeps what stays held. Shift
         // goes down before the key and up after it.
-        sends(&[KEYBOARD_REPORT, 0b10, a], "+50 +38");
-        sends(&[KEYBOARD_REPORT, 0b10, b], "-38 +56");
+        sends(&[KEYBOARD_REPORT, 0b10, A], "+50 +38");
+        sends(&[KEYBOARD_REPORT, 0b10, B], "-38 +56");
         sends(&[KEYBOARD_REPORT, 0], "-56 -50");
 
-        // Keys that X does not have, and messages cut short, do nothing.
-        sends(&[KEYPRESS_REPORT, 0xFF, 1], "");
-        sends(&[KEYPRESS_REPORT, a], "");
-        sends(&[], "");
-
-        // Two notches up and one to the left.
-        let left = (-1_i8).to_be_bytes()[0];
-        sends(&[WHEEL_REPORT, 2, left], "+b4 -b4 +b4 -b4 +b6 -b6");
-
         // Input goes on while another program holds the server.
-        observer.connection.grab_server().unwrap();
-        sends(&[KEYPRESS_REPORT, a, 1], "+38");
-        observer.connection.ungrab_server().unwrap();
+        observer.connection.grab_server().unwrap().check().unwrap();
+        sends(&[KEYPRESS_REPORT, A, 1], "+38");
+        sends(&[KEYPRESS_REPORT, A, 0], "-38");
+        let released = observer.connection.ungrab_server().unwrap();
+        released.check().unwrap();
 
-        // Only the keyboard keeps a key down, and a modifier stays.
-        sends(&[KEYPRESS_REPORT, shift, 1], "+50");
-        let expire = desktop.keys_expire();
-        desktop.enter(&pointer_report(0, 0, 0)).unwrap();
-        assert_eq!(desktop.keys_expire(), expire);
-        desktop.enter(&[KEYPRESS_KEEP_ALIVE]).unwrap();
-        assert!(desktop.keys_expire() > expire);
-        desktop.release_keys().unwrap();
-        assert_eq!(observer.seen(), "-38");
-        assert_eq!(desktop.keys_expire(), None);
-
-        check_pointer(&observer, &mut desktop);
-
-        // The viewer is gone while it holds Shift and a button.
-        desktop.release_all().unwrap();
-        assert_eq!(observer.seen(), "-50 -b2");
+        // Keys that X does not have, of which the table knows the first, and
+        // messages cut short do nothing.
+        let heard = desktop.keyboard_heard;
+        desktop.enter(&[KEYPRESS_REPORT, A]).unwrap();
+        desktop.enter(&[]).unwrap();
+        assert_eq!(desktop.keyboard_heard, heard);
+        desktop.enter(&[KEYPRESS_REPORT, 0x32, 1]).unwrap();
+        desktop.enter(&[KEYPRESS_REPORT, 0xFF, 1]).unwrap();
+        observer.expect("");
+        assert!(desktop.keys.is_empty());
     }
 
-    fn check_pointer(observer: &Observer, desktop: &mut Desktop) {
-        // Nobody knows where a click goes until the display has a place.
-        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
-        assert_eq!(observer.seen(), "");
-
-        desktop.area = Some(Area {
+    fn check_mouse(observer: &Observer, desktop: &mut Desktop) {
+        let area = Area {
             x: 100,
             y: 50,
             width: 400,
             height: 300,
-        });
+        };
+        let left = (-1_i8).to_be_bytes()[0];
+
+        // Without a place in the X screen, the mouse does nothing.
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
+        observer.expect("");
+
+        desktop.show(Some(area)).unwrap();
         desktop.enter(&pointer_report(0, 32_767, 0b101)).unwrap();
+        observer.expect("+b1 +b2");
         assert_eq!(observer.pointer(), (100, 349));
-        assert_eq!(observer.seen(), "+b1 +b2");
         desktop.enter(&pointer_report(32_767, 0, 0b100)).unwrap();
+        observer.expect("-b1");
         assert_eq!(observer.pointer(), (499, 50));
-        assert_eq!(observer.seen(), "-b1");
+        desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
+        observer.expect("+b4 -b4 +b4 -b4 +b6 -b6");
+
+        // The display is gone while a button is held.
+        desktop.show(None).unwrap();
+        observer.expect("-b2");
+    }
+
+    fn check_ends(observer: &Observer, desktop: &mut Desktop) {
+        // The viewer goes silent: the key goes up by itself, Shift does not.
+        // Then it leaves.
+        let (input, session) = Input::new();
+        thread::scope(|scope| {
+            let desktop = &mut *desktop;
+            let thread = scope.spawn(move || session.control(desktop).unwrap());
+            input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
+            input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
+            observer.expect("+50 +38 -38");
+            assert!(!thread.is_finished());
+            drop(input);
+            observer.expect("-50");
+        });
+
+        // What a viewer sent before it left is not entered afterwards.
+        let (input, session) = Input::new();
+        input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
+        input.enter(vec![KEYPRESS_REPORT, A, 0]).unwrap();
+        drop(input);
+        session.control(desktop).unwrap();
+        observer.expect("");
     }
 }
