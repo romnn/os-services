@@ -272,10 +272,9 @@ KmsOpenFailure build_cuda(NvencPipeline *self) {
   return KMS_OPENED;
 }
 
-// Gives the encoder its bitrate. No stretch of the stream is much above it:
-// what the network cannot take waits in a queue on the way, and the picture
-// is late by as much. The encoder may spend the bits of two pictures at once,
-// and a picture that needs more loses detail, which the next ones restore.
+// Gives the encoder its bitrate. A burst above it waits in a queue on the way
+// to the viewer, and the picture is late by as much, so the buffer holds the
+// bits of only two pictures.
 void set_bit_rate(NvencPipeline *self) {
   const int64_t rate = int64_t(self->kbs) * 1000;
   self->encoder->bit_rate = rate;
@@ -307,9 +306,9 @@ KmsOpenFailure build_encoder(NvencPipeline *self) {
   self->encoder->hw_frames_ctx = av_buffer_ref(self->frames_ref);
   // The fastest preset with ultra-low-latency tuning, and every picture out
   // of the encoder before the next goes in. A forced keyframe is an IDR, so
-  // a viewer can start decoding at it. The encoder looks at each picture at a
-  // quarter of its size first: without that, it learns too late how much a
-  // picture needs, and exceeds the bitrate all the same.
+  // a viewer can start decoding at it. A first pass at a quarter of the size tells
+  // the encoder how many bits a picture needs; without it, the small buffer
+  // hardly limits the bursts.
   const char *options[][2] = {
       {"preset", "p1"}, {"tune", "ull"}, {"zerolatency", "1"},
       {"delay", "0"},   {"rc", "vbr"},   {"multipass", "qres"},
