@@ -118,30 +118,41 @@ fn serve_viewers(
     Ok(())
 }
 
-/// Takes connections and hands over those that are a viewer's. Each shakes
-/// hands on a thread of its own, or one that says nothing, as a browser opens
-/// ahead of time, would hold up the viewers after it.
+/// Takes connections and hands over those that are a viewer's. A computer
+/// that may connect shakes hands on a thread of its own, or a connection that
+/// says nothing, as a browser opens ahead of time, would hold up the viewers
+/// after it.
 fn accept(listener: &TcpListener, viewers: &mpsc::Sender<Connection>, waker: &Arc<Waker>) {
     for stream in listener.incoming() {
+        let (stream, peer) = match stream.map_err(Into::into).and_then(admit) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                eprintln!("direct: refused a connection: {error}");
+                continue;
+            }
+        };
         let (viewers, waker) = (viewers.clone(), waker.clone());
-        thread::spawn(
-            move || match stream.map_err(Into::into).and_then(shake_hands) {
-                Ok(connection) => {
-                    // The service ends when nobody receives any more.
-                    let _ = viewers.send(connection);
-                    let _ = waker.wake();
-                }
-                Err(error) => eprintln!("direct: refused a connection: {error}"),
-            },
-        );
+        thread::spawn(move || match shake_hands(stream, peer) {
+            Ok(connection) => {
+                // The service ends when nobody receives any more.
+                let _ = viewers.send(connection);
+                let _ = waker.wake();
+            }
+            Err(error) => eprintln!("direct: refused a connection: {error}"),
+        });
     }
 }
 
-fn shake_hands(stream: TcpStream) -> Result<Connection, Box<dyn Error>> {
+/// Passes on a connection from a computer that may connect, and its address.
+fn admit(stream: TcpStream) -> Result<(TcpStream, IpAddr), Box<dyn Error>> {
     let peer = stream.peer_addr()?.ip();
     if !access::may_connect(peer, stream.local_addr()?.ip()) {
         return Err(format!("{peer} is not another computer of the tailnet").into());
     }
+    Ok((stream, peer))
+}
+
+fn shake_hands(stream: TcpStream, peer: IpAddr) -> Result<Connection, Box<dyn Error>> {
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_nodelay(true)?;

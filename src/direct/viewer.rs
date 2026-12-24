@@ -4,7 +4,7 @@
 
 use super::{
     signaling::{self, Signal},
-    video::{Order, Output, Stream, Video},
+    video::{Order, Output, Picture, Stream, Video},
     Connection, SHUTDOWN_POLL,
 };
 use crate::protocol::VideoCodec;
@@ -396,17 +396,25 @@ impl<'a> Viewer<'a> {
                     self.size = Some((width, height));
                     self.report_size()?;
                 }
-                Some(Output::Picture(picture)) => {
-                    let time = MediaTime::from_micros(picture.captured_us);
-                    let writer = self.track.and_then(|track| self.rtc.writer(track));
-                    let (writer, payload) = writer
-                        .zip(self.payload)
-                        .ok_or("the viewer takes no more video")?;
-                    writer.write(payload, Instant::now(), time, picture.data)?;
+                Some(Output::Pictures(pictures)) => {
+                    for picture in pictures {
+                        self.send_picture(picture)?;
+                    }
                 }
             }
             self.drain()?;
         }
+        Ok(())
+    }
+
+    fn send_picture(&mut self, picture: Picture) -> Result<(), Box<dyn Error>> {
+        let time = MediaTime::from_micros(picture.captured_us);
+        let writer = self.track.and_then(|track| self.rtc.writer(track));
+        let (writer, payload) = writer
+            .zip(self.payload)
+            .ok_or("the viewer takes no more video")?;
+        writer.write(payload, Instant::now(), time, picture.data)?;
+        self.drain()?;
         Ok(())
     }
 
