@@ -2,10 +2,9 @@
 //! WebRTC video. The service takes the place of a JetKVM, so a viewer
 //! connects to it the same way.
 //!
-//! Three threads share the work. One takes connections and answers their
-//! handshakes, so that nobody who connects can hold up the current viewer.
-//! One owns the network connection of the viewer (`viewer`), and one the
-//! capture and its encoder (`video`).
+//! Three threads share the work. One takes connections, so that nobody who
+//! connects can hold up the current viewer. One owns the network connection
+//! of the viewer (`viewer`), and one the capture and its encoder (`video`).
 
 mod access;
 mod signaling;
@@ -13,6 +12,7 @@ mod video;
 mod viewer;
 
 use mio::{net::UdpSocket, Interest, Poll, Token, Waker};
+use socket2::Type;
 use std::{
     error::Error,
     io,
@@ -26,7 +26,9 @@ use std::{
 };
 use tungstenite::WebSocket;
 
-/// How long a connection has to complete the WebSocket handshake.
+/// How many connections can wait to be taken.
+const BACKLOG: i32 = 16;
+/// How long the handshake waits for each part of a viewer's request.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The longest that the network thread waits before it looks for a shutdown.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
@@ -61,8 +63,11 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
         )
         .into());
     }
-    let listener = TcpListener::bind(address)?;
-    let mut udp = UdpSocket::bind(address)?;
+    let listener = access::bind(address, Type::STREAM)?;
+    listener.listen(BACKLOG)?;
+    let udp = access::bind(address, Type::DGRAM)?;
+    udp.set_nonblocking(true)?;
+    let mut udp = UdpSocket::from_std(udp.into());
     let mut poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
     poll.registry()
@@ -72,7 +77,7 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
     let (sender, arrivals) = mpsc::channel();
     thread::spawn({
         let waker = waker.clone();
-        move || accept(&listener, &sender, &waker)
+        move || accept(&listener.into(), &sender, &waker)
     });
     // The scope ends once the video thread has: `streams` is gone by then,
     // and with it the last capture.
@@ -113,20 +118,22 @@ fn serve_viewers(
     Ok(())
 }
 
-/// Takes connections and hands over those that are a viewer's.
-fn accept(listener: &TcpListener, viewers: &mpsc::Sender<Connection>, waker: &Waker) {
+/// Takes connections and hands over those that are a viewer's. Each shakes
+/// hands on a thread of its own, or one that says nothing, as a browser opens
+/// ahead of time, would hold up the viewers after it.
+fn accept(listener: &TcpListener, viewers: &mpsc::Sender<Connection>, waker: &Arc<Waker>) {
     for stream in listener.incoming() {
-        let connection = match stream.map_err(Into::into).and_then(shake_hands) {
-            Ok(connection) => connection,
-            Err(error) => {
-                eprintln!("direct: refused a connection: {error}");
-                continue;
-            }
-        };
-        if viewers.send(connection).is_err() {
-            return;
-        }
-        let _ = waker.wake();
+        let (viewers, waker) = (viewers.clone(), waker.clone());
+        thread::spawn(
+            move || match stream.map_err(Into::into).and_then(shake_hands) {
+                Ok(connection) => {
+                    // The service ends when nobody receives any more.
+                    let _ = viewers.send(connection);
+                    let _ = waker.wake();
+                }
+                Err(error) => eprintln!("direct: refused a connection: {error}"),
+            },
+        );
     }
 }
 

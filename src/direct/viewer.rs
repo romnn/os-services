@@ -160,8 +160,9 @@ impl<'a> Viewer<'a> {
                 }
                 _ => {}
             }
+            self.order_picture();
             let mut wait = due.saturating_duration_since(Instant::now());
-            wait = wait.min(self.order_picture()).min(SHUTDOWN_POLL);
+            wait = wait.min(SHUTDOWN_POLL);
             // The system's wait for the sockets rounds up to a millisecond,
             // in which a fast connection sends ten packets.
             if wait < Duration::from_millis(1) {
@@ -412,13 +413,13 @@ impl<'a> Viewer<'a> {
     /// Orders the next picture as soon as the one before is encoded and what
     /// waits to be sent leaves quickly. Skipping a picture before it is
     /// encoded costs nothing; one that is encoded already is needed by all
-    /// that follow. Returns how long there is nothing more to order.
-    fn order_picture(&mut self) -> Duration {
+    /// that follow.
+    fn order_picture(&mut self) {
         let (Phase::Showing(video), Some(track)) = (&mut self.phase, self.track) else {
-            return Duration::MAX;
+            return;
         };
         if video.ordered {
-            return Duration::MAX;
+            return;
         }
         let mut api = self.rtc.direct_api();
         let queued = api
@@ -426,15 +427,12 @@ impl<'a> Viewer<'a> {
             .and_then(|stream| stream.queue_info().map(|queue| queue.byte_size()));
         let bytes_a_second = self.bandwidth.as_f64() / 8.0;
         let leaves_in = queued.unwrap_or(0) as f64 / bytes_a_second.max(1.0);
-        let wait = Duration::from_secs_f64(leaves_in).saturating_sub(MOST_QUEUED);
-        if wait > Duration::ZERO {
-            return wait;
+        if leaves_in <= MOST_QUEUED.as_secs_f64() {
+            video.order(Order {
+                kbps: encoder_kbps(self.bandwidth),
+                keyframe: std::mem::take(&mut self.keyframe),
+            });
         }
-        video.order(Order {
-            kbps: encoder_kbps(self.bandwidth),
-            keyframe: std::mem::take(&mut self.keyframe),
-        });
-        Duration::MAX
     }
 }
 

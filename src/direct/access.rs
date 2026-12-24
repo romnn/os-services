@@ -1,9 +1,15 @@
 //! Who may connect. The connection itself asks for no password: the user's
 //! tailnet authenticates every computer on it and encrypts what they send.
-//! So the service listens only on an address that nothing outside the
-//! tailnet can use, and takes only connections that come from inside.
+//! So the service takes only what comes through Tailscale's own interface.
+//! An address proves nothing: Linux takes packets for the tailnet address on
+//! every interface, and a computer on the local network can send from any
+//! address.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use socket2::{Domain, Socket, Type};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
 use tungstenite::{
     handshake::server::{ErrorResponse, Request, Response},
     http::{header::ORIGIN, StatusCode},
@@ -11,6 +17,9 @@ use tungstenite::{
 
 /// The path a viewer opens, which is a JetKVM's.
 const PATH: &str = "/webrtc/signaling/client";
+
+/// The interface Tailscale brings the tailnet's packets in on.
+const INTERFACE: &str = "tailscale0";
 
 /// The addresses Tailscale gives to the computers of a tailnet:
 /// 100.64.0.0/10 and fd7a:115c:a1e0::/48.
@@ -28,6 +37,23 @@ fn in_tailnet(ip: IpAddr) -> bool {
 /// loopback address to try it on one computer.
 pub fn may_listen_on(ip: IpAddr) -> bool {
     in_tailnet(ip) || ip.is_loopback()
+}
+
+/// Binds a socket that takes packets from the tailnet only, or, at a loopback
+/// address, from this computer only.
+pub fn bind(address: SocketAddr, kind: Type) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::for_address(address), kind, None)?;
+    if !address.ip().is_loopback() {
+        socket
+            .bind_device(Some(INTERFACE.as_bytes()))
+            .map_err(|error| {
+                io::Error::other(format!("cannot use {INTERFACE} of Tailscale: {error}"))
+            })?;
+    }
+    // A service that starts again gets its port back at once.
+    socket.set_reuse_address(kind == Type::STREAM)?;
+    socket.bind(&address.into())?;
+    Ok(socket)
 }
 
 /// Whether a connection from `peer` to `local` is taken. Another user of

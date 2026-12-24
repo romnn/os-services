@@ -27,7 +27,7 @@ A report is in scope if it lets someone use these abilities without the permissi
 
 The service accepts these requests only through the USB connection of the KVM, and only from a KVM that the signed-in user allowed. The service opens no network port, except when a user starts it with `--serve` (see below). All users with access to the web UI of the KVM can use these abilities, so the access control of the KVM protects them.
 
-A service that a user starts with `--serve` shows the screen to a viewer over the network, without a KVM. It listens only on a Tailscale address or a loopback address, and takes connections only from other computers of the tailnet. It asks for no password: the access controls of the tailnet decide who can connect. [Connect without a KVM](docs/direct.md) has the details. A way to connect that these rules refuse is in scope.
+A service that a user starts with `--serve` shows the screen to a viewer over the network, without a KVM. It listens only on a Tailscale address or a loopback address. At a Tailscale address, it takes only what comes in through the network interface of Tailscale, from other computers of the tailnet. It asks for no password: the access controls of the tailnet decide who can connect. [Connect without a KVM](docs/direct.md) has the details. A way to connect that these rules refuse is in scope.
 
 ## Out of scope
 

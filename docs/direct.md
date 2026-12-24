@@ -22,14 +22,14 @@ The service runs until you stop it with Ctrl+C. It shows the primary display, or
 
 ## Who can connect
 
-**Every computer of the tailnet that can reach the port sees the screen.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet with others, allow only your own devices.
+**Every computer of the tailnet that can reach the port sees the screen.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
 
 The service refuses:
 
 - to listen on any other address, such as one of the local network
-- connections from outside the tailnet, and from other users of the same computer
+- everything that does not come in through Tailscale's network interface, `tailscale0`, and connections from other users of the same computer
 - connections from web pages
 
-The firewall of the computer must let the port through on the Tailscale interface, for TCP and UDP.
+The firewall of the computer must let the port through on that interface, for TCP and UDP. Start the service again after Tailscale was restarted.
 
 `--serve 127.0.0.1:8080` tries it on one computer. Every user of that computer can then connect.
