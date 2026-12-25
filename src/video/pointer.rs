@@ -52,30 +52,28 @@ impl Reach {
     /// `unit` with the message in front of its picture. None for one that
     /// has no picture.
     pub fn mark(self, codec: VideoCodec, unit: &[u8]) -> Option<Vec<u8>> {
+        const USER_DATA_UNREGISTERED: u8 = 5;
         // The encoder's own units before the picture stay the first ones: a
         // delimiter and a buffering period have to be.
         let (head, picture) = unit.split_at(before_picture(codec, unit)?);
-        Some([head, &self.message(codec), picture].concat())
-    }
-
-    /// The message, a NAL unit with its start code. The highest bit of each
-    /// position is set, so that no two zero bytes follow each other, which
-    /// would need emulation prevention.
-    fn message(self, codec: VideoCodec) -> Vec<u8> {
-        const USER_DATA_UNREGISTERED: u8 = 5;
+        let start = &[0, 0, 0, 1];
         let header: &[u8] = match codec {
             VideoCodec::H264 => &[0x06],
             // A prefix SEI message of layer 0 and the lowest sub-layer.
             VideoCodec::H265 => &[0x4e, 0x01],
         };
+        // The highest bit of each position is set, so that no two zero bytes
+        // follow each other, which would need emulation prevention.
         let positions = [self.x.0, self.x.1, self.y.0, self.y.1];
         let positions = positions.map(|position| (position | 0x8000).to_be_bytes());
         let positions = positions.as_flattened();
-        let size = (UUID.len() + positions.len()) as u8;
-        let start = &[0, 0, 0, 1];
-        let payload = &[USER_DATA_UNREGISTERED, size];
-        // The last byte holds the stop bit.
-        [start, header, payload, &UUID, positions, &[0x80]].concat()
+        let payload = &[USER_DATA_UNREGISTERED, (UUID.len() + positions.len()) as u8];
+        // Its stop bit ends the message.
+        let stop = &[0x80];
+        let parts = [
+            head, start, header, payload, &UUID, positions, stop, picture,
+        ];
+        Some(parts.concat())
     }
 }
 

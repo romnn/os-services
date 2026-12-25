@@ -9,7 +9,6 @@ use crate::protocol::VideoCodec;
 use crate::supervisor::linux::{helper, Helper};
 use crate::video::display::{find_online, Area, CaptureTarget, Display, DisplaySelector};
 use crate::video::pointer::Reach;
-use crate::video::wayland::Place;
 use std::{error::Error, fmt, path::Path};
 
 /// An encoded picture.
@@ -19,7 +18,8 @@ pub struct AccessUnit<'a> {
     /// When it was captured, on CLOCK_MONOTONIC.
     pub captured_us: u64,
     /// The positions of the KVM's mouse that reach the display it shows.
-    /// None when they all do, and when the capture does not know them.
+    /// None when they all do, and when the capture does not know them, as a
+    /// scanout does not.
     pub reach: Option<Reach>,
 }
 
@@ -78,9 +78,8 @@ impl CaptureTarget {
                     return Err(KmsFailure::HelperOlder);
                 }
                 let backend = self.backend();
-                let mut encoder =
+                let encoder =
                     KmsEncoder::new(backend, device, *connector, codec, framerate, kbps, gop)?;
-                encoder.place = Place::follow(self);
                 Ok(Box::new(encoder))
             }
             Self::X11 { output } => {

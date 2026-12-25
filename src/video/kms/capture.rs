@@ -6,7 +6,7 @@
 
 use super::target::{probe_targets, AccessUnit, Capture};
 use crate::protocol::VideoCodec;
-use crate::video::{display::CaptureTarget, pointer::Reach, wayland::Place};
+use crate::video::{display::CaptureTarget, pointer::Reach};
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
@@ -271,9 +271,6 @@ pub struct KmsEncoder {
     handle: *mut c_void,
     pub width: u32,
     pub height: u32,
-    /// Where a Wayland compositor has the display. None under X11: its
-    /// displays can share one scanout, which then holds them all.
-    pub(super) place: Option<Place>,
 }
 
 // The handle is used only from the worker thread that owns the pipeline.
@@ -336,7 +333,6 @@ impl KmsEncoder {
             handle,
             width: width as u32,
             height: height as u32,
-            place: None,
         })
     }
 }
@@ -357,8 +353,10 @@ impl Capture for KmsEncoder {
     }
 
     fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
-        let reach = self.place.as_mut().and_then(Place::reach);
-        let mut state = CallbackState { callback, reach };
+        let mut state = CallbackState {
+            callback,
+            reach: None,
+        };
         let code = unsafe {
             (self.functions.next)(
                 self.handle,

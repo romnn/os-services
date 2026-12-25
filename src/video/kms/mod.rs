@@ -17,6 +17,7 @@ use super::{
     display::{CaptureTarget, Display},
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
+    wayland::Place,
     within_idr_holdoff, Captured, Configured, EncoderRequest, FramePacer, Pipeline, QualityTarget,
     FIRST_FRAME_TIMEOUT,
 };
@@ -69,6 +70,8 @@ struct Written {
 pub struct KmsPipeline {
     fault: FailureSlot,
     target: Option<CaptureTarget>,
+    /// Where a Wayland compositor has the display of a scanout.
+    place: Option<Place>,
     live: Option<Live>,
     default_kbps: u32,
     codec: VideoCodec,
@@ -89,6 +92,7 @@ impl KmsPipeline {
         Self {
             fault,
             target: None,
+            place: None,
             live: None,
             default_kbps: 0,
             codec: VideoCodec::H264,
@@ -214,6 +218,7 @@ impl KmsPipeline {
     /// Pulls one frame and writes its access units.
     fn pull(&mut self, live: &mut Live, wire: &mut Wire) -> (Pull, Written) {
         let codec = self.codec;
+        let place = &mut self.place;
         let mut written = Written::default();
         let pull = live.capture.next(self.force_idr, &mut |unit| {
             let started = Instant::now();
@@ -223,6 +228,7 @@ impl KmsPipeline {
                 captured_us,
                 reach,
             } = unit;
+            let reach = reach.or_else(|| place.as_mut()?.reach());
             let marked = reach.and_then(|reach| reach.mark(codec, data));
             let data = marked.as_deref().unwrap_or(data);
             let parameter_sets = unit_has_parameter_sets(codec, data);
@@ -366,6 +372,10 @@ impl Pipeline for KmsPipeline {
         let target = CaptureTarget::for_display(&request.display)
             .map_err(|err| self.fault.record(err.to_string()))?;
         let backend = target.backend();
+        self.place = match target {
+            CaptureTarget::Drm { .. } => Place::follow(&request.display),
+            CaptureTarget::X11 { .. } => None,
+        };
         self.target = Some(target);
         let default_kbps =
             |codec| crate::video::bitrate::default_kbps(codec, request.width, request.height);
@@ -415,6 +425,7 @@ impl Pipeline for KmsPipeline {
     /// display.
     fn stop(&mut self) {
         self.live = None;
+        self.place = None;
         self.frame_deadline = None;
         self.snapshots.stream_stopped();
     }

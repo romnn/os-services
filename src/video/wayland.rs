@@ -4,9 +4,9 @@
 //! events, and here they are only read as they arrive: a capture never waits
 //! for the compositor.
 
-use super::display::{Area, CaptureTarget, Display};
+use super::display::Area;
 use super::pointer::Reach;
-use std::error::Error;
+use std::{error::Error, io::ErrorKind};
 use wayland_client::{
     backend::WaylandError,
     protocol::{
@@ -30,27 +30,25 @@ pub struct Place {
 }
 
 impl Place {
-    /// None outside a Wayland session, and for a target that is no display.
-    pub fn follow(target: &CaptureTarget) -> Option<Self> {
-        let displays = Display::all().ok()?;
-        let name = displays
-            .iter()
-            .find(|display| display.target() == target)?
-            .name();
-        let (_card, connector) = name.split_once('-')?;
+    /// `display` is named after its card and connector, such as
+    /// "card0-HDMI-A-1". None outside a Wayland session.
+    pub fn follow(display: &str) -> Option<Self> {
+        let (_card, connector) = display.split_once('-')?;
         let connection = Connection::connect_to_env().ok()?;
         let events = connection.new_event_queue();
         connection.display().get_registry(&events.handle(), ());
-        Some(Self {
+        let mut place = Self {
             connection,
             events,
             desktop: Desktop::default(),
             connector: connector.into(),
-        })
+        };
+        place.take_events().ok()?;
+        Some(place)
     }
 
     /// The positions of the mouse that reach the display, as of the events
-    /// that arrived. None while they do not tell.
+    /// that arrived. None until the compositor has placed every display.
     pub fn reach(&mut self) -> Option<Reach> {
         if let Err(error) = self.take_events() {
             if !self.desktop.outputs.is_empty() {
@@ -58,21 +56,26 @@ impl Place {
             }
             self.desktop.outputs.clear();
         }
-        self.desktop.reach(&self.connector)
+        let displays = self.desktop.outputs.iter();
+        reach(displays.map(|output| &output.committed), &self.connector)
     }
 
     fn take_events(&mut self) -> Result<(), Box<dyn Error>> {
-        self.connection.flush()?;
         if let Some(read) = self.connection.prepare_read() {
-            match read.read() {
-                Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                result => {
-                    result?;
-                }
-            }
+            now_or_later(read.read())?;
         }
         self.events.dispatch_pending(&mut self.desktop)?;
+        // A display that appeared was asked for its place.
+        now_or_later(self.connection.flush())?;
         Ok(())
+    }
+}
+
+/// A socket that would block has nothing to read, or takes the rest later.
+fn now_or_later<T>(result: Result<T, WaylandError>) -> Result<(), WaylandError> {
+    match result {
+        Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => Ok(()),
+        result => result.map(drop),
     }
 }
 
@@ -86,14 +89,14 @@ struct Output {
     /// The name of its global in the registry.
     global: u32,
     proxy: WlOutput,
-    placed: Option<ZxdgOutputV1>,
-    /// What the compositor tells now, which counts from its `done` event on.
-    told: Told,
-    done: Told,
+    xdg_output: Option<ZxdgOutputV1>,
+    /// What the compositor tells, which counts from its `done` event on.
+    pending: OutputState,
+    committed: OutputState,
 }
 
 #[derive(Clone, Debug, Default)]
-struct Told {
+struct OutputState {
     name: String,
     /// In the units of the desktop, whatever the scale of the display.
     area: Area,
@@ -102,11 +105,6 @@ struct Told {
 }
 
 impl Desktop {
-    fn reach(&self, connector: &str) -> Option<Reach> {
-        let displays: Vec<&Told> = self.outputs.iter().map(|output| &output.done).collect();
-        reach(&displays, connector)
-    }
-
     /// Asks for the place of each output that was not asked for yet.
     fn place(&mut self, queue: &QueueHandle<Self>) {
         let Some(manager) = &self.manager else {
@@ -114,7 +112,7 @@ impl Desktop {
         };
         for output in &mut self.outputs {
             output
-                .placed
+                .xdg_output
                 .get_or_insert_with(|| manager.get_xdg_output(&output.proxy, queue, output.global));
         }
     }
@@ -128,29 +126,41 @@ impl Desktop {
 
 /// The compositor spreads the mouse over the smallest rectangle that holds
 /// every display. None while the place of one is unknown.
-fn reach(displays: &[&Told], connector: &str) -> Option<Reach> {
-    // Mutter calls the connector "HDMI-A-1" of the kernel "HDMI-1".
-    let of_mutter = connector.replacen("HDMI-A-", "HDMI-", 1);
-    let shown = displays
-        .iter()
-        .find(|display| display.name == connector || display.name == of_mutter)?;
-    if shown.transformed || displays.iter().any(|display| display.area.width == 0) {
-        return None;
+fn reach<'a>(
+    displays: impl IntoIterator<Item = &'a OutputState>,
+    connector: &str,
+) -> Option<Reach> {
+    let mut shown = None;
+    let (mut left, mut top) = (i32::MAX, i32::MAX);
+    let (mut right, mut bottom) = (i32::MIN, i32::MIN);
+    for display in displays {
+        let area = display.area;
+        if area.width == 0 {
+            return None;
+        }
+        left = left.min(area.x);
+        top = top.min(area.y);
+        right = right.max(area.x + area.width as i32);
+        bottom = bottom.max(area.y + area.height as i32);
+        if is_at(&display.name, connector) {
+            shown = Some(display);
+        }
     }
-    let areas = || displays.iter().map(|display| display.area);
-    let (x, y) = (
-        areas().map(|area| area.x).min()?,
-        areas().map(|area| area.y).min()?,
-    );
-    let right = areas().map(|area| area.x + area.width as i32).max()?;
-    let bottom = areas().map(|area| area.y + area.height as i32).max()?;
+    let shown = shown.filter(|display| !display.transformed)?;
     let desktop = Area {
-        x,
-        y,
-        width: (right - x) as u32,
-        height: (bottom - y) as u32,
+        x: left,
+        y: top,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
     };
     Reach::new(shown.area, desktop)
+}
+
+/// Whether the compositor's `name` of a display is this connector's. Mutter
+/// calls the "HDMI-A-1" of the kernel "HDMI-1".
+fn is_at(name: &str, connector: &str) -> bool {
+    let of_mutter = |number| name.strip_prefix("HDMI-") == Some(number);
+    name == connector || connector.strip_prefix("HDMI-A-").is_some_and(of_mutter)
 }
 
 impl Dispatch<WlRegistry, ()> for Desktop {
@@ -172,9 +182,9 @@ impl Dispatch<WlRegistry, ()> for Desktop {
                     desktop.outputs.push(Output {
                         global: name,
                         proxy: registry.bind(name, version.min(4), queue, name),
-                        placed: None,
-                        told: Told::default(),
-                        done: Told::default(),
+                        xdg_output: None,
+                        pending: OutputState::default(),
+                        committed: OutputState::default(),
                     });
                 } else if interface == ZxdgOutputManagerV1::interface().name {
                     desktop.manager = Some(registry.bind(name, version.min(3), queue, ()));
@@ -202,11 +212,12 @@ impl Dispatch<WlOutput, u32> for Desktop {
             return;
         };
         match event {
-            wl_output::Event::Name { name } => output.told.name = name,
+            wl_output::Event::Name { name } => output.pending.name = name,
             wl_output::Event::Geometry { transform, .. } => {
-                output.told.transformed = transform != WEnum::Value(wl_output::Transform::Normal);
+                output.pending.transformed =
+                    transform != WEnum::Value(wl_output::Transform::Normal);
             }
-            wl_output::Event::Done => output.done = output.told.clone(),
+            wl_output::Event::Done => output.committed = output.pending.clone(),
             _ => {}
         }
     }
@@ -226,15 +237,15 @@ impl Dispatch<ZxdgOutputV1, u32> for Desktop {
         };
         match event {
             zxdg_output_v1::Event::LogicalPosition { x, y } => {
-                (output.told.area.x, output.told.area.y) = (x, y);
+                (output.pending.area.x, output.pending.area.y) = (x, y);
             }
             zxdg_output_v1::Event::LogicalSize { width, height } => {
                 let size = (width.max(0) as u32, height.max(0) as u32);
-                (output.told.area.width, output.told.area.height) = size;
+                (output.pending.area.width, output.pending.area.height) = size;
             }
             // For compositors whose `wl_output` has no name yet.
-            zxdg_output_v1::Event::Name { name } => output.told.name = name,
-            zxdg_output_v1::Event::Done => output.done = output.told.clone(),
+            zxdg_output_v1::Event::Name { name } => output.pending.name = name,
+            zxdg_output_v1::Event::Done => output.committed = output.pending.clone(),
             _ => {}
         }
     }
@@ -246,14 +257,14 @@ wayland_client::delegate_noop!(Desktop: ignore ZxdgOutputManagerV1);
 mod tests {
     use super::*;
 
-    fn display(name: &str, x: i32, y: i32, width: u32, height: u32) -> Told {
+    fn display(name: &str, x: i32, y: i32, width: u32, height: u32) -> OutputState {
         let area = Area {
             x,
             y,
             width,
             height,
         };
-        Told {
+        OutputState {
             name: name.into(),
             area,
             transformed: false,
@@ -274,24 +285,24 @@ mod tests {
         };
         let expected = Reach::new(area(1920, 1920), area(0, 3840));
         assert!(expected.is_some());
-        assert_eq!(reach(&[&monitor, &kvm], "HDMI-A-1"), expected);
+        assert_eq!(reach([&monitor, &kvm], "HDMI-A-1"), expected);
         // One display is the whole desktop.
-        assert_eq!(reach(&[&kvm], "HDMI-A-1"), None);
+        assert_eq!(reach([&kvm], "HDMI-A-1"), None);
     }
 
     #[test]
     fn nothing_is_said_about_a_display_that_is_not_understood() {
         let monitor = display("DP-1", 0, 0, 1920, 1080);
         let kvm = display("HDMI-A-1", 1920, 0, 1920, 1080);
-        assert!(reach(&[&monitor, &kvm], "HDMI-A-1").is_some());
-        assert_eq!(reach(&[&monitor, &kvm], "DP-2"), None);
+        assert!(reach([&monitor, &kvm], "HDMI-A-1").is_some());
+        assert_eq!(reach([&monitor, &kvm], "DP-2"), None);
         // The compositor did not place every display yet.
         let unplaced = display("DP-3", 0, 0, 0, 0);
-        assert_eq!(reach(&[&monitor, &kvm, &unplaced], "HDMI-A-1"), None);
-        let turned = Told {
+        assert_eq!(reach([&monitor, &kvm, &unplaced], "HDMI-A-1"), None);
+        let turned = OutputState {
             transformed: true,
             ..kvm
         };
-        assert_eq!(reach(&[&monitor, &turned], "HDMI-A-1"), None);
+        assert_eq!(reach([&monitor, &turned], "HDMI-A-1"), None);
     }
 }
