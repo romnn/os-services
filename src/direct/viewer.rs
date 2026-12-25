@@ -227,7 +227,15 @@ impl<'a> Viewer<'a> {
     fn drain(&mut self) -> Result<Instant, Box<dyn Error>> {
         loop {
             match self.rtc.poll_output()? {
-                str0m::Output::Timeout(due) => return Ok(due),
+                // The next packet of a burst is due at once. Even the shortest
+                // sleep would take longer than sending it.
+                str0m::Output::Timeout(due) => {
+                    let now = Instant::now();
+                    if now < due {
+                        return Ok(due);
+                    }
+                    self.rtc.handle_input(str0m::Input::Timeout(now))?;
+                }
                 str0m::Output::Transmit(packet) => {
                     // A packet the system does not take is lost like one the
                     // network drops, and is asked for again.
