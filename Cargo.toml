@@ -108,7 +108,7 @@ security-framework = "3"
 # The clipboard's concealed-content check lists the offered types, which
 # arboard does not expose. arboard uses the same crates.
 [target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
-x11rb = { version = "0.13", features = ["randr", "sync", "xfixes", "xtest"] }
+x11rb = { version = "0.13", features = ["damage", "randr", "sync", "xfixes", "xtest"] }
 wl-clipboard-rs = "0.9"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }

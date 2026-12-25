@@ -111,11 +111,19 @@ impl X11Encoder {
         })
     }
 
-    /// Sleeps until the next copy is due. A late copy does not make the next
-    /// ones follow faster.
-    fn wait(&mut self) {
-        thread::sleep(self.next_copy.saturating_duration_since(Instant::now()));
+    /// Waits until the next copy is due, or the screen changes: a change just
+    /// after a copy would wait for nearly a whole period. A copy comes early
+    /// by a period at most, which keeps the rate. A late one does not make the
+    /// next ones follow faster.
+    fn wait(&mut self) -> Result<(), Pull> {
+        let left = self.next_copy.saturating_duration_since(Instant::now());
+        thread::sleep(left.saturating_sub(self.period));
+        self.screen.wait_until(self.next_copy).map_err(|error| {
+            eprintln!("the X screen could not be watched: {error}");
+            Pull::GrabFailed
+        })?;
         self.next_copy = (self.next_copy + self.period).max(Instant::now());
+        Ok(())
     }
 
     /// Copies the screen, and gives the cursor to draw on the copy: none
@@ -181,7 +189,9 @@ impl Capture for X11Encoder {
     }
 
     fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
-        self.wait();
+        if let Err(pull) = self.wait() {
+            return pull;
+        }
         let captured_us = now_us();
         let cursor = match self.copy(true) {
             Ok(cursor) => cursor,
