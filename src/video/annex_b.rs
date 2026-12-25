@@ -46,6 +46,7 @@ pub fn unit_has_parameter_sets(codec: VideoCodec, data: &[u8]) -> bool {
 
 /// Where the first unit with picture data starts, with its start code. The
 /// encoder's delimiter, parameter sets and messages come before it.
+#[cfg(target_os = "linux")]
 pub fn before_picture(codec: VideoCodec, data: &[u8]) -> Option<usize> {
     let mut from = 0;
     loop {
