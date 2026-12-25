@@ -36,6 +36,9 @@ use tungstenite::Message;
 
 /// The bandwidth assumed until the first measurement.
 const FIRST_ESTIMATE: Bitrate = Bitrate::mbps(10);
+/// The most bandwidth to look for. The encoder never needs it, but a picture
+/// leaves at the rate of the estimate, and a large one the sooner for it.
+const MOST_BANDWIDTH: Bitrate = Bitrate::mbps(150);
 /// The share of the estimated bandwidth that the encoder gets. The rest
 /// empties the queues on the way and carries what is sent again.
 const ENCODER_SHARE: f64 = 0.7;
@@ -140,8 +143,7 @@ impl<'a> Viewer<'a> {
         let candidate = Candidate::host(address, "udp")?;
         viewer.rtc.add_local_candidate(candidate);
         viewer.drain()?;
-        let most = Bitrate::bps((MOST_KBPS * 1000.0 / ENCODER_SHARE) as u64);
-        viewer.rtc.bwe().set_bitrate(Bitrate::ZERO, most);
+        viewer.rtc.bwe().set_bitrate(Bitrate::ZERO, MOST_BANDWIDTH);
         Ok(viewer)
     }
 
