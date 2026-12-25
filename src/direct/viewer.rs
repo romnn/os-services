@@ -59,6 +59,9 @@ const DISMISSAL: Duration = Duration::from_secs(2);
 /// It sends more often even while nothing happens, and the connection counts
 /// as lost much later.
 const SILENCE: Duration = Duration::from_secs(4);
+/// How long packets are sent before the thread looks after the rest of its
+/// work, with more of them due.
+const LONGEST_BURST: Duration = Duration::from_millis(5);
 /// How many packets are read before the thread looks after the rest of its
 /// work: whoever sends without a pause must not keep a released key down.
 const PACKETS_AT_ONCE: usize = 256;
@@ -246,13 +249,16 @@ impl<'a> Viewer<'a> {
 
     /// Sends what the peer has to send, and returns when it is due next.
     fn drain(&mut self) -> Result<Instant, Box<dyn Error>> {
+        let end = Instant::now() + LONGEST_BURST;
         loop {
             match self.rtc.poll_output()? {
                 // The next packet of a burst is due at once. Even the shortest
-                // sleep would take longer than sending it.
+                // sleep would take longer than sending it. A machine that sends
+                // more slowly than the packets fall due never gets to the end of
+                // them, so what the viewer sends has its turn in between.
                 str0m::Output::Timeout(due) => {
                     let now = Instant::now();
-                    if now < due {
+                    if now < due || now >= end {
                         return Ok(due);
                     }
                     self.rtc.handle_input(str0m::Input::Timeout(now))?;
