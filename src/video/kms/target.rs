@@ -8,7 +8,7 @@ use super::software::SoftwareEncoder;
 use super::x11_nvenc::X11Encoder;
 use crate::protocol::VideoCodec;
 use crate::supervisor::linux::{helper, Helper};
-use crate::video::display::{find_online, Area, CaptureTarget, Display, DisplaySelector};
+use crate::video::display::{find_online, CaptureTarget, Display, DisplaySelector};
 use crate::video::pointer::Reach;
 use std::{error::Error, fmt, path::Path};
 
@@ -19,8 +19,7 @@ pub struct AccessUnit<'a> {
     /// When it was captured, on CLOCK_MONOTONIC.
     pub captured_us: u64,
     /// The positions of the KVM's mouse that reach the display it shows.
-    /// None when they all do, and when the capture does not know them, as a
-    /// scanout does not.
+    /// None when the capture does not know them, as a scanout does not.
     pub reach: Option<Reach>,
 }
 
@@ -30,11 +29,6 @@ pub trait Capture {
     fn size(&self) -> (usize, usize);
     /// The encoder the pipeline opened: `Backend::encoder`, or openh264.
     fn encoder_name(&self) -> String;
-    /// The part of the X screen it shows. None for a scanout, which does not
-    /// know its place there.
-    fn area(&self) -> Option<Area> {
-        None
-    }
     /// Changes the frame rate and bitrate of the running encoder and keeps
     /// its stream. False when the encoder cannot change them in place.
     fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool;

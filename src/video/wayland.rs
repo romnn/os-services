@@ -1,8 +1,8 @@
 //! Where a Wayland compositor has the displays of its desktop.
 //!
 //! A scanout does not know its place there. The compositor tells it as
-//! events, and here they are only read as they arrive: a capture never waits
-//! for the compositor.
+//! events, and here they are only read as they arrive: a capture for a KVM
+//! never waits for the compositor.
 
 use super::display::Area;
 use super::pointer::Reach;
@@ -13,7 +13,7 @@ use wayland_client::{
         wl_output::{self, WlOutput},
         wl_registry::{self, WlRegistry},
     },
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+    Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_manager_v1::ZxdgOutputManagerV1,
@@ -45,6 +45,14 @@ impl Place {
         };
         place.take_events().ok()?;
         Some(place)
+    }
+
+    /// Waits until the compositor has told the place of every display.
+    pub fn wait(&mut self) -> Result<(), DispatchError> {
+        // It first tells which displays there are, and then each one's place.
+        self.events.roundtrip(&mut self.desktop)?;
+        self.events.roundtrip(&mut self.desktop)?;
+        Ok(())
     }
 
     /// The positions of the mouse that reach the display, as of the events
@@ -286,8 +294,6 @@ mod tests {
         let expected = Reach::new(area(1920, 1920), area(0, 3840));
         assert!(expected.is_some());
         assert_eq!(reach([&monitor, &kvm], "HDMI-A-1"), expected);
-        // One display is the whole desktop.
-        assert_eq!(reach([&kvm], "HDMI-A-1"), None);
     }
 
     #[test]

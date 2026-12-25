@@ -6,6 +6,9 @@
 //! The server copies the screen into a pixmap on the GPU, from which
 //! `x11_nvenc.h` encodes it. The hardware cursor is not in the copy, so it
 //! comes beside it.
+//!
+//! Under every other driver the outputs have a scanout, and the server only
+//! tells where in its screen one is (`Place`).
 
 use super::display::{Area, EDID_BASE_BLOCK};
 use super::pointer::Reach;
@@ -29,7 +32,9 @@ use x11rb::{
         },
         sync::{self, ConnectionExt as _},
         xfixes::{ConnectionExt as _, CursorNotifyMask},
-        xproto::{AtomEnum, ConnectionExt as _, CreateGCAux, Gcontext, Pixmap, SubwindowMode},
+        xproto::{
+            Atom, AtomEnum, ConnectionExt as _, CreateGCAux, Gcontext, Pixmap, SubwindowMode,
+        },
         Event,
     },
     rust_connection::RustConnection,
@@ -431,13 +436,7 @@ impl Screen {
         }
         let connection = &self.connection;
         if self.desktop.is_none() {
-            let screen = connection.get_geometry(self.root)?.reply()?;
-            self.desktop = Some(Area {
-                x: 0,
-                y: 0,
-                width: screen.width.into(),
-                height: screen.height.into(),
-            });
+            self.desktop = Some(desktop(connection, self.root)?);
         }
         if self.cursor.is_none() {
             let image = connection.xfixes_get_cursor_image()?.reply()?;
@@ -484,6 +483,126 @@ impl Screen {
         }
         Ok(())
     }
+}
+
+/// Follows the place in the X screen of a display whose scanout is captured.
+pub struct Place {
+    connection: RustConnection,
+    root: u32,
+    /// The DRM connector of the display.
+    connector: u32,
+    /// The property that names the connector of an output.
+    connector_id: Atom,
+    reach: Option<Reach>,
+}
+
+impl Place {
+    /// None when the X server does not tell.
+    pub fn follow(connector: u32) -> Option<Self> {
+        let place = Self::open(connector);
+        place
+            .inspect_err(|error| eprintln!("the X server does not place its displays: {error}"))
+            .ok()
+    }
+
+    fn open(connector: u32) -> Result<Self, Box<dyn Error>> {
+        let (connection, screen) = x11rb::connect(None)?;
+        let root = connection.setup().roots[screen].root;
+        connection.randr_query_version(1, 5)?.reply()?;
+        // The changes are asked for before the place, so that none is missed.
+        let changes = NotifyMask::CRTC_CHANGE | NotifyMask::SCREEN_CHANGE;
+        connection.randr_select_input(root, changes)?;
+        let connector_id = connection.intern_atom(false, b"CONNECTOR_ID")?.reply()?;
+        let mut place = Self {
+            connection,
+            root,
+            connector,
+            connector_id: connector_id.atom,
+            reach: None,
+        };
+        place.reach = place.read()?;
+        Ok(place)
+    }
+
+    /// The positions of the mouse that reach the display. None while it is
+    /// off, and while its scanout is not a plain part of the X screen.
+    pub fn reach(&mut self) -> Option<Reach> {
+        self.take_events().unwrap_or_else(|_| self.reach = None);
+        self.reach
+    }
+
+    fn take_events(&mut self) -> Result<(), Box<dyn Error>> {
+        let mut changed = false;
+        while self.connection.poll_for_event()?.is_some() {
+            changed = true;
+        }
+        if changed {
+            self.reach = self.read()?;
+        }
+        Ok(())
+    }
+
+    fn read(&self) -> Result<Option<Reach>, Box<dyn Error>> {
+        let connection = &self.connection;
+        let resources = connection
+            .randr_get_screen_resources_current(self.root)?
+            .reply()?;
+        let mut found = None;
+        for &output in &resources.outputs {
+            let id = connection
+                .randr_get_output_property(
+                    output,
+                    self.connector_id,
+                    AtomEnum::ANY,
+                    0,
+                    1,
+                    false,
+                    false,
+                )?
+                .reply()?;
+            if id.data != self.connector.to_ne_bytes() {
+                continue;
+            }
+            // Connectors of two GPUs can have the same number.
+            if found.replace(output).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some(output) = found else {
+            return Ok(None);
+        };
+        let info = connection
+            .randr_get_output_info(output, resources.config_timestamp)?
+            .reply()?;
+        if info.crtc == x11rb::NONE {
+            return Ok(None);
+        }
+        let crtc = connection
+            .randr_get_crtc_info(info.crtc, resources.config_timestamp)?
+            .reply()?;
+        // The viewer sees the scanout of a rotated display on its side.
+        if crtc.rotation != Rotation::ROTATE0 {
+            return Ok(None);
+        }
+        let shown = Area {
+            x: crtc.x.into(),
+            y: crtc.y.into(),
+            width: crtc.width.into(),
+            height: crtc.height.into(),
+        };
+        Ok(Reach::new(shown, desktop(connection, self.root)?))
+    }
+}
+
+/// The whole X screen.
+fn desktop(connection: &RustConnection, root: u32) -> Result<Area, Box<dyn Error>> {
+    let screen = connection.get_geometry(root)?.reply()?;
+    Ok(Area {
+        x: 0,
+        y: 0,
+        width: screen.width.into(),
+        height: screen.height.into(),
+    })
 }
 
 #[cfg(test)]

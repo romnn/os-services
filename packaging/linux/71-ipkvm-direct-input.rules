@@ -1,0 +1,8 @@
+# Lets the members of ipkvm-capture, who may capture the screen, enter
+# keyboard and mouse input as well: `ipkvm-os-services --serve` does it for a
+# viewer. Every program that such a user runs may then type and click anywhere
+# on this computer.
+#
+# The option gives the access before the module is loaded, which happens when a
+# program opens the file.
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="ipkvm-capture", MODE="0660", OPTIONS+="static_node=uinput"

@@ -5,7 +5,7 @@
 use super::{
     clipboard::{self, Clipboard},
     files::{self, Files},
-    input::{self, Control, Input},
+    input::{self, Input},
     signaling::{self, Signal},
     video::{Order, Output, Picture, Stream, Video},
     Connection, SHUTDOWN_POLL,
@@ -113,12 +113,18 @@ pub struct Viewer<'a> {
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
     payload: Option<Pt>,
-    /// What it can control, once the capture is open.
-    control: Control,
+    /// Whether its keys reach the desktop, once that is known.
+    keyboard: Option<bool>,
+    /// Whether its mouse does, while a picture shows where.
+    mouse: Option<bool>,
     /// What the viewer can do with the clipboard, once that is known.
     clipboard: Option<ClipboardCapabilities>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is one viewer at a time, and it spends its time in the large one"
+)]
 enum Phase {
     /// The viewer connects, until this deadline.
     Setup { until: Instant },
@@ -174,7 +180,8 @@ impl<'a> Viewer<'a> {
             heard: None,
             size: None,
             payload: None,
-            control: Control::default(),
+            keyboard: None,
+            mouse: None,
             clipboard: None,
         };
         // str0m takes one change at a time, each followed by a drain.
@@ -247,6 +254,7 @@ impl<'a> Viewer<'a> {
             more_packets = self.read_packets()?;
             self.read_signals()?;
             self.send_pictures()?;
+            self.serve_input();
             self.serve_clipboard();
             self.serve_files();
             if let Phase::Leaving { until, told: false } = self.phase {
@@ -462,22 +470,28 @@ impl<'a> Viewer<'a> {
             let ClipboardCapabilities { read, write, .. } = allowed;
             json!({"read": read, "write": write})
         });
+        // Without a device for the keys there is none for the mouse either.
+        let input = self
+            .keyboard
+            .zip(self.mouse)
+            .map(|(keyboard, mouse)| json!({"keyboard": keyboard, "mouse": keyboard && mouse}));
         json!({
-            "ready": self.size.is_some(),
+            "ready": input.is_some(),
             "width": width,
             "height": height,
             "source": "guest",
-            "guestInput": {"keyboard": self.control.keyboard, "mouse": self.control.mouse},
+            "guestInput": input,
             "guestClipboard": clipboard,
             "guestFile": {"receive": matches!(self.phase, Phase::Showing { .. })},
         })
     }
 
-    /// Tells the viewer the size of the picture, once that is known, and what
-    /// it can do besides.
+    /// Tells the viewer the size of the picture and what it can do besides,
+    /// once all of that is known.
     fn report_state(&mut self) {
-        if self.size.is_some() {
-            self.notify("videoInputState", &self.video_state());
+        let state = self.video_state();
+        if state["ready"] == true {
+            self.notify("videoInputState", &state);
         }
     }
 
@@ -490,6 +504,15 @@ impl<'a> Viewer<'a> {
     fn tell(&mut self, message: &Value) {
         if let Some(id) = self.calls {
             self.messages.push_back(text(id, message));
+        }
+    }
+
+    fn serve_input(&mut self) {
+        if let Phase::Showing { input, .. } = &self.phase {
+            if let Some(opened) = input.opened() {
+                self.keyboard = Some(opened);
+                self.report_state();
+            }
         }
     }
 
@@ -592,17 +615,21 @@ impl<'a> Viewer<'a> {
                     codec,
                     width,
                     height,
-                    area,
                 }) => {
-                    input.show(area)?;
-                    self.control = input::control(area);
                     self.payload = self.payload(codec);
                     self.size = Some((width, height));
-                    self.report_state();
                 }
-                // The display can have another place in the X screen next.
-                Some(Output::Closed) => input.show(None)?,
+                // The display can have another size and place next.
+                Some(Output::Closed) => {
+                    self.mouse = None;
+                    input.show(None)?;
+                }
                 Some(Output::Pictures(pictures)) => {
+                    let reach = pictures.last().and_then(|picture| picture.reach);
+                    input.show(reach)?;
+                    if self.mouse.replace(reach.is_some()) != Some(reach.is_some()) {
+                        self.report_state();
+                    }
                     for picture in pictures {
                         self.send_picture(picture)?;
                     }

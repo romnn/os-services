@@ -1,8 +1,9 @@
-//! The two root-only installs Linux needs. The udev rule lets desktop users
+//! The root-only installs Linux needs. The udev rule lets desktop users
 //! open the KVM's USB device. The capture helper is the one binary with
 //! CAP_SYS_ADMIN: the sender loads libdrmtap in-process, and libdrmtap asks
 //! the helper for scanout buffers. Execution of the helper is limited to the
-//! ipkvm-capture group.
+//! ipkvm-capture group. Only `--serve` on a Wayland desktop needs the third
+//! one, which lets that group enter keyboard and mouse input.
 
 use super::run;
 use std::{
@@ -16,9 +17,12 @@ pub const CAPTURE_ACCESS_FLAG: &str = "--install-linux-capture-access";
 /// Both installs, and capture for the user who asked; the app runs this
 /// through pkexec when the KVM cannot be opened.
 pub const ACCESS_FLAG: &str = "--install-linux-access";
+pub const INPUT_ACCESS_FLAG: &str = "--install-linux-input-access";
 
 const USB_RULE: &str = include_str!("../../packaging/linux/70-ipkvm-os-services.rules");
 const USB_RULE_PATH: &str = "/etc/udev/rules.d/70-ipkvm-os-services.rules";
+const INPUT_RULE: &str = include_str!("../../packaging/linux/71-ipkvm-direct-input.rules");
+const INPUT_RULE_PATH: &str = "/etc/udev/rules.d/71-ipkvm-direct-input.rules";
 /// Where udev reads rules, first to last. A file in an earlier folder hides
 /// the file with the same name in the later ones.
 const UDEV_RULE_DIRS: [&str; 5] = [
@@ -53,11 +57,7 @@ const BUNDLE_DIR: &str = "../lib/ipkvm-os-services";
 
 pub fn install_usb_access() -> Result<(), Box<dyn Error>> {
     require_root()?;
-    std::fs::write(USB_RULE_PATH, USB_RULE)
-        .map_err(|error| format!("could not write {USB_RULE_PATH}: {error}"))?;
-    std::fs::set_permissions(USB_RULE_PATH, std::fs::Permissions::from_mode(0o644))
-        .map_err(|error| format!("could not set permissions on {USB_RULE_PATH}: {error}"))?;
-    run("udevadm", &["control", "--reload-rules"])?;
+    install_rule(USB_RULE_PATH, USB_RULE)?;
     // A KVM attached now gets access without being plugged in again. The
     // trigger names the device alone: a device path would also trigger its
     // interfaces and every device under them.
@@ -72,6 +72,31 @@ pub fn install_usb_access() -> Result<(), Box<dyn Error>> {
             ],
         )?;
     }
+    Ok(())
+}
+
+fn install_rule(path: &str, rule: &str) -> Result<(), Box<dyn Error>> {
+    std::fs::write(path, rule).map_err(|error| format!("could not write {path}: {error}"))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+        .map_err(|error| format!("could not set permissions on {path}: {error}"))?;
+    Ok(run("udevadm", &["control", "--reload-rules"])?)
+}
+
+/// Lets the members of the capture group enter keyboard and mouse input.
+/// The USB access rule does not include it: a KVM has a keyboard and a mouse
+/// of its own, so its users need not give their programs this right.
+pub fn install_input_access() -> Result<(), Box<dyn Error>> {
+    require_root()?;
+    // udev ignores the group of a rule when there is none with that name.
+    run("groupadd", &["-f", CAPTURE_GROUP])?;
+    install_rule(INPUT_RULE_PATH, INPUT_RULE)?;
+    // The rule applies when the module is loaded, or now if it is already.
+    run("modprobe", &["uinput"])?;
+    run(
+        "udevadm",
+        &["trigger", "--action=change", "--sysname-match=uinput"],
+    )?;
+    println!("the members of {CAPTURE_GROUP} can enter keyboard and mouse input");
     Ok(())
 }
 

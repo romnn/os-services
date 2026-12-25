@@ -58,13 +58,30 @@ The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then sh
 
 | Desktop | Keyboard | Mouse |
 | --- | --- | --- |
-| X11 under NVIDIA's driver | Yes | Yes |
-| X11 under another driver | Yes | Not yet |
-| Wayland | Not yet | Not yet |
+| X11 | Yes | Yes |
+| Wayland | [After one step](#allow-input-on-wayland) | After the same step |
 
-A key does what the same key on the computer's own keyboard does, in the layout of the whole desktop. A layout that is set for one keyboard only does not apply. When the viewer or its connection is gone, the service releases every key and button that it holds: at once when the viewer leaves, and after about 4 seconds when nothing comes from it any more.
+The mouse does nothing while the display is rotated, except under NVIDIA's X server.
+
+A key does what the same key on the computer's own keyboard does, in the layout of the whole desktop. A layout that is set for one keyboard only does not apply. When the viewer or its connection is gone, the service releases every key and button that it holds: at once when the viewer leaves, and after about 4 seconds when nothing comes from it any more. If the service itself is killed, a Wayland desktop releases them, but an X server keeps them held.
 
 Typing a text, as the viewer does to paste, does not work yet.
+
+### Allow input on Wayland
+
+A Wayland desktop takes no input from programs, so the service adds an input device of its own to the computer while a viewer is there, which is a keyboard and a mouse. For that, it needs access to `/dev/uinput`:
+
+```sh
+sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-input-access
+```
+
+This gives the access to the group `ipkvm-capture`, whose members can already capture the screen. **Every program that a member of the group runs can then type and click everywhere on this computer**: in every window, in a password prompt and at the sign-in screen, whoever is signed in. Wayland alone prevents that; X11 does not. To take the access away again:
+
+```sh
+sudo rm /etc/udev/rules.d/71-ipkvm-direct-input.rules
+sudo udevadm control --reload
+sudo chown root:root /dev/uinput
+```
 
 ## Clipboard
 
