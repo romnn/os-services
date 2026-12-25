@@ -6,7 +6,6 @@ use super::target::{AccessUnit, Capture};
 use crate::protocol::VideoCodec;
 use crate::video::{display::Area, fit_advertised, x11::Screen};
 use std::{
-    error::Error,
     ffi::{c_void, CString},
     os::raw::c_char,
     ptr,
@@ -105,10 +104,7 @@ impl X11Encoder {
             size,
             handle,
             encoder,
-            pace: Pace {
-                period: Duration::from_secs(1) / framerate as u32,
-                due: Instant::now(),
-            },
+            pace: Pace::new(framerate),
         })
     }
 
@@ -139,47 +135,40 @@ impl X11Encoder {
 struct Pace {
     /// The time from one copy to the next while nothing changes.
     period: Duration,
-    /// When the next copy is made at the latest. A change brings it forward,
-    /// by a period at most.
+    /// From when on a change is copied at once. One that comes sooner after
+    /// the last copy is left to the next copy, whenever that comes: a copy of
+    /// its own would take the place of the one for the next refresh.
+    allowed: Instant,
+    /// When the next copy is made without a change.
     due: Instant,
 }
 
 impl Pace {
-    /// Waits for the time of the next copy: until the screen changes, or
-    /// until the copy is due.
-    ///
-    /// `changes_by` waits until the screen changes, until an instant at the
-    /// latest, and tells whether it changed.
-    fn wait(
-        &mut self,
-        now: impl Fn() -> Instant,
-        mut changes_by: impl FnMut(Instant) -> Result<bool, Box<dyn Error>>,
-    ) -> Result<(), Box<dyn Error>> {
-        let Self { period, due } = *self;
-        // The frame rate allows no copy until a period before the next one is
-        // due. What changes until then gets no copy of its own: the next copy,
-        // whenever that comes, shows it. A copy for it as soon as one is
-        // allowed would be the one that the next change needs, and every
-        // change of a steady source after it would wait in the same way.
-        if let Some(allowed) = due.checked_sub(period).filter(|&allowed| now() < allowed) {
-            while changes_by(allowed)? {}
+    fn new(framerate: i32) -> Self {
+        let now = Instant::now();
+        Self {
+            period: Duration::from_secs(1) / framerate as u32,
+            allowed: now,
+            due: now,
         }
-        let changed = changes_by(due)?;
-        let now = now();
-        self.due = if changed {
-            // A steady source changes again one or more periods from now. A
-            // copy just before that would keep the thread busy when the change
-            // comes, so the copies without a change come an eighth of a period
-            // after these moments. They move there by 1/32 of a period for each
-            // change at most: a copy comes at most a period early, and moves
-            // `due` on by at least 31/32 of one, which keeps the stream within
-            // 1/32 of its frame rate, whatever the screen does.
-            (now + period * 9 / 8).max(due + period * 31 / 32)
+    }
+
+    /// Sets the times of the next copy, as one is made now, because the screen
+    /// `changed` or because it was due.
+    fn copied(&mut self, now: Instant, changed: bool) {
+        let Self { period, due, .. } = *self;
+        if changed {
+            // The next refresh is a period away. A copy without a change waits
+            // an eighth longer, so that it does not keep the thread busy when
+            // the refresh comes. `due` moves on by 31/32 of a period at least,
+            // which keeps the stream within 1/32 of its frame rate.
+            self.due = (now + period * 9 / 8).max(due + period * 31 / 32);
+            self.allowed = (self.due - period).max(now + period * 3 / 4);
         } else {
             // A late copy does not make the next ones follow faster.
-            (due + period).max(now)
-        };
-        Ok(())
+            self.due = (due + period).max(now);
+            self.allowed = now;
+        }
     }
 }
 
@@ -224,11 +213,12 @@ impl Capture for X11Encoder {
     }
 
     fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
-        let screen = &mut self.screen;
-        let changes_by = |deadline| screen.changes_by(deadline);
-        if let Err(error) = self.pace.wait(Instant::now, changes_by) {
-            eprintln!("the X screen could not be watched: {error}");
-            return Pull::GrabFailed;
+        match self.screen.change_between(self.pace.allowed, self.pace.due) {
+            Ok(changed) => self.pace.copied(Instant::now(), changed),
+            Err(error) => {
+                eprintln!("the X screen could not be watched: {error}");
+                return Pull::GrabFailed;
+            }
         }
         let captured_us = now_us();
         let cursor = match self.copy(true) {
@@ -284,10 +274,7 @@ impl Drop for X11Encoder {
 #[cfg(test)]
 mod tests {
     use super::{shown_fps, Pace};
-    use std::{
-        cell::Cell,
-        time::{Duration, Instant},
-    };
+    use std::time::Duration;
 
     const PERIOD: Duration = Duration::from_micros(16_667);
 
@@ -303,27 +290,23 @@ mod tests {
     /// changes at `changes`, on a thread that each copy and its encoding keep
     /// busy for `busy`. All times are from the start of the stream.
     fn copies(changes: &[Duration], busy: Duration, count: usize) -> Vec<Duration> {
-        let start = Instant::now();
-        let mut pace = Pace {
-            period: PERIOD,
-            due: start,
-        };
-        let now = Cell::new(start);
-        // The changes that the X server has yet to tell of.
+        let mut pace = Pace::new(60);
+        let start = pace.due;
+        let mut now = start;
         let mut changes = changes.iter().map(|&change| start + change).peekable();
-        let mut changes_by = |deadline| {
-            let change = changes.next_if(|&change| change <= now.get() || change < deadline);
-            now.set(now.get().max(change.unwrap_or(deadline)));
-            // It tells of the first change after a wait that a change ended.
-            while changes.next_if(|&change| change <= now.get()).is_some() {}
-            Ok(change.is_some())
-        };
         let mut copy = || {
-            let waited = pace.wait(|| now.get(), &mut changes_by);
-            waited.expect("the screen of the test never fails");
-            let copy = now.get();
-            now.set(copy + busy);
-            copy - start
+            if now < pace.allowed {
+                now = pace.allowed;
+                while changes.next_if(|&change| change <= now).is_some() {}
+            }
+            let change = changes.next_if(|&change| change < now.max(pace.due));
+            now = now.max(change.unwrap_or(pace.due));
+            // The X server tells of the first change only.
+            while changes.next_if(|&change| change <= now).is_some() {}
+            pace.copied(now, change.is_some());
+            let copy = now - start;
+            now += busy;
+            copy
         };
         (0..count).map(|_| copy()).collect()
     }
@@ -341,26 +324,27 @@ mod tests {
     #[test]
     fn a_screen_that_tells_of_no_change_is_copied_at_the_frame_rate() {
         let copies = copies(&[], Duration::from_millis(3), 60);
-        let timer: Vec<_> = (0..60).map(|n| PERIOD * n).collect();
+        let timer: Vec<_> = (0..60).map(|n| Duration::from_secs(1) / 60 * n).collect();
         assert_eq!(copies, timer);
     }
 
     #[test]
-    fn a_change_is_copied_at_once_again_soon_after_two_at_once() {
-        // A change with each refresh of a display at 60 Hz, and one more a
-        // millisecond after the 40th.
-        let refreshes = (0..90).map(|n| Duration::from_millis(5) + PERIOD * n);
-        let mut changes: Vec<_> = refreshes.collect();
-        changes.insert(40, changes[39] + Duration::from_millis(1));
+    fn a_change_soon_after_another_costs_the_next_refresh_nothing() {
+        // The time for a copy and its encoding at 1080p, and at 4K
+        for busy in [3_000, 11_500].map(Duration::from_micros) {
+            // Each refresh of a display at 60 Hz draws twice.
+            let refreshes: Vec<_> = (0..90)
+                .map(|n| Duration::from_millis(5) + PERIOD * n)
+                .collect();
+            let second = Duration::from_millis(1);
+            let changes: Vec<_> = refreshes.iter().flat_map(|&at| [at, at + second]).collect();
 
-        let copies = copies(&changes, Duration::from_millis(3), 92);
-        let waits = waits(&changes, &copies);
+            let waits = waits(&refreshes, &copies(&changes, busy, 95));
 
-        // Two changes share a copy, as the frame rate asks, and that is all
-        // the waiting.
-        let late = waits.iter().filter(|wait| !wait.is_zero()).count();
-        assert!(late <= 2, "{late} changes waited: {waits:?}");
-        assert_eq!(waits[43..], [Duration::ZERO; 48]);
+            // Until the copies have moved, the thread can be busy when a
+            // refresh comes.
+            assert_eq!(waits[8..], [Duration::ZERO; 82], "{busy:?}");
+        }
     }
 
     #[test]
@@ -375,8 +359,7 @@ mod tests {
         let copies = copies(&changes, Duration::from_micros(11_500), 122);
         let waits = waits(&changes, &copies);
 
-        // The first pictures wait for the thread, and none after half a
-        // second.
+        // The first pictures wait for the thread, and none after a second.
         assert!(waits[0] > Duration::from_millis(10));
         assert_eq!(waits[30..], [Duration::ZERO; 30]);
         // The stream keeps its frame rate meanwhile.
@@ -392,8 +375,8 @@ mod tests {
 
         let copies = copies(&changes, Duration::from_millis(3), 180);
 
-        // 62 copies in a second are 1/32 more than 60. One more is the copy
-        // that a change gets right after a copy without one.
+        // 62 copies in a second are 1/32 more than 60. One more fits in, as a
+        // copy can come a quarter of a period early.
         let second = Duration::from_secs(1);
         assert!(copies
             .windows(64)

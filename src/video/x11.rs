@@ -16,6 +16,7 @@ use std::{
     os::fd::AsRawFd,
     ptr,
     sync::{Mutex, PoisonError},
+    thread,
     time::Instant,
 };
 use x11rb::{
@@ -192,8 +193,8 @@ fn shown(
     }))
 }
 
-/// Has the server tell when the screen changes: of the first change only,
-/// until the changes it has kept are taken from it.
+/// Has the server tell of the first change of the screen, and of the next one
+/// after each `damage_subtract`.
 fn watch(connection: &RustConnection, root: u32) -> Result<damage::Damage, Box<dyn Error>> {
     connection.damage_query_version(1, 1)?.reply()?;
     let id = connection.generate_id()?;
@@ -273,7 +274,7 @@ pub struct Screen {
     fence: sync::Fence,
     /// Tells when the screen changes. None when the server cannot.
     damage: Option<damage::Damage>,
-    /// The server told of a change that no wait has told of yet.
+    /// The server told of a change, which has ended no wait yet.
     changed: bool,
     /// The output shows something else, somewhere else or nothing.
     ended: bool,
@@ -346,13 +347,27 @@ impl Screen {
         self.pixmap
     }
 
-    /// Waits until the screen changes, until `deadline` at the latest, and
-    /// tells whether it changed.
+    /// Waits until the screen changes after `start`, until `deadline` at the
+    /// latest, and tells whether it changed.
     ///
-    /// A wait ends at once for a change that came before it, since the last
-    /// wait that a change ended. Each change ends one wait only, and a copy
-    /// takes none from the waits.
-    pub fn changes_by(&mut self, deadline: Instant) -> Result<bool, Box<dyn Error>> {
+    /// When `start` has passed, every change since the last wait counts.
+    pub fn change_between(
+        &mut self,
+        start: Instant,
+        deadline: Instant,
+    ) -> Result<bool, Box<dyn Error>> {
+        let rest = start.saturating_duration_since(Instant::now());
+        if !rest.is_zero() {
+            thread::sleep(rest);
+            // The changes until now do not count.
+            self.change_by(start)?;
+        }
+        self.change_by(deadline)
+    }
+
+    /// Waits until the screen changes, until `deadline` at the latest, and
+    /// tells whether it changed since the last wait that a change ended.
+    fn change_by(&mut self, deadline: Instant) -> Result<bool, Box<dyn Error>> {
         let mut socket = libc::pollfd {
             fd: self.connection.stream().as_raw_fd(),
             events: libc::POLLIN,
@@ -361,7 +376,7 @@ impl Screen {
         loop {
             self.take_events()?;
             let left = deadline.saturating_duration_since(Instant::now());
-            if self.changed || left.is_zero() {
+            if self.changed || self.ended || left.is_zero() {
                 break;
             }
             let timeout = libc::timespec {
