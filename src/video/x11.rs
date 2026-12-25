@@ -12,7 +12,9 @@ use super::pointer::Reach;
 use crate::services::accessibility::on_x11;
 use std::{
     error::Error,
+    io, mem,
     os::fd::AsRawFd,
+    ptr,
     sync::{Mutex, PoisonError},
     time::Instant,
 };
@@ -190,6 +192,17 @@ fn shown(
     }))
 }
 
+/// Has the server tell when the screen changes: of the first change only,
+/// until the changes it has kept are taken from it.
+fn watch(connection: &RustConnection, root: u32) -> Result<damage::Damage, Box<dyn Error>> {
+    connection.damage_query_version(1, 1)?.reply()?;
+    let id = connection.generate_id()?;
+    connection
+        .damage_create(id, root, ReportLevel::NON_EMPTY)?
+        .check()?;
+    Ok(id)
+}
+
 /// What the output with this RandR name shows; None while it is off or has
 /// no monitor, or when the screen has no such output.
 fn shown_by_name(
@@ -260,7 +273,7 @@ pub struct Screen {
     fence: sync::Fence,
     /// Tells when the screen changes. None when the server cannot.
     damage: Option<damage::Damage>,
-    /// The screen changed since the last copy.
+    /// The server told of a change that no wait has told of yet.
     changed: bool,
     /// The output shows something else, somewhere else or nothing.
     ended: bool,
@@ -289,13 +302,9 @@ impl Screen {
             NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE | NotifyMask::SCREEN_CHANGE,
         )?;
         connection.xfixes_select_cursor_input(root, CursorNotifyMask::DISPLAY_CURSOR)?;
-        let mut damage = None;
-        if let Ok(version) = connection.damage_query_version(1, 1) {
-            version.reply()?;
-            let id = connection.generate_id()?;
-            connection.damage_create(id, root, ReportLevel::NON_EMPTY)?;
-            damage = Some(id);
-        }
+        let damage = watch(&connection, root)
+            .inspect_err(|error| eprintln!("the X server does not tell of changes: {error}"))
+            .ok();
         let Some(shown) = shown_by_name(&connection, root, name)? else {
             return Ok(None);
         };
@@ -337,10 +346,14 @@ impl Screen {
         self.pixmap
     }
 
-    /// Waits until `deadline`, or until the screen, the cursor or the output
-    /// changes.
-    pub fn wait_until(&mut self, deadline: Instant) -> Result<(), Box<dyn Error>> {
-        let mut pfd = libc::pollfd {
+    /// Waits until the screen changes, until `deadline` at the latest, and
+    /// tells whether it changed.
+    ///
+    /// A wait ends at once for a change that came before it, since the last
+    /// wait that a change ended. Each change ends one wait only, and a copy
+    /// takes none from the waits.
+    pub fn changes_by(&mut self, deadline: Instant) -> Result<bool, Box<dyn Error>> {
+        let mut socket = libc::pollfd {
             fd: self.connection.stream().as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
@@ -348,17 +361,32 @@ impl Screen {
         loop {
             self.take_events()?;
             let left = deadline.saturating_duration_since(Instant::now());
-            if self.changed || self.cursor.is_none() || self.ended || left.is_zero() {
-                return Ok(());
+            if self.changed || left.is_zero() {
+                break;
             }
-            let (tv_sec, tv_nsec) = (left.as_secs() as _, left.subsec_nanos() as _);
-            let timeout = libc::timespec { tv_sec, tv_nsec };
-            // SAFETY: `pfd` is one valid `pollfd` and `timeout` is a valid `timespec`.
-            let ready = unsafe { libc::ppoll(&mut pfd, 1, &timeout, std::ptr::null()) };
-            if ready < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                return Err(std::io::Error::last_os_error().into());
+            let timeout = libc::timespec {
+                tv_sec: left.as_secs() as _,
+                tv_nsec: left.subsec_nanos() as _,
+            };
+            // SAFETY: `socket` is one valid `pollfd`, and `timeout` is a valid
+            // `timespec`.
+            let ready = unsafe { libc::ppoll(&mut socket, 1, &timeout, ptr::null()) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error.into());
+                }
             }
         }
+        let changed = mem::take(&mut self.changed);
+        if let Some(damage) = self.damage.filter(|_| changed) {
+            let connection = &self.connection;
+            // The server tells of the next change only after this request,
+            // which stays in the connection's buffer until it is flushed.
+            connection.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?;
+            connection.flush()?;
+        }
+        Ok(changed)
     }
 
     /// Copies what the output shows into the pixmap, and returns when the GPU
@@ -366,12 +394,6 @@ impl Screen {
     /// then holds no picture of it, and this capture never has one again.
     pub fn copy(&mut self) -> Result<bool, Box<dyn Error>> {
         let connection = &self.connection;
-        // The server tells only of the first change after this. What changes
-        // while it copies counts for the next copy.
-        self.changed = false;
-        if let Some(damage) = self.damage {
-            connection.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?;
-        }
         let Area {
             x,
             y,
