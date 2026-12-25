@@ -57,6 +57,23 @@ const KEY_TIMEOUT: Duration = Duration::from_millis(250);
 /// How many messages can wait. The X server is stuck when there are more.
 const MOST_WAITING: usize = 64;
 
+/// What a viewer can control.
+#[derive(Default)]
+pub struct Control {
+    pub keyboard: bool,
+    pub mouse: bool,
+}
+
+/// What a viewer can control while the display with this area is shown. Without
+/// the area, nothing tells where the pointer belongs.
+pub fn control(area: Option<Area>) -> Control {
+    let keyboard = on_x11();
+    Control {
+        keyboard,
+        mouse: keyboard && area.is_some(),
+    }
+}
+
 /// The network's end of a viewer's input. Once it is dropped, what the
 /// viewer holds is released, and what still waits is not entered.
 pub struct Input {
