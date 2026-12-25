@@ -2,12 +2,14 @@
 //! WebRTC video. The service takes the place of a JetKVM, so a viewer
 //! connects to it the same way.
 //!
-//! Four threads share the work. One takes connections, so that nobody who
+//! Five threads share the work. One takes connections, so that nobody who
 //! connects can hold up the current viewer. One owns the network connection
-//! of the viewer (`viewer`), one the capture and its encoder (`video`), and
-//! one enters keyboard and mouse input (`input`).
+//! of the viewer (`viewer`), one the capture and its encoder (`video`), one
+//! enters keyboard and mouse input (`input`), and one reads and writes the
+//! clipboard (`clipboard`).
 
 mod access;
+mod clipboard;
 mod input;
 mod signaling;
 mod video;
@@ -81,14 +83,21 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
         let waker = waker.clone();
         move || accept(&listener.into(), &sender, &waker)
     });
-    // The scope ends once both threads have: `streams` and `inputs` are gone
-    // by then, and with them the last capture and every key that is held.
+    // The scope ends once the threads have: `threads` is gone by then, and
+    // with it the last capture and every key that is held.
     let (streams, wanted) = mpsc::channel();
-    let (inputs, sessions) = mpsc::channel();
+    let (inputs, controlled) = mpsc::channel();
+    let (clipboards, shared) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(|| video::run(wanted, &waker));
-        scope.spawn(|| input::run(sessions));
-        serve_viewers(&udp, &mut poll, &arrivals, streams, inputs, shutdown)
+        scope.spawn(|| input::run(controlled));
+        scope.spawn(|| clipboard::run(shared, &waker));
+        let threads = viewer::Threads {
+            streams,
+            inputs,
+            clipboards,
+        };
+        serve_viewers(&udp, &mut poll, &arrivals, &threads, shutdown)
     })
 }
 
@@ -96,8 +105,7 @@ fn serve_viewers(
     udp: &UdpSocket,
     poll: &mut Poll,
     arrivals: &mpsc::Receiver<Connection>,
-    streams: mpsc::Sender<video::Stream>,
-    inputs: mpsc::Sender<input::Session>,
+    threads: &viewer::Threads,
     shutdown: &AtomicBool,
 ) -> Result<(), Box<dyn Error>> {
     let mut next = None;
@@ -114,7 +122,7 @@ fn serve_viewers(
         eprintln!("direct: {peer} connected");
         poll.registry()
             .register(connection.socket.get_mut(), SIGNALS, Interest::READABLE)?;
-        let served = viewer::Viewer::new(connection, udp, &streams, &inputs)
+        let served = viewer::Viewer::new(connection, udp, threads)
             .and_then(|viewer| viewer.run(poll, arrivals, &mut next, shutdown));
         if let Err(error) = served {
             eprintln!("direct: {peer} disconnected: {error}");
