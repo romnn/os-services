@@ -3,13 +3,14 @@
 //! encoder, so packets leave when they are due and answers are read at once.
 
 use super::{
+    clipboard::{self, Clipboard},
     input::{self, Input},
     signaling::{self, Signal},
     video::{Order, Output, Picture, Stream, Video},
     Connection, SHUTDOWN_POLL,
 };
 use crate::protocol::VideoCodec;
-use mio::{net::UdpSocket, Events, Poll};
+use mio::{net::UdpSocket, Events, Poll, Waker};
 use serde_json::{json, Value};
 use std::{
     error::Error,
@@ -17,7 +18,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc,
+        mpsc, Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -64,14 +65,21 @@ const DATAGRAM: usize = 2_000;
 /// The answer to the viewer's HID handshake: its type and version.
 const HID_HANDSHAKE: [u8; 2] = [1, 1];
 
+/// The ways to the other threads.
+pub struct Threads {
+    /// Takes a viewer's stream to the video thread.
+    pub streams: mpsc::Sender<Stream>,
+    /// Takes its input to the input thread.
+    pub inputs: mpsc::Sender<input::Session>,
+    /// Lets the other threads wake this one.
+    pub waker: Arc<Waker>,
+}
+
 pub struct Viewer<'a> {
     connection: Connection,
     udp: &'a UdpSocket,
     address: SocketAddr,
-    /// Takes the viewer's stream to the video thread.
-    streams: &'a mpsc::Sender<Stream>,
-    /// Takes its input to the input thread.
-    inputs: &'a mpsc::Sender<input::Session>,
+    threads: &'a Threads,
     rtc: Rtc,
     phase: Phase,
     track: Option<Mid>,
@@ -87,13 +95,19 @@ pub struct Viewer<'a> {
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
     payload: Option<Pt>,
+    /// What the viewer can do with the clipboard, once that is known.
+    clipboard_allows: Option<Value>,
 }
 
 enum Phase {
     /// The viewer connects, until this deadline.
     Setup { until: Instant },
     /// It sees and controls the screen.
-    Showing { video: Video, input: Input },
+    Showing {
+        video: Video,
+        input: Input,
+        clipboard: Clipboard,
+    },
     /// Another viewer takes its place. This one gets to know that, until
     /// this deadline: otherwise it connects again, and the two replace each
     /// other for as long as they run.
@@ -104,8 +118,7 @@ impl<'a> Viewer<'a> {
     pub fn new(
         connection: Connection,
         udp: &'a UdpSocket,
-        streams: &'a mpsc::Sender<Stream>,
-        inputs: &'a mpsc::Sender<input::Session>,
+        threads: &'a Threads,
     ) -> Result<Self, Box<dyn Error>> {
         let address = udp.local_addr()?;
         let now = Instant::now();
@@ -126,8 +139,7 @@ impl<'a> Viewer<'a> {
             connection,
             udp,
             address,
-            streams,
-            inputs,
+            threads,
             rtc,
             phase: Phase::Setup { until: now + SETUP },
             track: None,
@@ -138,6 +150,7 @@ impl<'a> Viewer<'a> {
             heard: None,
             size: None,
             payload: None,
+            clipboard_allows: None,
         };
         // str0m takes one change at a time, each followed by a drain.
         let candidate = Candidate::host(address, "udp")?;
@@ -183,16 +196,7 @@ impl<'a> Viewer<'a> {
             }
             self.order_picture();
             let mut wait = due.saturating_duration_since(Instant::now());
-            wait = wait.min(SHUTDOWN_POLL);
-            if let Some(heard) = self.heard {
-                let left = SILENCE.saturating_sub(heard.elapsed());
-                if left.is_zero() {
-                    self.heard = None;
-                    self.release_input()?;
-                } else {
-                    wait = wait.min(left);
-                }
-            }
+            wait = wait.min(SHUTDOWN_POLL).min(self.watch_silence()?);
             // The system's wait for the sockets rounds up to a millisecond,
             // in which a fast connection sends ten packets.
             if more_packets {
@@ -212,6 +216,7 @@ impl<'a> Viewer<'a> {
             more_packets = self.read_packets()?;
             self.read_signals()?;
             self.send_pictures()?;
+            self.serve_clipboard()?;
             if let Phase::Leaving { until, told: false } = self.phase {
                 let told = self.notify("otherSessionConnected", &Value::Null)?;
                 self.phase = Phase::Leaving { until, told };
@@ -254,7 +259,7 @@ impl<'a> Viewer<'a> {
             }
             Event::ChannelOpen(id, label) if label == "rpc" => {
                 self.calls = Some(id);
-                self.report_size()?;
+                self.report_state()?;
             }
             Event::ChannelOpen(id, label) if label == "hidrpc" => self.hid = Some(id),
             Event::ChannelClose(id) if self.hid == Some(id) => {
@@ -283,10 +288,15 @@ impl<'a> Viewer<'a> {
             return Err("the viewer takes neither H.265 nor H.264".into());
         }
         let (video, stream) = Video::new(codecs);
-        self.streams.send(stream)?;
+        self.threads.streams.send(stream)?;
         let (input, session) = Input::new();
-        self.inputs.send(session)?;
-        self.phase = Phase::Showing { video, input };
+        self.threads.inputs.send(session)?;
+        let clipboard = Clipboard::open(self.threads.waker.clone());
+        self.phase = Phase::Showing {
+            video,
+            input,
+            clipboard,
+        };
         Ok(())
     }
 
@@ -321,6 +331,21 @@ impl<'a> Viewer<'a> {
         Ok(())
     }
 
+    /// Releases what the viewer holds once nothing came from it for too long.
+    /// Returns how long the next look can wait.
+    fn watch_silence(&mut self) -> Result<Duration, Box<dyn Error>> {
+        let Some(heard) = self.heard else {
+            return Ok(SILENCE);
+        };
+        let left = SILENCE.saturating_sub(heard.elapsed());
+        if left.is_zero() {
+            self.heard = None;
+            self.release_input()?;
+            return Ok(SILENCE);
+        }
+        Ok(left)
+    }
+
     fn release_input(&self) -> Result<(), Box<dyn Error>> {
         match &self.phase {
             Phase::Showing { input, .. } => input.release_all(),
@@ -329,11 +354,17 @@ impl<'a> Viewer<'a> {
     }
 
     /// Answers a JSON-RPC call; one that only a KVM has gets the error a KVM
-    /// gives for a method it does not know.
+    /// gives for a method it does not know. The clipboard answers later.
     fn answer(&self, call: &[u8]) -> Option<Vec<u8>> {
         let call: Value = serde_json::from_slice(call).ok()?;
         let id = call.get("id")?;
-        let answer = if call["method"] == "getVideoState" {
+        let method = call["method"].as_str()?;
+        if let Phase::Showing { clipboard, .. } = &self.phase {
+            if clipboard.take(method, id, &call["params"]) {
+                return None;
+            }
+        }
+        let answer = if method == "getVideoState" {
             json!({"jsonrpc": "2.0", "id": id, "result": self.video_state()})
         } else {
             let error = json!({"code": -32601, "message": "Method not found"});
@@ -349,11 +380,13 @@ impl<'a> Viewer<'a> {
             "width": width,
             "height": height,
             "source": "guest",
+            "guestClipboard": self.clipboard_allows,
         })
     }
 
-    /// Tells the viewer the size of the picture once both are known.
-    fn report_size(&mut self) -> Result<(), Box<dyn Error>> {
+    /// Tells the viewer the size of the picture, once both are known, and what
+    /// it can do besides.
+    fn report_state(&mut self) -> Result<(), Box<dyn Error>> {
         if self.size.is_none() {
             return Ok(());
         }
@@ -364,11 +397,32 @@ impl<'a> Viewer<'a> {
     /// Sends a JSON-RPC notification. False when the viewer has no channel
     /// yet, or no room in it.
     fn notify(&mut self, method: &str, params: &Value) -> Result<bool, Box<dyn Error>> {
-        let event = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        self.tell(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
+    }
+
+    /// Sends a JSON-RPC message, with the same result as `notify`.
+    fn tell(&mut self, message: &Value) -> Result<bool, Box<dyn Error>> {
         match self.calls.and_then(|id| self.rtc.channel(id)) {
-            Some(mut channel) => Ok(channel.write(false, event.to_string().as_bytes())?),
+            Some(mut channel) => Ok(channel.write(false, message.to_string().as_bytes())?),
             None => Ok(false),
         }
+    }
+
+    fn serve_clipboard(&mut self) -> Result<(), Box<dyn Error>> {
+        while let Phase::Showing { clipboard, .. } = &self.phase {
+            match clipboard.next() {
+                None => break,
+                Some(clipboard::Output::Allows(allows)) => {
+                    self.clipboard_allows = Some(allows);
+                    self.report_state()?;
+                }
+                Some(clipboard::Output::Answer(answer)) => {
+                    self.tell(&answer)?;
+                }
+            }
+            self.drain()?;
+        }
+        Ok(())
     }
 
     /// Reads the packets that arrived. Returns whether there can be more.
@@ -440,7 +494,7 @@ impl<'a> Viewer<'a> {
     }
 
     fn send_pictures(&mut self) -> Result<(), Box<dyn Error>> {
-        while let Phase::Showing { video, input } = &mut self.phase {
+        while let Phase::Showing { video, input, .. } = &mut self.phase {
             match video.next()? {
                 None => break,
                 Some(Output::Opened {
@@ -452,7 +506,7 @@ impl<'a> Viewer<'a> {
                     input.show(area)?;
                     self.payload = self.payload(codec);
                     self.size = Some((width, height));
-                    self.report_size()?;
+                    self.report_state()?;
                 }
                 // The display can have another place in the X screen next.
                 Some(Output::Closed) => input.show(None)?,
