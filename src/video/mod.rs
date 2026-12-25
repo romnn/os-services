@@ -13,11 +13,15 @@ pub mod kms;
 pub mod missing_encoder;
 #[cfg(any(not(target_os = "linux"), test))]
 pub(crate) mod nv12;
+#[cfg(target_os = "linux")]
+pub mod pointer;
 #[cfg(not(target_os = "linux"))]
 pub mod ram;
 pub mod snapshot;
 pub mod stream;
 pub mod telemetry;
+#[cfg(target_os = "linux")]
+pub mod wayland;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
