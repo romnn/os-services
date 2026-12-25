@@ -4,9 +4,9 @@
 //! driver, EGL imports it and CUDA hands it to NVENC. A VAAPI driver without
 //! an H.264 encoder converts the frame, and OpenH264 encodes it on the CPU.
 
-use super::target::{probe_targets, Capture};
+use super::target::{probe_targets, AccessUnit, Capture};
 use crate::protocol::VideoCodec;
-use crate::video::display::CaptureTarget;
+use crate::video::{display::CaptureTarget, pointer::Reach, wayland::Place};
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
@@ -271,13 +271,17 @@ pub struct KmsEncoder {
     handle: *mut c_void,
     pub width: u32,
     pub height: u32,
+    /// Where a Wayland compositor has the display. None under X11: its
+    /// displays can share one scanout, which then holds them all.
+    pub(super) place: Option<Place>,
 }
 
 // The handle is used only from the worker thread that owns the pipeline.
 unsafe impl Send for KmsEncoder {}
 
 pub(super) struct CallbackState<'a> {
-    pub(super) callback: &'a mut dyn FnMut(&[u8], bool, u64),
+    pub(super) callback: &'a mut dyn FnMut(AccessUnit<'_>),
+    pub(super) reach: Option<Reach>,
 }
 
 pub(super) extern "C" fn trampoline(
@@ -288,8 +292,13 @@ pub(super) extern "C" fn trampoline(
     obj: *const c_void,
 ) {
     let state = unsafe { &mut *(obj as *mut CallbackState) };
-    let unit = unsafe { std::slice::from_raw_parts(data, len as usize) };
-    (state.callback)(unit, key != 0, pts_us);
+    let data = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    (state.callback)(AccessUnit {
+        data,
+        keyframe: key != 0,
+        captured_us: pts_us,
+        reach: state.reach,
+    });
 }
 
 impl KmsEncoder {
@@ -327,6 +336,7 @@ impl KmsEncoder {
             handle,
             width: width as u32,
             height: height as u32,
+            place: None,
         })
     }
 }
@@ -346,8 +356,9 @@ impl Capture for KmsEncoder {
         unsafe { (self.functions.set_rate)(self.handle, framerate, kbps) == 0 }
     }
 
-    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(&[u8], bool, u64)) -> Pull {
-        let mut state = CallbackState { callback };
+    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
+        let reach = self.place.as_mut().and_then(Place::reach);
+        let mut state = CallbackState { callback, reach };
         let code = unsafe {
             (self.functions.next)(
                 self.handle,

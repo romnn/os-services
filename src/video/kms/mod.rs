@@ -10,12 +10,11 @@ mod target;
 mod x11_nvenc;
 
 pub use capture::{h265_enabled, probe, KmsFailure, Probed, Pull};
-pub use target::Capture;
+pub use target::{AccessUnit, Capture};
 
 use super::{
     annex_b::unit_has_parameter_sets,
     display::{CaptureTarget, Display},
-    pointer::Place,
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
     within_idr_holdoff, Captured, Configured, EncoderRequest, FramePacer, Pipeline, QualityTarget,
@@ -24,7 +23,6 @@ use super::{
 use crate::protocol::{SnapshotRequest, VideoCodec, VideoConfig};
 use crate::session::worker::{FailureSlot, ServiceReplier, Wire, Worker, WorkerFailure};
 use std::{
-    borrow::Cow,
     error::Error,
     thread,
     time::{Duration, Instant},
@@ -56,8 +54,6 @@ const STILL_SAMPLE: Duration = Duration::from_millis(50);
 /// under.
 struct Live {
     capture: Box<dyn Capture>,
-    /// None when the place of the display on the desktop is unknown.
-    place: Option<Place>,
     config: VideoConfig,
 }
 
@@ -118,12 +114,7 @@ impl KmsPipeline {
     ) -> Result<(), WorkerFailure> {
         self.quality = quality;
         self.announce(&*capture, config, wire)?;
-        let place = self.target.as_ref().and_then(Place::open);
-        self.live = Some(Live {
-            capture,
-            place,
-            config,
-        });
+        self.live = Some(Live { capture, config });
         self.force_idr = false;
         self.reopen_attempts = 0;
         self.expect_frame();
@@ -224,19 +215,21 @@ impl KmsPipeline {
     fn pull(&mut self, live: &mut Live, wire: &mut Wire) -> (Pull, Written) {
         let codec = self.codec;
         let mut written = Written::default();
-        let Live { capture, place, .. } = live;
-        let pull = capture.next(self.force_idr, &mut |unit, key, pts_us| {
+        let pull = live.capture.next(self.force_idr, &mut |unit| {
             let started = Instant::now();
-            let parameter_sets = unit_has_parameter_sets(codec, unit);
-            let message = place.as_mut().and_then(|place| place.message(codec));
-            let unit = match message {
-                Some(message) => Cow::Owned([&message, unit].concat()),
-                None => Cow::Borrowed(unit),
-            };
-            match wire.write_access_unit(&unit, pts_us, key, parameter_sets) {
+            let AccessUnit {
+                data,
+                keyframe,
+                captured_us,
+                reach,
+            } = unit;
+            let marked = reach.and_then(|reach| reach.mark(codec, data));
+            let data = marked.as_deref().unwrap_or(data);
+            let parameter_sets = unit_has_parameter_sets(codec, data);
+            match wire.write_access_unit(data, captured_us, keyframe, parameter_sets) {
                 Ok(()) => {
-                    written.bytes += unit.len();
-                    written.keyframe |= key;
+                    written.bytes += data.len();
+                    written.keyframe |= keyframe;
                 }
                 Err(_) => written.failed = true,
             }
@@ -271,10 +264,7 @@ impl KmsPipeline {
         if !routine && !self.spend_reopen_attempt(stalled) {
             return;
         }
-        let Some(Live {
-            capture, config, ..
-        }) = self.live.take()
-        else {
+        let Some(Live { capture, config }) = self.live.take() else {
             return;
         };
         drop(capture);
@@ -290,12 +280,7 @@ impl KmsPipeline {
         if self.announce(&*capture, config, wire).is_err() {
             return;
         }
-        let place = self.target.as_ref().and_then(Place::open);
-        self.live = Some(Live {
-            capture,
-            place,
-            config,
-        });
+        self.live = Some(Live { capture, config });
         self.force_idr = true;
         // A routine reopen spends no attempt and buys no time: the frame
         // deadline runs on from the last real progress, so a scanout that

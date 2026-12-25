@@ -1472,6 +1472,7 @@ dependencies = [
  "str0m",
  "tungstenite",
  "wayland-client",
+ "wayland-protocols",
  "winapi",
  "windows",
  "wl-clipboard-rs",

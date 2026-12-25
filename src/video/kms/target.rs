@@ -8,7 +8,20 @@ use super::x11_nvenc::X11Encoder;
 use crate::protocol::VideoCodec;
 use crate::supervisor::linux::{helper, Helper};
 use crate::video::display::{find_online, Area, CaptureTarget, Display, DisplaySelector};
+use crate::video::pointer::Reach;
+use crate::video::wayland::Place;
 use std::{error::Error, fmt, path::Path};
+
+/// An encoded picture.
+pub struct AccessUnit<'a> {
+    pub data: &'a [u8],
+    pub keyframe: bool,
+    /// When it was captured, on CLOCK_MONOTONIC.
+    pub captured_us: u64,
+    /// The positions of the KVM's mouse that reach the display it shows.
+    /// None when they all do, and when the capture does not know them.
+    pub reach: Option<Reach>,
+}
 
 /// An open capture of one display, and its encoder.
 pub trait Capture {
@@ -25,8 +38,8 @@ pub trait Capture {
     /// its stream. False when the encoder cannot change them in place.
     fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool;
     /// Waits for the next frame and encodes it; `callback` receives each
-    /// finished access unit with its keyframe flag and capture time.
-    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(&[u8], bool, u64)) -> Pull;
+    /// finished access unit.
+    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull;
     fn snapshot_size(&self) -> (usize, usize);
     /// Reads what the display shows as XRGB8888 rows of `width` * 4 bytes,
     /// with the pointer on top when `pointer` is true. None when the read
@@ -65,8 +78,9 @@ impl CaptureTarget {
                     return Err(KmsFailure::HelperOlder);
                 }
                 let backend = self.backend();
-                let encoder =
+                let mut encoder =
                     KmsEncoder::new(backend, device, *connector, codec, framerate, kbps, gop)?;
+                encoder.place = Place::follow(self);
                 Ok(Box::new(encoder))
             }
             Self::X11 { output } => {

@@ -361,7 +361,7 @@ A frame that breaks these rules faults the video service.
 
 The computer spreads the KVM's absolute mouse over its whole desktop. When the video shows one of several displays, the sender names the positions of the mouse that reach this display. A viewer spreads its pointer over these positions only. They are for the viewer: the KVM does not need them.
 
-They are an SEI message at the start of the access unit, of the type `user_data_unregistered` (5). It is a NAL unit of type 6 in H.264, and of type 39 in H.265:
+They are an SEI message of the type `user_data_unregistered` (5), directly before the first VCL NAL unit of the access unit. It is a NAL unit of type 6 in H.264, and of type 39 in H.265:
 
 | Offset | Size | Field | Description |
 |---:|---:|---|---|
@@ -373,7 +373,7 @@ They are an SEI message at the start of the access unit, of the type `user_data_
 
 - Each position is big-endian, with bit 15 set. So the message contains no two zero bytes in a row, and needs no emulation prevention.
 - The message applies to the picture of its access unit only. Without a message, every position reaches the display, or the sender does not know which ones do.
-- At this time, the sender adds the message on Linux with X11 only.
+- At this time, the sender adds the message on Linux only: in a Wayland session, and for a display that the X server of NVIDIA's driver runs. It adds none for a rotated display under Wayland.
 
 ### `video.snapshot` and `video.image`
 

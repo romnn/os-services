@@ -21,6 +21,8 @@ pub mod snapshot;
 pub mod stream;
 pub mod telemetry;
 #[cfg(target_os = "linux")]
+pub mod wayland;
+#[cfg(target_os = "linux")]
 pub mod x11;
 
 pub use capture_failure::CaptureFailure;

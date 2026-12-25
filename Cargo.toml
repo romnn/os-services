@@ -111,6 +111,7 @@ security-framework = "3"
 x11rb = { version = "0.13", features = ["randr", "sync", "xfixes", "xtest"] }
 wl-clipboard-rs = "0.9"
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 # nusb 0.2.7 with two changes: on Linux it reaps the transfers that complete
 # after the kernel reports the device as disconnected, and on Windows it
