@@ -219,11 +219,11 @@ impl Stream {
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         let mut pictures = Vec::new();
         while pictures.is_empty() && !self.abandoned() {
-            let pull = capture.next(keyframe, &mut |data, keyframe, captured_us| {
+            let pull = capture.next(keyframe, &mut |unit| {
                 pictures.push(Picture {
-                    data: data.to_vec(),
-                    keyframe,
-                    captured_us,
+                    data: unit.data.to_vec(),
+                    keyframe: unit.keyframe,
+                    captured_us: unit.captured_us,
                 });
             });
             let ended = !matches!(pull, Pull::Encoded | Pull::Idle);
@@ -257,6 +257,7 @@ fn display() -> Result<Display, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::kms::AccessUnit;
 
     enum Answer {
         /// The picture that was asked for.
@@ -282,6 +283,15 @@ mod tests {
         }
     }
 
+    fn picture(keyframe: bool) -> AccessUnit<'static> {
+        AccessUnit {
+            data: &[0],
+            keyframe,
+            captured_us: 0,
+            reach: None,
+        }
+    }
+
     impl Capture for Fake {
         fn size(&self) -> (usize, usize) {
             (1920, 1080)
@@ -296,12 +306,12 @@ mod tests {
             true
         }
 
-        fn next(&mut self, keyframe: bool, callback: &mut dyn FnMut(&[u8], bool, u64)) -> Pull {
+        fn next(&mut self, keyframe: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
             let asked = if keyframe { "keyframe" } else { "picture" };
             self.asked.push(asked.into());
             match self.answers.next().expect("one picture for each order") {
-                Answer::Picture => callback(&[0], keyframe, 0),
-                Answer::OldPicture => callback(&[0], false, 0),
+                Answer::Picture => callback(picture(keyframe)),
+                Answer::OldPicture => callback(picture(false)),
                 Answer::Idle => return Pull::Idle,
                 Answer::Ended => return Pull::ScanoutChanged,
             }

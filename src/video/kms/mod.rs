@@ -10,7 +10,7 @@ mod target;
 mod x11_nvenc;
 
 pub use capture::{h265_enabled, probe, KmsFailure, Probed, Pull};
-pub use target::Capture;
+pub use target::{AccessUnit, Capture};
 
 use super::{
     annex_b::unit_has_parameter_sets,
@@ -18,6 +18,7 @@ use super::{
     schedule::Schedule,
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
+    wayland::Place,
     within_idr_holdoff, Captured, Configured, EncoderRequest, FramePacer, Pipeline, QualityTarget,
     FIRST_FRAME_TIMEOUT,
 };
@@ -70,6 +71,8 @@ struct Written {
 pub struct KmsPipeline {
     fault: FailureSlot,
     target: Option<CaptureTarget>,
+    /// Where a Wayland compositor has the display of a scanout.
+    place: Option<Place>,
     live: Option<Live>,
     default_kbps: u32,
     codec: VideoCodec,
@@ -91,6 +94,7 @@ impl KmsPipeline {
         Self {
             fault,
             target: None,
+            place: None,
             live: None,
             default_kbps: 0,
             codec: VideoCodec::H264,
@@ -224,14 +228,24 @@ impl KmsPipeline {
             live.capture.set_slot(slot);
         }
         let codec = self.codec;
+        let place = &mut self.place;
         let mut written = Written::default();
-        let pull = live.capture.next(self.force_idr, &mut |unit, key, pts_us| {
+        let pull = live.capture.next(self.force_idr, &mut |unit| {
             let started = Instant::now();
-            let parameter_sets = unit_has_parameter_sets(codec, unit);
-            match wire.write_access_unit(unit, pts_us, key, parameter_sets) {
+            let AccessUnit {
+                data,
+                keyframe,
+                captured_us,
+                reach,
+            } = unit;
+            let reach = reach.or_else(|| place.as_mut()?.reach());
+            let marked = reach.and_then(|reach| reach.mark(codec, data));
+            let data = marked.as_deref().unwrap_or(data);
+            let parameter_sets = unit_has_parameter_sets(codec, data);
+            match wire.write_access_unit(data, captured_us, keyframe, parameter_sets) {
                 Ok(()) => {
-                    written.bytes += unit.len();
-                    written.keyframe |= key;
+                    written.bytes += data.len();
+                    written.keyframe |= keyframe;
                 }
                 Err(_) => written.failed = true,
             }
@@ -368,6 +382,10 @@ impl Pipeline for KmsPipeline {
         let target = CaptureTarget::for_display(&request.display)
             .map_err(|err| self.fault.record(err.to_string()))?;
         let backend = target.backend();
+        self.place = match target {
+            CaptureTarget::Drm { .. } => Place::follow(&request.display),
+            CaptureTarget::X11 { .. } => None,
+        };
         self.target = Some(target);
         let default_kbps =
             |codec| crate::video::bitrate::default_kbps(codec, request.width, request.height);
@@ -418,6 +436,7 @@ impl Pipeline for KmsPipeline {
     fn stop(&mut self) {
         self.schedule = Schedule::default();
         self.live = None;
+        self.place = None;
         self.frame_deadline = None;
         self.snapshots.stream_stopped();
     }

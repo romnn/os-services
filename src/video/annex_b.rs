@@ -1,6 +1,7 @@
 //! Annex-B access units: start-code framing, NAL types, and the parameter
 //! sets a decoder needs before an IDR. The KMS pipeline only asks whether a
-//! unit carries parameter sets; the rest serves the RAM pipeline.
+//! unit carries parameter sets, and where its picture starts; the rest serves
+//! the RAM pipeline.
 #![cfg_attr(target_os = "linux", allow(dead_code))]
 
 use crate::protocol::VideoCodec;
@@ -40,6 +41,25 @@ pub fn unit_has_parameter_sets(codec: VideoCodec, data: &[u8]) -> bool {
     match codec {
         VideoCodec::H264 => has(7) && has(8),
         VideoCodec::H265 => has(32) && has(33) && has(34),
+    }
+}
+
+/// Where the first unit with picture data starts, with its start code. The
+/// encoder's delimiter, parameter sets and messages come before it.
+#[cfg(target_os = "linux")]
+pub fn before_picture(codec: VideoCodec, data: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    loop {
+        let (start, start_len) = find_start_code(data, from)?;
+        from = start + start_len;
+        let kind = nal_type(codec, *data.get(from)?);
+        let is_picture = match codec {
+            VideoCodec::H264 => matches!(kind, 1..=5),
+            VideoCodec::H265 => kind < 32,
+        };
+        if is_picture {
+            return Some(start);
+        }
     }
 }
 
