@@ -745,7 +745,7 @@ fn update_record(kind: u16, payload: &[u8]) -> io::Result<Option<UpdateRecord>> 
 
 /// A name is one path component: nothing that could leave the destination
 /// folder and nothing a file system refuses outright.
-fn valid_file_name(name: &str) -> bool {
+pub fn valid_file_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."

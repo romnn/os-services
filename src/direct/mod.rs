@@ -2,14 +2,16 @@
 //! WebRTC video. The service takes the place of a JetKVM, so a viewer
 //! connects to it the same way.
 //!
-//! Five threads share the work. One takes connections, so that nobody who
+//! Six threads share the work. One takes connections, so that nobody who
 //! connects can hold up the current viewer. One owns the network connection
 //! of the viewer (`viewer`), one the capture and its encoder (`video`), one
-//! enters keyboard and mouse input (`input`), and one reads and writes the
-//! clipboard (`clipboard`).
+//! enters keyboard and mouse input (`input`), one reads and writes the
+//! clipboard (`clipboard`), and one writes the files that the viewer drops
+//! (`files`).
 
 mod access;
 mod clipboard;
+mod files;
 mod input;
 mod signaling;
 mod video;
@@ -88,14 +90,17 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
     let (streams, wanted) = mpsc::channel();
     let (inputs, controlled) = mpsc::channel();
     let (clipboards, shared) = mpsc::channel();
+    let (files, received) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(|| video::run(wanted, &waker));
         scope.spawn(|| input::run(controlled));
         scope.spawn(|| clipboard::run(shared, &waker));
+        scope.spawn(|| files::run(received, &waker));
         let threads = viewer::Threads {
             streams,
             inputs,
             clipboards,
+            files,
         };
         serve_viewers(&udp, &mut poll, &arrivals, &threads, shutdown)
     })

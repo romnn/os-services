@@ -4,6 +4,7 @@
 
 use super::{
     clipboard::{self, Clipboard},
+    files::{self, Files},
     input::{self, Input},
     signaling::{self, Signal},
     video::{Order, Output, Picture, Stream, Video},
@@ -75,6 +76,7 @@ pub struct Threads {
     pub streams: mpsc::Sender<Stream>,
     pub inputs: mpsc::Sender<input::Session>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
+    pub files: mpsc::Sender<files::Session>,
 }
 
 pub struct Viewer<'a> {
@@ -109,6 +111,7 @@ enum Phase {
         video: Video,
         input: Input,
         clipboard: Clipboard,
+        files: Files,
     },
     /// Another viewer takes its place. This one gets to know that, until
     /// this deadline: otherwise it connects again, and the two replace each
@@ -222,6 +225,7 @@ impl<'a> Viewer<'a> {
             self.read_signals()?;
             self.send_pictures()?;
             self.serve_clipboard()?;
+            self.serve_files()?;
             if let Phase::Leaving { until, told: false } = self.phase {
                 let told = self.notify("otherSessionConnected", &Value::Null)?;
                 self.phase = Phase::Leaving { until, told };
@@ -280,6 +284,16 @@ impl<'a> Viewer<'a> {
                 self.release_input()?;
             }
             Event::ChannelData(data) => self.on_message(data)?,
+            Event::ChannelOpen(id, label) => {
+                if let Phase::Showing { files, .. } = &mut self.phase {
+                    files.channel_opened(id, &label);
+                }
+            }
+            Event::ChannelClose(id) => {
+                if let Phase::Showing { files, .. } = &mut self.phase {
+                    files.channel_closed(id);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -306,10 +320,13 @@ impl<'a> Viewer<'a> {
         self.threads.inputs.send(session)?;
         let (clipboard, session) = Clipboard::new();
         self.threads.clipboards.send(session)?;
+        let (files, session) = Files::new();
+        self.threads.files.send(session)?;
         self.phase = Phase::Showing {
             video,
             input,
             clipboard,
+            files,
         };
         Ok(())
     }
@@ -329,6 +346,11 @@ impl<'a> Viewer<'a> {
     }
 
     fn on_message(&mut self, message: ChannelData) -> Result<(), Box<dyn Error>> {
+        if let Phase::Showing { files, .. } = &mut self.phase {
+            if files.receive(message.id, &message.data) {
+                return Ok(());
+            }
+        }
         let answer = if self.hid != Some(message.id) {
             self.answer(&message.data)
         } else if message.data.first() == HID_HANDSHAKE.first() {
@@ -369,10 +391,10 @@ impl<'a> Viewer<'a> {
 
     /// Answers a JSON-RPC call, as a KVM does. None for a message that is no
     /// call, and for a call that the clipboard answers later.
-    fn answer(&self, call: &[u8]) -> Option<Vec<u8>> {
+    fn answer(&mut self, call: &[u8]) -> Option<Vec<u8>> {
         let call: Value = serde_json::from_slice(call).ok()?;
         let id = call.get("id")?;
-        let result = match (call["method"].as_str()?, &self.phase) {
+        let result = match (call["method"].as_str()?, &mut self.phase) {
             ("getVideoState", _) => Ok(self.video_state()),
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
                 clipboard.get(id.clone());
@@ -387,6 +409,9 @@ impl<'a> Viewer<'a> {
                     None => Err(INVALID_PARAMS),
                 }
             }
+            ("guestFileDrop", Phase::Showing { files, .. }) => {
+                files.announce(&call["params"]).ok_or(INVALID_PARAMS)
+            }
             _ => Err(METHOD_NOT_FOUND),
         };
         Some(answer(id, result).to_string().into_bytes())
@@ -394,6 +419,7 @@ impl<'a> Viewer<'a> {
 
     fn video_state(&self) -> Value {
         let (width, height) = self.size.unwrap_or_default();
+        let files = matches!(&self.phase, Phase::Showing { files, .. } if files.receive);
         let clipboard = self.clipboard.map(|allowed| {
             let ClipboardCapabilities { read, write, .. } = allowed;
             json!({"read": read, "write": write})
@@ -404,6 +430,7 @@ impl<'a> Viewer<'a> {
             "height": height,
             "source": "guest",
             "guestClipboard": clipboard,
+            "guestFile": {"receive": files},
         })
     }
 
@@ -442,6 +469,19 @@ impl<'a> Viewer<'a> {
                 Some(clipboard::Output::Result { id, result }) => {
                     self.tell(&answer(&id, Ok(result)))?;
                 }
+            }
+            self.drain()?;
+        }
+        Ok(())
+    }
+
+    fn serve_files(&mut self) -> Result<(), Box<dyn Error>> {
+        while let Phase::Showing { files, .. } = &mut self.phase {
+            let Some((channel, message)) = files.next() else {
+                break;
+            };
+            if let Some(mut channel) = self.rtc.channel(channel) {
+                channel.write(false, message.to_string().as_bytes())?;
             }
             self.drain()?;
         }
