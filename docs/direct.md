@@ -36,6 +36,10 @@ Typing a text, as the viewer does to paste, does not work yet.
 
 Text that you copy on one computer can be pasted on the other. The viewer asks for the text and sends it, and the service only answers. What a password manager marks as secret never leaves the computer. Files and pictures on the clipboard are not shared.
 
+## Files
+
+A file that you drop on the viewer's window is saved in your Downloads folder on the computer, or in the home folder if there is none. A file with the same name stays, and the new one gets another name.
+
 ## Who can connect
 
 **Every computer of the tailnet that can reach the port sees and controls the desktop, and reads its clipboard.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.

@@ -4,6 +4,7 @@
 
 use super::{
     clipboard::{self, Clipboard},
+    files::{self, Files},
     input::{self, Input},
     signaling::{self, Signal},
     video::{Order, Output, Picture, Stream, Video},
@@ -13,6 +14,7 @@ use crate::protocol::{ClipboardCapabilities, VideoCodec};
 use mio::{net::UdpSocket, Events, Poll};
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     error::Error,
     io,
     net::SocketAddr,
@@ -62,6 +64,10 @@ const SILENCE: Duration = Duration::from_secs(4);
 const PACKETS_AT_ONCE: usize = 256;
 /// The largest datagram str0m sends or takes.
 const DATAGRAM: usize = 2_000;
+/// The most a message can have, and all that wait in the connection together.
+/// It is enough for the largest text of the clipboard with its escapes, and a
+/// viewer takes no more.
+const LARGEST_MESSAGE: usize = 256 * 1024;
 /// The answer to the viewer's HID handshake: its type and version.
 const HID_HANDSHAKE: [u8; 2] = [1, 1];
 
@@ -75,6 +81,7 @@ pub struct Threads {
     pub streams: mpsc::Sender<Stream>,
     pub inputs: mpsc::Sender<input::Session>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
+    pub files: mpsc::Sender<files::Session>,
 }
 
 pub struct Viewer<'a> {
@@ -92,6 +99,8 @@ pub struct Viewer<'a> {
     calls: Option<ChannelId>,
     /// The channel for its keyboard and mouse.
     hid: Option<ChannelId>,
+    /// The messages that still have to go out, in order.
+    messages: VecDeque<ChannelData>,
     /// When something last came from it; None once that is too long ago.
     heard: Option<Instant>,
     /// The size and the format of the pictures, once the capture is open.
@@ -109,6 +118,7 @@ enum Phase {
         video: Video,
         input: Input,
         clipboard: Clipboard,
+        files: Files,
     },
     /// Another viewer takes its place. This one gets to know that, until
     /// this deadline: otherwise it connects again, and the two replace each
@@ -136,9 +146,7 @@ impl<'a> Viewer<'a> {
             // The mean of three seconds is too old to follow a network that
             // got slower.
             .set_bwe_smoothing(false)
-            // Room for the largest text of the clipboard with its escapes. The
-            // viewer takes no larger message.
-            .set_sctp_max_buffered_amount(256 * 1024)
+            .set_sctp_max_buffered_amount(LARGEST_MESSAGE)
             .build(now);
         let mut viewer = Self {
             connection,
@@ -152,6 +160,7 @@ impl<'a> Viewer<'a> {
             keyframe: false,
             calls: None,
             hid: None,
+            messages: VecDeque::new(),
             heard: None,
             size: None,
             payload: None,
@@ -221,12 +230,14 @@ impl<'a> Viewer<'a> {
             more_packets = self.read_packets()?;
             self.read_signals()?;
             self.send_pictures()?;
-            self.serve_clipboard()?;
+            self.serve_clipboard();
+            self.serve_files();
             if let Phase::Leaving { until, told: false } = self.phase {
-                let told = self.notify("otherSessionConnected", &Value::Null)?;
+                let told = self.calls.is_some();
+                self.notify("otherSessionConnected", &Value::Null);
                 self.phase = Phase::Leaving { until, told };
-                self.drain()?;
             }
+            self.send_messages()?;
             self.rtc
                 .handle_input(str0m::Input::Timeout(Instant::now()))?;
         }
@@ -272,7 +283,7 @@ impl<'a> Viewer<'a> {
             }
             Event::ChannelOpen(id, label) if label == "rpc" => {
                 self.calls = Some(id);
-                self.report_state()?;
+                self.report_state();
             }
             Event::ChannelOpen(id, label) if label == "hidrpc" => self.hid = Some(id),
             Event::ChannelClose(id) if self.hid == Some(id) => {
@@ -280,6 +291,16 @@ impl<'a> Viewer<'a> {
                 self.release_input()?;
             }
             Event::ChannelData(data) => self.on_message(data)?,
+            Event::ChannelOpen(id, label) => {
+                if let Phase::Showing { files, .. } = &mut self.phase {
+                    files.channel_opened(id, &label);
+                }
+            }
+            Event::ChannelClose(id) => {
+                if let Phase::Showing { files, .. } = &mut self.phase {
+                    files.channel_closed(id);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -306,10 +327,13 @@ impl<'a> Viewer<'a> {
         self.threads.inputs.send(session)?;
         let (clipboard, session) = Clipboard::new();
         self.threads.clipboards.send(session)?;
+        let (files, session) = Files::new();
+        self.threads.files.send(session)?;
         self.phase = Phase::Showing {
             video,
             input,
             clipboard,
+            files,
         };
         Ok(())
     }
@@ -329,18 +353,35 @@ impl<'a> Viewer<'a> {
     }
 
     fn on_message(&mut self, message: ChannelData) -> Result<(), Box<dyn Error>> {
-        let answer = if self.hid != Some(message.id) {
-            self.answer(&message.data)
-        } else if message.data.first() == HID_HANDSHAKE.first() {
-            Some(HID_HANDSHAKE.to_vec())
-        } else {
-            if let Phase::Showing { input, .. } = &self.phase {
-                input.enter(message.data)?;
+        if self.calls == Some(message.id) {
+            if let Some(data) = self.answer(&message.data) {
+                self.messages.push_back(ChannelData { data, ..message });
             }
-            return Ok(());
-        };
-        if let (Some(answer), Some(mut channel)) = (answer, self.rtc.channel(message.id)) {
-            channel.write(message.binary, &answer)?;
+        } else if self.hid != Some(message.id) {
+            if let Phase::Showing { files, .. } = &mut self.phase {
+                files.receive(&message);
+            }
+        } else if message.data.first() == HID_HANDSHAKE.first() {
+            let data = HID_HANDSHAKE.to_vec();
+            self.messages.push_back(ChannelData { data, ..message });
+        } else if let Phase::Showing { input, .. } = &self.phase {
+            input.enter(message.data)?;
+        }
+        Ok(())
+    }
+
+    /// Sends the messages that the connection has room for. The others wait
+    /// until the viewer has received some of those before them.
+    fn send_messages(&mut self) -> Result<(), Box<dyn Error>> {
+        while let Some(ChannelData { id, binary, data }) = self.messages.front() {
+            // The viewer may have closed the channel meanwhile.
+            if let Some(mut channel) = self.rtc.channel(*id) {
+                if data.len() <= LARGEST_MESSAGE && !channel.write(*binary, data)? {
+                    break;
+                }
+            }
+            self.messages.pop_front();
+            self.drain()?;
         }
         Ok(())
     }
@@ -369,10 +410,10 @@ impl<'a> Viewer<'a> {
 
     /// Answers a JSON-RPC call, as a KVM does. None for a message that is no
     /// call, and for a call that the clipboard answers later.
-    fn answer(&self, call: &[u8]) -> Option<Vec<u8>> {
+    fn answer(&mut self, call: &[u8]) -> Option<Vec<u8>> {
         let call: Value = serde_json::from_slice(call).ok()?;
         let id = call.get("id")?;
-        let result = match (call["method"].as_str()?, &self.phase) {
+        let result = match (call["method"].as_str()?, &mut self.phase) {
             ("getVideoState", _) => Ok(self.video_state()),
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
                 clipboard.get(id.clone());
@@ -386,6 +427,9 @@ impl<'a> Viewer<'a> {
                     }
                     None => Err(INVALID_PARAMS),
                 }
+            }
+            ("guestFileDrop", Phase::Showing { files, .. }) => {
+                files.announce(&call["params"]).ok_or(INVALID_PARAMS)
             }
             _ => Err(METHOD_NOT_FOUND),
         };
@@ -404,48 +448,51 @@ impl<'a> Viewer<'a> {
             "height": height,
             "source": "guest",
             "guestClipboard": clipboard,
+            "guestFile": {"receive": matches!(self.phase, Phase::Showing { .. })},
         })
     }
 
     /// Tells the viewer the size of the picture, once that is known, and what
     /// it can do besides.
-    fn report_state(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.size.is_none() {
-            return Ok(());
-        }
-        self.notify("videoInputState", &self.video_state())?;
-        Ok(())
-    }
-
-    /// Sends a JSON-RPC notification. False when the viewer has no channel
-    /// yet, or no room in it.
-    fn notify(&mut self, method: &str, params: &Value) -> Result<bool, Box<dyn Error>> {
-        self.tell(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
-    }
-
-    /// Sends a JSON-RPC message, with the same result as `notify`.
-    fn tell(&mut self, message: &Value) -> Result<bool, Box<dyn Error>> {
-        match self.calls.and_then(|id| self.rtc.channel(id)) {
-            Some(mut channel) => Ok(channel.write(false, message.to_string().as_bytes())?),
-            None => Ok(false),
+    fn report_state(&mut self) {
+        if self.size.is_some() {
+            self.notify("videoInputState", &self.video_state());
         }
     }
 
-    fn serve_clipboard(&mut self) -> Result<(), Box<dyn Error>> {
+    /// Sends a JSON-RPC notification, once the viewer has a channel for it.
+    fn notify(&mut self, method: &str, params: &Value) {
+        self.tell(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    /// Sends a JSON-RPC message, like `notify`.
+    fn tell(&mut self, message: &Value) {
+        if let Some(id) = self.calls {
+            self.messages.push_back(text(id, message));
+        }
+    }
+
+    fn serve_clipboard(&mut self) {
         while let Phase::Showing { clipboard, .. } = &self.phase {
             match clipboard.next() {
                 None => break,
                 Some(clipboard::Output::Opened(allowed)) => {
                     self.clipboard = Some(allowed);
-                    self.report_state()?;
+                    self.report_state();
                 }
                 Some(clipboard::Output::Result { id, result }) => {
-                    self.tell(&answer(&id, Ok(result)))?;
+                    self.tell(&answer(&id, Ok(result)));
                 }
             }
-            self.drain()?;
         }
-        Ok(())
+    }
+
+    fn serve_files(&mut self) {
+        if let Phase::Showing { files, .. } = &self.phase {
+            while let Some((channel, message)) = files.next() {
+                self.messages.push_back(text(channel, &message));
+            }
+        }
     }
 
     /// Reads the packets that arrived. Returns whether there can be more.
@@ -529,7 +576,7 @@ impl<'a> Viewer<'a> {
                     input.show(area)?;
                     self.payload = self.payload(codec);
                     self.size = Some((width, height));
-                    self.report_state()?;
+                    self.report_state();
                 }
                 // The display can have another place in the X screen next.
                 Some(Output::Closed) => input.show(None)?,
@@ -578,6 +625,15 @@ impl<'a> Viewer<'a> {
                 keyframe: std::mem::take(&mut self.keyframe),
             });
         }
+    }
+}
+
+/// A JSON message for a channel.
+fn text(id: ChannelId, message: &Value) -> ChannelData {
+    ChannelData {
+        id,
+        binary: false,
+        data: message.to_string().into_bytes(),
     }
 }
 
