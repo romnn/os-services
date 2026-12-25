@@ -37,7 +37,9 @@ fn is_parameter_set(codec: VideoCodec, first_byte: u8) -> bool {
 }
 
 pub fn unit_has_parameter_sets(codec: VideoCodec, data: &[u8]) -> bool {
-    let has = |t| annex_b_nals(data).any(|nal| nal_type(codec, nal[0]) == t);
+    // They come before the picture, which can be long.
+    let head = &data[..before_picture(codec, data).unwrap_or(data.len())];
+    let has = |t| annex_b_nals(head).any(|nal| nal_type(codec, nal[0]) == t);
     match codec {
         VideoCodec::H264 => has(7) && has(8),
         VideoCodec::H265 => has(32) && has(33) && has(34),
@@ -46,7 +48,6 @@ pub fn unit_has_parameter_sets(codec: VideoCodec, data: &[u8]) -> bool {
 
 /// Where the first unit with picture data starts, with its start code. The
 /// encoder's delimiter, parameter sets and messages come before it.
-#[cfg(target_os = "linux")]
 pub fn before_picture(codec: VideoCodec, data: &[u8]) -> Option<usize> {
     let mut from = 0;
     loop {
