@@ -9,13 +9,11 @@ use crate::services::file_transfer;
 use mio::Waker;
 use serde_json::{json, Value};
 use std::sync::{mpsc, Arc};
-use str0m::channel::ChannelId;
+use str0m::channel::{ChannelData, ChannelId};
 
 /// The network's end of a viewer's files. Once it is dropped, the thread
 /// deletes a file that is not complete.
 pub struct Files {
-    /// Whether this computer has a folder for them.
-    pub receive: bool,
     records: mpsc::Sender<FileRecord>,
     replies: mpsc::Receiver<FileReply>,
     last_id: u32,
@@ -46,7 +44,6 @@ impl Files {
             replies: sender,
         };
         let files = Self {
-            receive: file_transfer::capabilities(true).receive,
             records,
             replies,
             last_id: 0,
@@ -88,22 +85,27 @@ impl Files {
         let _ = self.records.send(FileRecord::Drop { files: vec![file] });
     }
 
-    /// Takes a message if it came on the channel of a file.
-    pub fn receive(&mut self, channel: ChannelId, message: &[u8]) -> bool {
+    /// Takes a message on the channel of a file. One that is no data ends the
+    /// transfer, as the file would not be what the viewer has.
+    pub fn receive(&mut self, message: &ChannelData) {
         let mut transfers = self.transfers.iter_mut();
-        let Some(transfer) = transfers.find(|transfer| transfer.channel == channel) else {
-            return false;
+        let Some(transfer) = transfers.find(|transfer| transfer.channel == message.id) else {
+            return;
         };
-        // The data follows the ID of the transfer, which the channel tells too.
-        let data = message.get(4..).unwrap_or_default().to_vec();
-        let offset = transfer.received;
-        transfer.received += data.len() as u64;
-        let _ = self.records.send(FileRecord::Chunk {
-            transfer_id: transfer.id,
-            offset,
-            data,
+        let transfer_id = transfer.id;
+        let data = data(transfer_id, message.binary, &message.data);
+        let _ = self.records.send(match data {
+            Some(data) => {
+                let offset = transfer.received;
+                transfer.received += data.len() as u64;
+                FileRecord::Chunk {
+                    transfer_id,
+                    offset,
+                    data: data.to_vec(),
+                }
+            }
+            None => FileRecord::Cancel { transfer_id },
         });
-        true
     }
 
     /// Ends the transfer of a closed channel. A complete file stays.
@@ -116,7 +118,7 @@ impl Files {
     }
 
     /// The next message for the viewer, if there is one.
-    pub fn next(&mut self) -> Option<(ChannelId, Value)> {
+    pub fn next(&self) -> Option<(ChannelId, Value)> {
         while let Ok(reply) = self.replies.try_recv() {
             let (id, message) = message(reply);
             let mut transfers = self.transfers.iter();
@@ -145,7 +147,13 @@ pub fn run(sessions: mpsc::Receiver<Session>, waker: &Arc<Waker>) {
 }
 
 fn label(transfer_id: u32) -> String {
-    format!("guest-file-{transfer_id}")
+    format!("guestfile_{transfer_id}")
+}
+
+/// The data in a message for this transfer: it follows the ID of the transfer.
+fn data(transfer_id: u32, binary: bool, message: &[u8]) -> Option<&[u8]> {
+    let (id, data) = message.split_first_chunk()?;
+    (binary && u32::from_le_bytes(*id) == transfer_id).then_some(data)
 }
 
 /// The transfer that a reply is for, and what a KVM tells the viewer then.
@@ -156,7 +164,8 @@ fn message(reply: FileReply) -> (u32, Value) {
             credit: bytes,
         }
         | FileReply::Credit { transfer_id, bytes } => {
-            (transfer_id, json!({"type": "credit", "bytes": bytes}))
+            let credit = json!({"type": "credit", "transfer": transfer_id, "bytes": bytes});
+            (transfer_id, credit)
         }
         FileReply::Done {
             transfer_id,
@@ -168,7 +177,10 @@ fn message(reply: FileReply) -> (u32, Value) {
                 FileStatus::Failed => "failed",
                 FileStatus::Cancelled => "cancelled",
             };
-            let done = json!({"type": "done", "status": status, "path": path});
+            let mut done = json!({"type": "done", "transfer": transfer_id, "status": status});
+            if !path.is_empty() {
+                done["path"] = path.into();
+            }
             (transfer_id, done)
         }
     }
@@ -188,9 +200,9 @@ mod tests {
 
         let first = announced(&mut files, json!([{"name": "a.txt", "size": 7}]));
         let second = announced(&mut files, json!([{"name": "a.txt", "size": 0}]));
-        let expected = json!({"channel": "guest-file-1", "transfers": [1]});
+        let expected = json!({"channel": "guestfile_1", "transfers": [1]});
         assert_eq!(first, Some(expected));
-        let expected = json!({"channel": "guest-file-2", "transfers": [2]});
+        let expected = json!({"channel": "guestfile_2", "transfers": [2]});
         assert_eq!(second, Some(expected));
 
         for name in ["", "..", "../a.txt", "/a.txt", "a\\b", "a\nb"] {
@@ -204,18 +216,40 @@ mod tests {
     }
 
     #[test]
+    fn only_data_of_the_transfer_goes_into_its_file() {
+        assert_eq!(data(3, true, b"\x03\0\0\0text"), Some(&b"text"[..]));
+        assert_eq!(data(3, true, b"\x03\0\0\0"), Some(&b""[..]));
+        assert_eq!(data(3, false, b"\x03\0\0\0text"), None);
+        assert_eq!(data(3, true, b"\x04\0\0\0text"), None);
+        assert_eq!(data(3, true, b"\x03\0"), None);
+    }
+
+    #[test]
     fn the_viewer_gets_the_messages_of_a_kvm() {
         let ready = FileReply::Ready {
             transfer_id: 3,
             credit: 512,
         };
-        assert_eq!(message(ready), (3, json!({"type": "credit", "bytes": 512})));
-        let done = FileReply::Done {
+        let credit = json!({"type": "credit", "transfer": 3, "bytes": 512});
+        assert_eq!(message(ready), (3, credit.clone()));
+        let more = FileReply::Credit {
             transfer_id: 3,
-            status: FileStatus::Ok,
-            path: "/home/a.txt".into(),
+            bytes: 512,
         };
-        let expected = json!({"type": "done", "status": "ok", "path": "/home/a.txt"});
-        assert_eq!(message(done), (3, expected));
+        assert_eq!(message(more), (3, credit));
+
+        let done = |status, path: &str| {
+            message(FileReply::Done {
+                transfer_id: 3,
+                status,
+                path: path.into(),
+            })
+        };
+        let expected = json!({"type": "done", "transfer": 3, "status": "ok", "path": "/a.txt"});
+        assert_eq!(done(FileStatus::Ok, "/a.txt"), (3, expected));
+        let expected = json!({"type": "done", "transfer": 3, "status": "failed"});
+        assert_eq!(done(FileStatus::Failed, ""), (3, expected));
+        let expected = json!({"type": "done", "transfer": 3, "status": "cancelled"});
+        assert_eq!(done(FileStatus::Cancelled, ""), (3, expected));
     }
 }
