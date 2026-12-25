@@ -2,7 +2,7 @@
 //! (`video::x11`), encoded with NVENC on the GPU that drew them.
 
 use super::capture::{trampoline, Backend, CallbackState, KmsFailure, PacketCallback, Pull};
-use super::target::Capture;
+use super::target::{AccessUnit, Capture};
 use crate::protocol::VideoCodec;
 use crate::video::{display::Area, fit_advertised, schedule::Slot, x11::Screen};
 use std::{
@@ -184,14 +184,15 @@ impl Capture for X11Encoder {
         self.next_copy = slot.at;
     }
 
-    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(&[u8], bool, u64)) -> Pull {
+    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
         self.wait();
         let captured_us = now_us();
         let cursor = match self.copy(true) {
             Ok(cursor) => cursor,
             Err(pull) => return pull,
         };
-        let mut state = CallbackState { callback };
+        let reach = self.screen.reach();
+        let mut state = CallbackState { callback, reach };
         // SAFETY: the handle is live until drop; the cursor's pixels, width *
         // height of them, and the callback's state outlive the call.
         let code = unsafe {

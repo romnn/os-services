@@ -8,6 +8,7 @@
 //! comes beside it.
 
 use super::display::{Area, EDID_BASE_BLOCK};
+use super::pointer::Reach;
 use crate::services::accessibility::on_x11;
 use std::{
     error::Error,
@@ -248,6 +249,8 @@ pub struct Screen {
     connection: RustConnection,
     root: u32,
     shown: Shown,
+    /// The whole X screen. None until it is read, and when it changed.
+    desktop: Option<Area>,
     pixmap: Pixmap,
     gc: Gcontext,
     /// Triggers when the GPU has finished a copy.
@@ -274,7 +277,10 @@ impl Screen {
         connection.sync_initialize(3, 1)?.reply()?;
         // The server is asked for the changes before the output is read, so
         // that it tells every change that comes after the read.
-        connection.randr_select_input(root, NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE)?;
+        connection.randr_select_input(
+            root,
+            NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE | NotifyMask::SCREEN_CHANGE,
+        )?;
         connection.xfixes_select_cursor_input(root, CursorNotifyMask::DISPLAY_CURSOR)?;
         let Some(shown) = shown_by_name(&connection, root, name)? else {
             return Ok(None);
@@ -296,6 +302,7 @@ impl Screen {
             connection,
             root,
             shown,
+            desktop: None,
             pixmap,
             gc,
             fence,
@@ -340,6 +347,15 @@ impl Screen {
             return Ok(false);
         }
         let connection = &self.connection;
+        if self.desktop.is_none() {
+            let screen = connection.get_geometry(self.root)?.reply()?;
+            self.desktop = Some(Area {
+                x: 0,
+                y: 0,
+                width: screen.width.into(),
+                height: screen.height.into(),
+            });
+        }
         if self.cursor.is_none() {
             let image = connection.xfixes_get_cursor_image()?.reply()?;
             self.cursor = Some(CursorImage {
@@ -350,6 +366,12 @@ impl Screen {
             });
         }
         Ok(true)
+    }
+
+    /// The positions of the KVM's mouse that reach the output, as of the last
+    /// copy.
+    pub fn reach(&self) -> Option<Reach> {
+        Reach::new(self.shown.area, self.desktop?)
     }
 
     /// The cursor as of the last copy; None before the first.
@@ -371,6 +393,7 @@ impl Screen {
             match event {
                 Event::Error(error) => return Err(format!("the X server: {error:?}").into()),
                 Event::RandrNotify(event) => self.ended |= self.shown.ended_by(&event),
+                Event::RandrScreenChangeNotify(_) => self.desktop = None,
                 Event::XfixesCursorNotify(_) => self.cursor = None,
                 _ => {}
             }
