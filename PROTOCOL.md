@@ -357,6 +357,24 @@ The KVM ignores a status while video is not registered. It faults the video serv
 
 A frame that breaks these rules faults the video service.
 
+#### The reach of the mouse
+
+The computer spreads the KVM's absolute mouse over its whole desktop. When the video shows one of several displays, the sender names the positions of the mouse that reach this display. A viewer spreads its pointer over these positions only. They are for the viewer: the KVM does not need them.
+
+They are an SEI message at the start of the access unit, of the type `user_data_unregistered` (5). It is a NAL unit of type 6 in H.264, and of type 39 in H.265:
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 16 | `uuid` | `6b1e0f5d-52a7-4c39-9d84-2fc671e83a95` |
+| 16 | 2 | `first_x` | The leftmost position on the display, 0 to 32767. |
+| 18 | 2 | `last_x` | The rightmost position. |
+| 20 | 2 | `first_y` | The topmost position. |
+| 22 | 2 | `last_y` | The bottommost position. |
+
+- Each position is big-endian, with bit 15 set. So the message contains no two zero bytes in a row, and needs no emulation prevention.
+- The message applies to the picture of its access unit only. Without a message, every position reaches the display, or the sender does not know which ones do.
+- At this time, the sender adds the message on Linux with X11 only.
+
 ### `video.snapshot` and `video.image`
 
 A snapshot is a still image of the stream. The KVM asks for one when it needs a picture of the target while the sender sends the video: the KVM has the encoded stream and no picture then.
