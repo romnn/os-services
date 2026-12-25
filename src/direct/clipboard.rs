@@ -1,23 +1,26 @@
 //! The clipboard for a viewer, on a thread of its own: the program that holds
 //! it can take a while to hand it over, and the network does not wait.
 
-use crate::protocol::{ClipboardReply, ClipboardStatus, ControlRecord};
+use crate::protocol::{ClipboardCapabilities, ClipboardReply, ClipboardStatus, ControlRecord};
 use crate::services::clipboard;
 use mio::Waker;
 use serde_json::{json, Value};
-use std::{
-    sync::{mpsc, Arc},
-    thread,
-};
+use std::sync::mpsc;
 
-/// The network's end of a viewer's clipboard. The thread ends once it is
-/// dropped.
+/// The network's end of a viewer's clipboard.
 pub struct Clipboard {
     calls: mpsc::Sender<Call>,
     output: mpsc::Receiver<Output>,
 }
 
+/// The thread's end of a viewer's clipboard.
+pub struct Session {
+    calls: mpsc::Receiver<Call>,
+    output: mpsc::Sender<Output>,
+}
+
 struct Call {
+    /// The ID that the viewer gave its call.
     id: Value,
     record: ControlRecord,
 }
@@ -25,39 +28,34 @@ struct Call {
 pub enum Output {
     /// What the viewer can do with the clipboard. This comes first, and only
     /// once.
-    Allows(Value),
-    /// The answer to a call.
-    Answer(Value),
+    Opened(ClipboardCapabilities),
+    /// The result of the viewer's call with this ID.
+    Result { id: Value, result: Value },
 }
 
 impl Clipboard {
-    /// Starts the thread. `waker` tells the network of each output.
-    pub fn open(waker: Arc<Waker>) -> Self {
+    pub fn new() -> (Self, Session) {
         let (calls, received) = mpsc::channel();
         let (sender, output) = mpsc::channel();
-        thread::spawn(move || {
-            // A viewer has no use for the primary selection: it does not type
-            // the shortcut that pastes it, as a KVM does.
-            let opened = clipboard::capabilities(false);
-            let allows = json!({"read": opened.read, "write": opened.write});
-            let answers = received.into_iter().map(answer).map(Output::Answer);
-            for output in std::iter::once(Output::Allows(allows)).chain(answers) {
-                if sender.send(output).is_err() {
-                    return;
-                }
-                let _ = waker.wake();
-            }
-        });
-        Self { calls, output }
+        let session = Session {
+            calls: received,
+            output: sender,
+        };
+        (Self { calls, output }, session)
     }
 
-    /// Takes a viewer's call if it is for the clipboard.
-    pub fn take(&self, method: &str, id: &Value, params: &Value) -> bool {
-        let Some(record) = record(method, params) else {
-            return false;
-        };
-        let id = id.clone();
-        self.calls.send(Call { id, record }).is_ok()
+    pub fn get(&self, id: Value) {
+        self.call(id, ControlRecord::ClipboardGet { request_id: 0 });
+    }
+
+    pub fn set(&self, id: Value, text: String) {
+        let request_id = 0;
+        self.call(id, ControlRecord::ClipboardSet { request_id, text });
+    }
+
+    /// The ID in the record is for a KVM. The viewer's own goes beside it.
+    fn call(&self, id: Value, record: ControlRecord) {
+        let _ = self.calls.send(Call { id, record });
     }
 
     /// The next output, if there is one.
@@ -66,23 +64,29 @@ impl Clipboard {
     }
 }
 
-/// What a KVM would send to the service for this call. The answers come in
-/// the order of the calls, so the record needs no ID of its own.
-fn record(method: &str, params: &Value) -> Option<ControlRecord> {
-    let request_id = 0;
-    match method {
-        "guestClipboardGet" => Some(ControlRecord::ClipboardGet { request_id }),
-        "guestClipboardSet" => {
-            let text = params["text"].as_str()?.to_owned();
-            Some(ControlRecord::ClipboardSet { request_id, text })
+/// Serves the sessions one after the other: the service underneath takes one
+/// caller at a time. `waker` tells the network of each output.
+pub fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
+    for session in sessions {
+        // The primary selection is for a KVM, which types the shortcut that
+        // pastes it.
+        session.put(Output::Opened(clipboard::capabilities(false)), waker);
+        for Call { id, record } in &session.calls {
+            if let Some(reply) = clipboard::answer(&record, true) {
+                let result = result(reply);
+                session.put(Output::Result { id, result }, waker);
+            }
         }
-        _ => None,
     }
 }
 
-fn answer(Call { id, record }: Call) -> Value {
-    let result = clipboard::answer(&record, true).map(result);
-    json!({"jsonrpc": "2.0", "id": id, "result": result})
+impl Session {
+    /// Hands `output` to the network, unless the viewer is gone.
+    fn put(&self, output: Output, waker: &Waker) {
+        if self.output.send(output).is_ok() {
+            let _ = waker.wake();
+        }
+    }
 }
 
 /// The result that a KVM gives the viewer for this reply.
@@ -111,21 +115,6 @@ fn name(status: ClipboardStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_calls_for_the_clipboard_are_taken() {
-        let get = ControlRecord::ClipboardGet { request_id: 0 };
-        assert_eq!(record("guestClipboardGet", &json!({})), Some(get));
-        let set = ControlRecord::ClipboardSet {
-            request_id: 0,
-            text: "a \"text\"\n".into(),
-        };
-        let params = json!({"text": "a \"text\"\n"});
-        assert_eq!(record("guestClipboardSet", &params), Some(set));
-
-        assert_eq!(record("guestClipboardSet", &json!({})), None);
-        assert_eq!(record("getVideoState", &json!({})), None);
-    }
 
     #[test]
     fn the_viewer_gets_the_results_of_a_kvm() {

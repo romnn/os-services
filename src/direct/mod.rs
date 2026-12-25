@@ -83,17 +83,19 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
         let waker = waker.clone();
         move || accept(&listener.into(), &sender, &waker)
     });
-    // The scope ends once both threads have: `threads` is gone by then, and
+    // The scope ends once the threads have: `threads` is gone by then, and
     // with it the last capture and every key that is held.
     let (streams, wanted) = mpsc::channel();
-    let (inputs, sessions) = mpsc::channel();
+    let (inputs, controlled) = mpsc::channel();
+    let (clipboards, shared) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(|| video::run(wanted, &waker));
-        scope.spawn(|| input::run(sessions));
+        scope.spawn(|| input::run(controlled));
+        scope.spawn(|| clipboard::run(shared, &waker));
         let threads = viewer::Threads {
             streams,
             inputs,
-            waker: waker.clone(),
+            clipboards,
         };
         serve_viewers(&udp, &mut poll, &arrivals, &threads, shutdown)
     })

@@ -9,8 +9,8 @@ use super::{
     video::{Order, Output, Picture, Stream, Video},
     Connection, SHUTDOWN_POLL,
 };
-use crate::protocol::VideoCodec;
-use mio::{net::UdpSocket, Events, Poll, Waker};
+use crate::protocol::{ClipboardCapabilities, VideoCodec};
+use mio::{net::UdpSocket, Events, Poll};
 use serde_json::{json, Value};
 use std::{
     error::Error,
@@ -18,7 +18,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -65,14 +65,16 @@ const DATAGRAM: usize = 2_000;
 /// The answer to the viewer's HID handshake: its type and version.
 const HID_HANDSHAKE: [u8; 2] = [1, 1];
 
-/// The ways to the other threads.
+/// The JSON-RPC errors that a KVM gives too.
+const METHOD_NOT_FOUND: (i32, &str) = (-32601, "Method not found");
+const INVALID_PARAMS: (i32, &str) = (-32602, "Invalid params");
+
+/// The ways to the other threads, each of which serves one viewer after
+/// another.
 pub struct Threads {
-    /// Takes a viewer's stream to the video thread.
     pub streams: mpsc::Sender<Stream>,
-    /// Takes its input to the input thread.
     pub inputs: mpsc::Sender<input::Session>,
-    /// Lets the other threads wake this one.
-    pub waker: Arc<Waker>,
+    pub clipboards: mpsc::Sender<clipboard::Session>,
 }
 
 pub struct Viewer<'a> {
@@ -96,7 +98,7 @@ pub struct Viewer<'a> {
     size: Option<(usize, usize)>,
     payload: Option<Pt>,
     /// What the viewer can do with the clipboard, once that is known.
-    clipboard_allows: Option<Value>,
+    clipboard: Option<ClipboardCapabilities>,
 }
 
 enum Phase {
@@ -134,6 +136,9 @@ impl<'a> Viewer<'a> {
             // The mean of three seconds is too old to follow a network that
             // got slower.
             .set_bwe_smoothing(false)
+            // Room for the largest text of the clipboard with its escapes. The
+            // viewer takes no larger message.
+            .set_sctp_max_buffered_amount(256 * 1024)
             .build(now);
         let mut viewer = Self {
             connection,
@@ -150,7 +155,7 @@ impl<'a> Viewer<'a> {
             heard: None,
             size: None,
             payload: None,
-            clipboard_allows: None,
+            clipboard: None,
         };
         // str0m takes one change at a time, each followed by a drain.
         let candidate = Candidate::host(address, "udp")?;
@@ -291,7 +296,8 @@ impl<'a> Viewer<'a> {
         self.threads.streams.send(stream)?;
         let (input, session) = Input::new();
         self.threads.inputs.send(session)?;
-        let clipboard = Clipboard::open(self.threads.waker.clone());
+        let (clipboard, session) = Clipboard::new();
+        self.threads.clipboards.send(session)?;
         self.phase = Phase::Showing {
             video,
             input,
@@ -353,38 +359,47 @@ impl<'a> Viewer<'a> {
         }
     }
 
-    /// Answers a JSON-RPC call; one that only a KVM has gets the error a KVM
-    /// gives for a method it does not know. The clipboard answers later.
+    /// Answers a JSON-RPC call, as a KVM does. None for a message that is no
+    /// call, and for a call that the clipboard answers later.
     fn answer(&self, call: &[u8]) -> Option<Vec<u8>> {
         let call: Value = serde_json::from_slice(call).ok()?;
         let id = call.get("id")?;
-        let method = call["method"].as_str()?;
-        if let Phase::Showing { clipboard, .. } = &self.phase {
-            if clipboard.take(method, id, &call["params"]) {
+        let result = match (call["method"].as_str()?, &self.phase) {
+            ("getVideoState", _) => Ok(self.video_state()),
+            ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
+                clipboard.get(id.clone());
                 return None;
             }
-        }
-        let answer = if method == "getVideoState" {
-            json!({"jsonrpc": "2.0", "id": id, "result": self.video_state()})
-        } else {
-            let error = json!({"code": -32601, "message": "Method not found"});
-            json!({"jsonrpc": "2.0", "id": id, "error": error})
+            ("guestClipboardSet", Phase::Showing { clipboard, .. }) => {
+                match call["params"]["text"].as_str() {
+                    Some(text) => {
+                        clipboard.set(id.clone(), text.to_owned());
+                        return None;
+                    }
+                    None => Err(INVALID_PARAMS),
+                }
+            }
+            _ => Err(METHOD_NOT_FOUND),
         };
-        Some(answer.to_string().into_bytes())
+        Some(answer(id, result).to_string().into_bytes())
     }
 
     fn video_state(&self) -> Value {
         let (width, height) = self.size.unwrap_or_default();
+        let clipboard = self.clipboard.map(|allowed| {
+            let ClipboardCapabilities { read, write, .. } = allowed;
+            json!({"read": read, "write": write})
+        });
         json!({
             "ready": self.size.is_some(),
             "width": width,
             "height": height,
             "source": "guest",
-            "guestClipboard": self.clipboard_allows,
+            "guestClipboard": clipboard,
         })
     }
 
-    /// Tells the viewer the size of the picture, once both are known, and what
+    /// Tells the viewer the size of the picture, once that is known, and what
     /// it can do besides.
     fn report_state(&mut self) -> Result<(), Box<dyn Error>> {
         if self.size.is_none() {
@@ -412,12 +427,12 @@ impl<'a> Viewer<'a> {
         while let Phase::Showing { clipboard, .. } = &self.phase {
             match clipboard.next() {
                 None => break,
-                Some(clipboard::Output::Allows(allows)) => {
-                    self.clipboard_allows = Some(allows);
+                Some(clipboard::Output::Opened(allowed)) => {
+                    self.clipboard = Some(allowed);
                     self.report_state()?;
                 }
-                Some(clipboard::Output::Answer(answer)) => {
-                    self.tell(&answer)?;
+                Some(clipboard::Output::Result { id, result }) => {
+                    self.tell(&answer(&id, Ok(result)))?;
                 }
             }
             self.drain()?;
@@ -554,6 +569,17 @@ impl<'a> Viewer<'a> {
                 kbps: encoder_kbps(self.bandwidth),
                 keyframe: std::mem::take(&mut self.keyframe),
             });
+        }
+    }
+}
+
+/// The JSON-RPC answer to the call with this ID.
+fn answer(id: &Value, result: Result<Value, (i32, &str)>) -> Value {
+    match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, message)) => {
+            let error = json!({"code": code, "message": message});
+            json!({"jsonrpc": "2.0", "id": id, "error": error})
         }
     }
 }
