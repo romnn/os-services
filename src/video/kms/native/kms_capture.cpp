@@ -31,6 +31,9 @@ void log_av_error(const char *operation, int error) {
 
 namespace {
 
+// DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, which older headers lack.
+constexpr uint64_t CLIENT_CAP_CURSOR_PLANE_HOTSPOT = 6;
+
 Drmtap load_drmtap() {
   Drmtap lib;
   // A packaged sender carries its own copy and names it in the environment;
@@ -65,6 +68,7 @@ Drmtap load_drmtap() {
   lib.get_cursor = (decltype(lib.get_cursor))resolve("drmtap_get_cursor");
   lib.cursor_release = (decltype(lib.cursor_release))resolve("drmtap_cursor_release");
   lib.error = (decltype(lib.error))resolve("drmtap_error");
+  lib.drm_fd = (decltype(lib.drm_fd))resolve("drmtap_drm_fd");
   lib.render_node = (decltype(lib.render_node))resolve("drmtap_render_node");
   // The struct layouts come from the vendored header, so a library built
   // from another minor version would be read with the wrong offsets.
@@ -105,9 +109,8 @@ void copy_rgb565_rows(const drmtap_frame_info &frame, uint8_t *out) {
   }
 }
 
-// Copies the rows of a mapped grab into `out` as XRGB8888, width * 4 bytes a
-// row; alpha is not used. libdrmtap gives the deeper formats as XRGB8888
-// itself. False for another format.
+} // namespace
+
 bool copy_xrgb_rows(const drmtap_frame_info &frame, uint8_t *out) {
   if (frame.format == DRM_FORMAT_RGB565) {
     copy_rgb565_rows(frame, out);
@@ -132,9 +135,6 @@ bool copy_xrgb_rows(const drmtap_frame_info &frame, uint8_t *out) {
   return true;
 }
 
-// Draws a visible cursor over `out`, `width` x `height` XRGB8888 pixels, as
-// the stream draws it: the image is premultiplied ARGB8888, and x and y are
-// its top left corner.
 void draw_cursor(uint8_t *out, int width, int height,
                  const drmtap_cursor_info &cursor) {
   if (!cursor.visible || !cursor.pixels)
@@ -158,8 +158,6 @@ void draw_cursor(uint8_t *out, int width, int height,
   }
 }
 
-} // namespace
-
 const Drmtap *drmtap() {
   static Drmtap lib = load_drmtap();
   return lib.handle ? &lib : nullptr;
@@ -170,8 +168,21 @@ void log_drmtap_error(const Drmtap *lib, drmtap_ctx *ctx, const char *what) {
   LOG_ERROR(std::string(what) + ": " + (why ? why : "unknown"));
 }
 
-KmsOpenFailure KmsCapture::open(const char *device, uint32_t connector_id,
-                                KmsFrame &first) {
+KmsOpenFailure check_first_grab(int ret, const drmtap_frame_info &frame) {
+  if (ret < 0)
+    return ret == -ENODEV    ? KMS_NO_SCANOUT
+           : ret == -EACCES  ? KMS_HELPER_UNAVAILABLE
+           : ret == -ENOTSUP ? KMS_FORMAT_UNSUPPORTED
+                             : KMS_PIPELINE_FAILED;
+  if (std::min(frame.width, frame.height) >= MIN_SCANOUT_SIDE)
+    return KMS_OPENED;
+  LOG_ERROR("the scanout is " + std::to_string(frame.width) + "x" +
+            std::to_string(frame.height) + ", not a desktop yet");
+  return KMS_NO_SCANOUT;
+}
+
+KmsOpenFailure KmsCapture::open_display(const char *device,
+                                        uint32_t connector_id) {
   lib = drmtap();
   if (!lib)
     return KMS_LIBRARY_UNAVAILABLE;
@@ -213,22 +224,22 @@ KmsOpenFailure KmsCapture::open(const char *device, uint32_t connector_id,
 
   // Establish the display configuration before publishing any captured frame.
   lib->displays_changed(ctx);
+  return KMS_OPENED;
+}
+
+KmsOpenFailure KmsCapture::open(const char *device, uint32_t connector_id,
+                                KmsFrame &first) {
+  const KmsOpenFailure opened = open_display(device, connector_id);
+  if (opened != KMS_OPENED)
+    return opened;
 
   int ret = lib->grab_desc(ctx, &first.desc, &first.info);
-  if (ret < 0) {
+  if (ret < 0)
     log_drmtap_error(lib, ctx, "drmtap grab failed");
-    return ret == -ENODEV   ? KMS_NO_SCANOUT
-           : ret == -EACCES ? KMS_HELPER_UNAVAILABLE
-                            : KMS_PIPELINE_FAILED;
-  }
-  if (first.desc.width < MIN_SCANOUT_SIDE ||
-      first.desc.height < MIN_SCANOUT_SIDE) {
-    LOG_ERROR("the scanout is " + std::to_string(first.desc.width) + "x" +
-              std::to_string(first.desc.height) + ", not a desktop yet");
+  const KmsOpenFailure grabbed = check_first_grab(ret, first.info);
+  if (ret >= 0 && grabbed != KMS_OPENED)
     release(first);
-    return KMS_NO_SCANOUT;
-  }
-  return KMS_OPENED;
+  return grabbed;
 }
 
 void KmsCapture::close() {
@@ -375,6 +386,9 @@ bool KmsCursor::bound(uint64_t plane_crtc) const {
 }
 
 bool KmsCursor::load_planes() {
+  // A virtual machine's driver lists its cursor plane to an atomic client
+  // only when that says that it knows of hotspots. Other drivers refuse it.
+  drmSetClientCap(fd, CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1);
   drmModePlaneRes *resources = drmModeGetPlaneResources(fd);
   if (!resources)
     return false;

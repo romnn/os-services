@@ -178,11 +178,11 @@ When the service sends no video, the KVM shows its HDMI capture. The clipboard, 
 </details>
 
 <details>
-<summary><code>the graphics driver on this computer has no H.264 encoder, and OpenH264 is not installed</code></summary>
+<summary><code>IP-KVM OS Services has no video: the encoder of the NVIDIA graphics card would not open</code></summary>
 
-**Cause:** The VAAPI driver has no H.264 encoder, and the system has no OpenH264 library.
+**Cause:** The computer runs the X server of the NVIDIA proprietary driver, and the driver's encoder NVENC is missing or does not work. The lines before this one in the log have the reason.
 
-**Fix:** Install OpenH264: on Fedora, the `openh264` package, and on other distributions, `libopenh264`. See [Video encoders on Linux](install.md#video-encoders-on-linux).
+**Fix:** Restart the computer if the driver was updated. If that does not help, install the encoder library of the driver: `libnvidia-encode1` on Debian, and on Ubuntu `libnvidia-encode-` with the version of your driver, such as `libnvidia-encode-580`. On another graphics card, and in a Wayland session, the CPU encodes the video instead.
 
 </details>
 
@@ -200,11 +200,11 @@ The KVM's web UI shows no video from OS Services. The other functions work. Afte
 <details>
 <summary><code>Failed to initialise VAAPI connection: -1 (unknown libva error)</code></summary>
 
-After this line, the log shows `Failed to created derived device context: -5`, `[KMSVAAPI] graph config failed: -5` and `ipkvm-os-services: video not available: the capture pipeline failed to build; the log has why`. The first three lines repeat while the problem stays.
+After this line, the log shows `Failed to created derived device context: -5` and `[KMSVAAPI] graph config failed: -5`. The CPU then encodes the video. In a virtual machine without a graphics card, this is how it must be.
 
 **Cause:** The VAAPI driver for the GPU did not load. No driver package is installed, or the wrong driver is selected, for example by the `LIBVA_DRIVER_NAME` environment variable.
 
-**Fix:**
+**Fix:** To encode on Intel or AMD graphics:
 
 1. Run `vainfo`. If it shows an error and no list of profiles, the driver did not load.
 2. Install the VAAPI driver for the GPU. For Intel, install `intel-media-va-driver` or `intel-media-va-driver-non-free` (`intel-media-driver` on Arch Linux, `libva-intel-media-driver` on Fedora). For Intel GPUs older than Broadwell, for example Haswell, install `i965-va-driver` (`libva-intel-driver` on Arch Linux, and on Fedora from RPM Fusion). For AMD, install the Mesa VA drivers package of your distribution.
@@ -214,11 +214,11 @@ After this line, the log shows `Failed to created derived device context: -5`, `
 </details>
 
 <details>
-<summary><code>video not available: the display's scanout format cannot be imported by the GPU's encoder</code> or <code>the GPU's hardware encoder would not open</code></summary>
+<summary><code>video not available: neither the GPU nor the CPU can encode the display's picture; the log has why</code></summary>
 
-**Cause:** The GPU or its driver cannot encode the display.
+**Cause:** The GPU has no encoder for the display, and the CPU cannot read its picture, or the display is larger than 3840x2160.
 
-**Fix:** Use Intel or AMD graphics with a current Mesa VAAPI driver, or NVIDIA graphics with the proprietary driver.
+**Fix:** Set the display to 3840x2160 or less. Or use Intel or AMD graphics with a current Mesa VAAPI driver, or NVIDIA graphics with the proprietary driver.
 
 </details>
 

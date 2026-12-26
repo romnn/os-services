@@ -4,6 +4,7 @@
 //! here, so what a source needs is asked in one place.
 
 use super::capture::{probe_order, Backend, KmsEncoder, KmsFailure, Pull};
+use super::software::SoftwareEncoder;
 use super::x11_nvenc::X11Encoder;
 use crate::protocol::VideoCodec;
 use crate::supervisor::linux::{helper, Helper};
@@ -77,16 +78,37 @@ impl CaptureTarget {
                 if helper() == Helper::Older {
                     return Err(KmsFailure::HelperOlder);
                 }
-                let backend = self.backend();
-                let encoder =
-                    KmsEncoder::new(backend, device, *connector, codec, framerate, kbps, gop)?;
-                Ok(Box::new(encoder))
+                let (backend, connector) = (self.backend(), *connector);
+                match KmsEncoder::new(backend, device, connector, codec, framerate, kbps, gop) {
+                    Ok(encoder) => Ok(Box::new(encoder)),
+                    Err(failure) => {
+                        cpu_replaces_gpu(failure, codec)?;
+                        let encoder = SoftwareEncoder::new(device, connector, framerate, kbps)?;
+                        Ok(Box::new(encoder))
+                    }
+                }
             }
             Self::X11 { output } => {
                 let encoder = X11Encoder::new(output, codec, framerate, kbps, gop)?;
                 Ok(Box::new(encoder))
             }
         }
+    }
+}
+
+/// Whether the CPU takes over from a GPU whose pipeline would not open, or else
+/// the failure to report. It does so for good, so only when the GPU has no
+/// encoder for the display, and not after a failure that can pass. It encodes
+/// H.264 only.
+fn cpu_replaces_gpu(failure: KmsFailure, codec: VideoCodec) -> Result<(), KmsFailure> {
+    match (failure, codec) {
+        (KmsFailure::EncoderUnavailable | KmsFailure::FormatUnsupported, VideoCodec::H264) => {
+            Ok(())
+        }
+        // Who asks goes on to H.264 only when it is the encoder that is
+        // missing.
+        (KmsFailure::FormatUnsupported, VideoCodec::H265) => Err(KmsFailure::EncoderUnavailable),
+        (failure, _) => Err(failure),
     }
 }
 
@@ -149,6 +171,21 @@ mod tests {
             output: "HDMI-0".into(),
         };
         assert_eq!(targets_for(Some(&output)), [output]);
+    }
+
+    #[test]
+    fn the_cpu_replaces_only_a_gpu_without_an_encoder_for_the_display() {
+        use KmsFailure::{EncoderUnavailable, FormatUnsupported, PipelineFailed};
+        for missing in [EncoderUnavailable, FormatUnsupported] {
+            assert_eq!(cpu_replaces_gpu(missing, VideoCodec::H264), Ok(()));
+            // The caller then asks for H.264.
+            let h265 = cpu_replaces_gpu(missing, VideoCodec::H265);
+            assert_eq!(h265, Err(EncoderUnavailable));
+        }
+        for codec in [VideoCodec::H264, VideoCodec::H265] {
+            let passing = cpu_replaces_gpu(PipelineFailed, codec);
+            assert_eq!(passing, Err(PipelineFailed));
+        }
     }
 
     #[test]

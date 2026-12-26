@@ -155,9 +155,11 @@ pub enum KmsFailure {
     /// No live framebuffer of a desktop: the display is off, re-plugging or
     /// between two modes. It is worth waiting out.
     NoScanout = 4,
-    /// The encoder's GPU API cannot import the scanout format.
+    /// The encoder cannot take the scanout: its format, its size, or that
+    /// the driver hands it to nobody.
     FormatUnsupported = 5,
-    /// The requested encoder would not open. A codec fallback answers it.
+    /// The computer has no such encoder, or it would not open. A codec
+    /// fallback answers it.
     EncoderUnavailable = 6,
     /// The grab, hardware context or filter graph failed; the log has why.
     PipelineFailed = 7,
@@ -217,7 +219,7 @@ impl fmt::Display for KmsFailure {
             }
             Self::NoScanout => "no display is being scanned out",
             Self::FormatUnsupported => {
-                "the display's scanout format cannot be imported by the GPU's encoder"
+                "neither the GPU nor the CPU can encode the display's picture; the log has why"
             }
             Self::EncoderUnavailable => "the GPU's hardware encoder would not open",
             Self::PipelineFailed => "the capture pipeline failed to build; the log has why",
