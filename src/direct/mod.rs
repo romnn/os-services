@@ -150,7 +150,7 @@ fn serve(mut door: Door, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
     thread::scope(|scope| {
         scope.spawn(|| accept(&door, sender, &waker, shutdown));
         scope.spawn(|| video::run(wanted, &waker));
-        scope.spawn(|| input::run(controlled));
+        scope.spawn(|| input::run(controlled, &waker));
         scope.spawn(|| clipboard::run(shared, &waker));
         scope.spawn(|| files::run(received, &waker));
         let threads = viewer::Threads {

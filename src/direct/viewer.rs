@@ -113,8 +113,8 @@ pub struct Viewer<'a> {
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
     payload: Option<Pt>,
-    /// What it can control, once the capture is open.
-    control: Control,
+    /// What it can control, once that is known.
+    control: Option<Control>,
     /// What the viewer can do with the clipboard, once that is known.
     clipboard: Option<ClipboardCapabilities>,
 }
@@ -174,7 +174,7 @@ impl<'a> Viewer<'a> {
             heard: None,
             size: None,
             payload: None,
-            control: Control::default(),
+            control: None,
             clipboard: None,
         };
         // str0m takes one change at a time, each followed by a drain.
@@ -246,9 +246,7 @@ impl<'a> Viewer<'a> {
             // until it is empty.
             more_packets = self.read_packets()?;
             self.read_signals()?;
-            self.send_pictures()?;
-            self.serve_clipboard();
-            self.serve_files();
+            self.pass_on()?;
             if let Phase::Leaving { until, told: false } = self.phase {
                 let told = self.calls.is_some();
                 self.notify("otherSessionConnected", &Value::Null);
@@ -258,6 +256,15 @@ impl<'a> Viewer<'a> {
             self.rtc
                 .handle_input(str0m::Input::Timeout(Instant::now()))?;
         }
+        Ok(())
+    }
+
+    /// Passes on what the threads have for the viewer.
+    fn pass_on(&mut self) -> Result<(), Box<dyn Error>> {
+        self.send_pictures()?;
+        self.serve_input()?;
+        self.serve_clipboard();
+        self.serve_files();
         Ok(())
     }
 
@@ -462,21 +469,29 @@ impl<'a> Viewer<'a> {
             let ClipboardCapabilities { read, write, .. } = allowed;
             json!({"read": read, "write": write})
         });
+        let input = self
+            .control
+            .map(|Control { keyboard, mouse }| json!({"keyboard": keyboard, "mouse": mouse}));
         json!({
-            "ready": self.size.is_some(),
+            "ready": self.ready(),
             "width": width,
             "height": height,
             "source": "guest",
-            "guestInput": {"keyboard": self.control.keyboard, "mouse": self.control.mouse},
+            "guestInput": input,
             "guestClipboard": clipboard,
             "guestFile": {"receive": matches!(self.phase, Phase::Showing { .. })},
         })
     }
 
-    /// Tells the viewer the size of the picture, once that is known, and what
-    /// it can do besides.
+    /// Whether the size of the picture and what the viewer can control are
+    /// known: with this it decides what it shows.
+    fn ready(&self) -> bool {
+        self.size.is_some() && self.control.is_some()
+    }
+
+    /// Tells the viewer the state once it is ready.
     fn report_state(&mut self) {
-        if self.size.is_some() {
+        if self.ready() {
             self.notify("videoInputState", &self.video_state());
         }
     }
@@ -491,6 +506,17 @@ impl<'a> Viewer<'a> {
         if let Some(id) = self.calls {
             self.messages.push_back(text(id, message));
         }
+    }
+
+    fn serve_input(&mut self) -> Result<(), Box<dyn Error>> {
+        while let Phase::Showing { input, .. } = &self.phase {
+            let Some(control) = input.next()? else {
+                break;
+            };
+            self.control = Some(control);
+            self.report_state();
+        }
+        Ok(())
     }
 
     fn serve_clipboard(&mut self) {
@@ -588,20 +614,21 @@ impl<'a> Viewer<'a> {
         while let Phase::Showing { video, input, .. } = &mut self.phase {
             match video.next()? {
                 None => break,
-                Some(Output::Opened {
+                Some(Output::Began {
                     codec,
                     width,
                     height,
-                    area,
+                    source,
                 }) => {
-                    input.show(area)?;
-                    self.control = input::control(area);
+                    input.show(Some(source))?;
                     self.payload = self.payload(codec);
                     self.size = Some((width, height));
                     self.report_state();
                 }
-                // The display can have another place in the X screen next.
-                Some(Output::Closed) => input.show(None)?,
+                Some(Output::Closed) => {
+                    input.show(None)?;
+                    self.size = None;
+                }
                 Some(Output::Pictures(pictures)) => {
                     for picture in pictures {
                         self.send_picture(picture)?;

@@ -6,8 +6,10 @@
 //! The server copies the screen into a pixmap on the GPU, from which
 //! `x11_nvenc.h` encodes it. The hardware cursor is not in the copy, so it
 //! comes beside it.
+//!
+//! `Place` tells where in the X screen a display is, under every driver.
 
-use super::display::{Area, EDID_BASE_BLOCK};
+use super::display::{Area, CaptureTarget, EDID_BASE_BLOCK};
 use super::pointer::Reach;
 use crate::services::accessibility::on_x11;
 use std::{
@@ -60,6 +62,8 @@ pub struct Shown {
     /// The size of the mode, the way up that the user sees it.
     pub size: (u32, u32),
     pub refresh_hz: u32,
+    /// Whether it shows its part of the X screen turned or mirrored.
+    turned: bool,
 }
 
 impl Shown {
@@ -190,6 +194,7 @@ fn shown(
         },
         size: shown_size(mode, info.rotation),
         refresh_hz: refresh_hz(mode),
+        turned: info.rotation != Rotation::ROTATE0,
     }))
 }
 
@@ -486,6 +491,91 @@ impl Screen {
     }
 }
 
+/// The place of one display in the X screen. The caller hands it the RandR
+/// events of the connection, from which it knows when to ask again.
+pub struct Place {
+    root: u32,
+    /// The RandR name of its output.
+    output: String,
+    /// Whether the scanout is captured, and not a copy of the X screen.
+    scanout: bool,
+    /// What it shows; None while that is nothing.
+    shown: Option<Shown>,
+    /// Whether it may show something else since that was read.
+    changed: bool,
+}
+
+impl Place {
+    /// None when the X screen has no such output.
+    pub fn follow(
+        connection: &RustConnection,
+        root: u32,
+        target: &CaptureTarget,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        connection.randr_query_version(1, 5)?.reply()?;
+        let changes = NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE;
+        connection.randr_select_input(root, changes)?;
+        let output = match target {
+            CaptureTarget::X11 { output } => Some(output.clone()),
+            CaptureTarget::Drm { connector, .. } => output_of(connection, root, *connector)?,
+        };
+        let Some(output) = output else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            shown: shown_by_name(connection, root, &output)?,
+            changed: false,
+            root,
+            output,
+            scanout: matches!(target, CaptureTarget::Drm { .. }),
+        }))
+    }
+
+    pub fn take(&mut self, event: &NotifyEvent) {
+        self.changed |= self.shown.is_none_or(|shown| shown.ended_by(event));
+    }
+
+    /// The part of the X screen that the display shows, as of the events that
+    /// were taken. None while it is off, and while its scanout is turned: the
+    /// viewer sees that on its side.
+    pub fn area(&mut self, connection: &RustConnection) -> Result<Option<Area>, Box<dyn Error>> {
+        if std::mem::take(&mut self.changed) {
+            self.shown = shown_by_name(connection, self.root, &self.output)?;
+        }
+        let shown = self.shown.filter(|shown| !(self.scanout && shown.turned));
+        Ok(shown.map(|shown| shown.area))
+    }
+}
+
+/// The RandR name of the output on this DRM connector. None when the outputs
+/// do not name their connectors, and when two GPUs have the same number.
+fn output_of(
+    connection: &RustConnection,
+    root: u32,
+    connector: u32,
+) -> Result<Option<String>, Box<dyn Error>> {
+    let property = connection.intern_atom(false, b"CONNECTOR_ID")?.reply()?;
+    let resources = connection
+        .randr_get_screen_resources_current(root)?
+        .reply()?;
+    let mut found = None;
+    for &output in &resources.outputs {
+        let id = connection
+            .randr_get_output_property(output, property.atom, AtomEnum::ANY, 0, 1, false, false)?
+            .reply()?;
+        if id.data == connector.to_ne_bytes() && found.replace(output).is_some() {
+            return Ok(None);
+        }
+    }
+    let Some(output) = found else {
+        return Ok(None);
+    };
+    let info = connection
+        .randr_get_output_info(output, resources.config_timestamp)?
+        .reply()?;
+    Ok(Some(String::from_utf8_lossy(&info.name).into_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +626,7 @@ mod tests {
             },
             size: (3840, 2160),
             refresh_hz: 60,
+            turned: false,
         }
     }
 
