@@ -1,17 +1,26 @@
 //! Tailscale's interface on a Mac. In each of its versions it is a `utun`
 //! interface, as that of every other VPN is, with a number that macOS gives it.
 
-use super::{in_tailnet, Interface};
+use super::{address, in_tailnet, Interface};
+use nix::ifaddrs::getifaddrs;
 use socket2::Socket;
 use std::{io, net::IpAddr, num::NonZeroU32};
 
-/// Whether Tailscale made the interface with this name and these addresses.
+/// The name of the interface, if Tailscale runs.
+pub fn interface() -> io::Result<Option<String>> {
+    let tailscale = getifaddrs()?.find(|interface| {
+        let name = &interface.interface_name;
+        address(interface).is_some_and(|own| is_tailscale(name, own))
+    });
+    Ok(tailscale.map(|interface| interface.interface_name))
+}
+
+/// Whether Tailscale made the interface with this name and this address.
 /// Another VPN can have IPv4 addresses of the same range, which is for shared
 /// use. The IPv6 range is Tailscale's own, and it gives every computer of a
 /// tailnet an address of it.
-pub fn is_tailscale(name: &str, addresses: &[IpAddr]) -> bool {
-    let own = |address: &IpAddr| address.is_ipv6() && in_tailnet(*address);
-    name.starts_with("utun") && addresses.iter().any(own)
+fn is_tailscale(name: &str, own: IpAddr) -> bool {
+    name.starts_with("utun") && own.is_ipv6() && in_tailnet(own)
 }
 
 /// Makes everything that the socket sends leave through this interface. What
@@ -38,14 +47,13 @@ mod tests {
 
     #[test]
     fn only_the_interface_of_tailscale_counts() {
-        let ips = |ips: &[&str]| ips.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<_>>();
-        let tailscale = ips(&["100.64.0.7", "fe80::1", "fd7a:115c:a1e0::7"]);
-        assert!(is_tailscale("utun4", &tailscale));
-        assert!(!is_tailscale("en0", &tailscale));
+        let tailscales = |name, own: &str| is_tailscale(name, own.parse().unwrap());
+        assert!(tailscales("utun4", "fd7a:115c:a1e0::7"));
+        assert!(!tailscales("en0", "fd7a:115c:a1e0::7"));
         // Another VPN, and one of the interfaces macOS has for itself.
-        assert!(!is_tailscale("utun4", &ips(&["100.96.0.7", "fd00::7"])));
-        assert!(!is_tailscale("utun0", &ips(&["fe80::1"])));
-        assert!(!is_tailscale("utun0", &[]));
+        assert!(!tailscales("utun4", "100.96.0.7"));
+        assert!(!tailscales("utun4", "fd00::7"));
+        assert!(!tailscales("utun0", "fe80::1"));
     }
 
     #[test]

@@ -15,10 +15,12 @@ use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
-use nix::{ifaddrs::getifaddrs, net::if_::if_nametoindex};
+use nix::{
+    ifaddrs::{getifaddrs, InterfaceAddress},
+    net::if_::if_nametoindex,
+};
 use socket2::{Domain, Socket, Type};
 use std::{
-    collections::BTreeMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
@@ -71,12 +73,10 @@ pub fn place(ip: Option<IpAddr>) -> io::Result<Place> {
         return Ok(Place { ip, interface });
     }
     let waiting = || io::Error::other("waiting for Tailscale");
-    let (name, own) = addresses()?
-        .into_iter()
-        .find(|(name, own)| platform::is_tailscale(name, own))
-        .ok_or_else(waiting)?;
-    let ip = own
-        .into_iter()
+    let name = platform::interface()?.ok_or_else(waiting)?;
+    let ip = getifaddrs()?
+        .filter(|interface| interface.interface_name == name)
+        .filter_map(|interface| address(&interface))
         .filter(|own| in_tailnet(*own) && ip.is_none_or(|ip| ip == *own))
         // People know the IPv4 address.
         .min_by_key(IpAddr::is_ipv6)
@@ -86,18 +86,12 @@ pub fn place(ip: Option<IpAddr>) -> io::Result<Place> {
     Ok(Place { ip, interface })
 }
 
-/// The names of this computer's network interfaces, and their addresses.
-fn addresses() -> io::Result<BTreeMap<String, Vec<IpAddr>>> {
-    let mut interfaces = BTreeMap::<_, Vec<_>>::new();
-    for interface in getifaddrs()? {
-        let address = interface.address.and_then(|address| {
-            let v4 = address.as_sockaddr_in().map(|v4| IpAddr::V4(v4.ip()));
-            v4.or_else(|| Some(IpAddr::V6(address.as_sockaddr_in6()?.ip())))
-        });
-        let name = interface.interface_name;
-        interfaces.entry(name).or_default().extend(address);
-    }
-    Ok(interfaces)
+/// The IP address in an entry of the system's list, which has one for each
+/// address of an interface, and others.
+fn address(interface: &InterfaceAddress) -> Option<IpAddr> {
+    let address = interface.address?;
+    let v4 = address.as_sockaddr_in().map(|v4| v4.ip().into());
+    v4.or_else(|| Some(address.as_sockaddr_in6()?.ip().into()))
 }
 
 /// Binds a socket that takes packets from the tailnet only, or, at a loopback

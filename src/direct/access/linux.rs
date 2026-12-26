@@ -4,10 +4,9 @@ use super::Interface;
 use socket2::Socket;
 use std::{io, net::IpAddr};
 
-/// Whether Tailscale made the interface with this name, which it gives to no
-/// other one.
-pub fn is_tailscale(name: &str, _addresses: &[IpAddr]) -> bool {
-    name == "tailscale0"
+/// The name of the interface, whether Tailscale runs or not.
+pub fn interface() -> io::Result<Option<String>> {
+    Ok(Some("tailscale0".into()))
 }
 
 /// Makes the socket take only what arrives on this interface.
