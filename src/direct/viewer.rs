@@ -5,7 +5,7 @@
 use super::{
     clipboard::{self, Clipboard},
     files::{self, Files},
-    input::{self, Input},
+    input::{self, Control, Input},
     signaling::{self, Signal},
     video::{Order, Output, Picture, Stream, Video},
     Connection, SHUTDOWN_POLL,
@@ -109,6 +109,8 @@ pub struct Viewer<'a> {
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
     payload: Option<Pt>,
+    /// What it can control, once the capture is open.
+    control: Control,
     /// What the viewer can do with the clipboard, once that is known.
     clipboard: Option<ClipboardCapabilities>,
 }
@@ -167,6 +169,7 @@ impl<'a> Viewer<'a> {
             heard: None,
             size: None,
             payload: None,
+            control: Control::default(),
             clipboard: None,
         };
         // str0m takes one change at a time, each followed by a drain.
@@ -453,6 +456,7 @@ impl<'a> Viewer<'a> {
             "width": width,
             "height": height,
             "source": "guest",
+            "guestInput": {"keyboard": self.control.keyboard, "mouse": self.control.mouse},
             "guestClipboard": clipboard,
             "guestFile": {"receive": matches!(self.phase, Phase::Showing { .. })},
         })
@@ -580,6 +584,7 @@ impl<'a> Viewer<'a> {
                     area,
                 }) => {
                     input.show(area)?;
+                    self.control = input::control(area);
                     self.payload = self.payload(codec);
                     self.size = Some((width, height));
                     self.report_state();
