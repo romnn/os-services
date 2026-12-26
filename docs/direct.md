@@ -73,7 +73,7 @@ These do not work:
 
 ### Update or remove on a Mac
 
-To update, replace the app in **Applications**. Then run the command of step 2 again: until then, the old version goes on running. Opening the app is not enough, because that starts the service for a KVM.
+To update, replace the app in **Applications**. Then run the command of step 2 again, with `--terminal` if you want to keep [the terminal](#terminal): until then, the old version goes on running. Opening the app is not enough, because that starts the service for a KVM.
 
 After you replace a build that is unsigned or only signed ad hoc, macOS may no longer accept its permissions. Then remove it from both lists in the settings, and allow it again.
 
@@ -211,7 +211,7 @@ ipkvm-os-services --serve --terminal
 ipkvm-os-services --install-service --serve --terminal
 ```
 
-To take that away, register it again without `--terminal`.
+To take that away, register it again without `--terminal`, or stop the one that you started by hand and start it without.
 
 On another computer, `jetkvm-desktop machine terminal <address>:8080` opens the shell in your own terminal. It works without a picture too, such as where the capture is not set up, and the screen is not captured meanwhile.
 

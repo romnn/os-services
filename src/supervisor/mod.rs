@@ -397,6 +397,9 @@ mod platform {
             if in_desktop() {
                 return start(registration.service);
             }
+            // One that runs already goes on as it was registered now.
+            let unit = registration.service.unit();
+            run("systemctl", &["--user", "try-restart", unit])?;
             println!("the service starts when you sign in to the desktop");
             return Ok(());
         }
