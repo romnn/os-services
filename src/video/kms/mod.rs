@@ -9,6 +9,7 @@
 mod capture;
 pub mod capture_test;
 mod openh264;
+mod pace;
 mod software;
 mod target;
 mod x11_nvenc;

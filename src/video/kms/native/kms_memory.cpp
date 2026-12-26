@@ -20,6 +20,7 @@ extern "C" {
 #include <drm_fourcc.h>
 #include <virtgpu_drm.h>
 #include <xf86drm.h>
+#include <xf86drmMode.h>
 }
 
 #include "kms_capture.h"
@@ -126,6 +127,58 @@ class Mappings {
   std::vector<Mapping> mappings;
 };
 
+// What the planes of a display show, as the kernel has it: the framebuffer of
+// each, where it is, and what the compositor said it drew. Each picture of a
+// compositor and each move of the cursor changes one of these. The kernel sends
+// no event for them, and has no vertical blank to wait for under most drivers
+// of virtual machines before Linux 6.19. A driver without atomic modesetting
+// tells none of them, and an X server can draw without a word.
+class Planes {
+ public:
+  // The planes that `crtc` can show, or those of all displays when it is 0.
+  void open(int device, uint32_t crtc) {
+    fd = device;
+    uint32_t crtc_bit = ~0u;
+    if (drmModeRes *resources = drmModeGetResources(fd)) {
+      for (int i = 0; i < resources->count_crtcs; ++i) {
+        if (resources->crtcs[i] == crtc)
+          crtc_bit = 1u << i;
+      }
+      drmModeFreeResources(resources);
+    }
+    drmModePlaneRes *listed = drmModeGetPlaneResources(fd);
+    if (!listed)
+      return;
+    for (uint32_t i = 0; i < listed->count_planes; ++i) {
+      drmModePlane *plane = drmModeGetPlane(fd, listed->planes[i]);
+      if (plane && plane->possible_crtcs & crtc_bit)
+        ids.push_back(plane->plane_id);
+      drmModeFreePlane(plane);
+    }
+    drmModeFreePlaneResources(listed);
+  }
+
+  // Whether something differs from the last call.
+  bool changed() {
+    std::vector<uint64_t> now;
+    for (const uint32_t id : ids) {
+      drmModeObjectProperties *properties =
+          drmModeObjectGetProperties(fd, id, DRM_MODE_OBJECT_PLANE);
+      if (!properties)
+        continue;
+      now.insert(now.end(), properties->prop_values,
+                 properties->prop_values + properties->count_props);
+      drmModeFreeObjectProperties(properties);
+    }
+    return std::exchange(values, now) != now;
+  }
+
+ private:
+  int fd = -1;
+  std::vector<uint32_t> ids;
+  std::vector<uint64_t> values;
+};
+
 // XRGB8888 rows of width * 4 bytes with the cursor drawn on them.
 class Picture {
  public:
@@ -218,6 +271,7 @@ class Picture {
 struct KmsMemory {
   KmsCapture capture;
   KmsCursor cursor;
+  Planes planes;
   // Whether this file maps the framebuffers. If not, libdrmtap reads them, and
   // does what one needs that is not plain memory: it asks the GPU for the
   // pixels, and reduces them to 8 bits.
@@ -282,6 +336,7 @@ struct KmsMemory {
       return opened;
     maps = shows_plain_memory(capture);
     cursor.open(capture);
+    planes.open(capture.lib->drm_fd(capture.ctx), capture.crtc_id);
     drmtap_frame_info frame = {};
     Rows rows = {};
     const int ret = grab(frame, rows);
@@ -344,6 +399,12 @@ int32_t kms_memory_read(void *handle, const uint8_t **pixels) {
   capture.lib->frame_release(capture.ctx, &frame);
   *pixels = self->picture.data();
   return pull;
+}
+
+// Whether the display shows something else than at the last call, as far as
+// the kernel knows. This takes a few microseconds.
+int32_t kms_memory_changed(void *handle) {
+  return static_cast<KmsMemory *>(handle)->planes.changed();
 }
 
 // Reads the current scanout into `out` (KmsCapture::snapshot), with the
