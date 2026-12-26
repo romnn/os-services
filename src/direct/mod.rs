@@ -8,7 +8,7 @@
 //! enters keyboard and mouse input (`input`), one reads and writes the
 //! clipboard (`clipboard`), one writes the files that the viewer drops
 //! (`files`), and one captures the sound (`sound`) on a system where the
-//! service can.
+//! service can. Each shell of the viewer (`shells`) has threads of its own.
 
 mod access;
 mod clipboard;
@@ -16,6 +16,7 @@ mod files;
 mod input;
 #[cfg(target_os = "macos")]
 pub mod permissions;
+mod shells;
 mod signaling;
 mod sound;
 mod video;
@@ -164,6 +165,7 @@ fn serve(mut door: Door, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
             clipboards,
             files,
             sounds: sound::start(scope, &waker),
+            waker: waker.clone(),
         };
         serve_viewers(&door.udp, &mut poll, &arrivals, &threads, shutdown)
     })
