@@ -124,7 +124,7 @@ struct KmsFrame {
 class KmsCursor;
 
 // A capture of one display. The geometry and fourcc describe the pipeline
-// at open. The buffer format, modifier and size describe the latest grab.
+// at open; the modifier describes the latest grab.
 struct KmsCapture {
   enum class Formats { Fixed, PackedRgb };
 
@@ -136,12 +136,10 @@ struct KmsCapture {
   int width = 0;
   int height = 0;
   uint32_t fourcc = 0;
-  uint32_t buffer_format = 0;
   uint64_t modifier = 0;
   // The modifier the pipeline was built with. While frames carry another, a
   // failed import rebuilds the pipeline.
   uint64_t opened_modifier = 0;
-  size_t buffer_size = 0;
   // Desktop framebuffer from the last successful grab, or 0 before it.
   uint32_t last_fb = 0;
   std::chrono::steady_clock::time_point next_frame;
@@ -176,8 +174,7 @@ struct KmsCapture {
                       KmsFrame &first);
   void close();
   // Takes the geometry, format and modifier of `desc` as the pipeline's.
-  // False when the dma-buf size cannot be read.
-  bool adopt(const drmtap_dmabuf_desc &desc);
+  void adopt(const drmtap_dmabuf_desc &desc);
   // Grabs are paced at `fps`, starting now.
   void start_pacing(int fps);
   // A new rate takes effect at once: a frame due after one period of the
