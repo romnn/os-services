@@ -125,12 +125,6 @@ extern "C" {
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> u8;
 }
 
-/// Whether the user gave this program the Accessibility permission.
-pub fn has_access() -> bool {
-    // SAFETY: this takes nothing and can be called at any time.
-    unsafe { AXIsProcessTrusted() != 0 }
-}
-
 /// Asks the user for the Accessibility permission, one time per process.
 /// macOS shows its dialog only to a program without an entry in the list.
 pub fn ask_for_access() {
@@ -147,7 +141,7 @@ pub fn ask_for_access() {
 
 /// Reads the windows on screen and the controls of the focused window.
 pub fn read(tree: &mut Tree) -> Result<(), Unread> {
-    if !has_access() {
+    if unsafe { AXIsProcessTrusted() } == 0 {
         return Err(Unread::Denied);
     }
     let system = owned(unsafe { AXUIElementCreateSystemWide() })

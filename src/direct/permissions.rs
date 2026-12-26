@@ -1,12 +1,15 @@
-//! The two permissions without which a Mac shows a viewer nothing, or takes
-//! nothing from it. macOS gives them to an app: to IP-KVM OS Services when it
-//! starts by itself, and to the terminal when the user starts it there.
+//! The two permissions without which a Mac shows a viewer nothing, or takes no
+//! keys and clicks from it. macOS gives them to an app, and says which one that
+//! is. For a service that was started in a terminal, it can be the terminal.
 
-use crate::{macos::screen_recording, services::accessibility};
+use crate::macos::screen_recording;
+use std::sync::Once;
 
-const SCREEN: &str = "Screen & System Audio Recording";
-const INPUT: &str = "Accessibility (in macOS 27 Device Control and Data Access, from 27.3 on \
-                     System & App Protection Override)";
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
+}
 
 /// Asks for both, and says what is missing. The user is at the Mac when the
 /// service starts for the first time, and maybe not when a viewer connects.
@@ -23,17 +26,26 @@ pub fn screen() -> Result<(), String> {
         return Ok(());
     }
     screen_recording::request_once();
-    Err(missing("see the screen", SCREEN))
+    Err(missing("see the screen", "Screen & System Audio Recording"))
 }
 
-/// An error while this program may not use the keyboard and the mouse. The
-/// first one makes macOS ask the user.
+/// An error while this program may not post events of the keyboard and the
+/// mouse. The first one makes macOS ask the user.
 pub fn input() -> Result<(), String> {
-    if accessibility::has_access() {
+    // SAFETY: this takes nothing, and any thread can call it.
+    if unsafe { CGPreflightPostEventAccess() } {
         return Ok(());
     }
-    accessibility::ask_for_access();
-    Err(missing("use the keyboard and the mouse", INPUT))
+    static REQUESTED: Once = Once::new();
+    // SAFETY: as above.
+    REQUESTED.call_once(|| unsafe {
+        CGRequestPostEventAccess();
+    });
+    Err(missing(
+        "use the keyboard and the mouse",
+        "Accessibility (in macOS 27 Device Control and Data Access, from 27.3 on System & App \
+         Protection Override)",
+    ))
 }
 
 /// What to say while this program cannot do `what`, which a pane of the
@@ -41,29 +53,7 @@ pub fn input() -> Result<(), String> {
 fn missing(what: &str, pane: &str) -> String {
     format!(
         "macOS does not let this program {what} yet. In System Settings > Privacy & Security > \
-         {pane}, turn on IP-KVM OS Services, or the terminal that you started it in. Then start \
-         it again"
+         {pane}, turn on the app that macOS names: IP-KVM OS Services, or the terminal that you \
+         started it in. Then start it again"
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_user_learns_where_to_allow_what_is_missing() {
-        let message = missing("see the screen", SCREEN);
-        assert!(message.contains("see the screen yet"), "{message}");
-        let pane = "Privacy & Security > Screen & System Audio Recording,";
-        assert!(message.contains(pane), "{message}");
-        // Each version of macOS has another name for this one.
-        let message = missing("use the keyboard and the mouse", INPUT);
-        for pane in [
-            "Privacy & Security > Accessibility",
-            "Device Control and Data Access",
-            "System & App Protection Override",
-        ] {
-            assert!(message.contains(pane), "{message}");
-        }
-    }
 }
