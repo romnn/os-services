@@ -93,24 +93,25 @@ impl Capture {
     }
 
     /// Waits for the next message of the server, and appends the sound in it
-    /// to `samples`. There is none in many of them, and none came if the
-    /// server said nothing for a while.
-    pub fn read(&mut self, samples: &mut Vec<f32>) -> Result<(), Box<dyn Error>> {
+    /// to `samples`. There is none in many of them. False when no message came
+    /// for a while, as from an output that is suspended or only starts.
+    pub fn read(&mut self, samples: &mut Vec<f32>) -> Result<bool, Box<dyn Error>> {
         match self.server.fill_buf() {
             Ok([]) => return Err("the sound server left".into()),
             Ok(_) => {}
-            Err(error) if is_timeout(&error) => return Ok(()),
+            Err(error) if is_timeout(&error) => return Ok(false),
             Err(error) => return Err(error.into()),
         }
         let header = protocol::read_descriptor(&mut self.server)?;
         let mut message = vec![0; header.length as usize];
         self.server.read_exact(&mut message)?;
         if header.channel == COMMANDS {
-            return self.obey(&message);
+            self.obey(&message)?;
+            return Ok(true);
         }
         let (encoded, _) = message.as_chunks();
         samples.extend(encoded.iter().copied().map(f32::from_le_bytes));
-        Ok(())
+        Ok(true)
     }
 
     /// Looks after a message that carries no sound. An error when the stream
@@ -123,7 +124,6 @@ impl Capture {
         match command {
             Command::Error(error) => Err(format!("the sound server refuses: {error:?}").into()),
             Command::RecordStreamKilled(_) => Err("the output is gone".into()),
-            Command::RecordStreamMoved(_) => Err("the stream was moved to another source".into()),
             Command::SubscribeEvent(_) => self.tell(DEFAULT_OUTPUT, &Command::GetServerInfo),
             Command::Reply if number == DEFAULT_OUTPUT => {
                 let mut answer = TagStructReader::new(&mut message, self.version);
@@ -196,8 +196,8 @@ fn is_timeout(error: &io::Error) -> bool {
 mod tests {
     use super::*;
     use pulseaudio::protocol::{
-        read_command_message, write_memblock, write_reply_message, RecordStreamMovedParams,
-        SubscriptionEvent, SubscriptionEventFacility, SubscriptionEventType,
+        read_command_message, write_memblock, write_reply_message, SubscriptionEvent,
+        SubscriptionEventFacility, SubscriptionEventType,
     };
     use std::{ffi::CStr, thread};
 
@@ -331,21 +331,6 @@ mod tests {
         };
         let server = thread::spawn(move || server.accept(c"microphone"));
         assert!(Capture::start(socket).is_err());
-        server.join().unwrap();
-
-        let (mut capture, server) = with_server(|server| {
-            server.say(&Command::RecordStreamMoved(RecordStreamMovedParams {
-                stream_index: 0,
-                device_index: 1,
-                device_name: c"microphone".into(),
-                device_suspended: false,
-                buffer_attr: BufferAttr::default(),
-                configured_source_latency: 0,
-            }));
-        });
-        let (samples, end) = read_all(&mut capture);
-        assert!(samples.is_empty());
-        assert_eq!(end, "the stream was moved to another source");
         server.join().unwrap();
     }
 

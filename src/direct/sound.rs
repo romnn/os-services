@@ -123,7 +123,10 @@ impl Session {
         encoder.restart();
         let mut samples = Vec::new();
         while !self.abandoned() {
-            capture.read(&mut samples)?;
+            if !capture.read(&mut samples)? {
+                samples.clear();
+                encoder.restart();
+            }
             for packet in encoder.encode(&mut samples)? {
                 if self.packets.try_send(packet).is_ok() {
                     let _ = waker.wake();
