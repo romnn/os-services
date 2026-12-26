@@ -1,27 +1,21 @@
-//! Captures what the default output plays, over the PulseAudio protocol. Both
-//! PipeWire and PulseAudio speak it, so this needs no library of either.
+//! Captures what the default output plays, from the sound server.
 
 use super::{encoder::PACKET_FRAMES, CHANNELS, RATE};
+pub use crate::direct::pulse::is_available;
+use crate::direct::pulse::Connection;
 use pulseaudio::protocol::{
     self,
     stream::{BufferAttr, StreamFlags},
-    AuthParams, AuthReply, ChannelMap, ChannelVolume, Command, CommandReply,
-    CreateRecordStreamReply, Prop, Props, RecordStreamParams, SampleFormat, SampleSpec, ServerInfo,
-    SetClientNameReply, SubscriptionMask, TagStructReader,
+    ChannelMap, ChannelVolume, Command, CreateRecordStreamReply, RecordStreamParams, SampleFormat,
+    SampleSpec, ServerInfo, SubscriptionMask, TagStructReader,
 };
-use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
     borrow::Cow,
     error::Error,
     ffi::CString,
-    io::{self, BufRead, BufReader, Read},
-    os::unix::net::UnixStream,
-    time::Duration,
+    io::{self, BufRead, Read},
 };
 
-/// How long the sound server has for each answer, and the longest that a read
-/// waits for sound.
-const PATIENCE: Duration = Duration::from_millis(500);
 /// The channel of the messages that carry no sound.
 const COMMANDS: u32 = u32::MAX;
 
@@ -29,52 +23,26 @@ const COMMANDS: u32 = u32::MAX;
 const SUBSCRIBE: u32 = 100;
 const DEFAULT_OUTPUT: u32 = 101;
 
-/// Whether there is a sound server to capture from.
-pub fn is_available() -> bool {
-    pulseaudio::socket_path_from_env().is_some()
-}
-
 /// A stream of what the default output plays.
 pub struct Capture {
-    server: BufReader<UnixStream>,
-    version: u16,
+    connection: Connection,
     /// The name of the output.
     output: CString,
 }
 
 impl Capture {
     pub fn open() -> Result<Self, Box<dyn Error>> {
-        let path = pulseaudio::socket_path_from_env().ok_or("no sound server runs")?;
-        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-        socket.connect_timeout(&SockAddr::unix(path)?, PATIENCE)?;
-        socket.set_read_timeout(Some(PATIENCE))?;
-        socket.set_write_timeout(Some(PATIENCE))?;
-        Self::start(socket.into())
+        Self::start(Connection::open()?)
     }
 
     /// Starts the stream on a new connection.
-    fn start(socket: UnixStream) -> Result<Self, Box<dyn Error>> {
-        let mut capture = Self {
-            server: BufReader::new(socket),
-            version: protocol::MAX_VERSION,
-            output: CString::default(),
-        };
-        let cookie = pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok());
-        let auth: AuthReply = capture.ask(&Command::Auth(AuthParams {
-            version: protocol::MAX_VERSION,
-            supports_shm: false,
-            supports_memfd: false,
-            cookie: cookie.unwrap_or_default(),
-        }))?;
-        capture.version = auth.version.min(protocol::MAX_VERSION);
-        let mut name = Props::new();
-        name.set(Prop::ApplicationName, c"IP-KVM OS Services");
-        let _: SetClientNameReply = capture.ask(&Command::SetClientName(name))?;
-        let server: ServerInfo = capture.ask(&Command::GetServerInfo)?;
-        capture.output = server.default_sink_name.ok_or("there is no output")?;
+    fn start(mut connection: Connection) -> Result<Self, Box<dyn Error>> {
+        let server: ServerInfo = connection.ask(&Command::GetServerInfo)?;
+        let output = server.default_sink_name.ok_or("there is no output")?;
+        let mut capture = Self { connection, output };
         let monitor = CString::new([capture.output.as_bytes(), b".monitor"].concat())?;
         let request = Command::CreateRecordStream(stream(monitor.clone()));
-        let stream: CreateRecordStreamReply = capture.ask(&request)?;
+        let stream: CreateRecordStreamReply = capture.connection.ask(&request)?;
         // A rule of the sound server can pick another source for this program,
         // which can be a microphone.
         if stream.sink_name != Some(monitor) {
@@ -82,8 +50,9 @@ impl Capture {
         }
         // The answers come between the sound. The second one tells of an
         // output that became the default before the first one counted.
-        capture.tell(SUBSCRIBE, &Command::Subscribe(SubscriptionMask::SERVER))?;
-        capture.tell(DEFAULT_OUTPUT, &Command::GetServerInfo)?;
+        let subscribe = Command::Subscribe(SubscriptionMask::SERVER);
+        capture.connection.tell(SUBSCRIBE, &subscribe)?;
+        capture.ask_for_default()?;
         Ok(capture)
     }
 
@@ -96,15 +65,16 @@ impl Capture {
     /// to `samples`. There is none in many of them. False when no message came
     /// for a while, as from an output that is suspended or only starts.
     pub fn read(&mut self, samples: &mut Vec<f32>) -> Result<bool, Box<dyn Error>> {
-        match self.server.fill_buf() {
+        let server = &mut self.connection.server;
+        match server.fill_buf() {
             Ok([]) => return Err("the sound server left".into()),
             Ok(_) => {}
             Err(error) if is_timeout(&error) => return Ok(false),
             Err(error) => return Err(error.into()),
         }
-        let header = protocol::read_descriptor(&mut self.server)?;
+        let header = protocol::read_descriptor(server)?;
         let mut message = vec![0; header.length as usize];
-        self.server.read_exact(&mut message)?;
+        server.read_exact(&mut message)?;
         if header.channel == COMMANDS {
             self.obey(&message)?;
             return Ok(true);
@@ -118,15 +88,16 @@ impl Capture {
     /// is over.
     fn obey(&mut self, mut message: &[u8]) -> Result<(), Box<dyn Error>> {
         // One that cannot be read is one that this does not wait for.
-        let Ok((number, command)) = Command::read_tag_prefixed(&mut message, self.version) else {
+        let version = self.connection.version;
+        let Ok((number, command)) = Command::read_tag_prefixed(&mut message, version) else {
             return Ok(());
         };
         match command {
             Command::Error(error) => Err(format!("the sound server refuses: {error:?}").into()),
             Command::RecordStreamKilled(_) => Err("the output is gone".into()),
-            Command::SubscribeEvent(_) => self.tell(DEFAULT_OUTPUT, &Command::GetServerInfo),
+            Command::SubscribeEvent(_) => self.ask_for_default(),
             Command::Reply if number == DEFAULT_OUTPUT => {
-                let mut answer = TagStructReader::new(&mut message, self.version);
+                let mut answer = TagStructReader::new(&mut message, version);
                 let server: ServerInfo = answer.read()?;
                 if server.default_sink_name.as_ref() != Some(&self.output) {
                     return Err("another output is the default".into());
@@ -137,22 +108,10 @@ impl Capture {
         }
     }
 
-    /// Sends a request, whose answer `obey` gets with this number.
-    fn tell(&mut self, number: u32, request: &Command) -> Result<(), Box<dyn Error>> {
-        let server = self.server.get_mut();
-        Ok(protocol::write_command_message(
-            server,
-            number,
-            request,
-            self.version,
-        )?)
-    }
-
-    /// Sends a request and waits for its answer, before there is any sound.
-    fn ask<Answer: CommandReply>(&mut self, request: &Command) -> Result<Answer, Box<dyn Error>> {
-        self.tell(0, request)?;
-        let (_, answer) = protocol::read_reply_message(&mut self.server, self.version)?;
-        Ok(answer)
+    /// Asks for the output that is the default now. `obey` gets the answer.
+    fn ask_for_default(&mut self) -> Result<(), Box<dyn Error>> {
+        self.connection
+            .tell(DEFAULT_OUTPUT, &Command::GetServerInfo)
     }
 }
 
@@ -195,11 +154,12 @@ fn is_timeout(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::direct::pulse::PATIENCE;
     use pulseaudio::protocol::{
-        read_command_message, write_memblock, write_reply_message, SubscriptionEvent,
-        SubscriptionEventFacility, SubscriptionEventType,
+        read_command_message, write_memblock, write_reply_message, AuthReply, CommandReply,
+        SetClientNameReply, SubscriptionEvent, SubscriptionEventFacility, SubscriptionEventType,
     };
-    use std::{ffi::CStr, thread};
+    use std::{ffi::CStr, io::BufReader, os::unix::net::UnixStream, thread};
 
     const VERSION: u16 = protocol::MAX_VERSION;
 
@@ -282,7 +242,8 @@ mod tests {
             assert!(stream.flags.no_move);
             serve(&mut server);
         });
-        (Capture::start(socket).unwrap(), server)
+        let connection = Connection::start(socket).unwrap();
+        (Capture::start(connection).unwrap(), server)
     }
 
     /// Reads until the capture ends, and returns why, with the sound before.
@@ -330,7 +291,8 @@ mod tests {
             capture: BufReader::new(other),
         };
         let server = thread::spawn(move || server.accept(c"microphone"));
-        assert!(Capture::start(socket).is_err());
+        let connection = Connection::start(socket).unwrap();
+        assert!(Capture::start(connection).is_err());
         server.join().unwrap();
     }
 
