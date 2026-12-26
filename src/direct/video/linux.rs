@@ -20,7 +20,7 @@ impl Source {
         }
     }
 
-    /// A display for the tests, which look at nothing of it.
+    /// The tests only check whether a display is present.
     #[cfg(test)]
     pub fn any() -> Self {
         let output = "DP-1".into();

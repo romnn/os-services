@@ -52,7 +52,7 @@ impl Source {
         Self { id: display.id() }
     }
 
-    /// A display for the tests, which look at nothing of it.
+    /// The tests only check whether a display is present.
     #[cfg(test)]
     pub fn any() -> Self {
         Self { id: 0 }

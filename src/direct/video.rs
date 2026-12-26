@@ -261,9 +261,12 @@ impl Stream {
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         let mut pictures = Vec::new();
         while pictures.is_empty() && !self.abandoned() {
-            let ended = capture.next(keyframe, &mut pictures).err();
-            let late = || (Instant::now() >= deadline).then(|| "no picture came".into());
-            if let Some(reason) = ended.or_else(late) {
+            let tried = if Instant::now() < deadline {
+                capture.next(keyframe, &mut pictures)
+            } else {
+                Err("no picture came".into())
+            };
+            if let Err(reason) = tried {
                 eprintln!("direct: the capture ended: {reason}");
                 break;
             }
