@@ -7,6 +7,7 @@ use super::{
     files::{self, Files},
     input::{self, Control, Input},
     signaling::{self, Signal},
+    sound::{self, Sound},
     video::{Order, Output, Picture, Stream, Video},
     Connection, SHUTDOWN_POLL,
 };
@@ -31,7 +32,7 @@ use str0m::{
     channel::{ChannelData, ChannelId},
     crypto::dtls::SrtpProfile,
     format::{Codec, PayloadParams},
-    media::{MediaKind, MediaTime, Mid, Pt},
+    media::{Frequency, MediaKind, MediaTime, Mid, Pt},
     net::{Protocol, Receive},
     Candidate, Event, IceConnectionState, Rtc,
 };
@@ -89,6 +90,7 @@ pub struct Threads {
     pub inputs: mpsc::Sender<input::Session>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
+    pub sounds: mpsc::Sender<sound::Session>,
 }
 
 pub struct Viewer<'a> {
@@ -99,6 +101,8 @@ pub struct Viewer<'a> {
     rtc: Rtc,
     phase: Phase,
     track: Option<Mid>,
+    /// The track for the sound, if the viewer wants any.
+    sound_track: Option<Mid>,
     bandwidth: Bitrate,
     /// Whether the viewer needs a keyframe to go on.
     keyframe: bool,
@@ -128,6 +132,8 @@ enum Phase {
         input: Input,
         clipboard: Clipboard,
         files: Files,
+        /// None while the viewer has no track for it that takes Opus.
+        sound: Option<(Pt, Sound)>,
     },
     /// Another viewer takes its place. This one gets to know that, until
     /// this deadline: otherwise it connects again, and the two replace each
@@ -152,6 +158,9 @@ impl<'a> Viewer<'a> {
             .enable_h265(true)
             .enable_h264(true)
             .set_rtcp_report_interval_video(REPORT_INTERVAL)
+            // Each packet of sound repeats the one before, so that a loss is
+            // made good 10 ms later instead of heard.
+            .enable_opus(true, true)
             .enable_bwe(Some(FIRST_ESTIMATE))
             // The mean of three seconds is too old to follow a network that
             // got slower.
@@ -166,6 +175,7 @@ impl<'a> Viewer<'a> {
             rtc,
             phase: Phase::Setup { until: now + SETUP },
             track: None,
+            sound_track: None,
             bandwidth: FIRST_ESTIMATE,
             keyframe: false,
             calls: None,
@@ -261,6 +271,7 @@ impl<'a> Viewer<'a> {
 
     /// Passes on what the threads have for the viewer.
     fn pass_on(&mut self) -> Result<(), Box<dyn Error>> {
+        self.send_sound()?;
         self.send_pictures()?;
         self.serve_input()?;
         self.serve_clipboard();
@@ -299,6 +310,10 @@ impl<'a> Viewer<'a> {
             Event::MediaAdded(media) if media.kind == MediaKind::Video => {
                 self.track = Some(media.mid);
                 self.start_video()?;
+            }
+            Event::MediaAdded(media) => {
+                self.sound_track = Some(media.mid);
+                self.start_sound()?;
             }
             Event::Connected => self.start_video()?,
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
@@ -343,7 +358,7 @@ impl<'a> Viewer<'a> {
         }
         let codecs: Vec<_> = [VideoCodec::H265, VideoCodec::H264]
             .into_iter()
-            .filter(|&codec| self.payload(codec).is_some())
+            .filter(|&codec| self.video_payload(codec).is_some())
             .collect();
         if codecs.is_empty() {
             return Err("the viewer takes neither H.265 nor H.264".into());
@@ -361,20 +376,39 @@ impl<'a> Viewer<'a> {
             input,
             clipboard,
             files,
+            sound: None,
         };
+        self.start_sound()
+    }
+
+    /// Starts the sound once the viewer sees the screen and the track for the
+    /// sound is known, which come in either order.
+    fn start_sound(&mut self) -> Result<(), Box<dyn Error>> {
+        let payload = self.payload(self.sound_track, Codec::Opus);
+        if let (Phase::Showing { sound, .. }, Some(payload)) = (&mut self.phase, payload) {
+            let (packets, session) = Sound::new();
+            self.threads.sounds.send(session)?;
+            *sound = Some((payload, packets));
+        }
         Ok(())
     }
 
     /// How the viewer wants pictures of this codec marked, if it takes them.
-    fn payload(&mut self, codec: VideoCodec) -> Option<Pt> {
-        let wanted = match codec {
+    fn video_payload(&mut self, codec: VideoCodec) -> Option<Pt> {
+        let codec = match codec {
             VideoCodec::H264 => Codec::H264,
             VideoCodec::H265 => Codec::H265,
         };
-        let writer = self.rtc.writer(self.track?)?;
+        self.payload(self.track, codec)
+    }
+
+    /// How the viewer wants what this track carries in `codec` marked, if it
+    /// takes that.
+    fn payload(&mut self, track: Option<Mid>, codec: Codec) -> Option<Pt> {
+        let writer = self.rtc.writer(track?)?;
         let payload = writer
             .payload_params()
-            .find(|params| params.spec().codec == wanted)
+            .find(|params| params.spec().codec == codec)
             .map(PayloadParams::pt);
         payload
     }
@@ -610,6 +644,23 @@ impl<'a> Viewer<'a> {
         Ok(self.connection.socket.send(Message::text(message))?)
     }
 
+    fn send_sound(&mut self) -> Result<(), Box<dyn Error>> {
+        while let Phase::Showing { sound, .. } = &self.phase {
+            let Some((payload, packet)) = sound
+                .as_ref()
+                .and_then(|(payload, sound)| Some((*payload, sound.next()?)))
+            else {
+                break;
+            };
+            let time = MediaTime::new(packet.position, Frequency::FORTY_EIGHT_KHZ);
+            let writer = self.sound_track.and_then(|track| self.rtc.writer(track));
+            let writer = writer.ok_or("the viewer takes no more sound")?;
+            writer.write(payload, Instant::now(), time, packet.data)?;
+            self.drain()?;
+        }
+        Ok(())
+    }
+
     fn send_pictures(&mut self) -> Result<(), Box<dyn Error>> {
         while let Phase::Showing { video, input, .. } = &mut self.phase {
             match video.next()? {
@@ -621,7 +672,7 @@ impl<'a> Viewer<'a> {
                     source,
                 }) => {
                     input.show(Some(source))?;
-                    self.payload = self.payload(codec);
+                    self.payload = self.video_payload(codec);
                     self.size = Some((width, height));
                     self.report_state();
                 }
