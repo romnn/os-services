@@ -149,8 +149,8 @@ impl Stream {
         self.orders.try_recv() == Err(mpsc::TryRecvError::Disconnected)
     }
 
-    /// Opens the display with the first codec that the GPU has an encoder
-    /// for, and announces it. None when the viewer is gone.
+    /// Opens the display with the first codec that this computer has an
+    /// encoder for, and announces it. None when the viewer is gone.
     fn open(&self, display: &Display, kbps: i32) -> Result<Option<Box<dyn Capture>>, KmsFailure> {
         let mut failure = KmsFailure::EncoderUnavailable;
         for &codec in &self.codecs {

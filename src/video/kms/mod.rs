@@ -2,10 +2,14 @@
 //! GPU's encoder (VAAPI, or NVENC through CUDA on NVIDIA's driver) without
 //! touching a CPU core, and the worker pulls them itself: the streaming
 //! thread submits nothing. NVIDIA's X server has no scanout to grab, so there
-//! the frames are copies of the X screen (`x11_nvenc`).
+//! the frames are copies of the X screen (`x11_nvenc`). Where the GPU has no
+//! encoder, as in most virtual machines, the CPU reads the scanout and encodes
+//! it (`software`).
 
 mod capture;
 pub mod capture_test;
+mod openh264;
+mod software;
 mod target;
 mod x11_nvenc;
 
