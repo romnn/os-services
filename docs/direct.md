@@ -55,21 +55,33 @@ journalctl --user -u ipkvm-os-services-direct
    | see the screen | **Screen & System Audio Recording** |
    | use the keyboard and the mouse | **Accessibility** |
 
-   macOS 27.0 to 27.2 calls the second one **Device Control and Data Access**, and from 27.3 on it is **System & App Protection Override**. There you add the app to the list yourself, for all apps.
+   macOS 27.0 to 27.2 calls the second one **Device Control and Data Access**. From 27.3 on it is **System & App Protection Override**. If the app is not in that list, add it. Then click **Bypass System Protections**: with **Choose Apps**, macOS limits the app, and so the viewer, to the apps that you select.
 
-4. Run the command of step 2 again. The log, `~/Library/Logs/IP-KVM OS Services/direct.log`, says which permission is still missing. Without the first one a viewer gets no picture, and without the second one it can only watch.
+4. Run the command of step 2 again. The log, `~/Library/Logs/IP-KVM OS Services/direct.log`, says which permission is still missing. Without the first one a viewer gets no picture. Without the second one it cannot type or click, but it still sees the screen, exchanges clipboard text and sends files to the Mac.
 
-If you start the service in a terminal instead, macOS asks for the permissions of the terminal, and then gives them to every program that you start there.
+If you start the service in a terminal instead, macOS can ask for the permissions of the terminal. Turn on the app that it names.
 
-macOS 15 and later asks again from time to time whether the app may go on recording the screen. Until you allow that at the Mac, a viewer may get no picture. macOS knows an app that was not signed with a Developer ID by its exact build, so after an update of such a one, remove it from both lists and add it again.
+macOS 15 and later asks again from time to time whether the app may go on recording the screen. Until you allow that at the Mac, a viewer may get no picture.
 
-The viewer gets the picture with every pixel of a Retina display. The display turns on when a viewer connects, and stays on while it is there.
+The viewer sees the main display. When another one becomes that, for example after you unplug a dock, the picture and the mouse follow. The picture is as sharp as macOS draws the desktop, also on a Retina display. The display turns on when a viewer connects, and stays on while it is there.
 
 These do not work:
 
 - Nobody can connect before you sign in to the Mac, which includes the time after a restart.
 - A Mac without a display has no picture. An HDMI plug that stands in for a display helps.
 - A Mac that sleeps cannot be reached. To keep it awake, look for **Prevent automatic sleeping** in the energy or battery settings.
+
+### Update or remove on a Mac
+
+To update, replace the app in **Applications**. Then run the command of step 2 again: until then, the old version goes on running. Opening the app is not enough, because that starts the service for a KVM.
+
+A build that is not signed with a Developer ID loses both permissions with each new version. Remove it from both lists in the settings, and allow it again.
+
+To remove the service, run this before you delete the app:
+
+```sh
+"/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services" --uninstall-service --serve
+```
 
 ## Virtual machines
 
@@ -131,13 +143,18 @@ A file that you drop on the viewer's window is saved in your Downloads folder on
 
 ## Who can connect
 
-**Every computer of the tailnet that can reach the port sees and controls the desktop, hears its sound, and reads its clipboard.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
+**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it and, on Linux, hears its sound.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
 
 The service refuses:
 
 - to listen on any other address, such as one of the local network
-- everything that does not come in through Tailscale's network interface, and connections from other users of the same computer. On Linux the interface is `tailscale0`, and on a Mac the `utun` one that has an address in `fd7a:115c:a1e0::/48`
+- connections from other users of the same computer
 - connections from web pages
+- on Linux, everything that does not come in through Tailscale's network interface, `tailscale0`
+
+A Mac has no such name to go by. There the service listens at the address of the first `utun` interface that has one in Tailscale's range `fd7a:115c:a1e0::/48`. macOS drops packets for that address that come in elsewhere, unless the Mac forwards packets for other computers.
+
+When you switch Tailscale to another tailnet, its computers can connect, and those of the one before cannot. Tailscale needs a network interface on the computer: with its [userspace networking](https://tailscale.com/docs/concepts/userspace-networking) the service only waits.
 
 The firewall of the computer must let the port through on that interface, for TCP and UDP. That of macOS asks whether the app may accept connections, if you turned it on. While your service does not run, another user of the computer can listen at its port, and a viewer cannot tell the difference.
 
