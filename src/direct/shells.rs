@@ -189,7 +189,11 @@ mod tests {
     use super::*;
     use crate::protocol::TERMINAL_OUTPUT_WINDOW;
     use mio::{Poll, Token};
-    use std::{fs, thread, time::Instant};
+    use std::{
+        process::{Command, Stdio},
+        thread,
+        time::Instant,
+    };
     use str0m::{channel::ChannelConfig, Rtc};
 
     const SIZE: &str = r#"{"rows": 33, "cols": 101}"#;
@@ -236,6 +240,13 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Whether the process with this number is there.
+    fn runs(process: u32) -> bool {
+        let mut kill = Command::new("kill");
+        kill.args(["-0", &process.to_string()]);
+        kill.stderr(Stdio::null()).status().unwrap().success()
     }
 
     #[test]
@@ -301,20 +312,20 @@ mod tests {
                 number = parts.find_map(|(number, _)| number.parse::<u32>().ok());
                 number.is_some()
             });
-            (channel, format!("/proc/{}", number.unwrap()))
+            (channel, number.unwrap())
         };
         let (closed, first) = start();
         let (_, second) = start();
-        assert!(fs::exists(&first).unwrap() && fs::exists(&second).unwrap());
+        assert!(runs(first) && runs(second));
 
         shells.channel_closed(closed);
-        wait_until(|| !fs::exists(&first).unwrap());
-        assert!(fs::exists(&second).unwrap());
+        wait_until(|| !runs(first));
+        assert!(runs(second));
         // It says nothing about a channel that the viewer closed.
         assert!(shells.next(0).is_empty());
 
         drop(shells);
-        wait_until(|| !fs::exists(&second).unwrap());
+        wait_until(|| !runs(second));
     }
 
     #[test]
