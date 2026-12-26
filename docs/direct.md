@@ -6,10 +6,10 @@ This is experimental. Use [jetkvm-desktop](https://github.com/romnn/jetkvm-deskt
 
 1. Let your user capture the screen: run the last two commands of [Install on Linux](install.md#linux), then sign out and in again. Under NVIDIA's X server this is not needed.
 
-2. On the computer to show, start the service with its Tailscale address and a free port:
+2. On the computer to show, start the service:
 
    ```sh
-   ipkvm-os-services --serve "$(tailscale ip -4):8080"
+   ipkvm-os-services --serve
    ```
 
 3. On another computer of the tailnet, connect to it:
@@ -20,7 +20,23 @@ This is experimental. Use [jetkvm-desktop](https://github.com/romnn/jetkvm-deskt
 
    Without an address, it lists the computers of the tailnet that run the service at port 8080.
 
-The service runs until you stop it with Ctrl+C. It shows the primary display, or the first one where the desktop names none. It serves one viewer at a time, and a new one takes the place of the one before.
+The service listens at port 8080 of the computer's Tailscale address, for example `100.64.0.7:8080`, and runs until you stop it with Ctrl+C. It waits for Tailscale, and listens again when that starts again or gives the computer another address. `--serve <address>:<port>` makes it listen at another port. It shows the primary display, or the first one where the desktop names none. It serves one viewer at a time, and a new one takes the place of the one before.
+
+## Start with the desktop
+
+To have the service start each time you sign in, register it:
+
+```sh
+ipkvm-os-services --install-service --serve
+```
+
+This needs systemd. A window manager without a desktop environment, such as sway or i3, may not start the service. Then add the same command to its configuration, as [for a KVM](install.md#window-managers-and-computers-without-systemd). The log is in the journal:
+
+```sh
+journalctl --user -u ipkvm-os-services-direct
+```
+
+`--uninstall-service --serve` removes it. The service for a KVM is another one, so a computer can have both, and neither ends with the other. Nobody can connect before you sign in.
 
 ## Keyboard and mouse
 
@@ -52,6 +68,6 @@ The service refuses:
 - everything that does not come in through Tailscale's network interface, `tailscale0`, and connections from other users of the same computer
 - connections from web pages
 
-The firewall of the computer must let the port through on that interface, for TCP and UDP. Start the service again after Tailscale was restarted.
+The firewall of the computer must let the port through on that interface, for TCP and UDP. While your service does not run, another user of the computer can listen at its port, and a viewer cannot tell the difference.
 
 `--serve 127.0.0.1:8080` tries it on one computer. Every user of that computer can then connect.
