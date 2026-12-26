@@ -97,7 +97,14 @@ The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then sh
    jetkvm-desktop <address>:8080
    ```
 
-After `brew upgrade`, run the command of step 5 again, because the version before runs until then. If the service then says that the installed capture helper is older than it, run the first command of step 3 again.
+The version before runs until the service starts again, so upgrade with both commands:
+
+```sh
+brew upgrade os-services
+ipkvm-os-services --install-service --serve
+```
+
+If the service then says that the installed capture helper is older than it, run the first command of step 3 again.
 
 Before `brew uninstall`, stop the service with `ipkvm-os-services --uninstall-service --serve`. [Remove](install.md#remove) says how to delete the capture helper.
 

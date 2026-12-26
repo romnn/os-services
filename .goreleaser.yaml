@@ -1,8 +1,8 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
 # Releases the Linux program for Homebrew. It packs the files of the AppImage
 # in dist/, so both have the same program, libraries and notices. To try it:
-#   cargo xtask docker
-#   TAP_GITHUB_TOKEN= goreleaser release --snapshot --clean
+#   rm -rf dist && cargo xtask docker
+#   goreleaser release --snapshot --clean
 version: 2
 project_name: os-services
 # dist/ holds the AppImage.
@@ -15,9 +15,16 @@ before:
       sh -c 'cd target/x86_64-unknown-linux-gnu/release && rm -rf squashfs-root &&
       ../../../dist/*.AppImage --appimage-extract >/dev/null &&
       cp squashfs-root/usr/bin/ipkvm-os-services .'
+    # The FFmpeg source that the program is linked with, as vcpkg downloads it.
+    - >-
+      sh -c 'cd target/x86_64-unknown-linux-gnu/release &&
+      port=../../../vendor/vcpkg/ports/ffmpeg &&
+      curl --fail --silent --show-error --location --output ffmpeg-source.tar.gz
+      "https://github.com/ffmpeg/ffmpeg/archive/n$(jq -r .version $port/vcpkg.json).tar.gz" &&
+      echo "$(sed -n "s/^ *SHA512 //p" $port/portfile.cmake)  ffmpeg-source.tar.gz" | sha512sum --check'
 
 builds:
-  - id: &bin ipkvm-os-services
+  - id: ipkvm-os-services
     builder: rust
     # The program finds its other files in ../lib.
     binary: bin/ipkvm-os-services
@@ -28,9 +35,7 @@ builds:
     flags: [--package=ipkvm-os-services]
 
 archives:
-  - ids: [*bin]
-    formats: [tar.gz]
-    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+  - name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - LICENSE
       - src: target/x86_64-unknown-linux-gnu/release/squashfs-root/usr/lib
@@ -40,6 +45,13 @@ archives:
 
 checksum:
   name_template: checksums.txt
+
+release:
+  # A run that failed after the upload, as on the way to the tap, can run again.
+  replace_existing_artifacts: true
+  extra_files:
+    # As its licence asks. The patches are in vendor/vcpkg/ports/ffmpeg.
+    - glob: target/x86_64-unknown-linux-gnu/release/ffmpeg-source.tar.gz
 
 changelog:
   use: github
@@ -71,5 +83,3 @@ homebrew_casks:
       name: homebrew-tap
       branch: main
       token: "{{ .Env.TAP_GITHUB_TOKEN }}"
-      pull_request:
-        enabled: false
