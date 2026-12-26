@@ -19,12 +19,14 @@ mod video;
 mod viewer;
 
 use mio::{net::UdpSocket, Interest, Poll, Token, Waker};
+use nix::poll::{PollFd, PollFlags};
 use serde_json::json;
 use socket2::Type;
 use std::{
     error::Error,
     io::{self, BufRead as _, BufReader, Read as _, Write as _},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    os::fd::AsFd as _,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -113,8 +115,7 @@ impl Door {
         let refused = |error| io::Error::other(format!("cannot listen at {address}: {error}"));
         let listener = access::bind(&place, port, Type::STREAM).map_err(refused)?;
         listener.listen(BACKLOG)?;
-        // `accept` looks around after this time.
-        listener.set_read_timeout(Some(SHUTDOWN_POLL))?;
+        listener.set_nonblocking(true)?;
         let udp = access::bind(&place, port, Type::DGRAM).map_err(refused)?;
         udp.set_nonblocking(true)?;
         eprintln!("direct: waiting for a viewer at {address}");
@@ -208,10 +209,11 @@ fn accept(
     waker: &Arc<Waker>,
     shutdown: &AtomicBool,
 ) {
+    use io::ErrorKind::{Interrupted, WouldBlock};
     while !shutdown.load(Ordering::Relaxed) && door.is_open() {
-        let stream = match door.listener.accept() {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            accepted => accepted.map(|(stream, _)| stream),
+        let stream = match next_connection(&door.listener) {
+            Err(error) if matches!(error.kind(), Interrupted | WouldBlock) => continue,
+            stream => stream,
         };
         let (stream, peer) = match stream.map_err(Into::into).and_then(admit) {
             Ok(admitted) => admitted,
@@ -231,6 +233,17 @@ fn accept(
             Err(error) => eprintln!("direct: refused a connection: {error}"),
         });
     }
+}
+
+/// Waits for the next connection, until it is time to look for a shutdown.
+/// The listener itself can only wait for ever on some systems.
+fn next_connection(listener: &TcpListener) -> io::Result<TcpStream> {
+    let mut ready = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+    nix::poll::poll(&mut ready, SHUTDOWN_POLL.as_millis() as u16)?;
+    let (stream, _) = listener.accept()?;
+    // On some systems it takes from the listener that it does not wait.
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 /// Passes on a connection from a computer that may connect, and its address.
@@ -283,4 +296,42 @@ fn answer_status(mut stream: &TcpStream) -> io::Result<()> {
          Connection: close\r\n\r\n{status}",
         status.len()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connections_are_taken_until_the_shutdown() {
+        // The system picks a free port.
+        let door = Door::open(Some("127.0.0.1:0".parse().unwrap())).unwrap();
+        let address = door.listener.local_addr().unwrap();
+        let poll = Poll::new().unwrap();
+        let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (viewers, _arrivals) = mpsc::channel();
+        let (sender, ended) = mpsc::channel();
+        thread::spawn({
+            let shutdown = shutdown.clone();
+            move || {
+                accept(&door, viewers, &waker, &shutdown);
+                sender.send(()).unwrap();
+            }
+        });
+
+        for _ in 0..2 {
+            let mut stream = TcpStream::connect(address).unwrap();
+            // The answer waits for the end of the request.
+            stream.write_all(STATUS_REQUEST).unwrap();
+            thread::sleep(Duration::from_millis(20));
+            stream.write_all(b"HTTP/1.1\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+        }
+
+        shutdown.store(true, Ordering::Relaxed);
+        ended.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
 }
