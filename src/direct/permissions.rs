@@ -26,7 +26,10 @@ pub fn screen() -> Result<(), String> {
         return Ok(());
     }
     screen_recording::request_once();
-    Err(missing("see the screen", "Screen & System Audio Recording"))
+    Err(missing(
+        "see the screen",
+        "Screen & System Audio Recording (up to macOS 13 Screen Recording)",
+    ))
 }
 
 /// An error while this program may not post events of the keyboard and the
