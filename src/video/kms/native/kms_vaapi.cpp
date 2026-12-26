@@ -147,6 +147,10 @@ KmsOpenFailure build_frames(KmsEncoder *self, const drmtap_dmabuf_desc &desc) {
     return KMS_FORMAT_UNSUPPORTED;
   }
   const char *node = self->capture.lib->render_node(self->capture.ctx);
+  if (!node) {
+    LOG_ERROR("the GPU has no render node, and so no encoder");
+    return KMS_ENCODER_UNAVAILABLE;
+  }
   int ret = av_hwdevice_ctx_create(&self->device_ref, AV_HWDEVICE_TYPE_DRM,
                                    node, nullptr, 0);
   // A denied render node is reported by its failure code alone: the probes
@@ -236,7 +240,12 @@ KmsOpenFailure build_graph(KmsEncoder *self) {
   }
   if ((ret = avfilter_graph_config(self->graph, nullptr)) < 0) {
     LOG_ERROR("graph config failed: " + std::to_string(ret));
-    return KMS_PIPELINE_FAILED;
+    // The graph opens the VAAPI driver, and does not say that this failed.
+    AVBufferRef *driver = nullptr;
+    const bool opens = av_hwdevice_ctx_create_derived(&driver, AV_HWDEVICE_TYPE_VAAPI,
+                                                      self->device_ref, 0) >= 0;
+    av_buffer_unref(&driver);
+    return opens ? KMS_PIPELINE_FAILED : KMS_ENCODER_UNAVAILABLE;
   }
 
   if (self->cursor.init(av_buffersink_get_hw_frames_ctx(self->sink),

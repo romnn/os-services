@@ -32,9 +32,9 @@ These are the pictures a second while the screen scrolls, measured in a virtual 
 | 2560x1440 | 40 to 55 | 55 |
 | 3840x2160 | 15 | 20 to 25 |
 
-That takes one core, and up to two on a larger screen. When the processor is too slow, there are fewer pictures, and none waits in a queue. While nothing changes on the screen, the service takes about a seventh of a core.
+That takes one core, and up to two on a larger screen. When the processor is too slow, there are fewer pictures, and none waits in a queue. While nothing changes on the screen, the service takes a tenth of a core, and a quarter at 3840x2160.
 
-The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then shows a `card0` or `card1`. Tested are the displays virtio (without 3D acceleration), QXL and standard VGA of QEMU. A display larger than 3840x2160 has no video.
+The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then shows a `card0` or `card1`. Tested are the displays virtio, with and without 3D acceleration, QXL and standard VGA of QEMU. A display larger than 3840x2160 has no video.
 
 ## Keyboard and mouse
 

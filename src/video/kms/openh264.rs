@@ -5,10 +5,10 @@
 use openh264_sys2::{
     source::APILoader, videoFormatI420, videoFrameTypeIDR, ISVCEncoder, ISVCEncoderVtbl,
     SBitrateInfo, SEncParamExt, SEncoderStatistics, SFrameBSInfo, SSourcePicture,
-    CAMERA_VIDEO_REAL_TIME, CONSTANT_ID, ENCODER_OPTION, ENCODER_OPTION_BITRATE,
-    ENCODER_OPTION_DATAFORMAT, ENCODER_OPTION_FRAME_RATE, ENCODER_OPTION_GET_STATISTICS,
-    ENCODER_OPTION_TRACE_LEVEL, LOW_COMPLEXITY, PRO_MAIN, RC_BITRATE_MODE, SM_FIXEDSLCNUM_SLICE,
-    SPATIAL_LAYER_ALL, WELS_LOG_ERROR,
+    CAMERA_VIDEO_REAL_TIME, CM_SMPTE170M, CONSTANT_ID, CP_SMPTE170M, ENCODER_OPTION,
+    ENCODER_OPTION_BITRATE, ENCODER_OPTION_DATAFORMAT, ENCODER_OPTION_FRAME_RATE,
+    ENCODER_OPTION_GET_STATISTICS, ENCODER_OPTION_TRACE_LEVEL, LOW_COMPLEXITY, PRO_MAIN,
+    RC_BITRATE_MODE, SM_FIXEDSLCNUM_SLICE, SPATIAL_LAYER_ALL, TRC_SMPTE170M, WELS_LOG_ERROR,
 };
 use std::{ptr, thread};
 use yuv::YuvPlanarImageMut;
@@ -16,16 +16,15 @@ use yuv::YuvPlanarImageMut;
 /// The bounds of the quantizer. At the lower one, text looks like the
 /// original. Without it a still picture is refined far beyond that, and the
 /// next one that changes much is encoded as finely: on a page of small text it
-/// is nearly twice as large. The upper one is where OpenH264 stops by itself
-/// unless it is given the lower one.
+/// is nearly twice as large. The upper one is OpenH264's own, which it gives up
+/// for 51 once the lower one is given: text that scrolls is then far coarser.
 const FINEST_QUANTIZER: i32 = 24;
 const COARSEST_QUANTIZER: i32 = 42;
 /// Enough to show 1920x1080 at the full rate. The desktop needs the rest of the
 /// processor.
 const MOST_THREADS: usize = 4;
-/// The coefficients of BT.601 in the numbering of H.264, as the hardware
-/// encoders name them.
-const BT601: u8 = 6;
+/// Only the type of a function says that it can be missing.
+const COMPLETE: &str = "every OpenH264 encoder has all functions";
 
 /// An encoder, and the picture it gave last.
 pub struct OpenH264 {
@@ -60,38 +59,47 @@ impl OpenH264 {
             unit: Vec::new(),
         };
         // Its notes on the parameters do not belong in the service's log.
-        this.set(ENCODER_OPTION_TRACE_LEVEL, WELS_LOG_ERROR);
+        // SAFETY: the option is an int.
+        unsafe { this.set(ENCODER_OPTION_TRACE_LEVEL, WELS_LOG_ERROR) };
         let threads = thread::available_parallelism().map_or(1, usize::from);
         let parameters = this.parameters(framerate, kbps, threads.min(MOST_THREADS));
+        let open = this.table().InitializeExt.expect(COMPLETE);
         // SAFETY: the encoder lives until drop, and only reads the parameters.
-        let opened = unsafe { this.call(|encoder| encoder.InitializeExt)(encoder, &parameters) };
+        let opened = unsafe { open(encoder, &parameters) };
         if opened != 0 {
             let (width, height) = size;
             eprintln!("OpenH264 refused {width}x{height}: {opened}");
             return None;
         }
-        this.set(ENCODER_OPTION_DATAFORMAT, videoFormatI420);
+        // SAFETY: the option is an int.
+        unsafe { this.set(ENCODER_OPTION_DATAFORMAT, videoFormatI420) };
         Some(this)
     }
 
-    /// One of the encoder's functions, which its C++ interface has in a table.
-    fn call<F>(&self, function: impl FnOnce(&ISVCEncoderVtbl) -> Option<F>) -> F {
+    /// The encoder's functions, which its C++ interface has in a table.
+    fn table(&self) -> &ISVCEncoderVtbl {
         // SAFETY: the encoder is live until drop, and points to its table.
-        let table = unsafe { &**self.encoder };
-        function(table).expect("every OpenH264 encoder has all functions")
+        unsafe { &**self.encoder }
     }
 
-    fn set<T>(&mut self, option: ENCODER_OPTION, mut value: T) -> bool {
+    /// Sets an option, and tells whether the encoder took the value.
+    ///
+    /// # Safety
+    ///
+    /// `T` is the type that OpenH264 has for the option.
+    unsafe fn set<T>(&mut self, option: ENCODER_OPTION, mut value: T) -> bool {
+        let set = self.table().SetOption.expect(COMPLETE);
         let value = ptr::from_mut(&mut value).cast();
-        // SAFETY: each caller gives the type that OpenH264 has for the option,
-        // which it copies.
-        unsafe { self.call(|encoder| encoder.SetOption)(self.encoder, option, value) == 0 }
+        // SAFETY: the encoder is live until drop. It copies the value, which
+        // has the right type as the caller promises.
+        unsafe { set(self.encoder, option, value) == 0 }
     }
 
     fn parameters(&self, framerate: i32, kbps: i32, threads: usize) -> SEncParamExt {
         let mut parameters = SEncParamExt::default();
-        // SAFETY: the encoder is live, and fills in the parameters.
-        unsafe { self.call(|encoder| encoder.GetDefaultParams)(self.encoder, &mut parameters) };
+        let fill_in = self.table().GetDefaultParams.expect(COMPLETE);
+        // SAFETY: the encoder is live until drop, and writes the parameters.
+        unsafe { fill_in(self.encoder, &mut parameters) };
         // The mode for screens takes two to three times as long, and a page of
         // text that scrolls looks worse in it.
         parameters.iUsageType = CAMERA_VIDEO_REAL_TIME;
@@ -126,9 +134,9 @@ impl OpenH264 {
         layer.sSliceArgument.uiSliceNum = threads as u32;
         layer.bVideoSignalTypePresent = true;
         layer.bColorDescriptionPresent = true;
-        layer.uiColorPrimaries = BT601;
-        layer.uiTransferCharacteristics = BT601;
-        layer.uiColorMatrix = BT601;
+        layer.uiColorPrimaries = CP_SMPTE170M as u8;
+        layer.uiTransferCharacteristics = TRC_SMPTE170M as u8;
+        layer.uiColorMatrix = CM_SMPTE170M as u8;
         parameters
     }
 
@@ -138,8 +146,11 @@ impl OpenH264 {
             iLayer: SPATIAL_LAYER_ALL,
             iBitrate: kbps * 1000,
         };
-        self.set(ENCODER_OPTION_BITRATE, bitrate)
-            && self.set(ENCODER_OPTION_FRAME_RATE, framerate as f32)
+        // SAFETY: the first option is this struct, and the second a float.
+        unsafe {
+            self.set(ENCODER_OPTION_BITRATE, bitrate)
+                && self.set(ENCODER_OPTION_FRAME_RATE, framerate as f32)
+        }
     }
 
     /// Encodes a picture of the size that the encoder was opened for. None
@@ -165,10 +176,11 @@ impl OpenH264 {
             source.iStride[index] = stride as i32;
         }
         if keyframe {
+            let force = self.table().ForceIntraFrame.expect(COMPLETE);
             // SAFETY: the encoder is live until drop.
-            unsafe { self.call(|encoder| encoder.ForceIntraFrame)(self.encoder, true) };
+            unsafe { force(self.encoder, true) };
         }
-        let encode = self.call(|encoder| encoder.EncodeFrame);
+        let encode = self.table().EncodeFrame.expect(COMPLETE);
         // SAFETY: the planes have the size and the strides that `source` names,
         // and are only read, during the call.
         let failure = unsafe { encode(self.encoder, &source, &mut *self.frame) };
@@ -203,7 +215,7 @@ impl OpenH264 {
     /// The mean quantizer of the last picture.
     fn quantizer(&self) -> u32 {
         let mut statistics = SEncoderStatistics::default();
-        let get = self.call(|encoder| encoder.GetOption);
+        let get = self.table().GetOption.expect(COMPLETE);
         let value = ptr::from_mut(&mut statistics).cast();
         // SAFETY: the encoder is live, and fills in statistics of this type.
         unsafe { get(self.encoder, ENCODER_OPTION_GET_STATISTICS, value) };
@@ -213,10 +225,11 @@ impl OpenH264 {
 
 impl Drop for OpenH264 {
     fn drop(&mut self) {
+        let close = self.table().Uninitialize.expect(COMPLETE);
         // SAFETY: the encoder came from WelsCreateSVCEncoder and is used no
         // more.
         unsafe {
-            self.call(|encoder| encoder.Uninitialize)(self.encoder);
+            close(self.encoder);
             APILoader::WelsDestroySVCEncoder(self.encoder);
         }
     }
@@ -230,8 +243,7 @@ mod tests {
 
     const SIZE: (usize, usize) = (320, 240);
 
-    /// A picture with dots in all places. Another `page` has none of
-    /// it at the same place.
+    /// A picture with dots all over, in other places on another `page`.
     fn page(page: u32) -> YuvPlanarImageMut<'static, u8> {
         let (width, height) = (SIZE.0 as u32, SIZE.1 as u32);
         let mut picture = YuvPlanarImageMut::alloc(width, height, YuvChromaSubsampling::Yuv420);

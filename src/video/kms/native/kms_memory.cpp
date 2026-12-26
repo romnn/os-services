@@ -7,11 +7,9 @@
 // and the Rust side learns that there is nothing to encode.
 
 #include <errno.h>
-#include <fcntl.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <string>
@@ -31,28 +29,39 @@ extern "C" {
 
 namespace {
 
-// Whether every framebuffer of the device is plain memory. A device that
-// cannot draw has no other. The GPU of a virtual machine that draws on the
+// The largest picture that OpenH264 encodes, either way up.
+constexpr uint32_t MOST_LONG_SIDE = 3840;
+constexpr uint32_t MOST_SHORT_SIDE = 2160;
+// The largest cursor that the captures draw.
+constexpr uint32_t MOST_CURSOR_SIDE = 1024;
+
+// Whether the framebuffers of the device are plain memory. A device that
+// cannot draw has no others. The GPU of a virtual machine that draws on the
 // host leaves its pictures there.
-bool shows_plain_memory(const KmsCapture &capture, const char *device) {
+bool shows_plain_memory(const KmsCapture &capture) {
   if (!capture.lib->render_node(capture.ctx))
     return true;
-  const int fd = open(device, O_RDWR | O_CLOEXEC);
-  if (fd < 0)
-    return false;
-  bool plain = false;
-  if (drmVersion *version = drmGetVersion(fd)) {
-    uint64_t draws = 0;
-    drm_virtgpu_getparam query = {};
-    query.param = VIRTGPU_PARAM_3D_FEATURES;
-    query.value = uint64_t(uintptr_t(&draws));
-    plain = strcmp(version->name, "virtio_gpu") == 0 &&
-            drmIoctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &query) == 0 && !draws;
-    drmFreeVersion(version);
-  }
-  close(fd);
-  return plain;
+  const int fd = capture.lib->drm_fd(capture.ctx);
+  drmVersion *version = drmGetVersion(fd);
+  const bool virtio = version && strcmp(version->name, "virtio_gpu") == 0;
+  drmFreeVersion(version);
+  uint64_t draws = 0;
+  drm_virtgpu_getparam query = {};
+  query.param = VIRTGPU_PARAM_3D_FEATURES;
+  query.value = uint64_t(uintptr_t(&draws));
+  return virtio && drmIoctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &query) == 0 &&
+         !draws;
 }
+
+bool is_xrgb(uint32_t format) {
+  return format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888;
+}
+
+// Rows of XRGB8888 pixels.
+struct Rows {
+  const uint8_t *data;
+  size_t stride;
+};
 
 // The framebuffers of the display in the memory of this process. To map one
 // for each read would take longer than to read it.
@@ -63,24 +72,30 @@ class Mappings {
   Mappings &operator=(const Mappings &) = delete;
   ~Mappings() { clear(); }
 
-  // The pixels of a framebuffer; nullptr when the CPU cannot map it.
-  const uint8_t *find(const drmtap_dmabuf_desc &desc) {
-    // A mapping keeps its buffer alive, so no other buffer gets its inode.
+  // The rows of a framebuffer in plain memory. Without data when they need
+  // more than a look at that memory, or it cannot be mapped.
+  Rows find(const drmtap_dmabuf_desc &desc) {
+    const bool linear = desc.modifier == DRM_FORMAT_MOD_LINEAR ||
+                        desc.modifier == DRM_FORMAT_MOD_INVALID;
     struct stat file = {};
-    if (fstat(desc.dma_buf_fd, &file) != 0)
-      return nullptr;
-    const size_t size = desc.offsets[0] + size_t(desc.pitches[0]) * desc.height;
-    for (const Mapping &mapping : mappings) {
-      if (mapping.inode == file.st_ino && mapping.size == size)
-        return mapping.data + desc.offsets[0];
-    }
-    void *data = mmap(nullptr, size, PROT_READ, MAP_SHARED, desc.dma_buf_fd, 0);
-    if (data == MAP_FAILED)
-      return nullptr;
-    if (mappings.size() >= MOST)
-      clear();
-    mappings.push_back({file.st_ino, static_cast<uint8_t *>(data), size});
-    return mappings.back().data + desc.offsets[0];
+    if (!linear || !is_xrgb(desc.format) || desc.num_planes > 1 ||
+        desc.hdr_eotf != DRMTAP_EOTF_SDR ||
+        fstat(desc.dma_buf_fd, &file) != 0)
+      return {};
+    const size_t end =
+        desc.offsets[0] + size_t(desc.pitches[0]) * desc.height;
+    if (file.st_size < 0 || end > size_t(file.st_size))
+      return {};
+    const uint8_t *data = map(desc.dma_buf_fd, file.st_ino, file.st_size);
+    if (!data)
+      return {};
+    return {data + desc.offsets[0], desc.pitches[0]};
+  }
+
+  void clear() {
+    for (const Mapping &mapping : mappings)
+      munmap(mapping.data, mapping.size);
+    mappings.clear();
   }
 
  private:
@@ -89,14 +104,23 @@ class Mappings {
 
   struct Mapping {
     ino_t inode;
-    uint8_t *data;
+    void *data;
     size_t size;
   };
 
-  void clear() {
-    for (const Mapping &mapping : mappings)
-      munmap(mapping.data, mapping.size);
-    mappings.clear();
+  const uint8_t *map(int fd, ino_t inode, size_t size) {
+    // A mapping keeps its buffer alive, so no other buffer gets its inode.
+    for (const Mapping &mapping : mappings) {
+      if (mapping.inode == inode)
+        return static_cast<const uint8_t *>(mapping.data);
+    }
+    void *data = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED)
+      return nullptr;
+    if (mappings.size() >= MOST)
+      clear();
+    mappings.push_back({inode, data, size});
+    return static_cast<const uint8_t *>(data);
   }
 
   std::vector<Mapping> mappings;
@@ -113,25 +137,14 @@ class Picture {
 
   const uint8_t *data() const { return pixels.data(); }
 
-  // Takes what differs in `frame` and in `new_cursor`. Returns 1 when
-  // something did, as for the first frame, 0 when nothing did, and -1 for a
-  // format that nothing here reads.
-  int update(const drmtap_frame_info &frame,
-             const drmtap_cursor_info &new_cursor) {
+  // Takes what differs in `rows` and in `next`, which has pixels or is empty.
+  // Returns whether something did, as it does the first time.
+  bool update(const Rows &rows, const drmtap_cursor_info &next) {
     uncover();
-    const int changed = take_rows(frame);
-    const bool moved = take_cursor(new_cursor);
-    // The rows below the cursor, to put back before the next comparison.
-    left = std::clamp(cursor.x, 0, width);
-    right = std::clamp(cursor.x + int(cursor.width), left, width);
-    top = std::clamp(cursor.y, 0, height);
-    bottom = std::clamp(cursor.y + int(cursor.height), top, height);
-    covered.resize(size_t(right - left) * 4 * (bottom - top));
-    for (int y = top; y < bottom; ++y)
-      memcpy(covered_row(y), pixel_row(y), row_size());
-    draw_cursor(pixels.data(), width, height, cursor);
-    const bool first = std::exchange(empty, false);
-    return changed ? changed : moved || first;
+    const bool changed = take_rows(rows);
+    const bool moved = take_cursor(next);
+    cover();
+    return std::exchange(empty, false) || changed || moved;
   }
 
  private:
@@ -141,29 +154,36 @@ class Picture {
   }
   uint8_t *covered_row(int y) { return covered.data() + (y - top) * row_size(); }
 
+  // Draws the cursor, and keeps what it covers for the next comparison.
+  void cover() {
+    left = std::clamp(cursor.x, 0, width);
+    right = std::clamp(cursor.x + int(cursor.width), left, width);
+    top = std::clamp(cursor.y, 0, height);
+    bottom = std::clamp(cursor.y + int(cursor.height), top, height);
+    covered.resize(row_size() * (bottom - top));
+    if (covered.empty())
+      return;
+    for (int y = top; y < bottom; ++y)
+      memcpy(covered_row(y), pixel_row(y), row_size());
+    draw_cursor(pixels.data(), width, height, cursor);
+  }
+
   void uncover() {
+    if (covered.empty())
+      return;
     for (int y = top; y < bottom; ++y)
       memcpy(pixel_row(y), covered_row(y), row_size());
   }
 
-  int take_rows(const drmtap_frame_info &frame) {
-    const size_t row = size_t(width) * 4;
-    auto from = static_cast<const uint8_t *>(frame.data);
-    size_t stride = frame.stride;
-    if (frame.format != DRM_FORMAT_XRGB8888 &&
-        frame.format != DRM_FORMAT_ARGB8888) {
-      converted.resize(pixels.size());
-      if (!copy_xrgb_rows(frame, converted.data()))
-        return -1;
-      from = converted.data();
-      stride = row;
-    }
-    int changed = 0;
-    uint8_t *to = pixels.data();
-    for (int y = 0; y < height; ++y, from += stride, to += row) {
-      if (memcmp(to, from, row) != 0) {
-        memcpy(to, from, row);
-        changed = 1;
+  bool take_rows(const Rows &rows) {
+    const size_t size = size_t(width) * 4;
+    bool changed = false;
+    for (int y = 0; y < height; ++y) {
+      const uint8_t *from = rows.data + y * rows.stride;
+      uint8_t *to = pixels.data() + y * size;
+      if (memcmp(to, from, size) != 0) {
+        memcpy(to, from, size);
+        changed = true;
       }
     }
     return changed;
@@ -171,28 +191,23 @@ class Picture {
 
   // Keeps a copy of the cursor, and tells whether it is another one.
   bool take_cursor(const drmtap_cursor_info &next) {
-    const bool visible = next.visible && next.pixels;
-    const size_t count = visible ? size_t(next.width) * next.height : 0;
-    const bool same =
-        next.x == cursor.x && next.y == cursor.y &&
-        next.width == cursor.width && image.size() == count &&
-        std::equal(image.begin(), image.end(), next.pixels);
-    if (same || (!visible && image.empty()))
+    const size_t count = size_t(next.width) * next.height;
+    if (next.x == cursor.x && next.y == cursor.y &&
+        next.width == cursor.width && next.height == cursor.height &&
+        (count == 0 || memcmp(image.data(), next.pixels, count * 4) == 0))
       return false;
     cursor = next;
-    if (!visible)
-      cursor = {};
-    image.assign(next.pixels, next.pixels + count);
+    image.clear();
+    if (count > 0)
+      image.assign(next.pixels, next.pixels + count);
     cursor.pixels = image.data();
     return true;
   }
 
   int width = 0, height = 0;
   std::vector<uint8_t> pixels;
-  // No frame was taken yet.
+  // Nothing was taken yet.
   bool empty = true;
-  // Room for a framebuffer of another format.
-  std::vector<uint8_t> converted;
   drmtap_cursor_info cursor = {};
   std::vector<uint32_t> image;
   // What the cursor covers, and where.
@@ -203,37 +218,90 @@ class Picture {
 struct KmsMemory {
   KmsCapture capture;
   KmsCursor cursor;
-  bool plain = false;
-  // Set once a framebuffer is not plain memory. libdrmtap then reads each one,
-  // back through the GPU where that is needed.
-  bool read_by_library = false;
+  // Whether this file maps the framebuffers. If not, libdrmtap reads them, and
+  // does what one needs that is not plain memory: it asks the GPU for the
+  // pixels, and reduces them to 8 bits.
+  bool maps = false;
   Mappings mappings;
+  // Room for the rows of another format than XRGB8888.
+  std::vector<uint8_t> converted;
   Picture picture;
 
-  // Grabs what the display shows, with its pixels in `frame.data`, or returns
-  // the error of libdrmtap.
-  int grab(drmtap_frame_info &frame) {
+  // Grabs what the display shows now. Returns 0 with `frame` held and its
+  // pixels in `rows`, or an error, which the log has, with nothing held.
+  int grab(drmtap_frame_info &frame, Rows &rows) {
     const Drmtap *lib = capture.lib;
-    if (!read_by_library) {
+    if (maps) {
       drmtap_dmabuf_desc desc = {};
       const int ret = lib->grab_desc(capture.ctx, &desc, &frame);
-      // The helper can send some framebuffers only as pixels.
-      if (ret < 0 && ret != -ENOTSUP)
-        return ret;
-      const bool linear =
-          desc.modifier == DRM_FORMAT_MOD_LINEAR ||
-          (desc.modifier == DRM_FORMAT_MOD_INVALID && plain);
-      const uint8_t *data =
-          ret == 0 && linear ? mappings.find(desc) : nullptr;
-      if (data) {
-        frame.data = const_cast<uint8_t *>(data);
-        return 0;
-      }
-      if (ret == 0)
+      if (ret == 0) {
+        rows = mappings.find(desc);
+        if (rows.data)
+          return 0;
         lib->frame_release(capture.ctx, &frame);
-      read_by_library = true;
+      } else if (ret != -ENOTSUP) {
+        log_drmtap_error(lib, capture.ctx, "drmtap grab failed");
+        return ret;
+      }
+      maps = false;
+      mappings.clear();
     }
-    return lib->grab_mapped(capture.ctx, &frame);
+    const int ret = lib->grab_mapped(capture.ctx, &frame);
+    if (ret < 0) {
+      log_drmtap_error(lib, capture.ctx, "drmtap mapped grab failed");
+      return ret;
+    }
+    rows = {static_cast<const uint8_t *>(frame.data), frame.stride};
+    if (is_xrgb(frame.format))
+      return 0;
+    const size_t stride = size_t(frame.width) * 4;
+    converted.resize(stride * frame.height);
+    rows = {converted.data(), stride};
+    if (copy_xrgb_rows(frame, converted.data()))
+      return 0;
+    LOG_ERROR("scanout format " + std::to_string(frame.format) +
+              " is not one that is read");
+    lib->frame_release(capture.ctx, &frame);
+    return -ENOTSUP;
+  }
+
+  // The cursor as the display shows it now; empty when it shows none, and
+  // when it cannot be read or drawn.
+  drmtap_cursor_info read_cursor() {
+    drmtap_cursor_info read = {};
+    if (cursor.read(capture, read) < 0 || !read.visible || !read.pixels ||
+        read.width == 0 || read.width > MOST_CURSOR_SIDE || read.height == 0 ||
+        read.height > MOST_CURSOR_SIDE)
+      return {};
+    return read;
+  }
+
+  KmsOpenFailure open(const char *device, uint32_t connector_id) {
+    const KmsOpenFailure opened = capture.open_display(device, connector_id);
+    if (opened != KMS_OPENED)
+      return opened;
+    maps = shows_plain_memory(capture);
+    cursor.open(device, capture.crtc_id);
+    drmtap_frame_info frame = {};
+    Rows rows = {};
+    const int ret = grab(frame, rows);
+    const uint32_t width = frame.width, height = frame.height;
+    const KmsOpenFailure grabbed = check_first_grab(ret, frame);
+    if (ret == 0)
+      capture.lib->frame_release(capture.ctx, &frame);
+    if (grabbed != KMS_OPENED)
+      return grabbed;
+    if (std::max(width, height) > MOST_LONG_SIDE ||
+        std::min(width, height) > MOST_SHORT_SIDE) {
+      LOG_ERROR("the display is " + std::to_string(width) + "x" +
+                std::to_string(height) +
+                ", and the CPU encodes no more than 3840x2160");
+      return KMS_FORMAT_UNSUPPORTED;
+    }
+    capture.width = int(width);
+    capture.height = int(height);
+    picture.resize(capture.width, capture.height);
+    return KMS_OPENED;
   }
 };
 
@@ -246,33 +314,13 @@ extern "C" {
 void *kms_memory_open(const char *device, uint32_t connector_id,
                       int32_t *width, int32_t *height, int32_t *failure) {
   auto self = new KmsMemory();
-  KmsCapture &capture = self->capture;
-  *failure = capture.open_display(device, connector_id);
-  if (*failure == KMS_OPENED) {
-    self->plain = shows_plain_memory(capture, device);
-    self->cursor.open(device, capture.crtc_id);
-    drmtap_frame_info frame = {};
-    const int ret = self->grab(frame);
-    if (ret < 0) {
-      log_drmtap_error(capture.lib, capture.ctx, "drmtap grab failed");
-      *failure = ret == -ENODEV   ? KMS_NO_SCANOUT
-                 : ret == -EACCES ? KMS_HELPER_UNAVAILABLE
-                                  : KMS_PIPELINE_FAILED;
-    } else {
-      if (std::min(frame.width, frame.height) < MIN_SCANOUT_SIDE)
-        *failure = KMS_NO_SCANOUT;
-      capture.width = int(frame.width);
-      capture.height = int(frame.height);
-      self->picture.resize(capture.width, capture.height);
-      capture.lib->frame_release(capture.ctx, &frame);
-    }
-  }
+  *failure = self->open(device, connector_id);
   if (*failure != KMS_OPENED) {
     delete self;
     return nullptr;
   }
-  *width = capture.width;
-  *height = capture.height;
+  *width = self->capture.width;
+  *height = self->capture.height;
   return self;
 }
 
@@ -286,24 +334,13 @@ int32_t kms_memory_read(void *handle, const uint8_t **pixels) {
   if (capture.lib->displays_changed(capture.ctx) != 0)
     return KMS_PULL_SCANOUT_CHANGED;
   drmtap_frame_info frame = {};
-  if (self->grab(frame) < 0) {
-    log_drmtap_error(capture.lib, capture.ctx, "drmtap grab failed");
+  Rows rows = {};
+  if (self->grab(frame, rows) < 0)
     return KMS_PULL_GRAB_FAILED;
-  }
-  // A cursor that cannot be read is left out.
-  drmtap_cursor_info cursor = {};
-  if (self->cursor.read(capture, cursor) < 0)
-    cursor = {};
   int32_t pull = KMS_PULL_SCANOUT_CHANGED;
-  if (int(frame.width) == capture.width && int(frame.height) == capture.height) {
-    const int changed = self->picture.update(frame, cursor);
-    pull = changed > 0    ? KMS_PULL_ENCODED
-           : changed == 0 ? KMS_PULL_IDLE
-                          : KMS_PULL_GRAB_FAILED;
-    if (changed < 0)
-      LOG_ERROR("scanout format " + std::to_string(frame.format) +
-                " is not one that is read");
-  }
+  if (int(frame.width) == capture.width && int(frame.height) == capture.height)
+    pull = self->picture.update(rows, self->read_cursor()) ? KMS_PULL_ENCODED
+                                                           : KMS_PULL_IDLE;
   capture.lib->frame_release(capture.ctx, &frame);
   *pixels = self->picture.data();
   return pull;
@@ -314,10 +351,8 @@ int32_t kms_memory_read(void *handle, const uint8_t **pixels) {
 int32_t kms_memory_snapshot(void *handle, uint8_t *out, size_t len,
                             int32_t pointer) {
   auto self = static_cast<KmsMemory *>(handle);
-  drmtap_cursor_info cursor = {};
-  if (pointer && self->cursor.read(self->capture, cursor) < 0)
-    cursor = {};
-  return self->capture.snapshot(out, len, cursor);
+  return self->capture.snapshot(
+      out, len, pointer ? self->read_cursor() : drmtap_cursor_info{});
 }
 
 void kms_memory_close(void *handle) { delete static_cast<KmsMemory *>(handle); }

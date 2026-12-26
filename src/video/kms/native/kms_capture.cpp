@@ -68,6 +68,7 @@ Drmtap load_drmtap() {
   lib.get_cursor = (decltype(lib.get_cursor))resolve("drmtap_get_cursor");
   lib.cursor_release = (decltype(lib.cursor_release))resolve("drmtap_cursor_release");
   lib.error = (decltype(lib.error))resolve("drmtap_error");
+  lib.drm_fd = (decltype(lib.drm_fd))resolve("drmtap_drm_fd");
   lib.render_node = (decltype(lib.render_node))resolve("drmtap_render_node");
   // The struct layouts come from the vendored header, so a library built
   // from another minor version would be read with the wrong offsets.
@@ -167,6 +168,19 @@ void log_drmtap_error(const Drmtap *lib, drmtap_ctx *ctx, const char *what) {
   LOG_ERROR(std::string(what) + ": " + (why ? why : "unknown"));
 }
 
+KmsOpenFailure check_first_grab(int ret, const drmtap_frame_info &frame) {
+  if (ret < 0)
+    return ret == -ENODEV    ? KMS_NO_SCANOUT
+           : ret == -EACCES  ? KMS_HELPER_UNAVAILABLE
+           : ret == -ENOTSUP ? KMS_FORMAT_UNSUPPORTED
+                             : KMS_PIPELINE_FAILED;
+  if (std::min(frame.width, frame.height) >= MIN_SCANOUT_SIDE)
+    return KMS_OPENED;
+  LOG_ERROR("the scanout is " + std::to_string(frame.width) + "x" +
+            std::to_string(frame.height) + ", not a desktop yet");
+  return KMS_NO_SCANOUT;
+}
+
 KmsOpenFailure KmsCapture::open_display(const char *device,
                                         uint32_t connector_id) {
   lib = drmtap();
@@ -220,20 +234,12 @@ KmsOpenFailure KmsCapture::open(const char *device, uint32_t connector_id,
     return opened;
 
   int ret = lib->grab_desc(ctx, &first.desc, &first.info);
-  if (ret < 0) {
+  if (ret < 0)
     log_drmtap_error(lib, ctx, "drmtap grab failed");
-    return ret == -ENODEV   ? KMS_NO_SCANOUT
-           : ret == -EACCES ? KMS_HELPER_UNAVAILABLE
-                            : KMS_PIPELINE_FAILED;
-  }
-  if (first.desc.width < MIN_SCANOUT_SIDE ||
-      first.desc.height < MIN_SCANOUT_SIDE) {
-    LOG_ERROR("the scanout is " + std::to_string(first.desc.width) + "x" +
-              std::to_string(first.desc.height) + ", not a desktop yet");
+  const KmsOpenFailure grabbed = check_first_grab(ret, first.info);
+  if (ret >= 0 && grabbed != KMS_OPENED)
     release(first);
-    return KMS_NO_SCANOUT;
-  }
-  return KMS_OPENED;
+  return grabbed;
 }
 
 void KmsCapture::close() {

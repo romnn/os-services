@@ -8,7 +8,6 @@ use super::capture::{KmsFailure, Pull};
 use super::openh264::OpenH264;
 use super::target::{AccessUnit, Capture};
 use super::x11_nvenc::now_us;
-use crate::protocol::VideoCodec;
 use std::{
     ffi::{c_void, CString},
     os::raw::c_char,
@@ -23,16 +22,13 @@ use yuv::{
 /// OpenH264 reckons with no more pictures a second, so more of them would take
 /// more than the bitrate.
 const MOST_FPS: i32 = 60;
-/// How often a still screen is sent again. This is how long a viewer waits at
-/// most that lost the last picture, or that asks for a keyframe.
+/// How often a still screen is sent again. A viewer that lost the last picture,
+/// or that asks for a keyframe, waits a read longer than this at most.
 const REPEAT: Duration = Duration::from_millis(250);
-/// How long a screen has not changed when it is read less often.
+/// How long a screen has not changed when it is read less often, and the time
+/// from one read to the next then.
 const REST_AFTER: Duration = Duration::from_secs(1);
-/// The time between two reads is then this many times that of a read, so that
-/// looking at a large screen takes no more of a core than at a small one. But
-/// the first change after a pause must not wait longer than the longest rest.
-const REST: u32 = 9;
-const LONGEST_REST: Duration = Duration::from_millis(50);
+const REST_PERIOD: Duration = Duration::from_millis(50);
 
 extern "C" {
     fn kms_memory_open(
@@ -121,7 +117,7 @@ pub struct SoftwareEncoder {
     encoder: OpenH264,
     /// The time from one read to the next.
     period: Duration,
-    next_read: Instant,
+    last_read: Instant,
     stillness: Stillness,
 }
 
@@ -130,68 +126,62 @@ struct Stillness {
     /// Whether the last picture showed nothing new, and as finely as the
     /// encoder can.
     settled: bool,
-    /// When a picture was last encoded.
-    encoded: Instant,
     /// When the screen last changed.
     changed: Instant,
+    /// When a picture was last encoded.
+    encoded: Instant,
 }
 
 impl Stillness {
     fn new(now: Instant) -> Self {
         Self {
             settled: false,
-            encoded: now,
             changed: now,
+            encoded: now,
         }
     }
 
-    /// Whether a picture is worth encoding, after a read that ended at `now`.
-    fn wants_picture(&mut self, changed: bool, now: Instant) -> bool {
-        if changed {
-            self.changed = now;
-        }
-        changed || !self.settled || now.duration_since(self.encoded) >= REPEAT
+    fn screen_changed(&mut self, now: Instant) {
+        self.settled = false;
+        self.changed = now;
     }
 
-    fn encoded(&mut self, changed: bool, finest: bool, now: Instant) {
+    fn picture_encoded(&mut self, changed: bool, finest: bool, now: Instant) {
         self.settled = finest && !changed;
         self.encoded = now;
     }
 
-    /// How long to leave the screen alone after a read that took this long.
-    fn rest(&self, read: Duration, now: Instant) -> Duration {
-        if now.duration_since(self.changed) < REST_AFTER {
-            return Duration::ZERO;
-        }
-        (read * REST).min(LONGEST_REST)
+    /// Whether the screen as it is now is worth a picture.
+    fn wants_picture(&self, now: Instant) -> bool {
+        !self.settled || now.duration_since(self.encoded) >= REPEAT
+    }
+
+    /// Whether to read the screen less often.
+    fn rests(&self, now: Instant) -> bool {
+        self.settled && now.duration_since(self.changed) >= REST_AFTER
     }
 }
 
 impl SoftwareEncoder {
-    /// Opens the display behind `connector` of `device`. H.264 is all that
-    /// the CPU encodes.
+    /// Opens the display behind `connector` of `device`, for H.264.
     pub fn new(
         device: &str,
         connector: u32,
-        codec: VideoCodec,
         framerate: i32,
         kbps: i32,
     ) -> Result<Self, KmsFailure> {
-        if codec != VideoCodec::H264 {
-            return Err(KmsFailure::EncoderUnavailable);
-        }
         let framerate = framerate.min(MOST_FPS);
         let scanout = Scanout::open(device, connector)?;
         let (width, height) = even(scanout.width, scanout.height);
-        let encoder = OpenH264::new((width, height), framerate, kbps)
-            .ok_or(KmsFailure::EncoderUnavailable)?;
+        let encoder =
+            OpenH264::new((width, height), framerate, kbps).ok_or(KmsFailure::PipelineFailed)?;
         let subsampling = YuvChromaSubsampling::Yuv420;
         Ok(Self {
             planes: YuvPlanarImageMut::alloc(width as u32, height as u32, subsampling),
             encoder,
             scanout,
             period: period(framerate),
-            next_read: Instant::now(),
+            last_read: Instant::now(),
             stillness: Stillness::new(Instant::now()),
         })
     }
@@ -199,8 +189,11 @@ impl SoftwareEncoder {
     /// Sleeps until the next read is due. A late one does not make the next
     /// ones follow faster.
     fn wait(&mut self) {
-        thread::sleep(self.next_read.saturating_duration_since(Instant::now()));
-        self.next_read = (self.next_read + self.period).max(Instant::now());
+        let now = Instant::now();
+        let rests = self.stillness.rests(now);
+        let due = self.last_read + if rests { REST_PERIOD } else { self.period };
+        thread::sleep(due.saturating_duration_since(now));
+        self.last_read = due.max(Instant::now() - self.period);
     }
 }
 
@@ -225,13 +218,19 @@ impl Capture for SoftwareEncoder {
 
     fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
         let framerate = framerate.min(MOST_FPS);
-        self.period = period(framerate);
-        self.encoder.set_rate(framerate, kbps)
+        let taken = self.encoder.set_rate(framerate, kbps);
+        if taken {
+            self.period = period(framerate);
+        }
+        taken
     }
 
     fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
-        self.wait();
-        let (started, captured_us) = (Instant::now(), now_us());
+        // A viewer that asks for a keyframe sees nothing until it comes.
+        if !force_idr {
+            self.wait();
+        }
+        let captured_us = now_us();
         let stride = self.scanout.width as u32 * 4;
         let (pull, pixels) = self.scanout.read();
         let changed = pull == Pull::Encoded;
@@ -239,10 +238,10 @@ impl Capture for SoftwareEncoder {
             return pull;
         }
         let now = Instant::now();
-        let wanted = self.stillness.wants_picture(changed, now);
-        let rest = self.stillness.rest(now - started, now);
-        self.next_read = self.next_read.max(now + rest);
-        if !wanted && !force_idr {
+        if changed {
+            self.stillness.screen_changed(now);
+        }
+        if !force_idr && !self.stillness.wants_picture(now) {
             return Pull::Idle;
         }
         if changed {
@@ -258,7 +257,7 @@ impl Capture for SoftwareEncoder {
             return Pull::Failed(-3);
         };
         self.stillness
-            .encoded(changed, picture.finest, Instant::now());
+            .picture_encoded(changed, picture.finest, Instant::now());
         callback(AccessUnit {
             data: picture.data,
             keyframe: picture.keyframe,
@@ -287,38 +286,32 @@ mod tests {
     fn a_still_screen_is_encoded_until_it_is_fine_and_then_seldom() {
         let start = Instant::now();
         let mut stillness = Stillness::new(start);
-        assert!(stillness.wants_picture(true, start));
+        assert!(stillness.wants_picture(start));
         // Even when this picture is as fine as can be, one more follows: it
         // tells a viewer that lost the first.
-        stillness.encoded(true, true, start);
-        assert!(stillness.wants_picture(false, start + FRAME));
-        stillness.encoded(false, false, start + FRAME);
-        assert!(stillness.wants_picture(false, start + 2 * FRAME));
+        stillness.picture_encoded(true, true, start);
+        assert!(stillness.wants_picture(start + FRAME));
+        stillness.picture_encoded(false, false, start + FRAME);
+        assert!(stillness.wants_picture(start + 2 * FRAME));
         let last = start + 2 * FRAME;
-        stillness.encoded(false, true, last);
-        assert!(!stillness.wants_picture(false, last + FRAME));
-        assert!(stillness.wants_picture(false, last + REPEAT));
-        assert!(stillness.wants_picture(true, last + FRAME));
+        stillness.picture_encoded(false, true, last);
+        assert!(!stillness.wants_picture(last + FRAME));
+        assert!(stillness.wants_picture(last + REPEAT));
+        stillness.screen_changed(last + FRAME);
+        assert!(stillness.wants_picture(last + FRAME));
     }
 
     #[test]
-    fn only_a_screen_that_is_still_for_a_while_is_left_alone() {
+    fn a_screen_rests_once_it_is_still_for_a_while_and_shown_finely() {
         let start = Instant::now();
-        let mut stillness = Stillness::new(start);
-        let read = Duration::from_millis(2);
-        assert_eq!(stillness.rest(read, start + FRAME), Duration::ZERO);
         let later = start + REST_AFTER;
-        assert_eq!(stillness.rest(read, later), read * REST);
-        assert_eq!(stillness.rest(LONGEST_REST, later), LONGEST_REST);
-        stillness.wants_picture(true, later);
-        assert_eq!(stillness.rest(read, later), Duration::ZERO);
-    }
-
-    /// The direct mode asks for H.265 first, and goes on to H.264 only when
-    /// it is the encoder that is missing.
-    #[test]
-    fn h265_has_no_encoder_whatever_the_display() {
-        let opened = SoftwareEncoder::new("/nonexistent", 0, VideoCodec::H265, 60, 1_000);
-        assert_eq!(opened.err(), Some(KmsFailure::EncoderUnavailable));
+        let mut stillness = Stillness::new(start);
+        stillness.picture_encoded(false, false, start);
+        assert!(!stillness.rests(later));
+        stillness.picture_encoded(false, true, later);
+        assert!(!stillness.rests(start + FRAME));
+        assert!(stillness.rests(later));
+        stillness.screen_changed(later);
+        assert!(!stillness.rests(later));
     }
 }
