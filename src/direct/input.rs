@@ -441,6 +441,7 @@ mod tests {
     struct Paper {
         lines: mpsc::Sender<String>,
         shows: bool,
+        answered: bool,
     }
 
     impl Paper {
@@ -462,13 +463,17 @@ mod tests {
 
     impl Device for Paper {
         fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>> {
-            self.shows = source.is_some();
+            self.shows = self.answered && source.is_some();
             Ok(())
         }
 
         fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
             let (x, y) = ((100, 299), (0, 99));
             Ok(self.shows.then_some(Bounds { x, y }))
+        }
+
+        fn answered(&self) -> bool {
+            self.answered
         }
 
         fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
@@ -489,10 +494,15 @@ mod tests {
     }
 
     fn desktop() -> (Desktop, mpsc::Receiver<String>) {
+        desktop_that_answers(true)
+    }
+
+    fn desktop_that_answers(answered: bool) -> (Desktop, mpsc::Receiver<String>) {
         let (sender, lines) = mpsc::channel();
         let paper = Paper {
             lines: sender,
             shows: false,
+            answered,
         };
         (Desktop::new(Box::new(paper)), lines)
     }
@@ -644,23 +654,28 @@ mod tests {
         });
     }
 
-    /// The keep-alives of a held key must not put the look off, nor must the
-    /// wait for the desktop keep the key down.
     #[test]
-    fn the_keyboard_and_the_display_do_not_wait_for_each_other() {
-        let (mut desktop, lines) = desktop();
+    fn keep_alives_do_not_put_the_look_off() {
+        let (mut desktop, _lines) = desktop();
         desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
         let first = desktop.next_look;
         desktop.enter(&[KEYPRESS_KEEP_ALIVE]).unwrap();
-        assert!(desktop.do_what_is_due().unwrap() <= LOOK);
+        desktop.do_what_is_due().unwrap();
         assert!(desktop.next_look > first);
         let second = desktop.next_look;
         desktop.enter(&[KEYPRESS_KEEP_ALIVE]).unwrap();
         desktop.do_what_is_due().unwrap();
         assert_eq!(desktop.next_look, second);
-        assert_eq!(read(&lines), "+4");
+    }
+
+    #[test]
+    fn a_key_goes_up_although_the_desktop_does_not_answer() {
+        let (mut desktop, lines) = desktop_that_answers(false);
+        desktop.show(Some(&display())).unwrap();
+        desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
         desktop.keyboard_heard -= KEY_TIMEOUT;
-        desktop.do_what_is_due().unwrap();
-        assert_eq!(read(&lines), "-4");
+        assert!(desktop.do_what_is_due().unwrap() <= ANSWER_LOOK);
+        assert_eq!(read(&lines), "+4 -4");
+        assert_eq!(desktop.mouse, None);
     }
 }

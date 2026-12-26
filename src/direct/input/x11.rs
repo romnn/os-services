@@ -147,7 +147,7 @@ mod tests {
         time::{Duration, Instant},
     };
     use x11rb::protocol::{
-        randr::{ConnectionExt as _, Rotation},
+        randr::{ConnectionExt as _, Rotation, SetConfig},
         xproto::{ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, WindowClass},
     };
 
@@ -283,31 +283,26 @@ mod tests {
         let resources = connection.randr_get_screen_resources_current(observer.root);
         let resources = resources.unwrap().reply().unwrap();
         let time = resources.config_timestamp;
-        let output = |&output| {
-            connection
-                .randr_get_output_info(output, time)?
-                .reply_unchecked()
-        };
-        let outputs = resources.outputs.iter().map(output);
-        let output = outputs.flatten().flatten().find(|info| info.crtc != 0);
-        let output = output.unwrap();
+        let output = resources.outputs.iter().find_map(|&output| {
+            let info = connection.randr_get_output_info(output, time).unwrap();
+            Some(info.reply().unwrap()).filter(|info| info.crtc != 0)
+        });
+        let output = output.expect("no output is on");
         let crtc = connection.randr_get_crtc_info(output.crtc, time).unwrap();
         let crtc = crtc.reply().unwrap();
+        assert_eq!(crtc.rotation, Rotation::ROTATE0);
         let turn = |rotation| {
-            connection
-                .randr_set_crtc_config(
-                    output.crtc,
-                    x11rb::CURRENT_TIME,
-                    time,
-                    crtc.x,
-                    crtc.y,
-                    crtc.mode,
-                    rotation,
-                    &crtc.outputs,
-                )
-                .unwrap()
-                .reply()
-                .unwrap();
+            let turned = connection.randr_set_crtc_config(
+                output.crtc,
+                x11rb::CURRENT_TIME,
+                time,
+                crtc.x,
+                crtc.y,
+                crtc.mode,
+                rotation,
+                &crtc.outputs,
+            );
+            assert_eq!(turned.unwrap().reply().unwrap().status, SetConfig::SUCCESS);
         };
         let target = CaptureTarget::X11 {
             output: String::from_utf8(output.name.clone()).unwrap(),
@@ -326,7 +321,7 @@ mod tests {
         );
         assert_eq!(observer.pointer(), corner);
         connection.ungrab_server().unwrap().check().unwrap();
-        turn(crtc.rotation);
+        turn(Rotation::ROTATE0);
     }
 
     /// The last releases arrive although the connection ends after them. The

@@ -93,7 +93,7 @@ pub fn install_input_access() -> Result<(), Box<dyn Error>> {
     run("modprobe", &["uinput"])?;
     run("groupadd", &["-f", INPUT_GROUP])?;
     match invoking_user() {
-        Some(user) => join(&user, INPUT_GROUP, "input")?,
+        Some(user) => join(&user, INPUT_GROUP)?,
         None => println!("add each user that may enter input: usermod -aG {INPUT_GROUP} <user>"),
     }
     // Comes last: nobody gets the right when something before it fails.
@@ -124,15 +124,14 @@ pub fn install_access() -> Result<(), Box<dyn Error>> {
     install_usb_access()?;
     install_capture_helper()?;
     if let Some(user) = invoking_user() {
-        join(&user, CAPTURE_GROUP, "capture")?;
+        join(&user, CAPTURE_GROUP)?;
     }
     Ok(())
 }
 
-/// Adds `user` to the group that may do `what`.
-fn join(user: &str, group: &str, what: &str) -> Result<(), Box<dyn Error>> {
+fn join(user: &str, group: &str) -> Result<(), Box<dyn Error>> {
     run("usermod", &["-aG", group, user])?;
-    println!("added {user} to {group}; {what} starts after {user} logs in again");
+    println!("added {user} to {group}, which counts once {user} logs in again");
     Ok(())
 }
 
