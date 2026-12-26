@@ -393,14 +393,16 @@ mod platform {
         if enable {
             register(&registration)?;
             // Without the desktop's variables it would have no keyboard and
-            // mouse, and the sign-in does not start it a second time.
-            if in_desktop() {
-                return start(registration.service);
+            // mouse, and the sign-in does not start it a second time. One that
+            // runs has them already.
+            let runs = |unit| run("systemctl", &["--user", "--quiet", "is-active", unit]).is_ok();
+            let desktop = in_desktop() || runs("graphical-session.target");
+            if desktop || runs(registration.service.unit()) {
+                start(registration.service)?;
+                println!("the service runs");
+            } else {
+                println!("the service starts when you sign in to the desktop");
             }
-            // One that runs already goes on as it was registered now.
-            let unit = registration.service.unit();
-            run("systemctl", &["--user", "try-restart", unit])?;
-            println!("the service starts when you sign in to the desktop");
             return Ok(());
         }
         if registration.autostart.exists() {
@@ -564,20 +566,21 @@ mod platform {
         std::process::exit(i32::from(restart.is_err()));
     }
 
-    /// Whether this user is signed in to the desktop. A session that has no
-    /// such target, as under Xfce, tells it to its own programs only.
+    /// Whether this program runs in the desktop. SSH can give it a `DISPLAY`
+    /// too, which is the one at the other end.
     fn in_desktop() -> bool {
         let named = |name| std::env::var_os(name).is_some();
-        let target = "graphical-session.target";
-        ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(named)
-            || run("systemctl", &["--user", "--quiet", "is-active", target]).is_ok()
+        !named("SSH_CONNECTION") && (named("DISPLAY") || named("WAYLAND_DISPLAY"))
     }
 
-    /// Restarts the service with the session's display variables.
+    /// Restarts the service, with the desktop's variables if this program has
+    /// them. Those that systemd has already stay otherwise.
     fn start(service: Service) -> Result<(), Box<dyn Error>> {
-        let mut args = vec!["--user", "import-environment"];
-        args.extend(unit_files::SESSION_VARIABLES);
-        run("systemctl", &args)?;
+        if in_desktop() {
+            let mut args = vec!["--user", "import-environment"];
+            args.extend(unit_files::SESSION_VARIABLES);
+            run("systemctl", &args)?;
+        }
         run("systemctl", &["--user", "restart", service.unit()]).map_err(Into::into)
     }
 
