@@ -4,7 +4,7 @@
 use super::capture::{trampoline, Backend, CallbackState, KmsFailure, PacketCallback, Pull};
 use super::target::{AccessUnit, Capture};
 use crate::protocol::VideoCodec;
-use crate::video::{display::Area, fit_advertised, x11::Screen};
+use crate::video::{fit_advertised, x11::Screen};
 use std::{
     ffi::{c_void, CString},
     os::raw::c_char,
@@ -200,10 +200,6 @@ impl Capture for X11Encoder {
 
     fn encoder_name(&self) -> String {
         self.encoder.into()
-    }
-
-    fn area(&self) -> Option<Area> {
-        Some(self.screen.shown().area)
     }
 
     fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {

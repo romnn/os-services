@@ -18,17 +18,19 @@ const UUID: [u8; 16] = [
     0x6b, 0x1e, 0x0f, 0x5d, 0x52, 0xa7, 0x4c, 0x39, 0x9d, 0x84, 0x2f, 0xc6, 0x71, 0xe8, 0x3a, 0x95,
 ];
 
+/// Every position there is.
+const ALL: (u16, u16) = (0, (POSITIONS - 1) as u16);
+
 /// The first and the last position that reach the display, from left to right
 /// and from top to bottom.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reach {
-    x: (u16, u16),
-    y: (u16, u16),
+    pub x: (u16, u16),
+    pub y: (u16, u16),
 }
 
 impl Reach {
-    /// None for a display that is the whole desktop, which every position
-    /// reaches, and for one that is not inside it.
+    /// None for a display that is not inside the desktop.
     pub fn new(display: Area, desktop: Area) -> Option<Self> {
         let along = |start: i32, length: u32, origin: i32, total: u32| {
             let start = i64::from(start) - i64::from(origin);
@@ -41,18 +43,19 @@ impl Reach {
             let first = |pixel: i64| (pixel * POSITIONS + total - 1) / total;
             Some((first(start) as u16, (first(end) - 1) as u16))
         };
-        let reach = Self {
+        Some(Self {
             x: along(display.x, display.width, desktop.x, desktop.width)?,
             y: along(display.y, display.height, desktop.y, desktop.height)?,
-        };
-        let all = (0, (POSITIONS - 1) as u16);
-        (reach != Self { x: all, y: all }).then_some(reach)
+        })
     }
 
     /// `unit` with the message in front of its picture. None for one that
-    /// has no picture.
+    /// has no picture, and for a display that every position reaches.
     pub fn mark(self, codec: VideoCodec, unit: &[u8]) -> Option<Vec<u8>> {
         const USER_DATA_UNREGISTERED: u8 = 5;
+        if self == (Self { x: ALL, y: ALL }) {
+            return None;
+        }
         // The encoder's own units before the picture stay the first ones: a
         // delimiter and a buffering period have to be.
         let (head, picture) = unit.split_at(before_picture(codec, unit)?);
@@ -113,7 +116,13 @@ mod tests {
     #[test]
     fn a_display_that_is_the_whole_desktop_needs_no_message() {
         let whole = area(0, 0, 3840, 2160);
-        assert_eq!(Reach::new(whole, whole), None);
+        let reach = Reach::new(whole, whole).unwrap();
+        assert_eq!(reach, Reach { x: ALL, y: ALL });
+        assert_eq!(reach.mark(VideoCodec::H264, &[0, 0, 1, 0x65, 0x88]), None);
+    }
+
+    #[test]
+    fn a_display_outside_the_desktop_has_no_reach() {
         // The display and the desktop were read around a change.
         let desktop = area(0, 0, 1920, 1080);
         assert_eq!(Reach::new(area(1920, 0, 1920, 1080), desktop), None);

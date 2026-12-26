@@ -100,6 +100,10 @@ pub enum Action {
     /// sudo. Needs root.
     #[cfg(target_os = "linux")]
     InstallAccess,
+    /// Install the udev rule that lets the input group enter keyboard and
+    /// mouse input, and add the user who ran sudo to it. Needs root.
+    #[cfg(target_os = "linux")]
+    InstallInputAccess,
 }
 
 impl Action {
@@ -138,6 +142,8 @@ impl Action {
             [linux::CAPTURE_ACCESS_FLAG] => Ok(Self::InstallCaptureAccess),
             #[cfg(target_os = "linux")]
             [linux::ACCESS_FLAG] => Ok(Self::InstallAccess),
+            #[cfg(target_os = "linux")]
+            [linux::INPUT_ACCESS_FLAG] => Ok(Self::InstallInputAccess),
             _ => Err(USAGE.into()),
         }
     }
@@ -187,6 +193,8 @@ impl Action {
             Self::InstallCaptureAccess => linux::install_capture_access(),
             #[cfg(target_os = "linux")]
             Self::InstallAccess => linux::install_access(),
+            #[cfg(target_os = "linux")]
+            Self::InstallInputAccess => linux::install_input_access(),
         };
         match result {
             Ok(()) => 0,
@@ -1013,5 +1021,9 @@ mod tests {
             Ok(Action::InstallCaptureAccess)
         );
         assert_eq!(action(&[linux::ACCESS_FLAG]), Ok(Action::InstallAccess));
+        assert_eq!(
+            action(&[linux::INPUT_ACCESS_FLAG]),
+            Ok(Action::InstallInputAccess)
+        );
     }
 }

@@ -1,8 +1,9 @@
-//! The two root-only installs Linux needs. The udev rule lets desktop users
+//! The root-only installs Linux needs. The udev rule lets desktop users
 //! open the KVM's USB device. The capture helper is the one binary with
 //! CAP_SYS_ADMIN: the sender loads libdrmtap in-process, and libdrmtap asks
 //! the helper for scanout buffers. Execution of the helper is limited to the
-//! ipkvm-capture group.
+//! ipkvm-capture group. Only `--serve` on a Wayland desktop needs the third
+//! one, which lets the ipkvm-input group enter keyboard and mouse input.
 
 use super::run;
 use std::{
@@ -16,9 +17,12 @@ pub const CAPTURE_ACCESS_FLAG: &str = "--install-linux-capture-access";
 /// Both installs, and capture for the user who asked; the app runs this
 /// through pkexec when the KVM cannot be opened.
 pub const ACCESS_FLAG: &str = "--install-linux-access";
+pub const INPUT_ACCESS_FLAG: &str = "--install-linux-input-access";
 
 const USB_RULE: &str = include_str!("../../packaging/linux/70-ipkvm-os-services.rules");
 const USB_RULE_PATH: &str = "/etc/udev/rules.d/70-ipkvm-os-services.rules";
+const INPUT_RULE: &str = include_str!("../../packaging/linux/71-ipkvm-direct-input.rules");
+const INPUT_RULE_PATH: &str = "/etc/udev/rules.d/71-ipkvm-direct-input.rules";
 /// Where udev reads rules, first to last. A file in an earlier folder hides
 /// the file with the same name in the later ones.
 const UDEV_RULE_DIRS: [&str; 5] = [
@@ -48,16 +52,16 @@ const HELPER_VERSION: u32 = 1;
 /// A file capability applies to everyone who can execute the file, so the
 /// mode and group are what keep other local accounts from reading the screen.
 const CAPTURE_GROUP: &str = "ipkvm-capture";
+/// Who may enter input, which every program of such a user then can. Not
+/// everyone who captures the screen needs that: a KVM has a keyboard and a
+/// mouse of its own.
+const INPUT_GROUP: &str = "ipkvm-input";
 /// The library directory of the AppImage's files, relative to the program.
 const BUNDLE_DIR: &str = "../lib/ipkvm-os-services";
 
 pub fn install_usb_access() -> Result<(), Box<dyn Error>> {
     require_root()?;
-    std::fs::write(USB_RULE_PATH, USB_RULE)
-        .map_err(|error| format!("could not write {USB_RULE_PATH}: {error}"))?;
-    std::fs::set_permissions(USB_RULE_PATH, std::fs::Permissions::from_mode(0o644))
-        .map_err(|error| format!("could not set permissions on {USB_RULE_PATH}: {error}"))?;
-    run("udevadm", &["control", "--reload-rules"])?;
+    install_rule(USB_RULE_PATH, USB_RULE)?;
     // A KVM attached now gets access without being plugged in again. The
     // trigger names the device alone: a device path would also trigger its
     // interfaces and every device under them.
@@ -73,6 +77,29 @@ pub fn install_usb_access() -> Result<(), Box<dyn Error>> {
         )?;
     }
     Ok(())
+}
+
+fn install_rule(path: &str, rule: &str) -> Result<(), Box<dyn Error>> {
+    std::fs::write(path, rule).map_err(|error| format!("could not write {path}: {error}"))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+        .map_err(|error| format!("could not set permissions on {path}: {error}"))?;
+    Ok(run("udevadm", &["control", "--reload-rules"])?)
+}
+
+/// Lets the user who ran this through sudo enter keyboard and mouse input.
+pub fn install_input_access() -> Result<(), Box<dyn Error>> {
+    require_root()?;
+    // Comes first, so that nothing is installed on a kernel without it.
+    run("modprobe", &["uinput"])?;
+    run("groupadd", &["-f", INPUT_GROUP])?;
+    match invoking_user() {
+        Some(user) => join(&user, INPUT_GROUP)?,
+        None => println!("add each user that may enter input: usermod -aG {INPUT_GROUP} <user>"),
+    }
+    // Comes last: nobody gets the right when something before it fails.
+    install_rule(INPUT_RULE_PATH, INPUT_RULE)?;
+    let trigger = ["trigger", "--action=change", "--sysname-match=uinput"];
+    Ok(run("udevadm", &trigger)?)
 }
 
 /// Whether udev uses this build's USB access rule. A rule with other content
@@ -97,9 +124,14 @@ pub fn install_access() -> Result<(), Box<dyn Error>> {
     install_usb_access()?;
     install_capture_helper()?;
     if let Some(user) = invoking_user() {
-        run("usermod", &["-aG", CAPTURE_GROUP, &user])?;
-        println!("added {user} to {CAPTURE_GROUP}; capture starts after {user} logs in again");
+        join(&user, CAPTURE_GROUP)?;
     }
+    Ok(())
+}
+
+fn join(user: &str, group: &str) -> Result<(), Box<dyn Error>> {
+    run("usermod", &["-aG", group, user])?;
+    println!("added {user} to {group}, which counts once {user} logs in again");
     Ok(())
 }
 
