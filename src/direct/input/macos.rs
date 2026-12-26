@@ -15,6 +15,7 @@ use core_graphics::{
     event_source::{CGEventSource, CGEventSourceStateID},
     geometry::CGPoint,
 };
+use dispatch2::run_on_main;
 use objc2_app_kit::NSEvent;
 use std::{
     error::Error,
@@ -28,7 +29,10 @@ const CAPS_LOCK: u8 = 0x39;
 const PRINT_SCREEN: u8 = 0x46;
 const SCROLL_LOCK: u8 = 0x47;
 const PAUSE: u8 = 0x48;
+const NUM_LOCK: u8 = 0x53;
 const NON_US_BACKSLASH: u8 = 0x64;
+const POWER: u8 = 0x66;
+const MUTE: u8 = 0x7F;
 const LANG_1: u8 = 0x90;
 const LANG_2: u8 = 0x91;
 /// What the table has for a key that macOS has no code for.
@@ -55,8 +59,8 @@ const LINES: i32 = 3;
 /// kKeyboardISO, a keyboard with a key between the left Shift and Z.
 const ISO_KEYBOARD: u32 = u32::from_be_bytes(*b"ISO ");
 
-/// What to say when macOS makes no event. It gives no reason.
-const NO_EVENT: &str = "macOS makes no event";
+/// Quartz gives no reason.
+const NO_EVENT: &str = "could not create a Quartz event";
 
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {
@@ -69,15 +73,37 @@ extern "C" {
 pub fn open() -> Result<Box<dyn Device>, Box<dyn Error>> {
     permissions::input()?;
     let post = |event: &CGEvent| event.post(CGEventTapLocation::Session);
-    let quartz = Quartz::new(has_iso_keyboard(), Box::new(post))?;
+    let quartz = Quartz::new(Settings::read(), Box::new(post))?;
     Ok(Box::new(quartz))
 }
 
-fn has_iso_keyboard() -> bool {
-    // SAFETY: both only look something up, for any type of keyboard, and no
-    // other thread of this program uses Carbon.
-    let layout = unsafe { KBGetLayoutType(LMGetKbdType().into()) };
-    layout == ISO_KEYBOARD
+/// How the keyboard and the mouse of the Mac are set, when a viewer comes.
+#[derive(Clone, Copy)]
+struct Settings {
+    /// Whether the keyboard is an ISO one.
+    iso: bool,
+    /// The seconds until a held key repeats, and then between two times.
+    repeat_delay: f64,
+    repeat_interval: f64,
+    /// The seconds between the clicks of a double click at most.
+    double_click: f64,
+}
+
+impl Settings {
+    /// Reads them on the main thread, which runs AppKit.
+    fn read() -> Self {
+        run_on_main(|_| {
+            // SAFETY: Carbon wants one thread only, which is the main one as
+            // for AppKit. Both look something up, for any type of keyboard.
+            let layout = unsafe { KBGetLayoutType(LMGetKbdType().into()) };
+            Self {
+                iso: layout == ISO_KEYBOARD,
+                repeat_delay: NSEvent::keyRepeatDelay(),
+                repeat_interval: NSEvent::keyRepeatInterval(),
+                double_click: NSEvent::doubleClickInterval(),
+            }
+        })
+    }
 }
 
 /// Quartz, which passes events on in the session of the user who is signed in.
@@ -85,8 +111,7 @@ struct Quartz {
     source: CGEventSource,
     /// What takes the events.
     post: Box<dyn Fn(&CGEvent)>,
-    /// Whether the Mac's own keyboard is an ISO one.
-    iso: bool,
+    settings: Settings,
     /// The display that the viewer sees.
     display: Option<CGDisplay>,
     /// The modifiers that are down, as a keyboard report has them.
@@ -102,10 +127,10 @@ struct Quartz {
     click: Option<Click>,
 }
 
-/// The key that was pressed last, while it is down.
+/// The key that was pressed last of those that repeat, while it is down.
 #[derive(Clone, Copy)]
 struct Repeat {
-    usage: u8,
+    key: Key,
     due: Instant,
 }
 
@@ -120,17 +145,17 @@ struct Click {
 }
 
 impl Quartz {
-    fn new(iso: bool, post: Box<dyn Fn(&CGEvent)>) -> Result<Self, &'static str> {
+    fn new(settings: Settings, post: Box<dyn Fn(&CGEvent)>) -> Result<Self, &'static str> {
         // Apple has the private state for programs that control a computer from
         // afar: what somebody holds on the Mac's own keyboard is not in it.
         let source = CGEventSource::new(CGEventSourceStateID::Private);
-        let source = source.map_err(|()| "macOS gives no source of events")?;
+        let source = source.map_err(|()| "could not create a Quartz event source")?;
         // A new event is where the pointer is.
         let event = CGEvent::new(source.clone()).map_err(|()| NO_EVENT)?;
         Ok(Self {
             source,
             post,
-            iso,
+            settings,
             display: None,
             modifiers: 0,
             caps_lock: false,
@@ -153,16 +178,12 @@ impl Quartz {
         flags
     }
 
-    /// Posts an event of the key with this USB usage, if there is one.
-    fn post_key(&self, usage: u8, down: bool, repeats: bool) -> Result<(), Box<dyn Error>> {
-        let Some(key) = virtual_key(usage, self.iso) else {
-            return Ok(());
-        };
+    fn post_key(&self, key: Key, down: bool, again: bool) -> Result<(), Box<dyn Error>> {
         // For the key of a modifier, macOS makes it a change of the flags.
-        let event = CGEvent::new_keyboard_event(self.source.clone(), key, down);
+        let event = CGEvent::new_keyboard_event(self.source.clone(), key.code, down);
         let event = event.map_err(|()| NO_EVENT)?;
-        event.set_flags(self.flags() | kind_of(usage));
-        event.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, repeats.into());
+        event.set_flags(self.flags() | key.flags);
+        event.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, again.into());
         (self.post)(&event);
         Ok(())
     }
@@ -205,8 +226,8 @@ impl Device for Quartz {
     }
 
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
-        // In points, of which a Retina display has one for two pixels. A
-        // display that is gone has none.
+        // In points, which events count in, and not in the pixels of the
+        // picture. A display that is gone has none.
         let along = |start: f64, length: f64| (start as i32, (start + length) as i32 - 1);
         let place = self.display.map(|display| display.bounds());
         let place = place.filter(|place| place.size.width >= 1.0 && place.size.height >= 1.0);
@@ -217,6 +238,9 @@ impl Device for Quartz {
     }
 
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
+        let Some(key) = Key::new(usage, self.settings.iso) else {
+            return Ok(());
+        };
         if usage == CAPS_LOCK {
             // A Mac's own keyboard says nothing when it comes up again.
             if !down {
@@ -224,21 +248,23 @@ impl Device for Quartz {
             }
             self.caps_lock = !self.caps_lock;
         } else if let Some(modifier) = usage.checked_sub(FIRST_MODIFIER) {
-            let bit = 1_u8.checked_shl(modifier.into()).unwrap_or(0);
-            self.modifiers = hold(self.modifiers, bit, down);
-        } else if down {
-            self.repeat = Repeat::after(NSEvent::keyRepeatDelay(), usage);
-        } else if self.repeat.is_some_and(|repeat| repeat.usage == usage) {
+            self.modifiers = hold(self.modifiers, 1 << modifier, down);
+        } else if down && key.repeats {
+            self.repeat = Repeat::after(self.settings.repeat_delay, key);
+        } else if self
+            .repeat
+            .is_some_and(|repeat| repeat.key.code == key.code)
+        {
             self.repeat = None;
         }
-        self.post_key(usage, down, false)
+        self.post_key(key, down, false)
     }
 
     fn repeat_key(&mut self) -> Result<Option<Duration>, Box<dyn Error>> {
-        if let Some(Repeat { usage, due }) = self.repeat {
+        if let Some(Repeat { key, due }) = self.repeat {
             if due <= Instant::now() {
-                self.post_key(usage, true, true)?;
-                self.repeat = Repeat::after(NSEvent::keyRepeatInterval(), usage);
+                self.post_key(key, true, true)?;
+                self.repeat = Repeat::after(self.settings.repeat_interval, key);
             }
         }
         let due = self.repeat.map(|repeat| repeat.due);
@@ -265,7 +291,7 @@ impl Device for Quartz {
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
         self.buttons = hold(self.buttons, 1 << bit, down);
         if down {
-            let interval = NSEvent::doubleClickInterval();
+            let interval = self.settings.double_click;
             self.click = Some(Click::after(self.click, bit, self.at, interval));
         }
         let kind = match (bit, down) {
@@ -309,10 +335,10 @@ fn hold(held: u8, bit: u8, down: bool) -> u8 {
 
 impl Repeat {
     /// None when that is never: the user can turn the repeats off.
-    fn after(seconds: f64, usage: u8) -> Option<Self> {
+    fn after(seconds: f64, key: Key) -> Option<Self> {
         let wait = Duration::try_from_secs_f64(seconds).ok()?;
         let due = Instant::now().checked_add(wait)?;
-        Some(Self { usage, due })
+        Some(Self { key, due })
     }
 }
 
@@ -331,6 +357,42 @@ impl Click {
             time: Instant::now(),
             count: last.filter(follows).map_or(1, |last| last.count + 1),
         }
+    }
+}
+
+/// A key as macOS knows it.
+#[derive(Clone, Copy, Debug)]
+struct Key {
+    code: CGKeyCode,
+    /// What its events say beside the modifiers: that it is one of the keypad,
+    /// or a function key, which those that move the cursor are too.
+    flags: CGEventFlags,
+    /// Whether it repeats while it is held.
+    repeats: bool,
+}
+
+impl Key {
+    /// The key with this USB usage, if macOS has it.
+    fn new(usage: u8, iso: bool) -> Option<Self> {
+        let keypad = CGEventFlags::CGEventFlagNumericPad;
+        let function = CGEventFlags::CGEventFlagSecondaryFn;
+        let flags = match usage {
+            // F1 to Page Down, and F13 to F20
+            0x3A..=0x4E | 0x68..=0x6F => function,
+            // The arrows
+            0x4F..=0x52 => function | keypad,
+            0x53..=0x63 | 0x67 => keypad,
+            _ => CGEventFlags::empty(),
+        };
+        Some(Self {
+            code: virtual_key(usage, iso)?,
+            flags,
+            // As for a keyboard of the Mac's own.
+            repeats: !matches!(
+                usage,
+                CAPS_LOCK | NUM_LOCK | POWER | MUTE | FIRST_MODIFIER..
+            ),
+        })
     }
 }
 
@@ -354,21 +416,6 @@ fn virtual_key(usage: u8, iso: bool) -> Option<CGKeyCode> {
     }
 }
 
-/// What an event of the key says beside the modifiers: that it is one of the
-/// keypad, or a function key, which those that move the cursor are too.
-fn kind_of(usage: u8) -> CGEventFlags {
-    let keypad = CGEventFlags::CGEventFlagNumericPad;
-    let function = CGEventFlags::CGEventFlagSecondaryFn;
-    match usage {
-        // F1 to Page Down, and F13 to F20
-        0x3A..=0x4E | 0x68..=0x6F => function,
-        // The arrows
-        0x4F..=0x52 => function | keypad,
-        0x53..=0x63 | 0x67 => keypad,
-        _ => CGEventFlags::empty(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +424,7 @@ mod tests {
 
     const A: u8 = 0x04;
     const F1: u8 = 0x3A;
+    const F21: u8 = 0x70;
     const LEFT_ARROW: u8 = 0x50;
     const KEYPAD_1: u8 = 0x59;
     const CONTROL: u8 = 0xE0;
@@ -389,7 +437,13 @@ mod tests {
     fn quartz() -> (Quartz, mpsc::Receiver<String>) {
         let (sender, lines) = mpsc::channel();
         let post = move |event: &CGEvent| sender.send(describe(event)).unwrap();
-        (Quartz::new(false, Box::new(post)).unwrap(), lines)
+        let settings = Settings {
+            iso: false,
+            repeat_delay: 0.5,
+            repeat_interval: 0.1,
+            double_click: 0.5,
+        };
+        (Quartz::new(settings, Box::new(post)).unwrap(), lines)
     }
 
     /// The event with what matters for its type.
@@ -451,8 +505,6 @@ mod tests {
         assert_eq!(virtual_key(0x35, true), Some(KeyCode::ISO_SECTION));
         assert_eq!(virtual_key(0x64, true), Some(KeyCode::ANSI_GRAVE));
         assert_eq!(virtual_key(A, true), Some(KeyCode::ANSI_A));
-        // It answers on a thread that is not the main one, as this is.
-        has_iso_keyboard();
     }
 
     #[test]
@@ -501,18 +553,18 @@ mod tests {
         quartz.key(A, true).unwrap();
         quartz.key(LEFT_ARROW, true).unwrap();
         quartz.key(SHIFT, true).unwrap();
+        // macOS has no F21, and the other two never repeat.
+        for other in [F21, NUM_LOCK, MUTE] {
+            quartz.key(other, true).unwrap();
+            quartz.key(other, false).unwrap();
+        }
         read(&lines);
-        let repeat = |usage| Repeat {
-            usage,
-            due: Instant::now(),
-        };
-        assert_eq!(quartz.repeat.unwrap().usage, LEFT_ARROW);
-        quartz.repeat = Some(repeat(LEFT_ARROW));
-        quartz.repeat_key().unwrap();
+        quartz.repeat.as_mut().unwrap().due = Instant::now();
+        let next = quartz.repeat_key().unwrap().unwrap();
+        assert!(next <= Duration::from_millis(100), "{next:?}");
         assert_eq!(read(&lines), ["KeyDown 0x7b again [a20002]"]);
 
         // The first key coming up stops nothing, and the last one does.
-        quartz.repeat = Some(repeat(LEFT_ARROW));
         quartz.key(A, false).unwrap();
         assert!(quartz.repeat.is_some());
         quartz.key(LEFT_ARROW, false).unwrap();

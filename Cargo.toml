@@ -117,6 +117,8 @@ security-framework = "3"
 # How the user set the keyboard and the mouse, for a viewer's input. arboard
 # uses the same crate.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent"] }
+# The main thread, which has to read them. ctrlc uses the same crate.
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 
 # The clipboard's concealed-content check lists the offered types, which
 # arboard does not expose. arboard uses the same crates.
