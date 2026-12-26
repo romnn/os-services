@@ -18,6 +18,8 @@ This is experimental. Use [jetkvm-desktop](https://github.com/romnn/jetkvm-deskt
    jetkvm-desktop <address>:8080
    ```
 
+   Without an address, it lists the computers of the tailnet that run the service at port 8080.
+
 The service runs until you stop it with Ctrl+C. It shows the primary display, or the first one where the desktop names none. It serves one viewer at a time, and a new one takes the place of the one before.
 
 ## Keyboard and mouse

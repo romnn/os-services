@@ -18,10 +18,11 @@ mod video;
 mod viewer;
 
 use mio::{net::UdpSocket, Interest, Poll, Token, Waker};
+use serde_json::json;
 use socket2::Type;
 use std::{
     error::Error,
-    io,
+    io::{self, BufRead as _, BufReader, Read as _, Write as _},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -36,6 +37,11 @@ use tungstenite::WebSocket;
 const BACKLOG: i32 = 16;
 /// How long the handshake waits for each part of a viewer's request.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The start of the request that finds the computers a viewer can connect to.
+/// A JetKVM answers it too.
+const STATUS_REQUEST: &[u8] = b"GET /device/status ";
+/// The longest request for the status that is read.
+const MOST_STATUS_REQUEST: u64 = 8 * 1024;
 /// The longest that the network thread waits before it looks for a shutdown.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 
@@ -151,11 +157,12 @@ fn accept(listener: &TcpListener, viewers: &mpsc::Sender<Connection>, waker: &Ar
         };
         let (viewers, waker) = (viewers.clone(), waker.clone());
         thread::spawn(move || match shake_hands(stream, peer) {
-            Ok(connection) => {
+            Ok(Some(connection)) => {
                 // The service ends when nobody receives any more.
                 let _ = viewers.send(connection);
                 let _ = waker.wake();
             }
+            Ok(None) => {}
             Err(error) => eprintln!("direct: refused a connection: {error}"),
         });
     }
@@ -170,10 +177,16 @@ fn admit(stream: TcpStream) -> Result<(TcpStream, IpAddr), Box<dyn Error>> {
     Ok((stream, peer))
 }
 
-fn shake_hands(stream: TcpStream, peer: IpAddr) -> Result<Connection, Box<dyn Error>> {
+/// Returns None for a connection that only asked for the status.
+fn shake_hands(stream: TcpStream, peer: IpAddr) -> Result<Option<Connection>, Box<dyn Error>> {
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_nodelay(true)?;
+    let mut start = [0; STATUS_REQUEST.len()];
+    stream.peek(&mut start)?;
+    if start == STATUS_REQUEST {
+        return Ok(answer_status(&stream).map(|()| None)?);
+    }
     let socket = tungstenite::accept_hdr(stream, access::check)
         .map_err(|error| io::Error::other(error.to_string()))?;
     // The handshake reads no further than its own end: a viewer waits for
@@ -181,8 +194,28 @@ fn shake_hands(stream: TcpStream, peer: IpAddr) -> Result<Connection, Box<dyn Er
     let stream = socket.into_inner();
     stream.set_nonblocking(true)?;
     let role = tungstenite::protocol::Role::Server;
-    Ok(Connection {
+    Ok(Some(Connection {
         socket: WebSocket::from_raw_socket(mio::net::TcpStream::from_std(stream), role, None),
         peer,
-    })
+    }))
+}
+
+/// Tells a viewer that looks for computers that this is one, and no JetKVM.
+/// Whoever is connected notices nothing of it.
+fn answer_status(mut stream: &TcpStream) -> io::Result<()> {
+    // A connection that is closed with something unread in it takes the
+    // answer back, so the request is read to its end, an empty line.
+    let request = BufReader::new(stream.take(MOST_STATUS_REQUEST));
+    for line in request.lines() {
+        if line?.is_empty() {
+            break;
+        }
+    }
+    let status = json!({"isSetup": true, "source": "guest"}).to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{status}",
+        status.len()
+    )
 }
