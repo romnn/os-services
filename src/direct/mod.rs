@@ -8,7 +8,7 @@
 //! enters keyboard and mouse input (`input`), one reads and writes the
 //! clipboard (`clipboard`), one writes the files that the viewer drops
 //! (`files`), and one captures the sound (`sound`) on a system where the
-//! service can.
+//! service can. Each shell of the viewer (`shells`) has threads of its own.
 
 mod access;
 mod clipboard;
@@ -16,6 +16,7 @@ mod files;
 mod input;
 #[cfg(target_os = "macos")]
 pub mod permissions;
+mod shells;
 mod signaling;
 mod sound;
 mod video;
@@ -69,11 +70,15 @@ struct Connection {
 /// this computer's address in its tailnet. While that is not there, it waits.
 /// The service starts with the desktop, which can be before Tailscale, and
 /// Tailscale can stop, start again or change the address at any time.
-pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
+/// `terminal` says whether viewers can open a shell.
+pub fn run(address: Option<SocketAddr>, terminal: bool) -> Result<(), Box<dyn Error>> {
     if let Some(ip) = address.map(|address| address.ip()) {
         if !access::may_listen_on(ip) {
             return Err(format!("{ip} is not this computer's address in a tailnet").into());
         }
+    }
+    if terminal {
+        eprintln!("direct: viewers can open a shell");
     }
     let shutdown = Arc::new(AtomicBool::new(false));
     let asked = shutdown.clone();
@@ -83,7 +88,7 @@ pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
         match Door::open(address) {
             Ok(door) => {
                 told.clear();
-                serve(door, &shutdown)?;
+                serve(door, terminal, &shutdown)?;
             }
             Err(error) => {
                 let reason = error.to_string();
@@ -140,7 +145,7 @@ impl Door {
 /// Serves one viewer after another until `shutdown`, or until the door is
 /// closed. A new viewer replaces the one before: that is mostly the same one,
 /// back from a connection it lost.
-fn serve(mut door: Door, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
+fn serve(mut door: Door, terminal: bool, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
     let mut poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
     poll.registry()
@@ -164,6 +169,8 @@ fn serve(mut door: Door, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
             clipboards,
             files,
             sounds: sound::start(scope, &waker),
+            terminal,
+            waker: waker.clone(),
         };
         serve_viewers(&door.udp, &mut poll, &arrivals, &threads, shutdown)
     })
