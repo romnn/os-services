@@ -18,7 +18,7 @@ mod encoder;
 mod ffmpeg;
 
 pub use capture::Source;
-pub use encoder::{probe, EncoderCodecs};
+pub use encoder::{probe, EncoderCodecs, VideoEncoder};
 
 use super::{
     snapshot::{Picture, Snapshots},
@@ -27,7 +27,6 @@ use super::{
 };
 use crate::protocol::{SnapshotRequest, VideoCodec, VideoConfig};
 use crate::session::worker::{FailureSlot, ServiceReplier, Wire, WorkerFailure};
-use encoder::VideoEncoder;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},

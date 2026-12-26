@@ -4,7 +4,7 @@
 use super::capture::{trampoline, Backend, CallbackState, KmsFailure, PacketCallback, Pull};
 use super::target::{AccessUnit, Capture};
 use crate::protocol::VideoCodec;
-use crate::video::{fit_advertised, x11::Screen};
+use crate::video::{clock::now_us, fit_advertised, x11::Screen};
 use std::{
     ffi::{c_void, CString},
     os::raw::c_char,
@@ -179,18 +179,6 @@ fn shown_fps(wanted: i32, refresh_hz: u32) -> i32 {
         0 => wanted,
         refresh_hz => wanted.min(refresh_hz as i32),
     }
-}
-
-/// The time of the capture on the clock of the native captures, which is
-/// CLOCK_MONOTONIC.
-pub fn now_us() -> u64 {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `now` is a valid timespec to write to.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-    now.tv_sec as u64 * 1_000_000 + now.tv_nsec as u64 / 1_000
 }
 
 impl Capture for X11Encoder {

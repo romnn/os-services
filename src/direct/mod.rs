@@ -7,24 +7,29 @@
 //! of the viewer (`viewer`), one the capture and its encoder (`video`), one
 //! enters keyboard and mouse input (`input`), one reads and writes the
 //! clipboard (`clipboard`), one writes the files that the viewer drops
-//! (`files`), and one captures the sound (`sound`).
+//! (`files`), and one captures the sound (`sound`) on a system where the
+//! service can.
 
 mod access;
 mod clipboard;
 mod files;
 mod input;
+#[cfg(target_os = "macos")]
+pub mod permissions;
 mod signaling;
 mod sound;
 mod video;
 mod viewer;
 
 use mio::{net::UdpSocket, Interest, Poll, Token, Waker};
+use nix::poll::{PollFd, PollFlags};
 use serde_json::json;
 use socket2::Type;
 use std::{
     error::Error,
     io::{self, BufRead as _, BufReader, Read as _, Write as _},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    os::fd::AsFd as _,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -65,7 +70,6 @@ struct Connection {
 /// The service starts with the desktop, which can be before Tailscale, and
 /// Tailscale can stop, start again or change the address at any time.
 pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
-    crate::supervisor::linux::announce_bundled_paths();
     if let Some(ip) = address.map(|address| address.ip()) {
         if !access::may_listen_on(ip) {
             return Err(format!("{ip} is not this computer's address in a tailnet").into());
@@ -109,13 +113,13 @@ impl Door {
         // Comes before the sockets, which could otherwise belong to an
         // interface that Tailscale replaced meanwhile.
         let place = access::place(ip)?;
-        let address = SocketAddr::new(place.ip, address.map_or(PORT, |address| address.port()));
+        let port = address.map_or(PORT, |address| address.port());
+        let address = SocketAddr::new(place.ip, port);
         let refused = |error| io::Error::other(format!("cannot listen at {address}: {error}"));
-        let listener = access::bind(address, Type::STREAM).map_err(refused)?;
+        let listener = access::bind(&place, port, Type::STREAM).map_err(refused)?;
         listener.listen(BACKLOG)?;
-        // `accept` looks around after this time.
-        listener.set_read_timeout(Some(SHUTDOWN_POLL))?;
-        let udp = access::bind(address, Type::DGRAM).map_err(refused)?;
+        listener.set_nonblocking(true)?;
+        let udp = access::bind(&place, port, Type::DGRAM).map_err(refused)?;
         udp.set_nonblocking(true)?;
         eprintln!("direct: waiting for a viewer at {address}");
         Ok(Self {
@@ -148,20 +152,18 @@ fn serve(mut door: Door, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
     let (inputs, controlled) = mpsc::channel();
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
-    let (sounds, heard) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(|| accept(&door, sender, &waker, shutdown));
         scope.spawn(|| video::run(wanted, &waker));
         scope.spawn(|| input::run(controlled, &waker));
         scope.spawn(|| clipboard::run(shared, &waker));
         scope.spawn(|| files::run(received, &waker));
-        scope.spawn(|| sound::run(heard, &waker));
         let threads = viewer::Threads {
             streams,
             inputs,
             clipboards,
             files,
-            sounds,
+            sounds: sound::start(scope, &waker),
         };
         serve_viewers(&door.udp, &mut poll, &arrivals, &threads, shutdown)
     })
@@ -208,10 +210,11 @@ fn accept(
     waker: &Arc<Waker>,
     shutdown: &AtomicBool,
 ) {
+    use io::ErrorKind::{Interrupted, WouldBlock};
     while !shutdown.load(Ordering::Relaxed) && door.is_open() {
-        let stream = match door.listener.accept() {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            accepted => accepted.map(|(stream, _)| stream),
+        let stream = match next_connection(&door.listener) {
+            Err(error) if matches!(error.kind(), Interrupted | WouldBlock) => continue,
+            stream => stream,
         };
         let (stream, peer) = match stream.map_err(Into::into).and_then(admit) {
             Ok(admitted) => admitted,
@@ -231,6 +234,18 @@ fn accept(
             Err(error) => eprintln!("direct: refused a connection: {error}"),
         });
     }
+}
+
+/// Waits for the next connection, until it is time to look for a shutdown.
+/// macOS ignores the listener's read timeout during `accept`.
+fn next_connection(listener: &TcpListener) -> io::Result<TcpStream> {
+    let mut ready = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+    nix::poll::poll(&mut ready, SHUTDOWN_POLL.as_millis() as u16)?;
+    let (stream, _) = listener.accept()?;
+    // It can be nonblocking like the listener, and the handshake reads with a
+    // timeout.
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 /// Passes on a connection from a computer that may connect, and its address.
@@ -283,4 +298,44 @@ fn answer_status(mut stream: &TcpStream) -> io::Result<()> {
          Connection: close\r\n\r\n{status}",
         status.len()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connections_are_taken_until_the_shutdown() {
+        // The system picks a free port.
+        let door = Door::open(Some("127.0.0.1:0".parse().unwrap())).unwrap();
+        let address = door.listener.local_addr().unwrap();
+        let poll = Poll::new().unwrap();
+        let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (viewers, _arrivals) = mpsc::channel();
+        let (sender, ended) = mpsc::channel();
+        thread::spawn({
+            let shutdown = shutdown.clone();
+            move || {
+                accept(&door, viewers, &waker, &shutdown);
+                sender.send(()).unwrap();
+            }
+        });
+
+        for _ in 0..2 {
+            let mut stream = TcpStream::connect(address).unwrap();
+            let patience = Some(Duration::from_secs(5));
+            stream.set_read_timeout(patience).unwrap();
+            // The answer waits for the end of the request.
+            stream.write_all(STATUS_REQUEST).unwrap();
+            thread::sleep(Duration::from_millis(20));
+            stream.write_all(b"HTTP/1.1\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+        }
+
+        shutdown.store(true, Ordering::Relaxed);
+        ended.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
 }

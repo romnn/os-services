@@ -3,11 +3,20 @@
 //! so the network thread never waits for it. A picture is taken only when
 //! the network orders it.
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+
 use crate::protocol::VideoCodec;
-use crate::video::display::{CaptureTarget, Display};
-use crate::video::kms::{Capture, KmsFailure, Pull, GOP_FRAMES};
-use crate::video::FIRST_FRAME_TIMEOUT;
+use crate::video::{display::Display, FIRST_FRAME_TIMEOUT};
 use mio::Waker;
+pub use platform::Source;
 use std::{
     error::Error,
     sync::mpsc,
@@ -44,17 +53,30 @@ pub enum Output {
     Pictures(Vec<Picture>),
 }
 
-/// The display that the pictures show.
-pub struct Source {
-    pub name: String,
-    pub target: CaptureTarget,
-}
-
 /// One encoded picture.
 pub struct Picture {
     pub data: Vec<u8>,
     pub keyframe: bool,
     pub captured_us: u64,
+}
+
+/// An open capture of one display, and its encoder.
+trait Capture {
+    fn size(&self) -> (usize, usize);
+    fn encoder_name(&self) -> String;
+    /// Changes the bitrate of the running encoder. False when it cannot.
+    fn set_rate(&mut self, kbps: i32) -> bool;
+    /// Waits a moment for the next picture and appends it to `pictures`: none
+    /// when nothing came, and one from before it when the encoder held that
+    /// back. An error when the capture ended.
+    fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), String>;
+}
+
+/// Why a display does not open.
+struct Failure {
+    reason: String,
+    /// The computer has no encoder for the codec, but can have one for another.
+    encoder_missing: bool,
 }
 
 /// The network's end of a viewer's video. The capture ends once it is
@@ -130,17 +152,15 @@ impl Stream {
         let Ok(mut order) = self.orders.recv() else {
             return Ok(());
         };
-        let display = display()?;
         loop {
-            let opened = self.open(&display, order.kbps);
-            let Some((mut capture, began)) = opened.map_err(|failure| failure.to_string())? else {
+            let Some((mut capture, began)) = self.open(order.kbps)? else {
                 return Ok(());
             };
             // A display that changed is captured again, but not one that
             // gave no picture at all.
-            match self.fill(&mut order, capture.as_mut(), began, waker) {
+            match self.fill(&mut order, &mut capture, began, waker) {
                 Filled::ViewerLeft => return Ok(()),
-                Filled::Nothing => return Err(format!("no picture from {}", display.name()).into()),
+                Filled::Nothing => return Err("the display gave no picture".into()),
                 Filled::UntilCaptureEnded => {
                     let _ = self.output.send(Output::Closed);
                     let _ = waker.wake();
@@ -157,51 +177,52 @@ impl Stream {
     }
 
     /// Opens the display with the first codec that this computer has an
-    /// encoder for. None when the viewer is gone.
-    fn open(&self, display: &Display, kbps: i32) -> Result<Option<Opened>, KmsFailure> {
-        let mut failure = KmsFailure::EncoderUnavailable;
+    /// encoder for, and says what to send with the first picture. None when
+    /// the viewer is gone.
+    fn open(&self, kbps: i32) -> Result<Option<(impl Capture, Output)>, String> {
+        let mut reason = String::new();
         for &codec in &self.codecs {
             if self.abandoned() {
                 return Ok(None);
             }
-            match display.target().open(codec, FPS, kbps, GOP_FRAMES) {
-                Ok(capture) => {
+            match platform::open(codec, kbps) {
+                Ok((display, capture)) => {
                     let (width, height) = capture.size();
                     let (name, encoder) = (display.name(), capture.encoder_name());
                     eprintln!("direct: capturing {name} at {width}x{height} with {encoder}");
-                    let target = display.target().clone();
                     let began = Output::Began {
                         codec,
                         width,
                         height,
-                        source: Source { name, target },
+                        source: Source::new(&display),
                     };
                     return Ok(Some((capture, began)));
                 }
-                Err(error) => failure = error,
-            }
-            // Only this one says anything about the codec.
-            if failure != KmsFailure::EncoderUnavailable {
-                break;
+                Err(failure) => {
+                    reason = failure.reason;
+                    if !failure.encoder_missing {
+                        break;
+                    }
+                }
             }
         }
-        Err(failure)
+        Err(reason)
     }
 
     /// Fills orders from a capture that was opened at the bitrate of the
-    /// first, and sends `began` with its first picture. An order that the capture did not fill stays in `order`, for
-    /// the next capture.
+    /// first, and sends `began` with its first picture. An order that the
+    /// capture did not fill stays in `order`, for the next capture.
     fn fill(
         &self,
         order: &mut Order,
-        capture: &mut dyn Capture,
+        capture: &mut impl Capture,
         began: Output,
         waker: &Waker,
     ) -> Filled {
         let mut kbps = order.kbps;
         let mut began = Some(began);
         loop {
-            if order.kbps != kbps && !capture.set_rate(FPS, order.kbps) {
+            if order.kbps != kbps && !capture.set_rate(order.kbps) {
                 break;
             }
             kbps = order.kbps;
@@ -235,29 +256,23 @@ impl Stream {
 
     /// Captures until a picture is encoded. Empty when the capture ended or
     /// gave no picture for too long, and when the viewer is gone.
-    fn take(&self, capture: &mut dyn Capture, keyframe: bool) -> Vec<Picture> {
+    fn take(&self, capture: &mut impl Capture, keyframe: bool) -> Vec<Picture> {
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         let mut pictures = Vec::new();
         while pictures.is_empty() && !self.abandoned() {
-            let pull = capture.next(keyframe, &mut |unit| {
-                pictures.push(Picture {
-                    data: unit.data.to_vec(),
-                    keyframe: unit.keyframe,
-                    captured_us: unit.captured_us,
-                });
-            });
-            let ended = !matches!(pull, Pull::Encoded | Pull::Idle);
-            if ended || Instant::now() >= deadline {
-                eprintln!("direct: the capture ended: {pull:?}");
+            let tried = if Instant::now() < deadline {
+                capture.next(keyframe, &mut pictures)
+            } else {
+                Err("no picture came".into())
+            };
+            if let Err(reason) = tried {
+                eprintln!("direct: the capture ended: {reason}");
                 break;
             }
         }
         pictures
     }
 }
-
-/// An open capture, and what to send with its first picture.
-type Opened = (Box<dyn Capture>, Output);
 
 /// How far a capture got with the orders.
 #[derive(Debug, PartialEq)]
@@ -269,7 +284,8 @@ enum Filled {
     ViewerLeft,
 }
 
-/// The display to show: the primary one, or else the first with a picture.
+/// The display to show now: the primary one, or else the first with a picture.
+/// Each capture looks anew, since the one before can be gone.
 fn display() -> Result<Display, Box<dyn Error>> {
     let displays = Display::all()?;
     let online = displays.into_iter().filter(Display::is_online);
@@ -280,7 +296,6 @@ fn display() -> Result<Display, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::video::kms::AccessUnit;
 
     enum Answer {
         /// The picture that was asked for.
@@ -306,12 +321,11 @@ mod tests {
         }
     }
 
-    fn picture(keyframe: bool) -> AccessUnit<'static> {
-        AccessUnit {
-            data: &[0],
+    fn picture(keyframe: bool) -> Picture {
+        Picture {
+            data: vec![0],
             keyframe,
             captured_us: 0,
-            reach: None,
         }
     }
 
@@ -324,29 +338,21 @@ mod tests {
             "fake".into()
         }
 
-        fn set_rate(&mut self, _: i32, kbps: i32) -> bool {
+        fn set_rate(&mut self, kbps: i32) -> bool {
             self.asked.push(format!("rate {kbps}"));
             true
         }
 
-        fn next(&mut self, keyframe: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
+        fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), String> {
             let asked = if keyframe { "keyframe" } else { "picture" };
             self.asked.push(asked.into());
             match self.answers.next().expect("one picture for each order") {
-                Answer::Picture => callback(picture(keyframe)),
-                Answer::OldPicture => callback(picture(false)),
-                Answer::Idle => return Pull::Idle,
-                Answer::Ended => return Pull::ScanoutChanged,
+                Answer::Picture => pictures.push(picture(keyframe)),
+                Answer::OldPicture => pictures.push(picture(false)),
+                Answer::Idle => {}
+                Answer::Ended => return Err("the display changed".into()),
             }
-            Pull::Encoded
-        }
-
-        fn snapshot_size(&self) -> (usize, usize) {
-            self.size()
-        }
-
-        fn snapshot(&mut self, _: bool) -> Option<Vec<u8>> {
-            None
+            Ok(())
         }
     }
 
@@ -355,12 +361,7 @@ mod tests {
             codec: VideoCodec::H265,
             width: 1920,
             height: 1080,
-            source: Source {
-                name: "x11-DP-1".into(),
-                target: CaptureTarget::X11 {
-                    output: "DP-1".into(),
-                },
-            },
+            source: Source::any(),
         }
     }
 
