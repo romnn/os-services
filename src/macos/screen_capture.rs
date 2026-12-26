@@ -2,10 +2,10 @@
 //! display, as NV12 frames at the configured size with the pointer drawn in,
 //! and the sound of the whole Mac.
 
-use crate::{direct::sound::layout::Layout, video::nv12::Nv12Layout};
+use crate::video::nv12::Nv12Layout;
 use std::{
     ffi::{c_char, c_void, CStr},
-    io,
+    io, ptr, slice,
     sync::mpsc,
     time::Duration,
 };
@@ -38,13 +38,12 @@ extern "C" {
         uv_offset: usize,
         uv_stride: usize,
     ) -> i32;
-    fn guest_sound_length(sound: *mut c_void) -> usize;
-    fn guest_sound_copy(
+    fn guest_sound_samples(
         sound: *mut c_void,
-        layout: *mut Layout,
-        samples: *mut f32,
-        length: usize,
-    ) -> i32;
+        samples: *mut *const f32,
+        error: *mut c_char,
+        error_length: usize,
+    ) -> i64;
     fn guest_capture_release(captured: *mut c_void);
     fn guest_capture_pause(
         handle: *mut c_void,
@@ -63,8 +62,6 @@ struct Stream {
 unsafe impl Send for Stream {}
 
 impl Stream {
-    /// Takes the stream that `start` returns, or the reason that it writes for
-    /// having none.
     fn start(start: impl FnOnce(*mut c_char, usize) -> *mut c_void) -> io::Result<Self> {
         let mut error = [0u8; 256];
         let handle = start(error.as_mut_ptr().cast(), error.len());
@@ -82,13 +79,13 @@ impl Stream {
             let _ = reply.send(stopped != 0);
         }
         let (reply, stopped) = mpsc::channel();
-        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        let handle = std::mem::replace(&mut self.handle, ptr::null_mut());
         unsafe { guest_capture_pause(handle, Box::into_raw(Box::new(reply)).cast(), done) };
         stopped
     }
 
-    /// What the stream captured next, waiting up to `timeout` for it. The
-    /// reason that ScreenCaptureKit gave when the stream ended, for example
+    /// What the stream captured next, waiting up to `timeout` for it. An error
+    /// with the reason of ScreenCaptureKit when the stream ended, for example
     /// because the display went away.
     fn next(&mut self, timeout: Duration) -> Result<Option<Captured>, String> {
         let mut error = [0u8; 256];
@@ -209,43 +206,48 @@ impl SoundCapture {
         unsafe { guest_sound_available() }
     }
 
+    /// Only where the sound is available.
     pub fn start() -> io::Result<Self> {
         Stream::start(|error, error_length| unsafe { guest_sound_start(error, error_length) })
             .map(Self)
     }
 
     /// Waits up to `timeout` for the next buffer of sound, and appends it to
-    /// `samples`. False when none came. An error when the stream ended, or
-    /// when its sound is not as `samples` takes it.
+    /// `samples`, left and right in turn. False when none came. An error when
+    /// the stream ended or the sound has another format.
     pub fn next(&mut self, timeout: Duration, samples: &mut Vec<f32>) -> Result<bool, String> {
         let Some(sound) = self.0.next(timeout)? else {
             return Ok(false);
         };
-        read_sound(&sound, samples)?;
+        let mut error = [0u8; 256];
+        let mut captured = ptr::dangling();
+        let frames = unsafe {
+            guest_sound_samples(
+                sound.buffer,
+                &mut captured,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        let frames = usize::try_from(frames).map_err(|_| message(&error))?;
+        // SAFETY: there are this many samples of both channels, aligned, for as
+        // long as `sound` is there.
+        interleave(
+            unsafe { slice::from_raw_parts(captured, 2 * frames) },
+            samples,
+        );
         Ok(true)
     }
 }
 
-/// Appends the samples of a sample buffer to `samples`.
-fn read_sound(sound: &Captured, samples: &mut Vec<f32>) -> Result<(), String> {
-    let mut layout = Layout::default();
-    let length = unsafe { guest_sound_length(sound.buffer) };
-    let mut captured = vec![0.0; length / size_of::<f32>()];
-    if captured.is_empty() {
-        return Ok(());
-    }
-    let copied = unsafe {
-        guest_sound_copy(
-            sound.buffer,
-            &mut layout,
-            captured.as_mut_ptr(),
-            size_of_val(captured.as_slice()),
-        )
-    };
-    if copied != 0 {
-        return Err("the captured sound cannot be read".into());
-    }
-    layout.append(&captured, samples)
+/// Appends sound that has all of the left channel before all of the right one.
+fn interleave(captured: &[f32], samples: &mut Vec<f32>) {
+    let (left, right) = captured.split_at(captured.len() / 2);
+    samples.extend(
+        left.iter()
+            .zip(right)
+            .flat_map(|(&left, &right)| [left, right]),
+    );
 }
 
 fn message(error: &[u8]) -> String {
@@ -257,110 +259,12 @@ fn message(error: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2_core_audio_types::{
-        kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked,
-        kAudioFormatFlagIsSignedInteger, kAudioFormatLinearPCM, AudioFormatFlags,
-        AudioStreamBasicDescription,
-    };
-    use objc2_core_media::{
-        kCMBlockBufferAssureMemoryNowFlag, kCMTimeZero, CMAudioFormatDescriptionCreate,
-        CMAudioSampleBufferCreateReadyWithPacketDescriptions, CMBlockBuffer,
-    };
-    use std::ptr::{null, null_mut, NonNull};
-
-    /// A copy of the samples in the memory of Core Media, which the test leaks.
-    fn block(samples: &[f32]) -> &'static CMBlockBuffer {
-        let length = size_of_val(samples);
-        let mut block = null_mut();
-        // SAFETY: the pointers are to values that outlive the calls, and the
-        // length is that of the samples and of the new block.
-        unsafe {
-            let created = CMBlockBuffer::create_with_memory_block(
-                None,
-                null_mut(),
-                length,
-                None,
-                null(),
-                0,
-                length,
-                kCMBlockBufferAssureMemoryNowFlag,
-                NonNull::from(&mut block),
-            );
-            assert_eq!(created, 0);
-            let samples = NonNull::from(samples).cast();
-            let copied = CMBlockBuffer::replace_data_bytes(samples, &*block, 0, length);
-            assert_eq!(copied, 0);
-            &*block
-        }
-    }
-
-    /// A sample buffer of stereo sound at 48 kHz, in which the samples of 32
-    /// bits lie like this.
-    fn sample_buffer(samples: &[f32], flags: AudioFormatFlags) -> Captured {
-        let planar = flags & kAudioFormatFlagIsNonInterleaved != 0;
-        let frame_bytes = if planar { 4 } else { 8 };
-        let mut format = AudioStreamBasicDescription {
-            mSampleRate: 48_000.0,
-            mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: flags,
-            mBytesPerPacket: frame_bytes,
-            mFramesPerPacket: 1,
-            mBytesPerFrame: frame_bytes,
-            mChannelsPerFrame: 2,
-            mBitsPerChannel: 32,
-            mReserved: 0,
-        };
-        let mut description = null();
-        let mut buffer = null_mut();
-        // SAFETY: the pointers are to values that outlive the calls, and the
-        // block holds as many frames as this says. The new buffer keeps the
-        // description, which the test leaks, and is the one that `Captured`
-        // releases.
-        unsafe {
-            let created = CMAudioFormatDescriptionCreate(
-                None,
-                NonNull::from(&mut format),
-                0,
-                null(),
-                0,
-                null(),
-                None,
-                NonNull::from(&mut description),
-            );
-            assert_eq!(created, 0);
-            let created = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
-                None,
-                block(samples),
-                &*description,
-                samples.len() as isize / 2,
-                kCMTimeZero,
-                null(),
-                NonNull::from(&mut buffer),
-            );
-            assert_eq!(created, 0);
-        }
-        let buffer = buffer.cast();
-        Captured { buffer }
-    }
 
     #[test]
-    fn sound_is_read_as_core_media_lays_it_out() {
-        const FLOATS: AudioFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
-        let expected = [0.1, -0.1, 0.2, -0.2, 0.3, -0.3];
-
-        let mut samples = Vec::new();
-        let planar = sample_buffer(
-            &[0.1, 0.2, 0.3, -0.1, -0.2, -0.3],
-            FLOATS | kAudioFormatFlagIsNonInterleaved,
-        );
-        read_sound(&planar, &mut samples).unwrap();
-        assert_eq!(samples, expected);
-
-        samples.clear();
-        read_sound(&sample_buffer(&expected, FLOATS), &mut samples).unwrap();
-        assert_eq!(samples, expected);
-
-        let integers = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-        assert!(read_sound(&sample_buffer(&expected, integers), &mut samples).is_err());
+    fn left_and_right_take_turns() {
+        // What is left of the buffer before stays in front.
+        let mut samples = vec![0.5, -0.5];
+        interleave(&[0.1, 0.2, 0.3, -0.1, -0.2, -0.3], &mut samples);
+        assert_eq!(samples, [0.5, -0.5, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3]);
     }
 }

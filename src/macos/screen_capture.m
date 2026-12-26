@@ -7,9 +7,14 @@
 #import <CoreVideo/CoreVideo.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 
 static const int64_t kWaitSeconds = 10;
+
+// The buffers of sound that wait at most, of 20 ms each. Sound that comes late
+// is worse than a gap.
+static const NSUInteger kMostSounds = 4;
 
 static void set_error(char *error, size_t length, NSString *text) {
     if (length == 0) return;
@@ -17,7 +22,7 @@ static void set_error(char *error, size_t length, NSString *text) {
     strlcpy(error, utf8, length);
 }
 
-// Keeps the newest complete frame, or all the sound. The stream calls it on
+// Keeps the newest complete frame, or the newest sound. The stream calls it on
 // its own queue; guest_capture_next takes what it keeps on the capture thread.
 @interface GuestCaptureOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
   @public
@@ -37,15 +42,20 @@ static void set_error(char *error, size_t length, NSString *text) {
     return self;
 }
 
+- (void)keep:(id)buffer atMost:(NSUInteger)most {
+    [condition lock];
+    if (captured.count == most) [captured removeObjectAtIndex:0];
+    [captured addObject:buffer];
+    [condition signal];
+    [condition unlock];
+}
+
 - (void)stream:(SCStream *)stream
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                    ofType:(SCStreamOutputType)type {
     if (!CMSampleBufferIsValid(sampleBuffer)) return;
     if (type != SCStreamOutputTypeScreen) {
-        [condition lock];
-        [captured addObject:(__bridge id)sampleBuffer];
-        [condition signal];
-        [condition unlock];
+        [self keep:(__bridge id)sampleBuffer atMost:kMostSounds];
         return;
     }
     // Idle and blank frames carry no new image.
@@ -55,16 +65,12 @@ static void set_error(char *error, size_t length, NSString *text) {
     NSNumber *status = info[SCStreamFrameInfoStatus];
     if (status == nil || status.integerValue != SCFrameStatusComplete) return;
     CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (!pixels) return;
-    [condition lock];
-    [captured removeAllObjects];
-    [captured addObject:(__bridge id)pixels];
-    [condition signal];
-    [condition unlock];
+    if (pixels) [self keep:(__bridge id)pixels atMost:1];
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     [condition lock];
+    [captured removeAllObjects];
     stopReason = error.localizedDescription ?: @"the capture stopped";
     [condition broadcast];
     [condition unlock];
@@ -197,24 +203,21 @@ bool guest_sound_available(void) {
 
 // Starts a stream of what all programs on the Mac play. Returns NULL and writes
 // the reason into error on failure.
+API_AVAILABLE(macos(13.0))
 void *guest_sound_start(char *error, size_t error_length) {
     @autoreleasepool {
-        if (@available(macOS 13.0, *)) {
-            // A stream needs a display, but a filter that excludes nothing
-            // lets the sound of the whole Mac through, whatever the display.
-            SCDisplay *display = shareable_display(CGMainDisplayID(), error, error_length);
-            if (display == nil) return NULL;
-            // Nobody takes the picture of this stream. Its settings stay at
-            // their defaults: with others, Chromium found that a stream needs
-            // an output for the picture too.
-            SCStreamConfiguration *config = [SCStreamConfiguration new];
-            config.capturesAudio = YES;
-            config.sampleRate = 48000;
-            config.channelCount = 2;
-            return start_stream(display, config, SCStreamOutputTypeAudio, error, error_length);
-        }
-        set_error(error, error_length, @"it needs macOS 13 or later");
-        return NULL;
+        // A stream needs a display, but a filter that excludes nothing lets
+        // the sound of the whole Mac through, whatever the display.
+        SCDisplay *display = shareable_display(CGMainDisplayID(), error, error_length);
+        if (display == nil) return NULL;
+        // A stream without an output for the picture must keep the default
+        // settings of the picture:
+        // https://chromium.googlesource.com/chromium/src/+/refs/heads/main/media/audio/mac/audio_loopback_input_mac_impl.mm
+        SCStreamConfiguration *config = [SCStreamConfiguration new];
+        config.capturesAudio = YES;
+        config.sampleRate = 48000;
+        config.channelCount = 2;
+        return start_stream(display, config, SCStreamOutputTypeAudio, error, error_length);
     }
 }
 
@@ -270,41 +273,41 @@ int32_t guest_capture_copy(void *frame, uint8_t *dst, size_t dst_length, size_t 
     return 0;
 }
 
-// How the samples of a buffer of sound lie in memory; Layout in Rust.
-typedef struct {
-    double rate;
-    uint32_t channels;
-    // The samples are 32-bit floating-point numbers.
-    bool floats;
-    // All samples of a channel come before those of the next one. Otherwise
-    // the channels take turns.
-    bool planar;
-} GuestSoundLayout;
-
-// The length in bytes of the samples in a buffer from guest_capture_next.
-size_t guest_sound_length(void *sound) {
-    CMBlockBufferRef data = CMSampleBufferGetDataBuffer((CMSampleBufferRef)sound);
-    return data == NULL ? 0 : CMBlockBufferGetDataLength(data);
-}
-
-// Copies the first length bytes of them as they lie there, which is more than
-// none. Returns 0, or -1 when the buffer has no sound that can be read.
-int32_t guest_sound_copy(void *sound, GuestSoundLayout *layout, void *samples, size_t length) {
+// Points samples to the sound in a buffer from guest_capture_next, where it
+// stays until the buffer is released: stereo at 48 kHz in 32-bit floating-point
+// numbers, all of the left channel before all of the right one. Returns the
+// samples of each channel, 0 for a buffer without sound, or -1 and what the
+// buffer has instead in error.
+int64_t guest_sound_samples(void *sound, const float **samples, char *error, size_t error_length) {
     CMSampleBufferRef buffer = (CMSampleBufferRef)sound;
-    CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(buffer);
-    const AudioStreamBasicDescription *stream =
-        format == NULL ? NULL : CMAudioFormatDescriptionGetStreamBasicDescription(format);
-    if (stream == NULL || CMBlockBufferCopyDataBytes(CMSampleBufferGetDataBuffer(buffer), 0, length,
-                                                     samples) != kCMBlockBufferNoErr) {
-        return -1;
+    CMItemCount frames = CMSampleBufferGetNumSamples(buffer);
+    if (frames == 0) return 0;
+    AudioStreamBasicDescription format = {0};
+    CMFormatDescriptionRef description = CMSampleBufferGetFormatDescription(buffer);
+    const AudioStreamBasicDescription *known =
+        description ? CMAudioFormatDescriptionGetStreamBasicDescription(description) : NULL;
+    if (known) format = *known;
+    CMBlockBufferRef data = CMSampleBufferGetDataBuffer(buffer);
+    size_t length = 0, in_one_piece = 0;
+    char *bytes = NULL;
+    if (data) CMBlockBufferGetDataPointer(data, 0, &in_one_piece, &length, &bytes);
+    bool ready = CMSampleBufferDataIsReady(buffer);
+    const AudioFormatFlags kind =
+        kAudioFormatFlagIsFloat | kAudioFormatFlagIsBigEndian | kAudioFormatFlagIsNonInterleaved;
+    if (ready && format.mFormatID == kAudioFormatLinearPCM &&
+        (format.mFormatFlags & kind) == (kAudioFormatFlagIsFloat | kAudioFormatFlagIsNonInterleaved) &&
+        format.mSampleRate == 48000 && format.mChannelsPerFrame == 2 &&
+        format.mBitsPerChannel == 32 && length == frames * 2 * sizeof(float) &&
+        in_one_piece == length && (uintptr_t)bytes % sizeof(float) == 0) {
+        *samples = (const float *)bytes;
+        return frames;
     }
-    layout->rate = stream->mSampleRate;
-    layout->channels = stream->mChannelsPerFrame;
-    layout->floats = stream->mFormatID == kAudioFormatLinearPCM &&
-                     (stream->mFormatFlags & kAudioFormatFlagIsFloat) &&
-                     stream->mBitsPerChannel == 32;
-    layout->planar = stream->mFormatFlags & kAudioFormatFlagIsNonInterleaved;
-    return 0;
+    snprintf(error, error_length,
+             "macOS hands over sound of another kind: %.0f Hz, %u channels, %u bits, flags 0x%x, "
+             "%ld frames in %zu bytes, %zu in one piece, %s",
+             format.mSampleRate, format.mChannelsPerFrame, format.mBitsPerChannel,
+             format.mFormatFlags, (long)frames, length, in_one_piece, ready ? "ready" : "not ready");
+    return -1;
 }
 
 // Releases what guest_capture_next returned.

@@ -122,11 +122,6 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 # The main thread, which has to read them. ctrlc uses the same crate.
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 
-# Sound in the form in which macOS hands it over, for the tests.
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2-core-media = { version = "0.3", default-features = false, features = ["CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-audio-types"] }
-objc2-core-audio-types = { version = "0.3", default-features = false, features = ["CoreAudioBaseTypes"] }
-
 # The clipboard's concealed-content check lists the offered types, which
 # arboard does not expose. arboard uses the same crates.
 [target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]

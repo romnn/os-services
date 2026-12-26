@@ -5,8 +5,6 @@
 //! quality (`linux`, `macos`) and sent in Opus (`encoder`).
 
 mod encoder;
-#[cfg(any(target_os = "macos", test))]
-pub mod layout;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -17,17 +15,13 @@ use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
-/// Whether there is something to capture now. The thread finds what comes
-/// later too.
-pub use platform::is_available;
-
 use encoder::Encoder;
 use mio::Waker;
 use platform::Capture;
 use std::{
     error::Error,
     sync::{mpsc, Arc, Weak},
-    thread,
+    thread::{self, Scope},
     time::Duration,
 };
 
@@ -40,6 +34,15 @@ const CHANNELS: usize = 2;
 const MOST_WAITING: usize = 8;
 /// How long to wait before the capture is opened again.
 const REOPEN_DELAY: Duration = Duration::from_millis(250);
+
+/// The way to the thread that captures the sound.
+pub struct Sounds {
+    /// The thread serves one viewer after another.
+    pub sessions: mpsc::Sender<Session>,
+    /// Whether there is something to capture now. The thread finds what comes
+    /// later too.
+    pub is_available: fn() -> bool,
+}
 
 /// The network's end of a viewer's sound. The capture ends once it is
 /// dropped.
@@ -85,9 +88,25 @@ impl Sound {
     }
 }
 
+/// Starts the thread that captures the sound. None on a system where the service
+/// cannot do that, and then no viewer is offered any.
+pub fn start<'scope>(scope: &'scope Scope<'scope, '_>, waker: &'scope Waker) -> Option<Sounds> {
+    let is_available = platform::is_available;
+    // A sound server can start later, but a macOS stays too old.
+    if cfg!(target_os = "macos") && !is_available() {
+        return None;
+    }
+    let (sessions, heard) = mpsc::channel();
+    scope.spawn(|| run(heard, waker));
+    Some(Sounds {
+        sessions,
+        is_available,
+    })
+}
+
 /// Serves the sessions one after the other. `waker` tells the network of each
 /// packet.
-pub fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
+fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
     for session in sessions {
         if let Err(error) = session.serve(waker) {
             eprintln!("direct: the sound ended: {error}");
@@ -126,6 +145,8 @@ impl Session {
         let mut samples = Vec::new();
         while !self.abandoned() {
             if !capture.read(&mut samples)? {
+                // After a shorter gap the positions stay behind the clock, which
+                // does no harm: a viewer only finds lost packets with them.
                 samples.clear();
                 encoder.restart();
             }

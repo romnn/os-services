@@ -7,8 +7,8 @@
 //! of the viewer (`viewer`), one the capture and its encoder (`video`), one
 //! enters keyboard and mouse input (`input`), one reads and writes the
 //! clipboard (`clipboard`), one writes the files that the viewer drops
-//! (`files`), and one captures the sound (`sound`). Each shell of the
-//! viewer (`shells`) has threads of its own.
+//! (`files`), and one captures the sound (`sound`) on a system where the
+//! service can. Each shell of the viewer (`shells`) has threads of its own.
 
 mod access;
 mod clipboard;
@@ -18,7 +18,7 @@ mod input;
 pub mod permissions;
 mod shells;
 mod signaling;
-pub mod sound;
+mod sound;
 mod video;
 mod viewer;
 
@@ -157,20 +157,18 @@ fn serve(mut door: Door, terminal: bool, shutdown: &AtomicBool) -> Result<(), Bo
     let (inputs, controlled) = mpsc::channel();
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
-    let (sounds, heard) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(|| accept(&door, sender, &waker, shutdown));
         scope.spawn(|| video::run(wanted, &waker));
         scope.spawn(|| input::run(controlled, &waker));
         scope.spawn(|| clipboard::run(shared, &waker));
         scope.spawn(|| files::run(received, &waker));
-        scope.spawn(|| sound::run(heard, &waker));
         let threads = viewer::Threads {
             streams,
             inputs,
             clipboards,
             files,
-            sounds,
+            sounds: sound::start(scope, &waker),
             terminal,
             waker: waker.clone(),
         };

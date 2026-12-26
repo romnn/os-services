@@ -52,7 +52,7 @@ journalctl --user -u ipkvm-os-services-direct
 
    | For the viewer to | Turn it on in |
    | --- | --- |
-   | see the screen and hear the sound | **Screen & System Audio Recording** |
+   | see the screen and, from macOS 13 on, hear the sound | **Screen & System Audio Recording**, or up to macOS 13 **Screen Recording** |
    | use the keyboard and the mouse | **Accessibility** |
 
    macOS 27.0 to 27.2 calls the second one **Device Control and Data Access**. From 27.3 on it is **System & App Protection Override**. If the app is not in that list, add it. Then click **Bypass System Protections**, so that the viewer can control the whole desktop.
@@ -192,11 +192,11 @@ Then sign out and in again. The command gives the access to the group `ipkvm-inp
 
 You hear what the computer plays, in stereo and full quality, and its own speakers go on playing. The computer's microphone is never sent.
 
-On Linux, this is what goes to the default output. When another output becomes the default, such as headphones that you plug in, the sound follows after a moment. Turning the computer's volume down or muting it can change what you hear too, depending on its sound card.
+On Linux, this is what goes to the default output. When another output becomes the default, such as headphones that you plug in, the sound follows after a moment. Turning the computer's volume down or muting it can change what you hear too, depending on its sound card. This needs PipeWire with its PulseAudio server, which nearly all desktops have, or PulseAudio.
 
-On a Mac, this is what all its programs play.
+On a Mac, this is what all its programs play. This needs macOS 13 or later.
 
-Sound needs PipeWire with its PulseAudio server, which nearly all desktops have, or PulseAudio, and on a Mac macOS 13 or later. It also needs a version of the viewer that takes Opus sound. Without one of them, you see the screen without sound.
+Without these, or with a version of the viewer that does not take Opus sound, you see the screen without sound.
 
 ## Clipboard
 
