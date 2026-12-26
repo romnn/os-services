@@ -6,10 +6,11 @@
 #
 # Run it in the desktop of a virtual machine, as the desktop's user: it takes
 # the mouse, the keyboard and the clipboard. The desktop is sway with Xwayland,
-# or an X server with a window manager. It has two displays, which are neither
-# scaled nor turned, and do not overlap. SERVICE needs its
-# --install-linux-access, and this script needs sudo without a password, the
-# kernel module vhci-hcd, ffmpeg, xterm, xdotool and xrandr.
+# or an X server with a window manager. It has exactly two displays, which are
+# neither scaled nor turned, do not overlap, and have the same names in xrandr
+# as in the kernel. SERVICE needs its --install-linux-access, and this script
+# needs sudo without a password, the kernel module vhci-hcd, ffmpeg, xterm,
+# xdotool and xrandr.
 set -euo pipefail
 
 service=$1 standin=$2
@@ -75,26 +76,30 @@ WINDOW
 
 # The desktop says which displays there are, and where. The service is tested.
 mapfile -t displays < <(xrandr | sed -nE \
-  's/^(\S+) connected (primary )?([0-9]+)x([0-9]+)\+([0-9]+)\+([0-9]+) .*/\1 \3 \4 \5 \6/p' |
-  head -n 2)
+  's/^(\S+) connected (primary )?([0-9]+)x([0-9]+)\+([0-9]+)\+([0-9]+) .*/\1 \3 \4 \5 \6/p')
+((${#displays[@]} == 2)) || fail "this needs exactly two displays, and there are ${#displays[@]}"
 apart() {
   (($4 + $2 <= $9 || $9 + $7 <= $4 || $5 + $3 <= ${10} || ${10} + $8 <= $5))
 }
 # shellcheck disable=SC2086 # Each display is five arguments.
-if ((${#displays[@]} == 2)) && ! apart ${displays[0]} ${displays[1]}; then
-  fail "the two displays overlap"
-fi
+apart ${displays[0]} ${displays[1]} || fail "the two displays overlap"
 if pgrep -x ipkvm-os-servic > /dev/null; then
   fail "another instance of the service runs"
 fi
 
 sudo modprobe vhci-hcd
 coproc kvm { exec sudo "$standin" "$work/video.h264" 2>&1; }
+# Ends what runs here, and waits for it. The stand-in ends with its input.
+end() {
+  # shellcheck disable=SC1083 # This closes the file whose number kvm[1] holds.
+  exec {kvm[1]}>&- || true
+  jobs -p | xargs -r kill 2> /dev/null || true
+  wait
+}
+trap end EXIT
 hear '^fingerprint (.*)'
 fingerprint=${BASH_REMATCH[1]}
 "$service" --run > "$work/service.log" 2>&1 &
-running=$!
-trap 'kill $(jobs -p) 2> /dev/null || true; wait "$running" || true' EXIT
 hear '^session closed, reason 3$'
 "$service" --approve-kvm "$fingerprint" > /dev/null
 hear '^info .*'
@@ -150,15 +155,19 @@ for i in "${!displays[@]}"; do
 
   ask pause
   hear '^video on=0 '
-  # The average of the last picture.
-  color=$(ffmpeg -v error -xerror -f h264 -i "$work/video.h264" -vf scale=1:1 -f rawvideo \
-    -pix_fmt rgb24 - 2> "$work/ffmpeg.log" | tail -c 3 | od -An -tu1) ||
+  # The average color of the last picture, of its left edge and of its right one.
+  averages=$(ffmpeg -v error -xerror -f h264 -i "$work/video.h264" -filter_complex \
+    "format=rgb24,split=3[a][b][c]; [a]scale=1:1[all]; [b]crop=4:ih:0:0,scale=1:1[left];
+     [c]crop=4:ih:iw-4:0,scale=1:1[right]; [all][left][right]hstack=3" \
+    -f rawvideo - 2> "$work/ffmpeg.log" | tail -c 9 | od -v -An -tu1 -w3) &&
+    [[ ! -s $work/ffmpeg.log ]] ||
     fail "the video of $name does not decode: $(< "$work/ffmpeg.log")"
-  read -r r g b <<< "$color"
-  case ${colors[i]} in
-    red) ((r > 200 && g < 50 && b < 50)) ;;
-    blue) ((r < 50 && g < 50 && b > 200)) ;;
-  esac || fail "the picture of $name is not ${colors[i]} but $color"
+  while read -r r g b; do
+    case ${colors[i]} in
+      red) ((r > 200 && g < 50 && b < 50)) ;;
+      blue) ((r < 50 && g < 50 && b > 200)) ;;
+    esac || fail "the picture of $name is not ${colors[i]} in all, left and right:"$'\n'"$averages"
+  done <<< "$averages"
   echo "ok: picture, mouse and keyboard on $name"
 done
 
@@ -167,8 +176,4 @@ hear '^session closed, reason 0$'
 echo "ok: the session ends once its KVM is no longer approved"
 
 rm -rf "$work"
-if ((${#displays[@]} < 2)); then
-  echo "PASSED with one display. Whether the mouse finds the right one of two was not tested."
-else
-  echo "PASSED"
-fi
+echo "PASSED"
