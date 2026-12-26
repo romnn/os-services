@@ -38,10 +38,12 @@ pub fn decode(text: &str) -> Result<Signal, Box<dyn Error>> {
     }
 }
 
-/// The first message to a viewer, which waits for it.
+/// The first message to a viewer, which waits for it. The source says that this
+/// is a computer and no KVM, before the viewer offers what it takes.
 pub fn metadata() -> String {
     let version = crate::protocol::SENDER_VERSION;
-    json!({"type": "device-metadata", "data": {"deviceVersion": version}}).to_string()
+    let data = json!({"deviceVersion": version, "source": "guest"});
+    json!({"type": "device-metadata", "data": data}).to_string()
 }
 
 pub fn answer(sdp: &str) -> String {
@@ -52,6 +54,14 @@ pub fn answer(sdp: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_message_says_what_this_is() {
+        let message: Value = serde_json::from_str(&metadata()).unwrap();
+        assert_eq!(message["type"], "device-metadata");
+        assert_eq!(message["data"]["source"], "guest");
+        assert!(message["data"]["deviceVersion"].is_string());
+    }
 
     #[test]
     fn decodes_what_a_viewer_sends() {
