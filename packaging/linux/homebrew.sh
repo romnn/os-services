@@ -4,13 +4,13 @@
 # source of the FFmpeg that it is linked with, as vcpkg downloads it.
 set -eu
 
-port=$PWD/vendor/vcpkg/ports/ffmpeg
-appimage=$(echo "$PWD"/dist/*.AppImage)
-rm -rf target/x86_64-unknown-linux-gnu/release
+root=$PWD
+port=$root/vendor/vcpkg/ports/ffmpeg
 mkdir -p target/x86_64-unknown-linux-gnu/release
 cd target/x86_64-unknown-linux-gnu/release
 
-"$appimage" --appimage-extract > /dev/null
+rm -rf squashfs-root
+"$root"/dist/*.AppImage --appimage-extract > /dev/null
 cp squashfs-root/usr/bin/ipkvm-os-services .
 
 version=$(jq -r .version "$port/vcpkg.json")
