@@ -54,6 +54,67 @@ That takes one core, and up to two on a larger screen. When the processor is too
 
 The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then shows a `card0` or `card1`. Tested are the displays virtio, with and without 3D acceleration, QXL and standard VGA of QEMU. A display larger than 3840x2160 has no video.
 
+## With Homebrew
+
+[Homebrew](https://docs.brew.sh/Homebrew-on-Linux) installs and updates the service on an x86-64 Linux computer. It needs a desktop and systemd.
+
+1. Install [Tailscale](https://tailscale.com/download/linux), and connect the computer to your tailnet:
+
+   ```sh
+   sudo tailscale up
+   ```
+
+2. Install the service:
+
+   ```sh
+   brew install --cask romnn/tap/os-services
+   ```
+
+   If `ipkvm-os-services --version` says that a library is missing, [install the graphics libraries](install.md#linux) of your system.
+
+3. Let your user capture the screen. The commands name the full path, because `sudo` does not look where Homebrew puts programs:
+
+   ```sh
+   sudo "$(command -v ipkvm-os-services)" --install-linux-capture-access
+   sudo usermod -aG ipkvm-capture "$USER"
+   ```
+
+4. On a Wayland desktop, let a viewer use the keyboard and the mouse. [Allow input on Wayland](#allow-input-on-wayland) says what else this allows:
+
+   ```sh
+   sudo "$(command -v ipkvm-os-services)" --install-linux-input-access
+   ```
+
+5. Sign out and in again, and start the service. From then on it starts with the desktop, and your tailnet can control this computer: see [Who can connect](#who-can-connect).
+
+   ```sh
+   ipkvm-os-services --install-service --serve
+   ```
+
+6. On another computer of the tailnet, connect to the address that `tailscale ip -4` shows on the first one, for example:
+
+   ```sh
+   jetkvm-desktop 100.64.0.7:8080
+   ```
+
+A running service keeps the old version, so upgrade and restart it:
+
+```sh
+brew upgrade os-services
+ipkvm-os-services --install-service --serve
+```
+
+If the service then says that the installed capture helper is older than it, run the first command of step 3 again.
+
+To remove it:
+
+```sh
+ipkvm-os-services --uninstall-service --serve
+brew uninstall os-services
+```
+
+The capture helper stays, since a service for a KVM uses it too. [Remove](install.md#remove) says how to delete it.
+
 ## Keyboard and mouse
 
 | Desktop | Keyboard | Mouse |
