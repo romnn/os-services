@@ -329,10 +329,9 @@ mod tests {
     fn check_end(observer: &Observer, name: &str) {
         for _ in 0..50 {
             let (input, session) = Input::new();
-            let desktop = desktop(name);
             let (_poll, waker) = waker();
             thread::scope(|scope| {
-                scope.spawn(move || session.control(desktop, &waker).unwrap());
+                scope.spawn(move || session.control(desktop(name), &waker).unwrap());
                 input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
                 observer.expect("+50");
                 drop(input);

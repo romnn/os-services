@@ -9,7 +9,6 @@ use super::Device;
 use crate::services::accessibility::on_x11;
 use std::error::Error;
 
-/// The way into the desktop that runs.
 pub fn open() -> Result<Box<dyn Device>, Box<dyn Error>> {
     Ok(if on_x11() {
         Box::new(x11::XServer::open(None)?)

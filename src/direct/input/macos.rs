@@ -66,7 +66,6 @@ extern "C" {
     fn KBGetLayoutType(keyboard_type: i16) -> u32;
 }
 
-/// The way into the desktop that runs.
 pub fn open() -> Result<Box<dyn Device>, Box<dyn Error>> {
     permissions::input()?;
     let post = |event: &CGEvent| event.post(CGEventTapLocation::Session);
@@ -85,7 +84,7 @@ fn has_iso_keyboard() -> bool {
 struct Quartz {
     source: CGEventSource,
     /// What takes the events.
-    post: Box<dyn Fn(&CGEvent) + Send>,
+    post: Box<dyn Fn(&CGEvent)>,
     /// Whether the Mac's own keyboard is an ISO one.
     iso: bool,
     /// The display that the viewer sees.
@@ -120,12 +119,8 @@ struct Click {
     count: i64,
 }
 
-// SAFETY: the event source is an object of Core Foundation, which any thread
-// may use, and only the thread that has this does.
-unsafe impl Send for Quartz {}
-
 impl Quartz {
-    fn new(iso: bool, post: Box<dyn Fn(&CGEvent) + Send>) -> Result<Self, &'static str> {
+    fn new(iso: bool, post: Box<dyn Fn(&CGEvent)>) -> Result<Self, &'static str> {
         // Apple has the private state for programs that control a computer from
         // afar: what somebody holds on the Mac's own keyboard is not in it.
         let source = CGEventSource::new(CGEventSourceStateID::Private);

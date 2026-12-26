@@ -219,7 +219,7 @@ struct Bounds {
 }
 
 /// What takes the keys, the pointer and the buttons.
-trait Device: Send {
+trait Device {
     /// The viewer sees this display from now on, or none.
     fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>>;
     /// Where the display is, if the pointer can reach it.
@@ -500,12 +500,18 @@ mod tests {
 
     fn desktop_that_answers(answered: bool) -> (Desktop, mpsc::Receiver<String>) {
         let (sender, lines) = mpsc::channel();
-        let paper = Paper {
-            lines: sender,
-            shows: false,
+        (desktop_on(sender, answered), lines)
+    }
+
+    /// A desktop is not sent to another thread, so a test that needs one there
+    /// makes it there.
+    fn desktop_on(lines: mpsc::Sender<String>, answered: bool) -> Desktop {
+        let shows = false;
+        Desktop::new(Box::new(Paper {
+            lines,
+            shows,
             answered,
-        };
-        (Desktop::new(Box::new(paper)), lines)
+        }))
     }
 
     pub fn waker() -> (mio::Poll, Waker) {
@@ -589,11 +595,11 @@ mod tests {
 
     #[test]
     fn nothing_stays_held_without_the_viewer() {
-        let (desktop, lines) = desktop();
+        let (sender, lines) = mpsc::channel();
         let (_poll, waker) = waker();
         let (input, session) = Input::new();
         thread::scope(|scope| {
-            scope.spawn(move || session.control(desktop, &waker).unwrap());
+            scope.spawn(move || session.control(desktop_on(sender, true), &waker).unwrap());
             input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
             input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
             // It goes silent: the key goes up by itself, Shift does not.
@@ -619,7 +625,7 @@ mod tests {
 
     #[test]
     fn the_network_learns_what_the_viewer_can_control() {
-        let (desktop, _lines) = desktop();
+        let (sender, _lines) = mpsc::channel();
         let (input, session) = Input::new();
         let (mut poll, waker) = waker();
         let mut events = mio::Events::with_capacity(1);
@@ -632,7 +638,7 @@ mod tests {
             assert!(!events.is_empty(), "nothing is reported");
         };
         thread::scope(|scope| {
-            scope.spawn(move || session.control(desktop, &waker).unwrap());
+            scope.spawn(move || session.control(desktop_on(sender, true), &waker).unwrap());
             // Nothing is said about the mouse before a display is shown.
             input.enter(pointer_report(0, 0, 0)).unwrap();
             let keyboard = true;
