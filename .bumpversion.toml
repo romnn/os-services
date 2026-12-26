@@ -1,0 +1,16 @@
+# The version of the Homebrew releases (.goreleaser.yaml): the version in
+# Cargo.toml, which the release is based on, and the number of the release of
+# it, such as 0.4.8-2.
+# `bumpversion release` makes the next one. After Cargo.toml has moved from
+# 0.4.8 to 0.4.9, `bumpversion patch` makes 0.4.9-1.
+[tool.bumpversion]
+current_version = "0.4.7-1"
+parse = '(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)-(?P<release>\d+)'
+serialize = ["{major}.{minor}.{patch}-{release}"]
+commit = true
+tag = true
+# A tag with a v would start the release build of every platform (build.yml).
+tag_name = "{new_version}"
+
+[tool.bumpversion.parts.release]
+first_value = "1"

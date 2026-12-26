@@ -54,6 +54,53 @@ That takes one core, and up to two on a larger screen. When the processor is too
 
 The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then shows a `card0` or `card1`. Tested are the displays virtio, with and without 3D acceleration, QXL and standard VGA of QEMU. A display larger than 3840x2160 has no video.
 
+## With Homebrew
+
+[Homebrew](https://brew.sh) installs and updates the service on an x86-64 Linux computer, which can be a virtual machine. It needs a desktop, with somebody signed in.
+
+1. Install [Tailscale](https://tailscale.com/download/linux), and connect the computer to your tailnet:
+
+   ```sh
+   sudo tailscale up
+   ```
+
+2. Install the service:
+
+   ```sh
+   brew install --cask romnn/tap/os-services
+   ```
+
+   It uses the graphics libraries of the system. If `ipkvm-os-services --version` says that one is missing, [install them](install.md#linux).
+
+3. Let your user capture the screen. `sudo` does not find the programs of Homebrew by their name, so these commands give it the full path:
+
+   ```sh
+   sudo "$(command -v ipkvm-os-services)" --install-linux-capture-access
+   sudo usermod -aG ipkvm-capture "$USER"
+   ```
+
+4. On a Wayland desktop, let a viewer use the keyboard and the mouse:
+
+   ```sh
+   sudo "$(command -v ipkvm-os-services)" --install-linux-input-access
+   ```
+
+5. Sign out and in again. Then start the service, which from then on starts with the desktop:
+
+   ```sh
+   ipkvm-os-services --install-service --serve
+   ```
+
+6. On another computer of the tailnet, connect to the address that `tailscale ip -4` shows on the first one:
+
+   ```sh
+   jetkvm-desktop <address>:8080
+   ```
+
+After `brew upgrade`, run the command of step 5 again, because the version before runs until then. If the service then says that the installed capture helper is older than it, run the first command of step 3 again.
+
+Before `brew uninstall`, stop the service with `ipkvm-os-services --uninstall-service --serve`. [Remove](install.md#remove) says how to delete the capture helper.
+
 ## Keyboard and mouse
 
 | Desktop | Keyboard | Mouse |
