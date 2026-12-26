@@ -1,14 +1,49 @@
 //! The service definitions the installers write.
 
-/// The systemd user unit's name.
-#[cfg(target_os = "linux")]
-pub const SYSTEMD_UNIT: &str = "ipkvm-os-services.service";
+/// A service that the program registers on Linux. Each has a unit of its own,
+/// so that neither of them ends with the other.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug)]
+pub enum Service {
+    /// Serves the KVM.
+    Kvm,
+    /// Serves viewers over the network, without a KVM.
+    Direct,
+}
 
-/// The systemd user unit that starts the sender with the graphical session.
+#[cfg(any(target_os = "linux", test))]
+impl Service {
+    /// The name of its unit and of its autostart entry, without an ending.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Kvm => "ipkvm-os-services",
+            Self::Direct => "ipkvm-os-services-direct",
+        }
+    }
+
+    pub fn unit(self) -> String {
+        format!("{}.service", self.name())
+    }
+
+    /// The file name of the XDG autostart entry in `~/.config/autostart`.
+    pub fn autostart_file(self) -> String {
+        format!("{}.desktop", self.name())
+    }
+
+    /// What the program is started with.
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Kvm => "--run",
+            Self::Direct => "--serve",
+        }
+    }
+}
+
+/// The systemd user unit that starts the service with the graphical session.
 /// It skips system accounts, such as the display manager's login screen,
 /// which would otherwise claim the KVM before anyone logs in.
 #[cfg(any(target_os = "linux", test))]
-pub fn systemd_unit(executable: &str) -> Result<String, &'static str> {
+pub fn systemd_unit(service: Service, executable: &str) -> Result<String, &'static str> {
     // systemd refuses a command path that contains one of these characters,
     // with or without an escape.
     if executable.contains(|c: char| c.is_ascii_control() || matches!(c, '"' | '\'' | '\\')) {
@@ -27,7 +62,7 @@ PartOf=graphical-session.target
 ConditionUser=!@system
 
 [Service]
-ExecStart=\"{quoted}\" --run
+ExecStart=\"{quoted}\" {argument}
 Restart=on-failure
 RestartSec=2
 KillMode=mixed
@@ -35,7 +70,8 @@ TimeoutStopSec=10
 
 [Install]
 WantedBy=graphical-session.target
-"
+",
+        argument = service.argument()
     ))
 }
 
@@ -49,24 +85,21 @@ pub const SESSION_VARIABLES: [&str; 4] = [
     "XDG_SESSION_TYPE",
 ];
 
-/// The file name of the XDG autostart entry in `~/.config/autostart`.
-#[cfg(target_os = "linux")]
-pub const AUTOSTART_FILE: &str = "ipkvm-os-services.desktop";
-
 /// The XDG autostart entry that starts the unit at login. GNOME and KDE also
 /// start the unit through graphical-session.target, but Xfce, MATE and
 /// Cinnamon do not start that target. Every desktop runs autostart entries.
 /// A window manager alone, such as sway or i3, runs neither.
 #[cfg(target_os = "linux")]
-pub fn autostart_entry() -> String {
+pub fn autostart_entry(service: Service) -> String {
     format!(
         "[Desktop Entry]
 Type=Application
 Name=IP-KVM OS Services
-Exec=sh -c \"systemctl --user import-environment {variables}; systemctl --user start {SYSTEMD_UNIT}\"
+Exec=sh -c \"systemctl --user import-environment {variables}; systemctl --user start {unit}\"
 NoDisplay=true
 ",
-        variables = SESSION_VARIABLES.join(" ")
+        variables = SESSION_VARIABLES.join(" "),
+        unit = service.unit()
     )
 }
 
@@ -195,11 +228,11 @@ mod tests {
 
     #[test]
     fn systemd_unit_quotes_the_executable() {
-        let unit = systemd_unit("/opt/a b/100% $HOME ${HOME}/svc").unwrap();
-        assert!(
-            unit.contains(r#"ExecStart="/opt/a b/100%% $HOME ${HOME}/svc" --run"#),
-            "{unit}"
-        );
+        for (service, argument) in [(Service::Kvm, "--run"), (Service::Direct, "--serve")] {
+            let unit = systemd_unit(service, "/opt/a b/100% $HOME ${HOME}/svc").unwrap();
+            let start = r#"ExecStart="/opt/a b/100%% $HOME ${HOME}/svc""#;
+            assert!(unit.contains(&format!("{start} {argument}\n")), "{unit}");
+        }
     }
 
     #[test]
@@ -211,14 +244,14 @@ mod tests {
             "/opt/a\nb/svc",
             "/opt/a\x7fb/svc",
         ] {
-            assert!(systemd_unit(path).is_err(), "{path:?}");
+            assert!(systemd_unit(Service::Kvm, path).is_err(), "{path:?}");
         }
     }
 
     #[test]
     fn a_unit_starts_the_program_that_its_command_names() {
         let image = "/home/u/Down loads/100% x.AppImage";
-        let unit = systemd_unit(image).unwrap();
+        let unit = systemd_unit(Service::Kvm, image).unwrap();
         assert!(unit_starts(&unit, image));
         assert!(!unit_starts(&unit, "/home/u/Down loads/100% x"));
         assert!(!unit_starts(&unit, "/home/u/.local/share/app/AppRun"));

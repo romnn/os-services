@@ -5,6 +5,7 @@
 //! every interface, and a computer on the local network can send from any
 //! address.
 
+use nix::{ifaddrs::getifaddrs, net::if_::if_nametoindex};
 use socket2::{Domain, Socket, Type};
 use std::{
     io,
@@ -37,6 +38,29 @@ fn in_tailnet(ip: IpAddr) -> bool {
 /// loopback address to try it on one computer.
 pub fn may_listen_on(ip: IpAddr) -> bool {
     in_tailnet(ip) || ip.is_loopback()
+}
+
+/// This computer's address in its tailnet, if it is in one now.
+pub fn own_address() -> io::Result<Option<IpAddr>> {
+    let mut addresses: Vec<IpAddr> = getifaddrs()?
+        .filter(|interface| interface.interface_name == INTERFACE)
+        .filter_map(|interface| {
+            let address = interface.address?;
+            let v4 = address.as_sockaddr_in().map(|address| address.ip().into());
+            v4.or_else(|| Some(address.as_sockaddr_in6()?.ip().into()))
+        })
+        .filter(|ip| in_tailnet(*ip))
+        .collect();
+    // The one that people know comes first.
+    addresses.sort_by_key(IpAddr::is_ipv6);
+    Ok(addresses.first().copied())
+}
+
+/// The number of the interface that a socket bound to `ip` uses. None while
+/// Tailscale has none, and for a loopback address, which needs none.
+pub fn interface(ip: IpAddr) -> Option<u32> {
+    let bound = !ip.is_loopback();
+    bound.then(|| if_nametoindex(INTERFACE).ok()).flatten()
 }
 
 /// Binds a socket that takes packets from the tailnet only, or, at a loopback

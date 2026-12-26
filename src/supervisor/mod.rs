@@ -39,9 +39,9 @@ use std::{error::Error, ffi::OsString};
 const USAGE: &str = "usage: ipkvm-os-services [--run | --install-service | --uninstall-service | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 #[cfg(target_os = "linux")]
-const USAGE: &str = "usage: ipkvm-os-services [--run | --serve <address:port> | \
-                     --install-service | --uninstall-service | --approve-kvm <fingerprint> | \
-                     --forget-kvm <fingerprint> | --version]";
+const USAGE: &str = "usage: ipkvm-os-services [--run | --serve [<address:port>] | \
+                     --install-service [--serve] | --uninstall-service [--serve] | \
+                     --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 #[cfg(windows)]
 const USAGE: &str = "usage: ipkvm-os-services [--run | --stop | --install-service | \
                      --uninstall-service | --approve-kvm <fingerprint> | \
@@ -61,10 +61,10 @@ pub enum Action {
     Open,
     /// Serve the KVM until stopped. The registered service runs this.
     Run,
-    /// Serve a viewer over the network at this address, without a KVM, until
-    /// stopped.
+    /// Serve a viewer over the network, without a KVM, until stopped: at this
+    /// address, or else at this computer's address in its tailnet.
     #[cfg(target_os = "linux")]
-    Serve(std::net::SocketAddr),
+    Serve(Option<std::net::SocketAddr>),
     /// Ask this user's running sender to end its session and exit, and wait
     /// until it has. The registration stays, so the service starts again at
     /// the next sign-in.
@@ -73,6 +73,12 @@ pub enum Action {
     /// Register and start the service without a message; for installers.
     InstallService,
     UninstallService,
+    /// Register and start the service that serves viewers over the network,
+    /// beside or without the one that serves the KVM.
+    #[cfg(target_os = "linux")]
+    InstallDirectService,
+    #[cfg(target_os = "linux")]
+    UninstallDirectService,
     /// Print the version.
     Version,
     /// Add a KVM to the user's approved list.
@@ -107,9 +113,11 @@ impl Action {
             [] => Ok(Self::Open),
             ["--run"] => Ok(Self::Run),
             #[cfg(target_os = "linux")]
+            ["--serve"] => Ok(Self::Serve(None)),
+            #[cfg(target_os = "linux")]
             ["--serve", address] => address
                 .parse()
-                .map(Self::Serve)
+                .map(|address| Self::Serve(Some(address)))
                 .map_err(|_| format!("{address} is not an address and a port")),
             [VERSION_FLAG] => Ok(Self::Version),
             #[cfg(windows)]
@@ -120,6 +128,10 @@ impl Action {
             ["--approval-dialog", text] => Ok(Self::ApprovalDialog(text.into())),
             ["--install-service"] => Ok(Self::InstallService),
             ["--uninstall-service"] => Ok(Self::UninstallService),
+            #[cfg(target_os = "linux")]
+            ["--install-service", "--serve"] => Ok(Self::InstallDirectService),
+            #[cfg(target_os = "linux")]
+            ["--uninstall-service", "--serve"] => Ok(Self::UninstallDirectService),
             #[cfg(target_os = "linux")]
             [linux::USB_ACCESS_FLAG] => Ok(Self::InstallUsbAccess),
             #[cfg(target_os = "linux")]
@@ -155,6 +167,10 @@ impl Action {
             Self::Stop => windows::stop_sender(),
             Self::InstallService => install_service(true),
             Self::UninstallService => install_service(false),
+            #[cfg(target_os = "linux")]
+            Self::InstallDirectService => install_direct_service(true),
+            #[cfg(target_os = "linux")]
+            Self::UninstallDirectService => install_direct_service(false),
             Self::ApproveKvm(kvm) => approve_kvm(&kvm),
             Self::ForgetKvm(kvm) => forget_kvm(&kvm),
             #[cfg(windows)]
@@ -214,6 +230,12 @@ fn install_service(enable: bool) -> Result<(), Box<dyn Error>> {
     platform::install(enable)
 }
 
+#[cfg(target_os = "linux")]
+fn install_direct_service(enable: bool) -> Result<(), Box<dyn Error>> {
+    refuse_root("install the service")?;
+    platform::install_direct(enable)
+}
+
 fn approve_kvm(kvm: &Fingerprint) -> Result<(), Box<dyn Error>> {
     refuse_root("approve a KVM")?;
     PinStore::for_user()?.approve(kvm)?;
@@ -256,29 +278,33 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{installed, keeper, run, unit_files, Error};
+    use super::{
+        installed, keeper, run,
+        unit_files::{self, Service},
+        Error,
+    };
     use std::{
         fs,
         path::{Path, PathBuf},
     };
 
-    const UNIT: &str = unit_files::SYSTEMD_UNIT;
-
-    /// The files that register the service for this user.
+    /// The files that register a service for this user.
     struct Registration {
+        service: Service,
         unit: PathBuf,
         autostart: PathBuf,
-        /// The entry in the applications menu.
+        /// The entry in the applications menu, which is one for the KVM's.
         menu: PathBuf,
     }
 
     impl Registration {
-        fn of_user() -> Result<Self, Box<dyn Error>> {
+        fn of_user(service: Service) -> Result<Self, Box<dyn Error>> {
             let config = dirs::config_dir().ok_or("no user configuration directory")?;
             let data = dirs::data_dir().ok_or("no user data directory")?;
             Ok(Self {
-                unit: config.join("systemd/user").join(UNIT),
-                autostart: config.join("autostart").join(unit_files::AUTOSTART_FILE),
+                service,
+                unit: config.join("systemd/user").join(service.unit()),
+                autostart: config.join("autostart").join(service.autostart_file()),
                 menu: data.join("applications").join(unit_files::MENU_FILE),
             })
         }
@@ -287,10 +313,14 @@ mod platform {
     /// Registers the service for this user and starts it, or removes the
     /// registration.
     pub fn install(enable: bool) -> Result<(), Box<dyn Error>> {
-        let registration = Registration::of_user()?;
+        let registration = Registration::of_user(Service::Kvm)?;
         if enable {
             let program = register(&registration)?;
-            return start(&program);
+            // A keeper that this process starts has the session's variables.
+            if !keeper::systemd() {
+                return keeper::start(&program);
+            }
+            return start(Service::Kvm);
         }
         for entry in [&registration.autostart, &registration.menu] {
             if entry.exists() {
@@ -299,7 +329,7 @@ mod platform {
         }
         if registration.unit.exists() {
             if keeper::systemd() {
-                remove_user_unit(&registration.unit)?;
+                remove_user_unit(&registration)?;
             } else {
                 fs::remove_file(&registration.unit)?;
             }
@@ -307,31 +337,69 @@ mod platform {
         keeper::stop()
     }
 
+    /// Does the same for the service that serves viewers over the network. It
+    /// is started by hand on a computer without systemd.
+    pub fn install_direct(enable: bool) -> Result<(), Box<dyn Error>> {
+        if !keeper::systemd() {
+            return Err("this needs systemd; run `ipkvm-os-services --serve` instead".into());
+        }
+        let registration = Registration::of_user(Service::Direct)?;
+        if enable {
+            register(&registration)?;
+            return start(Service::Direct);
+        }
+        if registration.autostart.exists() {
+            fs::remove_file(&registration.autostart)?;
+        }
+        if registration.unit.exists() {
+            remove_user_unit(&registration)?;
+        }
+        Ok(())
+    }
+
     /// Installs the files of an AppImage in the user's folder (see
     /// `installed`), and registers the program there with a unit, an
-    /// autostart entry and an entry in the applications menu. A plain cargo
-    /// build has no such files: the unit starts the build where it is, and
-    /// the menu gets no entry. A computer without systemd gets no unit (see
-    /// `keeper`). Returns the registered program.
+    /// autostart entry and an entry in the applications menu. A package or a
+    /// plain cargo build is no AppImage: the unit starts the program where it
+    /// is, and the menu gets no entry. A computer without systemd gets no unit
+    /// (see `keeper`). Returns the registered program.
     fn register(registration: &Registration) -> Result<PathBuf, Box<dyn Error>> {
         let folder = installed::install()?;
         let program = match &folder {
             Some(folder) => installed::program(folder),
-            None => std::env::current_exe()?,
+            None => started_as()?,
         };
         if keeper::systemd() {
-            point_unit(&registration.unit, &program)?;
+            point_unit(registration, &program)?;
         }
         complete(registration, folder.as_deref(), &program)?;
         Ok(program)
     }
 
+    /// The path that started this program. A package manager such as Homebrew
+    /// puts each version in a folder of its own and links to the newest, so
+    /// the resolved path is gone after the next update.
+    fn started_as() -> Result<PathBuf, Box<dyn Error>> {
+        let resolved = std::env::current_exe()?;
+        let named = PathBuf::from(std::env::args_os().next().unwrap_or_default());
+        let candidates = if named.components().count() > 1 {
+            vec![std::path::absolute(named)?]
+        } else {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let folders = std::env::split_paths(&path);
+            folders.map(|folder| folder.join(&named)).collect()
+        };
+        let is_this = |path: &PathBuf| fs::canonicalize(path).is_ok_and(|path| path == resolved);
+        Ok(candidates.into_iter().find(is_this).unwrap_or(resolved))
+    }
+
     /// Makes the unit start the program. If systemd does not take the new
     /// unit, the earlier unit file comes back, so the file and systemd
     /// agree about what the unit starts.
-    fn point_unit(unit: &Path, program: &Path) -> Result<(), Box<dyn Error>> {
+    fn point_unit(registration: &Registration, program: &Path) -> Result<(), Box<dyn Error>> {
         let program = program.to_str().ok_or("executable path is not UTF-8")?;
-        let text = unit_files::systemd_unit(program)?;
+        let unit = &registration.unit;
+        let text = unit_files::systemd_unit(registration.service, program)?;
         let earlier = fs::read(unit).ok();
         write(unit, &text)?;
         if let Err(error) = run("systemctl", &["--user", "daemon-reload"]) {
@@ -355,13 +423,16 @@ mod platform {
     ) -> Result<(), Box<dyn Error>> {
         let program = program.to_str().ok_or("executable path is not UTF-8")?;
         let autostart = if keeper::systemd() {
-            run("systemctl", &["--user", "enable", UNIT])?;
-            unit_files::autostart_entry()
+            run(
+                "systemctl",
+                &["--user", "enable", &registration.service.unit()],
+            )?;
+            unit_files::autostart_entry(registration.service)
         } else {
             unit_files::autostart_entry_without_systemd(program)?
         };
         write(&registration.autostart, &autostart)?;
-        if let Some(folder) = folder {
+        if let (Service::Kvm, Some(folder)) = (registration.service, folder) {
             let icon = installed::icon(folder);
             let icon = icon.to_str().ok_or("icon path is not UTF-8")?;
             write(&registration.menu, &unit_files::menu_entry(program, icon)?)?;
@@ -374,9 +445,10 @@ mod platform {
         Ok(fs::write(file, text)?)
     }
 
-    fn remove_user_unit(unit: &Path) -> Result<(), Box<dyn Error>> {
-        run("systemctl", &["--user", "disable", "--now", UNIT])?;
-        fs::remove_file(unit)?;
+    fn remove_user_unit(registration: &Registration) -> Result<(), Box<dyn Error>> {
+        let unit = registration.service.unit();
+        run("systemctl", &["--user", "disable", "--now", &unit])?;
+        fs::remove_file(&registration.unit)?;
         run("systemctl", &["--user", "daemon-reload"]).map_err(Into::into)
     }
 
@@ -394,7 +466,7 @@ mod platform {
         let Some(image) = std::env::var_os("APPIMAGE") else {
             return;
         };
-        let Ok(registration) = Registration::of_user() else {
+        let Ok(registration) = Registration::of_user(Service::Kvm) else {
             return;
         };
         let started_by_unit = fs::read_to_string(&registration.unit)
@@ -405,7 +477,7 @@ mod platform {
         let moved = installed::install().and_then(|folder| {
             let folder = folder.ok_or("this program has no AppImage files")?;
             let program = installed::program(&folder);
-            point_unit(&registration.unit, &program)?;
+            point_unit(&registration, &program)?;
             Ok((folder, program))
         });
         let (folder, program) = match moved {
@@ -422,22 +494,19 @@ mod platform {
         if let Err(error) = complete(&registration, Some(&folder), &program) {
             eprintln!("ipkvm-os-services: the registration is not complete: {error}");
         }
-        let restart = run("systemctl", &["--user", "--no-block", "restart", UNIT]);
+        let unit = registration.service.unit();
+        let restart = run("systemctl", &["--user", "--no-block", "restart", &unit]);
         // Without the restart, the unit's Restart=on-failure starts the
         // program in the folder after an unsuccessful exit.
         std::process::exit(i32::from(restart.is_err()));
     }
 
-    /// Restarts the service with the session's display variables. Without
-    /// systemd, a keeper that this process starts has those variables.
-    fn start(program: &Path) -> Result<(), Box<dyn Error>> {
-        if !keeper::systemd() {
-            return keeper::start(program);
-        }
+    /// Restarts the service with the session's display variables.
+    fn start(service: Service) -> Result<(), Box<dyn Error>> {
         let mut args = vec!["--user", "import-environment"];
         args.extend(unit_files::SESSION_VARIABLES);
         run("systemctl", &args)?;
-        run("systemctl", &["--user", "restart", UNIT]).map_err(Into::into)
+        run("systemctl", &["--user", "restart", &service.unit()]).map_err(Into::into)
     }
 
     /// Prints the message, or shows it as a desktop notification when a file

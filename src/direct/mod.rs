@@ -33,6 +33,10 @@ use std::{
 };
 use tungstenite::WebSocket;
 
+/// The port without a port in the arguments. Viewers look for the service here.
+const PORT: u16 = 8080;
+/// How often to look whether Tailscale is there.
+const TAILSCALE_POLL: Duration = Duration::from_secs(1);
 /// How many connections can wait to be taken.
 const BACKLOG: i32 = 16;
 /// How long the handshake waits for each part of a viewer's request.
@@ -55,13 +59,38 @@ struct Connection {
     peer: IpAddr,
 }
 
-/// Serves viewers at `address` until the process is asked to stop.
-pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
+/// Serves viewers until the process is asked to stop: at `address`, or else at
+/// this computer's address in its tailnet once it has one.
+pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
     crate::supervisor::linux::announce_bundled_paths();
     let shutdown = Arc::new(AtomicBool::new(false));
     let asked = shutdown.clone();
     ctrlc::set_handler(move || asked.store(true, Ordering::Relaxed))?;
+    let address = match address {
+        Some(address) => address,
+        None => match tailnet_address(&shutdown)? {
+            Some(ip) => SocketAddr::new(ip, PORT),
+            None => return Ok(()),
+        },
+    };
     serve(address, &shutdown)
+}
+
+/// Waits for this computer's address in its tailnet. The service starts with
+/// the desktop, which can be before Tailscale. None on `shutdown`.
+fn tailnet_address(shutdown: &AtomicBool) -> io::Result<Option<IpAddr>> {
+    let mut told = false;
+    while !shutdown.load(Ordering::Relaxed) {
+        if let Some(address) = access::own_address()? {
+            return Ok(Some(address));
+        }
+        if !told {
+            eprintln!("direct: waiting for Tailscale");
+            told = true;
+        }
+        thread::sleep(TAILSCALE_POLL);
+    }
+    Ok(None)
 }
 
 /// Serves one viewer after another at `address` until `shutdown`. A new
@@ -80,6 +109,7 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
     let udp = access::bind(address, Type::DGRAM)?;
     udp.set_nonblocking(true)?;
     let mut udp = UdpSocket::from_std(udp.into());
+    let interface = access::interface(address.ip());
     let mut poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
     poll.registry()
@@ -108,7 +138,10 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
             clipboards,
             files,
         };
-        serve_viewers(&udp, &mut poll, &arrivals, &threads, shutdown)
+        // Sockets stay bound to the interface they had. Tailscale makes a new
+        // one when it starts again.
+        let reachable = || access::interface(address.ip()) == interface;
+        serve_viewers(&udp, &mut poll, &arrivals, &threads, reachable, shutdown)
     })
 }
 
@@ -117,10 +150,14 @@ fn serve_viewers(
     poll: &mut Poll,
     arrivals: &mpsc::Receiver<Connection>,
     threads: &viewer::Threads,
+    reachable: impl Fn() -> bool,
     shutdown: &AtomicBool,
 ) -> Result<(), Box<dyn Error>> {
     let mut next = None;
     while !shutdown.load(Ordering::Relaxed) {
+        if !reachable() {
+            return Err("Tailscale ended or started again, so no viewer gets here".into());
+        }
         let mut connection = match next.take() {
             Some(connection) => connection,
             None => match arrivals.recv_timeout(SHUTDOWN_POLL) {

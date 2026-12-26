@@ -1415,6 +1415,7 @@ dependencies = [
  "keycode",
  "libc",
  "mio",
+ "nix 0.31.3",
  "nusb",
  "object",
  "openssl-sys",
@@ -1746,6 +1747,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.2.2",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
