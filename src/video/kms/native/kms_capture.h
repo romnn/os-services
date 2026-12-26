@@ -200,12 +200,11 @@ class KmsCursor {
   KmsCursor() = default;
   KmsCursor(const KmsCursor &) = delete;
   KmsCursor &operator=(const KmsCursor &) = delete;
-  ~KmsCursor();
 
-  // Opens `device` for the plane queries, for the cursor of `crtc_id` (0:
-  // the first CRTC with a cursor). Without the device, or on a driver
-  // without atomic plane properties, every read goes through libdrmtap.
-  void open(const char *device, uint32_t crtc_id);
+  // Finds the cursor planes of an open `capture`, for the cursor of its CRTC
+  // (0: the first CRTC with a cursor). On a driver without atomic plane
+  // properties, every read goes through libdrmtap.
+  void open(const KmsCapture &capture);
   // The cursor as the scanout shows it now. `out.pixels` points into this
   // object and stays valid until the next read; `out` is not for
   // drmtap_cursor_release.
@@ -219,6 +218,7 @@ class KmsCursor {
                    int32_t &x, int32_t &y);
   int fetch_image(const KmsCapture &capture);
 
+  // Borrowed from the capture. Without the plane queries it is -1.
   int fd = -1;
   uint32_t crtc = 0;
   // Every cursor plane of the device; the one last bound to the CRTC first.

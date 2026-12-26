@@ -430,7 +430,7 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
     delete self;
     return nullptr;
   }
-  self->hw_cursor.open(device, self->capture.crtc_id);
+  self->hw_cursor.open(self->capture);
   // The scanout's geometry, format and modifier fix the whole pipeline, so
   // everything is built here rather than off the first streamed frame: an
   // import or encoder this machine cannot do should fail the open, not frame
