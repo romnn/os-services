@@ -237,12 +237,13 @@ fn accept(
 }
 
 /// Waits for the next connection, until it is time to look for a shutdown.
-/// The listener itself can only wait for ever on some systems.
+/// macOS ignores the listener's read timeout during `accept`.
 fn next_connection(listener: &TcpListener) -> io::Result<TcpStream> {
     let mut ready = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
     nix::poll::poll(&mut ready, SHUTDOWN_POLL.as_millis() as u16)?;
     let (stream, _) = listener.accept()?;
-    // On some systems it takes from the listener that it does not wait.
+    // It can be nonblocking like the listener, and the handshake reads with a
+    // timeout.
     stream.set_nonblocking(false)?;
     Ok(stream)
 }
@@ -323,6 +324,8 @@ mod tests {
 
         for _ in 0..2 {
             let mut stream = TcpStream::connect(address).unwrap();
+            let patience = Some(Duration::from_secs(5));
+            stream.set_read_timeout(patience).unwrap();
             // The answer waits for the end of the request.
             stream.write_all(STATUS_REQUEST).unwrap();
             thread::sleep(Duration::from_millis(20));
