@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <string>
@@ -274,20 +273,12 @@ void KmsCapture::close() {
   ctx = nullptr;
 }
 
-bool KmsCapture::adopt(const drmtap_dmabuf_desc &desc) {
+void KmsCapture::adopt(const drmtap_dmabuf_desc &desc) {
   width = int(desc.width);
   height = int(desc.height);
-  buffer_format = fourcc = desc.format;
+  fourcc = desc.format;
   modifier = desc.modifier;
   opened_modifier = desc.modifier;
-  // A later change of format or modifier requires a new size query.
-  off_t size = lseek(desc.dma_buf_fd, 0, SEEK_END);
-  if (size < 0) {
-    LOG_ERROR("dma-buf size query failed");
-    return false;
-  }
-  buffer_size = size_t(size);
-  return true;
 }
 
 void KmsCapture::start_pacing(int fps) {
@@ -401,19 +392,10 @@ int32_t KmsCapture::grab(KmsFrame &frame, Formats formats) {
     release(frame);
     return KMS_PULL_SCANOUT_CHANGED;
   }
-  // The format and tiling modifier can change independently. Measure
-  // the new buffer even when switching back to the original format.
-  if (frame.desc.modifier != modifier || frame.desc.format != buffer_format) {
-    off_t size = lseek(frame.desc.dma_buf_fd, 0, SEEK_END);
-    if (size < 0) {
-      release(frame);
-      LOG_ERROR("dma-buf size query failed");
-      return KMS_PULL_SCANOUT_CHANGED;
-    }
-    buffer_format = frame.desc.format;
-    modifier = frame.desc.modifier;
-    buffer_size = size_t(size);
-  }
+  // The format and tiling modifier can change independently, and each frame
+  // carries its own into the encoder's import. An import that fails while the
+  // modifier is not the one the pipeline was built with rebuilds the pipeline.
+  modifier = frame.desc.modifier;
   last_fb = frame.desc.fb_id;
   return KMS_PULL_ENCODED;
 }

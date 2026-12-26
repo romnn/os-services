@@ -1,0 +1,75 @@
+From: IP-KVM OS Services
+Subject: [PATCH] grab: take the plane layout of the exported framebuffer
+
+The library reads the pitches and offsets of the framebuffer on the screen,
+and then the helper looks for that framebuffer again and exports it. After a
+page flip between the two, the DMA-BUF was imported with the layout of the
+framebuffer before it. Now the library reads the layout of the framebuffer
+that the helper names.
+
+diff --git a/src/drm_grab.c b/src/drm_grab.c
+index 43078c2..5367c17 100644
+--- a/src/drm_grab.c
++++ b/src/drm_grab.c
+@@ -809,6 +809,18 @@ static uint32_t drmtap_scanout_width(drmtap_ctx *ctx, uint32_t fb_width,
+     return out;
+ }
+ 
++/* Keep the layout of all planes for the descriptor and for EGL CCS import */
++static void cache_plane_layout(drmtap_ctx *ctx, const drmModeFB2 *fb2) {
++    ctx->fb2_num_planes = 0;
++    for (int p = 0; p < 4; p++) {
++        ctx->fb2_pitches[p] = fb2->pitches[p];
++        ctx->fb2_offsets[p] = fb2->offsets[p];
++        if (fb2->handles[p] || fb2->pitches[p]) {
++            ctx->fb2_num_planes = p + 1;
++        }
++    }
++}
++
+ // Internal capture that populates frame_info
+ // If do_mmap is true, also maps the pixel data to frame->data
+ static int do_grab(drmtap_ctx *ctx, drmtap_frame_info *frame, int do_mmap) {
+@@ -877,15 +889,7 @@ static int do_grab(drmtap_ctx *ctx, drmtap_frame_info *frame, int do_mmap) {
+         goto cleanup;
+     }
+ 
+-    /* Cache multi-plane info for EGL CCS import */
+-    ctx->fb2_num_planes = 0;
+-    for (int p = 0; p < 4; p++) {
+-        ctx->fb2_pitches[p] = fb2->pitches[p];
+-        ctx->fb2_offsets[p] = fb2->offsets[p];
+-        if (fb2->handles[p] || fb2->pitches[p]) {
+-            ctx->fb2_num_planes = p + 1;
+-        }
+-    }
++    cache_plane_layout(ctx, fb2);
+ 
+     /* Step 4 & 5: Check handles[0] and attempt export to check CAP_SYS_ADMIN */
+     int needs_helper = 0;
+@@ -948,6 +952,25 @@ static int do_grab(drmtap_ctx *ctx, drmtap_frame_info *frame, int do_mmap) {
+             return -EACCES;
+         }
+ 
++        /* The helper looks the framebuffer up itself. After a page flip it is
++         * another one than above, and its planes can have another layout. */
++        if (hresult.wire.fb_id != fb_id) {
++            drmModeFreeFB2(fb2);
++            fb2 = drmModeGetFB2(ctx->drm_fd, hresult.wire.fb_id);
++            if (!fb2) {
++                ret = -errno;
++                drmtap_set_error(ctx, "drmModeGetFB2(%u) failed: %s",
++                                 hresult.wire.fb_id, strerror(errno));
++                if (hresult.dmabuf_fd >= 0) {
++                    close(hresult.dmabuf_fd);
++                }
++                return ret;
++            }
++            drmtap_gem_close(ctx, fb2->handles[0]);
++            close_auxiliary_gem_handles(ctx, fb2);
++            cache_plane_layout(ctx, fb2);
++        }
++
+         /* Allocate private state */
+         priv = calloc(1, sizeof(frame_priv_t));
+         if (!priv) {
