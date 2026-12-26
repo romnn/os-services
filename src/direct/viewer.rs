@@ -246,10 +246,7 @@ impl<'a> Viewer<'a> {
             // until it is empty.
             more_packets = self.read_packets()?;
             self.read_signals()?;
-            self.send_pictures()?;
-            self.serve_input()?;
-            self.serve_clipboard();
-            self.serve_files();
+            self.pass_on()?;
             if let Phase::Leaving { until, told: false } = self.phase {
                 let told = self.calls.is_some();
                 self.notify("otherSessionConnected", &Value::Null);
@@ -259,6 +256,15 @@ impl<'a> Viewer<'a> {
             self.rtc
                 .handle_input(str0m::Input::Timeout(Instant::now()))?;
         }
+        Ok(())
+    }
+
+    /// Passes on what the threads have for the viewer.
+    fn pass_on(&mut self) -> Result<(), Box<dyn Error>> {
+        self.send_pictures()?;
+        self.serve_input()?;
+        self.serve_clipboard();
+        self.serve_files();
         Ok(())
     }
 
