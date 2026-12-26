@@ -96,6 +96,8 @@ pub struct Threads {
     pub files: mpsc::Sender<files::Session>,
     /// None on a system whose sound the service cannot capture.
     pub sounds: Option<Sounds>,
+    /// Whether a viewer can open a shell.
+    pub terminal: bool,
     /// Wakes the network thread, for the threads of the viewer's shells.
     pub waker: Arc<Waker>,
 }
@@ -370,7 +372,7 @@ impl<'a> Viewer<'a> {
             input,
             clipboard,
             files,
-            shells: Shells::new(true, self.threads.waker.clone()),
+            shells: Shells::new(self.threads.terminal, self.threads.waker.clone()),
             sound: None,
         };
         self.start_video()?;

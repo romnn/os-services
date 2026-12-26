@@ -36,8 +36,10 @@ use crate::{approval::PinStore, protocol::Fingerprint};
 use std::{error::Error, ffi::OsString};
 
 #[cfg(not(windows))]
-const USAGE: &str = "usage: ipkvm-os-services [--run | --serve [<address:port>] | \
-                     --install-service [--serve] | --uninstall-service [--serve] | \
+const USAGE: &str = "usage: ipkvm-os-services [--run | \
+                     --serve [<address:port>] [--terminal] | \
+                     --install-service [--serve [--terminal]] | \
+                     --uninstall-service [--serve] | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 #[cfg(windows)]
 const USAGE: &str = "usage: ipkvm-os-services [--run | --stop | --install-service | \
@@ -58,10 +60,14 @@ pub enum Action {
     Open,
     /// Serve the KVM until stopped. The registered service runs this.
     Run,
-    /// Serve a viewer over the network, without a KVM, until stopped: at this
-    /// address, or else at this computer's address in its tailnet.
+    /// Serve a viewer over the network, without a KVM, until stopped.
     #[cfg(not(windows))]
-    Serve(Option<std::net::SocketAddr>),
+    Serve {
+        /// None for this computer's address in its tailnet.
+        address: Option<std::net::SocketAddr>,
+        /// Whether a viewer can open a shell.
+        terminal: bool,
+    },
     /// Ask this user's running sender to end its session and exit, and wait
     /// until it has. The registration stays, so the service starts again at
     /// the next sign-in.
@@ -73,7 +79,10 @@ pub enum Action {
     /// Register and start the service that serves viewers over the network,
     /// beside or without the one that serves the KVM.
     #[cfg(not(windows))]
-    InstallDirectService,
+    InstallDirectService {
+        /// Whether a viewer can open a shell.
+        terminal: bool,
+    },
     #[cfg(not(windows))]
     UninstallDirectService,
     /// Print the version.
@@ -114,12 +123,22 @@ impl Action {
             [] => Ok(Self::Open),
             ["--run"] => Ok(Self::Run),
             #[cfg(not(windows))]
-            ["--serve"] => Ok(Self::Serve(None)),
-            #[cfg(not(windows))]
-            ["--serve", address] => address
-                .parse()
-                .map(|address| Self::Serve(Some(address)))
-                .map_err(|_| format!("{address} is not an address and a port")),
+            ["--serve", ref rest @ ..] => {
+                let (rest, terminal) = match rest {
+                    [rest @ .., unit_files::TERMINAL_FLAG] => (rest, true),
+                    _ => (rest, false),
+                };
+                let address = match rest {
+                    [] => None,
+                    [address] => Some(
+                        address
+                            .parse()
+                            .map_err(|_| format!("{address} is not an address and a port"))?,
+                    ),
+                    _ => return Err(USAGE.into()),
+                };
+                Ok(Self::Serve { address, terminal })
+            }
             [VERSION_FLAG] => Ok(Self::Version),
             #[cfg(windows)]
             ["--stop"] => Ok(Self::Stop),
@@ -130,7 +149,11 @@ impl Action {
             ["--install-service"] => Ok(Self::InstallService),
             ["--uninstall-service"] => Ok(Self::UninstallService),
             #[cfg(not(windows))]
-            ["--install-service", "--serve"] => Ok(Self::InstallDirectService),
+            ["--install-service", "--serve"] => Ok(Self::InstallDirectService { terminal: false }),
+            #[cfg(not(windows))]
+            ["--install-service", "--serve", unit_files::TERMINAL_FLAG] => {
+                Ok(Self::InstallDirectService { terminal: true })
+            }
             #[cfg(not(windows))]
             ["--uninstall-service", "--serve"] => Ok(Self::UninstallDirectService),
             #[cfg(target_os = "linux")]
@@ -161,7 +184,7 @@ impl Action {
             }
             Self::Run => Ok(()),
             #[cfg(not(windows))]
-            Self::Serve(address) => platform::serve(address),
+            Self::Serve { address, terminal } => platform::serve(address, terminal),
             Self::Version => {
                 println!("{}", crate::protocol::SENDER_VERSION);
                 Ok(())
@@ -171,9 +194,9 @@ impl Action {
             Self::InstallService => install_service(true),
             Self::UninstallService => install_service(false),
             #[cfg(not(windows))]
-            Self::InstallDirectService => install_direct_service(true),
+            Self::InstallDirectService { terminal } => install_direct_service(true, terminal),
             #[cfg(not(windows))]
-            Self::UninstallDirectService => install_direct_service(false),
+            Self::UninstallDirectService => install_direct_service(false, false),
             Self::ApproveKvm(kvm) => approve_kvm(&kvm),
             Self::ForgetKvm(kvm) => forget_kvm(&kvm),
             #[cfg(windows)]
@@ -236,9 +259,9 @@ fn install_service(enable: bool) -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(not(windows))]
-fn install_direct_service(enable: bool) -> Result<(), Box<dyn Error>> {
+fn install_direct_service(enable: bool, terminal: bool) -> Result<(), Box<dyn Error>> {
     refuse_root("install the service")?;
-    platform::install_direct(enable)
+    platform::install_direct(enable, terminal)
 }
 
 fn approve_kvm(kvm: &Fingerprint) -> Result<(), Box<dyn Error>> {
@@ -313,7 +336,7 @@ mod platform {
                     let data = dirs::data_dir().ok_or("no user data directory")?;
                     Some(data.join("applications").join(unit_files::MENU_FILE))
                 }
-                Service::Direct => None,
+                Service::Direct { .. } => None,
             };
             Ok(Self {
                 service,
@@ -325,9 +348,9 @@ mod platform {
     }
 
     /// Serves viewers over the network until the process is asked to stop.
-    pub fn serve(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
+    pub fn serve(address: Option<SocketAddr>, terminal: bool) -> Result<(), Box<dyn Error>> {
         super::linux::announce_bundled_paths();
-        crate::direct::run(address)
+        crate::direct::run(address, terminal)
     }
 
     /// Registers the service for this user and starts it, or removes the
@@ -362,17 +385,17 @@ mod platform {
 
     /// Does the same for the service that serves viewers over the network. It
     /// is started by hand on a computer without systemd.
-    pub fn install_direct(enable: bool) -> Result<(), Box<dyn Error>> {
+    pub fn install_direct(enable: bool, terminal: bool) -> Result<(), Box<dyn Error>> {
         if !keeper::systemd() {
             return Err("this needs systemd; run `ipkvm-os-services --serve` instead".into());
         }
-        let registration = Registration::of_user(Service::Direct)?;
+        let registration = Registration::of_user(Service::Direct { terminal })?;
         if enable {
             register(&registration)?;
             // Without the desktop's variables it would have no keyboard and
             // mouse, and the sign-in does not start it a second time.
             if in_desktop() {
-                return start(Service::Direct);
+                return start(registration.service);
             }
             println!("the service starts when you sign in to the desktop");
             return Ok(());
@@ -589,11 +612,11 @@ mod platform {
 
     /// Serves viewers over the network until the process is asked to stop.
     /// AppKit has the main thread meanwhile, as when the service has a KVM.
-    pub fn serve(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
-        super::limit_log_at(log_path(Service::Direct)?);
+    pub fn serve(address: Option<SocketAddr>, terminal: bool) -> Result<(), Box<dyn Error>> {
+        super::limit_log_at(log_path(Service::Direct { terminal })?);
         let served = crate::macos::run_with_event_loop(super::reopened, move || {
             crate::direct::permissions::ask();
-            crate::direct::run(address).map_err(|error| error.to_string())
+            crate::direct::run(address, terminal).map_err(|error| error.to_string())
         });
         Ok(served?)
     }
@@ -603,7 +626,7 @@ mod platform {
         let log = super::log_path()?;
         Ok(match service {
             Service::Kvm => log,
-            Service::Direct => log.with_file_name("direct.log"),
+            Service::Direct { .. } => log.with_file_name("direct.log"),
         })
     }
 
@@ -612,8 +635,8 @@ mod platform {
     }
 
     /// Does the same for the service that serves viewers over the network.
-    pub fn install_direct(enable: bool) -> Result<(), Box<dyn Error>> {
-        install_agent(Service::Direct, enable)
+    pub fn install_direct(enable: bool, terminal: bool) -> Result<(), Box<dyn Error>> {
+        install_agent(Service::Direct { terminal }, enable)
     }
 
     fn install_agent(service: Service, enable: bool) -> Result<(), Box<dyn Error>> {
@@ -1038,6 +1061,41 @@ mod tests {
         );
         assert_eq!(action(&["--install-service", "extra"]), Err(USAGE.into()));
         assert_eq!(action(&["--invalid"]), Err(USAGE.into()));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn viewers_get_a_terminal_only_where_the_user_says_so() {
+        let serve = |address, terminal| Ok(Action::Serve { address, terminal });
+        let address = "127.0.0.1:8080";
+        let parsed = Some(address.parse().unwrap());
+        assert_eq!(action(&["--serve"]), serve(None, false));
+        assert_eq!(action(&["--serve", "--terminal"]), serve(None, true));
+        assert_eq!(action(&["--serve", address]), serve(parsed, false));
+        assert_eq!(
+            action(&["--serve", address, "--terminal"]),
+            serve(parsed, true)
+        );
+        assert!(action(&["--serve", "127.0.0.1"]).is_err());
+        assert_eq!(
+            action(&["--serve", "--terminal", address]),
+            Err(USAGE.into())
+        );
+
+        let install = |terminal| Ok(Action::InstallDirectService { terminal });
+        assert_eq!(action(&["--install-service", "--serve"]), install(false));
+        assert_eq!(
+            action(&["--install-service", "--serve", "--terminal"]),
+            install(true)
+        );
+        assert_eq!(
+            action(&["--uninstall-service", "--serve"]),
+            Ok(Action::UninstallDirectService)
+        );
+        // The service for a KVM asks the KVM.
+        for flag in ["--run", "--install-service"] {
+            assert_eq!(action(&[flag, "--terminal"]), Err(USAGE.into()));
+        }
     }
 
     #[test]

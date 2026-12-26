@@ -204,13 +204,22 @@ A file that you drop on the viewer's window is saved in your Downloads folder on
 
 ## Terminal
 
-`jetkvm-desktop machine terminal <address>:8080` opens a shell on this computer in your own terminal. It works without a picture too, such as where the capture is not set up, and the screen is not captured meanwhile.
+A viewer can open a shell only if you start or register the service with `--terminal`:
+
+```sh
+ipkvm-os-services --serve --terminal
+ipkvm-os-services --install-service --serve --terminal
+```
+
+To take that away, register it again without `--terminal`.
+
+On another computer, `jetkvm-desktop machine terminal <address>:8080` opens the shell in your own terminal. It works without a picture too, such as where the capture is not set up, and the screen is not captured meanwhile.
 
 The service serves one viewer at a time, so a terminal takes the place of a window that shows the screen, and the other way round. The shell ends when you close its terminal, when another viewer takes over, and with the service. As with any terminal, a program that ignores this, such as one started with `nohup`, goes on. When the service itself ends, a program that the shell runs in the background can go on too.
 
 ## Who can connect
 
-**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it and, on Linux, hears its sound.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
+**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it and, on Linux, hears its sound.** With `--terminal`, it can also open a shell as the user that the service runs as, also while the screen is locked. The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
 
 The service refuses:
 

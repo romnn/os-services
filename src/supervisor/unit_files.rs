@@ -8,15 +8,22 @@ pub enum Service {
     /// Serves the KVM.
     Kvm,
     /// Serves viewers over the network, without a KVM.
-    Direct,
+    Direct {
+        /// Whether a viewer can open a shell.
+        terminal: bool,
+    },
 }
+
+/// Lets the viewers of the direct service open a shell.
+#[cfg(any(not(windows), test))]
+pub const TERMINAL_FLAG: &str = "--terminal";
 
 #[cfg(target_os = "linux")]
 impl Service {
     pub fn unit(self) -> &'static str {
         match self {
             Self::Kvm => "ipkvm-os-services.service",
-            Self::Direct => "ipkvm-os-services-direct.service",
+            Self::Direct { .. } => "ipkvm-os-services-direct.service",
         }
     }
 
@@ -24,7 +31,7 @@ impl Service {
     pub fn autostart_file(self) -> &'static str {
         match self {
             Self::Kvm => "ipkvm-os-services.desktop",
-            Self::Direct => "ipkvm-os-services-direct.desktop",
+            Self::Direct { .. } => "ipkvm-os-services-direct.desktop",
         }
     }
 }
@@ -34,7 +41,7 @@ impl Service {
     pub fn launchd_label(self) -> &'static str {
         match self {
             Self::Kvm => LAUNCHD_LABEL,
-            Self::Direct => "com.jetkvm.os-services.direct",
+            Self::Direct { .. } => "com.jetkvm.os-services.direct",
         }
     }
 }
@@ -42,10 +49,11 @@ impl Service {
 #[cfg(any(not(windows), test))]
 impl Service {
     /// What the program is started with.
-    fn argument(self) -> &'static str {
+    fn arguments(self) -> &'static [&'static str] {
         match self {
-            Self::Kvm => "--run",
-            Self::Direct => "--serve",
+            Self::Kvm => &["--run"],
+            Self::Direct { terminal: false } => &["--serve"],
+            Self::Direct { terminal: true } => &["--serve", TERMINAL_FLAG],
         }
     }
 }
@@ -73,7 +81,7 @@ PartOf=graphical-session.target
 ConditionUser=!@system
 
 [Service]
-ExecStart=\"{quoted}\" {argument}
+ExecStart=\"{quoted}\" {arguments}
 Restart=on-failure
 RestartSec=2
 KillMode=mixed
@@ -82,7 +90,7 @@ TimeoutStopSec=10
 [Install]
 WantedBy=graphical-session.target
 ",
-        argument = service.argument()
+        arguments = service.arguments().join(" ")
     ))
 }
 
@@ -206,7 +214,12 @@ pub const LAUNCHD_LABEL: &str = "com.jetkvm.os-services";
 /// the new program after an update (see `update::RESTART_STATUS`).
 #[cfg(any(target_os = "macos", test))]
 pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
-    let (label, argument) = (service.launchd_label(), service.argument());
+    let label = service.launchd_label();
+    let arguments = service
+        .arguments()
+        .iter()
+        .map(|argument| format!("<string>{argument}</string>"))
+        .collect::<String>();
     let (executable, log) = (xml_escape(executable), xml_escape(log));
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -215,7 +228,7 @@ pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
 <dict>
   <key>Label</key><string>{label}</string>
   <key>AssociatedBundleIdentifiers</key><string>{LAUNCHD_LABEL}</string>
-  <key>ProgramArguments</key><array><string>{executable}</string><string>{argument}</string></array>
+  <key>ProgramArguments</key><array><string>{executable}</string>{arguments}</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>StandardErrorPath</key><string>{log}</string>
@@ -241,10 +254,15 @@ mod tests {
 
     #[test]
     fn systemd_unit_quotes_the_executable() {
-        for (service, argument) in [(Service::Kvm, "--run"), (Service::Direct, "--serve")] {
+        let direct = |terminal| Service::Direct { terminal };
+        for (service, arguments) in [
+            (Service::Kvm, "--run"),
+            (direct(false), "--serve"),
+            (direct(true), "--serve --terminal"),
+        ] {
             let unit = systemd_unit(service, "/opt/a b/100% $HOME ${HOME}/svc").unwrap();
             let start = r#"ExecStart="/opt/a b/100%% $HOME ${HOME}/svc""#;
-            assert!(unit.contains(&format!("{start} {argument}\n")), "{unit}");
+            assert!(unit.contains(&format!("{start} {arguments}\n")), "{unit}");
         }
     }
 
@@ -308,9 +326,12 @@ mod tests {
         let kvm = agent(Service::Kvm);
         assert!(kvm.contains("<key>Label</key><string>com.jetkvm.os-services</string>"));
         assert!(kvm.contains("<string>/x</string><string>--run</string>"));
-        let direct = agent(Service::Direct);
+        let direct = agent(Service::Direct { terminal: false });
         assert!(direct.contains("<key>Label</key><string>com.jetkvm.os-services.direct</string>"));
-        assert!(direct.contains("<string>/x</string><string>--serve</string>"));
+        assert!(direct.contains("<string>/x</string><string>--serve</string></array>"));
+        let with_terminal = agent(Service::Direct { terminal: true });
+        let arguments = "<string>--serve</string><string>--terminal</string></array>";
+        assert!(with_terminal.contains(arguments), "{with_terminal}");
         // Both belong to the app.
         let app = "<key>AssociatedBundleIdentifiers</key><string>com.jetkvm.os-services</string>";
         assert!(kvm.contains(app) && direct.contains(app));
