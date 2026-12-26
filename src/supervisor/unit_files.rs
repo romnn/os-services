@@ -11,7 +11,7 @@ pub enum Service {
     Direct,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 impl Service {
     /// The name of its unit and of its autostart entry, without an ending.
     fn name(self) -> &'static str {
@@ -29,7 +29,10 @@ impl Service {
     pub fn autostart_file(self) -> String {
         format!("{}.desktop", self.name())
     }
+}
 
+#[cfg(any(target_os = "linux", test))]
+impl Service {
     /// What the program is started with.
     fn argument(self) -> &'static str {
         match self {
