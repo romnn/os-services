@@ -1,10 +1,11 @@
-//! A ScreenCaptureKit stream of one display (`screen_capture.m`): NV12 frames
-//! at the configured size with the pointer drawn in.
+//! The streams of ScreenCaptureKit (`screen_capture.m`): the picture of one
+//! display, as NV12 frames at the configured size with the pointer drawn in,
+//! and the sound of the whole Mac.
 
 use crate::video::nv12::Nv12Layout;
 use std::{
     ffi::{c_char, c_void, CStr},
-    io,
+    io, ptr, slice,
     sync::mpsc,
     time::Duration,
 };
@@ -18,6 +19,8 @@ extern "C" {
         error: *mut c_char,
         error_length: usize,
     ) -> *mut c_void;
+    fn guest_sound_available() -> bool;
+    fn guest_sound_start(error: *mut c_char, error_length: usize) -> *mut c_void;
     fn guest_capture_next(
         handle: *mut c_void,
         timeout_ms: i32,
@@ -35,7 +38,13 @@ extern "C" {
         uv_offset: usize,
         uv_stride: usize,
     ) -> i32;
-    fn guest_capture_release_frame(frame: *mut c_void);
+    fn guest_sound_samples(
+        sound: *mut c_void,
+        samples: *mut *const f32,
+        error: *mut c_char,
+        error_length: usize,
+    ) -> i64;
+    fn guest_capture_release(captured: *mut c_void);
     fn guest_capture_pause(
         handle: *mut c_void,
         context: *mut c_void,
@@ -43,36 +52,23 @@ extern "C" {
     );
 }
 
-pub struct ScreenCapture {
+/// A running stream, which stops when it is dropped.
+struct Stream {
     handle: *mut c_void,
 }
 
 // The stream is used from one thread at a time; ScreenCaptureKit delivers
-// frames on its own queue.
-unsafe impl Send for ScreenCapture {}
+// what it captures on its own queue.
+unsafe impl Send for Stream {}
 
-impl ScreenCapture {
-    pub fn start(display_id: u32, width: usize, height: usize, fps: u64) -> io::Result<Self> {
+impl Stream {
+    fn start(start: impl FnOnce(*mut c_char, usize) -> *mut c_void) -> io::Result<Self> {
         let mut error = [0u8; 256];
-        let handle = unsafe {
-            guest_capture_start(
-                display_id,
-                width,
-                height,
-                fps as i32,
-                error.as_mut_ptr().cast(),
-                error.len(),
-            )
-        };
+        let handle = start(error.as_mut_ptr().cast(), error.len());
         if handle.is_null() {
             return Err(io::Error::other(message(&error)));
         }
         Ok(Self { handle })
-    }
-
-    /// Consume the handle once. The stop may complete in a later USB session.
-    pub fn stop(mut self) -> mpsc::Receiver<bool> {
-        self.begin_stop()
     }
 
     fn begin_stop(&mut self) -> mpsc::Receiver<bool> {
@@ -83,16 +79,18 @@ impl ScreenCapture {
             let _ = reply.send(stopped != 0);
         }
         let (reply, stopped) = mpsc::channel();
-        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        let handle = std::mem::replace(&mut self.handle, ptr::null_mut());
         unsafe { guest_capture_pause(handle, Box::into_raw(Box::new(reply)).cast(), done) };
         stopped
     }
 
-    /// The newest frame, waiting up to `timeout` for one.
-    pub fn next(&mut self, timeout: Duration) -> Next {
+    /// What the stream captured next, waiting up to `timeout` for it. An error
+    /// with the reason of ScreenCaptureKit when the stream ended, for example
+    /// because the display went away.
+    fn next(&mut self, timeout: Duration) -> Result<Option<Captured>, String> {
         let mut error = [0u8; 256];
         let mut stopped = 0;
-        let frame = unsafe {
+        let buffer = unsafe {
             guest_capture_next(
                 self.handle,
                 timeout.as_millis() as i32,
@@ -101,10 +99,60 @@ impl ScreenCapture {
                 error.len(),
             )
         };
-        match (frame.is_null(), stopped) {
-            (false, _) => Next::Frame(Frame(frame)),
-            (true, 0) => Next::Idle,
-            (true, _) => Next::Stopped(message(&error)),
+        match (buffer.is_null(), stopped) {
+            (false, _) => Ok(Some(Captured { buffer })),
+            (true, 0) => Ok(None),
+            (true, _) => Err(message(&error)),
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // Ordinary teardown (fault or display change) keeps its bounded
+        // wait. An explicit pause took the handle and waits on the link.
+        if !self.handle.is_null() {
+            let _ = self.begin_stop().recv_timeout(Duration::from_secs(10));
+        }
+    }
+}
+
+/// A retained buffer that ScreenCaptureKit no longer writes.
+struct Captured {
+    buffer: *mut c_void,
+}
+
+// The retain count of a buffer is thread-safe, and the buffer is only read.
+unsafe impl Send for Captured {}
+
+impl Drop for Captured {
+    fn drop(&mut self) {
+        unsafe { guest_capture_release(self.buffer) };
+    }
+}
+
+/// A stream of one display.
+pub struct ScreenCapture(Stream);
+
+impl ScreenCapture {
+    pub fn start(display_id: u32, width: usize, height: usize, fps: u64) -> io::Result<Self> {
+        Stream::start(|error, error_length| unsafe {
+            guest_capture_start(display_id, width, height, fps as i32, error, error_length)
+        })
+        .map(Self)
+    }
+
+    /// Consume the handle once. The stop may complete in a later USB session.
+    pub fn stop(mut self) -> mpsc::Receiver<bool> {
+        self.0.begin_stop()
+    }
+
+    /// The newest frame, waiting up to `timeout` for one.
+    pub fn next(&mut self, timeout: Duration) -> Next {
+        match self.0.next(timeout) {
+            Ok(Some(frame)) => Next::Frame(Frame(frame)),
+            Ok(None) => Next::Idle,
+            Err(reason) => Next::Stopped(reason),
         }
     }
 }
@@ -119,12 +167,8 @@ pub enum Next {
     Stopped(String),
 }
 
-/// A captured frame: a retained pixel buffer that ScreenCaptureKit no longer
-/// writes.
-pub struct Frame(*mut c_void);
-
-// A pixel buffer's retain count is thread-safe, and the frame is only read.
-unsafe impl Send for Frame {}
+/// A captured frame, which is a pixel buffer.
+pub struct Frame(Captured);
 
 impl Frame {
     /// Writes the frame into `nv12` with `layout`.
@@ -132,7 +176,7 @@ impl Frame {
         nv12.resize(layout.buffer_len(), 0);
         let copied = unsafe {
             guest_capture_copy(
-                self.0,
+                self.0.buffer,
                 nv12.as_mut_ptr(),
                 nv12.len(),
                 layout.width,
@@ -152,24 +196,75 @@ impl Frame {
     }
 }
 
-impl Drop for Frame {
-    fn drop(&mut self) {
-        unsafe { guest_capture_release_frame(self.0) };
+/// A stream of what all programs on the Mac play. Their sound goes on to the
+/// speakers.
+pub struct SoundCapture(Stream);
+
+impl SoundCapture {
+    /// Whether this macOS has the sound for a stream.
+    pub fn is_available() -> bool {
+        unsafe { guest_sound_available() }
+    }
+
+    /// Only where the sound is available.
+    pub fn start() -> io::Result<Self> {
+        Stream::start(|error, error_length| unsafe { guest_sound_start(error, error_length) })
+            .map(Self)
+    }
+
+    /// Waits up to `timeout` for the next buffer of sound, and appends it to
+    /// `samples`, left and right in turn. False when none came. An error when
+    /// the stream ended or the sound has another format.
+    pub fn next(&mut self, timeout: Duration, samples: &mut Vec<f32>) -> Result<bool, String> {
+        let Some(sound) = self.0.next(timeout)? else {
+            return Ok(false);
+        };
+        let mut error = [0u8; 256];
+        let mut captured = ptr::dangling();
+        let frames = unsafe {
+            guest_sound_samples(
+                sound.buffer,
+                &mut captured,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        let frames = usize::try_from(frames).map_err(|_| message(&error))?;
+        // SAFETY: there are this many samples of both channels, aligned, for as
+        // long as `sound` is there.
+        interleave(
+            unsafe { slice::from_raw_parts(captured, 2 * frames) },
+            samples,
+        );
+        Ok(true)
     }
 }
 
-impl Drop for ScreenCapture {
-    fn drop(&mut self) {
-        // Ordinary teardown (fault or display change) keeps its bounded
-        // wait. An explicit pause took the handle and waits on the link.
-        if !self.handle.is_null() {
-            let _ = self.begin_stop().recv_timeout(Duration::from_secs(10));
-        }
-    }
+/// Appends sound that has all of the left channel before all of the right one.
+fn interleave(captured: &[f32], samples: &mut Vec<f32>) {
+    let (left, right) = captured.split_at(captured.len() / 2);
+    samples.extend(
+        left.iter()
+            .zip(right)
+            .flat_map(|(&left, &right)| [left, right]),
+    );
 }
 
 fn message(error: &[u8]) -> String {
     CStr::from_bytes_until_nul(error)
         .map(|text| text.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn left_and_right_take_turns() {
+        // What is left of the buffer before stays in front.
+        let mut samples = vec![0.5, -0.5];
+        interleave(&[0.1, 0.2, 0.3, -0.1, -0.2, -0.3], &mut samples);
+        assert_eq!(samples, [0.5, -0.5, 0.1, -0.1, 0.2, -0.2, 0.3, -0.3]);
+    }
 }

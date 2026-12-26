@@ -1,236 +1,349 @@
-//! Captures the sound of a Linux computer from its sound server (`pulse`), and
-//! encodes it with Opus, in its mode with the least delay.
+//! Captures what the default output plays, over the PulseAudio protocol. Both
+//! PipeWire and PulseAudio speak it, so this needs no library of either.
 
-mod pulse;
-
-use super::{Packet, Session, Sounds};
-use crate::video::clock::now_us;
-use mio::Waker;
-use opus_rs::{Application, OpusEncoder};
-use pulse::Capture;
+use super::{encoder::PACKET_FRAMES, CHANNELS, RATE};
+use pulseaudio::protocol::{
+    self,
+    stream::{BufferAttr, StreamFlags},
+    AuthParams, AuthReply, ChannelMap, ChannelVolume, Command, CommandReply,
+    CreateRecordStreamReply, Prop, Props, RecordStreamParams, SampleFormat, SampleSpec, ServerInfo,
+    SetClientNameReply, SubscriptionMask, TagStructReader,
+};
+use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
+    borrow::Cow,
     error::Error,
-    sync::mpsc,
-    thread::{self, Scope},
+    ffi::CString,
+    io::{self, BufRead, BufReader, Read},
+    os::unix::net::UnixStream,
     time::Duration,
 };
 
-/// The samples of a second for each of the two channels. Opus counts in this
-/// rate whatever it encodes.
-const RATE: u32 = 48_000;
-const CHANNELS: usize = 2;
-/// The samples of a packet for each channel, 10 ms. Half of it saves 3 ms, but
-/// makes the sound server work in steps so short that the computer's own
-/// speakers can stutter.
-const PACKET_FRAMES: usize = RATE as usize / 100;
-/// Transparent for stereo in packets this short.
-const BITS_PER_SECOND: i32 = 160_000;
-/// The largest packet Opus makes.
-const MOST_BYTES: usize = 1_276;
-/// How many silent packets are sent before the sending pauses. Viewers know
-/// this from a KVM, which pauses after 100 ms.
-const SILENT_PACKETS: u32 = 10;
-/// How long to wait before the sound server is asked again.
-const REOPEN_DELAY: Duration = Duration::from_millis(250);
+/// How long the sound server has for each answer, and the longest that a read
+/// waits for sound.
+const PATIENCE: Duration = Duration::from_millis(500);
+/// The channel of the messages that carry no sound.
+const COMMANDS: u32 = u32::MAX;
 
-pub fn start<'scope>(scope: &'scope Scope<'scope, '_>, waker: &'scope Waker) -> Option<Sounds> {
-    let (sessions, heard) = mpsc::channel();
-    scope.spawn(|| run(heard, waker));
-    Some(Sounds {
-        sessions,
-        is_available: pulse::is_available,
-    })
+/// Numbers for the requests whose answers come between the sound.
+const SUBSCRIBE: u32 = 100;
+const DEFAULT_OUTPUT: u32 = 101;
+
+/// Whether there is a sound server to capture from.
+pub fn is_available() -> bool {
+    pulseaudio::socket_path_from_env().is_some()
 }
 
-/// Serves the sessions one after the other. `waker` tells the network of each
-/// packet.
-fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
-    for session in sessions {
-        if let Err(error) = session.serve(waker) {
-            eprintln!("direct: the sound ended: {error}");
-        }
-    }
+/// A stream of what the default output plays.
+pub struct Capture {
+    server: BufReader<UnixStream>,
+    version: u16,
+    /// The name of the output.
+    output: CString,
 }
 
-impl Session {
-    /// Captures the sound until the viewer is gone, and starts over whenever
-    /// a capture ends.
-    fn serve(&self, waker: &Waker) -> Result<(), &'static str> {
-        let mut encoder = Encoder::new()?;
-        let mut last = String::new();
-        while !self.abandoned() {
-            let Err(error) = self.capture(&mut encoder, waker) else {
-                break;
-            };
-            // The same again every quarter of a second is no news.
-            let error = error.to_string();
-            if error != last {
-                eprintln!("direct: no sound: {error}");
-                last = error;
-            }
-            thread::sleep(REOPEN_DELAY);
-        }
-        Ok(())
+impl Capture {
+    pub fn open() -> Result<Self, Box<dyn Error>> {
+        let path = pulseaudio::socket_path_from_env().ok_or("no sound server runs")?;
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.connect_timeout(&SockAddr::unix(path)?, PATIENCE)?;
+        socket.set_read_timeout(Some(PATIENCE))?;
+        socket.set_write_timeout(Some(PATIENCE))?;
+        Self::start(socket.into())
     }
 
-    /// Captures what the default output plays until the viewer is gone. An
-    /// error when the sound server or the output is gone, or when another
-    /// output became the default.
-    fn capture(&self, encoder: &mut Encoder, waker: &Waker) -> Result<(), Box<dyn Error>> {
-        let mut capture = Capture::open()?;
-        eprintln!("direct: capturing the sound of {}", capture.output());
-        encoder.restart();
-        let mut samples = Vec::new();
-        while !self.abandoned() {
-            if !capture.read(&mut samples)? {
-                samples.clear();
-                encoder.restart();
-            }
-            for packet in encoder.encode(&mut samples)? {
-                if self.packets.try_send(packet).is_ok() {
-                    let _ = waker.wake();
+    /// Starts the stream on a new connection.
+    fn start(socket: UnixStream) -> Result<Self, Box<dyn Error>> {
+        let mut capture = Self {
+            server: BufReader::new(socket),
+            version: protocol::MAX_VERSION,
+            output: CString::default(),
+        };
+        let cookie = pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok());
+        let auth: AuthReply = capture.ask(&Command::Auth(AuthParams {
+            version: protocol::MAX_VERSION,
+            supports_shm: false,
+            supports_memfd: false,
+            cookie: cookie.unwrap_or_default(),
+        }))?;
+        capture.version = auth.version.min(protocol::MAX_VERSION);
+        let mut name = Props::new();
+        name.set(Prop::ApplicationName, c"IP-KVM OS Services");
+        let _: SetClientNameReply = capture.ask(&Command::SetClientName(name))?;
+        let server: ServerInfo = capture.ask(&Command::GetServerInfo)?;
+        capture.output = server.default_sink_name.ok_or("there is no output")?;
+        let monitor = CString::new([capture.output.as_bytes(), b".monitor"].concat())?;
+        let request = Command::CreateRecordStream(stream(monitor.clone()));
+        let stream: CreateRecordStreamReply = capture.ask(&request)?;
+        // A rule of the sound server can pick another source for this program,
+        // which can be a microphone.
+        if stream.sink_name != Some(monitor) {
+            return Err(format!("the sound server gave {:?} instead", stream.sink_name).into());
+        }
+        // The answers come between the sound. The second one tells of an
+        // output that became the default before the first one counted.
+        capture.tell(SUBSCRIBE, &Command::Subscribe(SubscriptionMask::SERVER))?;
+        capture.tell(DEFAULT_OUTPUT, &Command::GetServerInfo)?;
+        Ok(capture)
+    }
+
+    /// The name of the output.
+    pub fn output(&self) -> Cow<'_, str> {
+        self.output.to_string_lossy()
+    }
+
+    /// Waits for the next message of the server, and appends the sound in it
+    /// to `samples`. There is none in many of them. False when no message came
+    /// for a while, as from an output that is suspended or only starts.
+    pub fn read(&mut self, samples: &mut Vec<f32>) -> Result<bool, Box<dyn Error>> {
+        match self.server.fill_buf() {
+            Ok([]) => return Err("the sound server left".into()),
+            Ok(_) => {}
+            Err(error) if is_timeout(&error) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        let header = protocol::read_descriptor(&mut self.server)?;
+        let mut message = vec![0; header.length as usize];
+        self.server.read_exact(&mut message)?;
+        if header.channel == COMMANDS {
+            self.obey(&message)?;
+            return Ok(true);
+        }
+        let (encoded, _) = message.as_chunks();
+        samples.extend(encoded.iter().copied().map(f32::from_le_bytes));
+        Ok(true)
+    }
+
+    /// Looks after a message that carries no sound. An error when the stream
+    /// is over.
+    fn obey(&mut self, mut message: &[u8]) -> Result<(), Box<dyn Error>> {
+        // One that cannot be read is one that this does not wait for.
+        let Ok((number, command)) = Command::read_tag_prefixed(&mut message, self.version) else {
+            return Ok(());
+        };
+        match command {
+            Command::Error(error) => Err(format!("the sound server refuses: {error:?}").into()),
+            Command::RecordStreamKilled(_) => Err("the output is gone".into()),
+            Command::SubscribeEvent(_) => self.tell(DEFAULT_OUTPUT, &Command::GetServerInfo),
+            Command::Reply if number == DEFAULT_OUTPUT => {
+                let mut answer = TagStructReader::new(&mut message, self.version);
+                let server: ServerInfo = answer.read()?;
+                if server.default_sink_name.as_ref() != Some(&self.output) {
+                    return Err("another output is the default".into());
                 }
+                Ok(())
             }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
-    fn abandoned(&self) -> bool {
-        self.viewer.strong_count() == 0
+    /// Sends a request, whose answer `obey` gets with this number.
+    fn tell(&mut self, number: u32, request: &Command) -> Result<(), Box<dyn Error>> {
+        let server = self.server.get_mut();
+        Ok(protocol::write_command_message(
+            server,
+            number,
+            request,
+            self.version,
+        )?)
+    }
+
+    /// Sends a request and waits for its answer, before there is any sound.
+    fn ask<Answer: CommandReply>(&mut self, request: &Command) -> Result<Answer, Box<dyn Error>> {
+        self.tell(0, request)?;
+        let (_, answer) = protocol::read_reply_message(&mut self.server, self.version)?;
+        Ok(answer)
     }
 }
 
-struct Encoder {
-    opus: OpusEncoder,
-    /// The position after the last packet.
-    position: u64,
-    /// Whether the next packet follows on the last one. Its position comes
-    /// from the clock otherwise. In between the samples count, since the
-    /// output has a clock of its own.
-    follows: bool,
-    /// How many silent packets came last.
-    silent: u32,
+/// The stream to ask for, of what goes to an output, which is what its
+/// `monitor` records.
+fn stream(monitor: CString) -> RecordStreamParams {
+    let channels = CHANNELS as u8;
+    RecordStreamParams {
+        sample_spec: SampleSpec {
+            format: SampleFormat::Float32Le,
+            channels,
+            sample_rate: RATE,
+        },
+        channel_map: ChannelMap::stereo(),
+        source_name: Some(monitor),
+        buffer_attr: BufferAttr {
+            fragment_size: (PACKET_FRAMES * CHANNELS * size_of::<f32>()) as u32,
+            ..BufferAttr::default()
+        },
+        flags: StreamFlags {
+            // The output works in steps of a packet then.
+            adjust_latency: true,
+            // PulseAudio moves the stream of an output that is gone to the
+            // default input, which is a microphone.
+            no_move: true,
+            // Neither muted nor at a volume that was set for this program before.
+            start_muted: Some(false),
+            ..StreamFlags::default()
+        },
+        cvolume: Some(ChannelVolume::norm(channels)),
+        ..RecordStreamParams::default()
+    }
 }
 
-impl Encoder {
-    fn new() -> Result<Self, &'static str> {
-        let mode = Application::RestrictedLowDelay;
-        let mut opus = OpusEncoder::new(RATE as i32, CHANNELS, mode)?;
-        opus.bitrate_bps = BITS_PER_SECOND;
-        Ok(Self {
-            opus,
-            position: 0,
-            follows: false,
-            silent: 0,
-        })
-    }
-
-    /// Goes on with samples that do not follow on the ones before. The first
-    /// of them go out even if they are silent, so a viewer gets its speakers
-    /// ready before there is something to hear.
-    fn restart(&mut self) {
-        self.follows = false;
-        self.silent = 0;
-    }
-
-    /// Takes all whole packets out of `samples`, the last of which was just
-    /// played, and encodes them unless the sound has paused.
-    fn encode(&mut self, samples: &mut Vec<f32>) -> Result<Vec<Packet>, &'static str> {
-        let now = now_us() * u64::from(RATE) / 1_000_000;
-        let mut waiting = (samples.len() / CHANNELS) as u64;
-        let mut packets = Vec::new();
-        let whole = samples.chunks_exact(PACKET_FRAMES * CHANNELS);
-        let rest = whole.remainder().len();
-        for frame in whole {
-            let silent = frame.iter().all(|&sample| sample == 0.0);
-            self.silent = if silent { self.silent + 1 } else { 0 };
-            if self.silent > SILENT_PACKETS {
-                self.follows = false;
-            } else {
-                if !self.follows {
-                    self.position = self.position.max(now - waiting);
-                    self.follows = true;
-                }
-                let mut data = vec![0; MOST_BYTES];
-                let length = self.opus.encode(frame, PACKET_FRAMES, &mut data)?;
-                data.truncate(length);
-                let position = self.position;
-                packets.push(Packet { position, data });
-                self.position += PACKET_FRAMES as u64;
-            }
-            waiting -= PACKET_FRAMES as u64;
-        }
-        samples.drain(..samples.len() - rest);
-        Ok(packets)
-    }
+fn is_timeout(error: &io::Error) -> bool {
+    use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    matches!(error.kind(), Interrupted | TimedOut | WouldBlock)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opus_rs::OpusDecoder;
+    use pulseaudio::protocol::{
+        read_command_message, write_memblock, write_reply_message, SubscriptionEvent,
+        SubscriptionEventFacility, SubscriptionEventType,
+    };
+    use std::{ffi::CStr, thread};
 
-    /// Encodes `packets` times 10 ms of a tone on the left and silence on the
-    /// right.
-    fn play(encoder: &mut Encoder, level: f32, packets: usize) -> Vec<Packet> {
-        let mut samples: Vec<_> = (0..packets * PACKET_FRAMES)
-            .map(|frame| frame as f32 / RATE as f32 * 1_000.0 * std::f32::consts::TAU)
-            .flat_map(|angle| [level * angle.sin(), 0.0])
-            .collect();
-        // Part of a packet waits for the rest of it.
-        samples.extend([0.0; 10]);
-        let packets = encoder.encode(&mut samples).unwrap();
-        assert_eq!(samples.len(), 10);
-        packets
+    const VERSION: u16 = protocol::MAX_VERSION;
+
+    /// The server's end of a connection.
+    struct Server {
+        capture: BufReader<UnixStream>,
     }
 
-    #[test]
-    fn left_stays_left() {
-        let packets = play(&mut Encoder::new().unwrap(), 0.5, 50);
-        let mut decoder = OpusDecoder::new(RATE as i32, CHANNELS).unwrap();
-        let mut heard = Vec::new();
-        for Packet { data, .. } in &packets {
-            let mut decoded = [0.0; PACKET_FRAMES * CHANNELS];
-            decoder.decode(data, PACKET_FRAMES, &mut decoded).unwrap();
-            heard.extend(decoded);
+    impl Server {
+        fn expect(&mut self) -> (u32, Command) {
+            read_command_message(&mut self.capture, VERSION).unwrap()
         }
-        let loudness = |side: usize| {
-            let steady = heard.iter().skip(10_000 + side).step_by(CHANNELS);
-            let count = steady.clone().count() as f32;
-            (steady.map(|sample| sample * sample).sum::<f32>() / count).sqrt()
+
+        fn reply(&mut self, number: u32, answer: &impl CommandReply) {
+            write_reply_message(self.capture.get_mut(), number, answer, VERSION).unwrap();
+        }
+
+        fn say(&mut self, command: &Command) {
+            protocol::write_command_message(self.capture.get_mut(), u32::MAX, command, VERSION)
+                .unwrap();
+        }
+
+        /// Answers the next message, which asks for the default output.
+        fn name_default(&mut self, name: &str) {
+            let (number, request) = self.expect();
+            assert_eq!(request, Command::GetServerInfo);
+            let default_sink_name = Some(CString::new(name).unwrap());
+            let info = ServerInfo {
+                default_sink_name,
+                ..ServerInfo::default()
+            };
+            self.reply(number, &info);
+        }
+
+        /// Answers all that a capture asks for as it starts, with a stream of
+        /// this source, and returns the stream that it wants.
+        fn accept(&mut self, source: &CStr) -> RecordStreamParams {
+            let (number, _) = self.expect();
+            let auth = AuthReply {
+                version: VERSION,
+                ..AuthReply::default()
+            };
+            self.reply(number, &auth);
+            let (number, _) = self.expect();
+            self.reply(number, &SetClientNameReply { client_id: 1 });
+            self.name_default("speakers");
+            let (number, request) = self.expect();
+            let Command::CreateRecordStream(stream) = request else {
+                panic!("not a stream: {request:?}");
+            };
+            let answer = CreateRecordStreamReply {
+                sink_name: Some(source.into()),
+                ..CreateRecordStreamReply::default()
+            };
+            self.reply(number, &answer);
+            if stream.source_name != answer.sink_name {
+                return stream;
+            }
+            let (number, request) = self.expect();
+            assert_eq!(request, Command::Subscribe(SubscriptionMask::SERVER));
+            protocol::write_ack_message(self.capture.get_mut(), number).unwrap();
+            self.name_default("speakers");
+            stream
+        }
+    }
+
+    /// Runs `serve` as the server of a capture that started.
+    fn with_server(
+        serve: impl FnOnce(&mut Server) + Send + 'static,
+    ) -> (Capture, thread::JoinHandle<()>) {
+        let (socket, other) = UnixStream::pair().unwrap();
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut server = Server {
+            capture: BufReader::new(other),
         };
-        // A sine of this level.
-        assert!((loudness(0) - 0.5 / 2_f32.sqrt()).abs() < 0.01);
-        assert!(loudness(1) < 0.005);
+        let server = thread::spawn(move || {
+            let stream = server.accept(c"speakers.monitor");
+            // Never a microphone: neither by name nor after the output is gone.
+            assert_eq!(stream.source_name, Some(c"speakers.monitor".into()));
+            assert!(stream.flags.no_move);
+            serve(&mut server);
+        });
+        (Capture::start(socket).unwrap(), server)
+    }
+
+    /// Reads until the capture ends, and returns why, with the sound before.
+    fn read_all(capture: &mut Capture) -> (Vec<f32>, String) {
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            if let Err(error) = capture.read(&mut samples) {
+                return (samples, error.to_string());
+            }
+        }
+        panic!("the capture goes on");
     }
 
     #[test]
-    fn silence_pauses_the_packets() {
-        let mut encoder = Encoder::new().unwrap();
-        let first = play(&mut encoder, 0.0, 50);
-        assert_eq!(first.len(), SILENT_PACKETS as usize);
-        assert!(play(&mut encoder, 0.0, 50).is_empty());
+    fn captures_until_another_output_is_the_default() {
+        let (mut capture, server) = with_server(|server| {
+            let sound: Vec<_> = [0.5_f32, -0.25].map(f32::to_le_bytes).concat();
+            write_memblock(server.capture.get_mut(), 0, &sound, 0).unwrap();
+            let changed = Command::SubscribeEvent(SubscriptionEvent {
+                event_facility: SubscriptionEventFacility::Server,
+                event_type: SubscriptionEventType::Changed,
+                index: None,
+            });
+            // Something else of the server changes first.
+            server.say(&changed);
+            server.name_default("speakers");
+            write_memblock(server.capture.get_mut(), 0, &sound, 0).unwrap();
+            server.say(&changed);
+            server.name_default("headphones");
+            // The capture leaves before the server does.
+            assert!(server.capture.fill_buf().unwrap().is_empty());
+        });
+        assert_eq!(capture.output(), "speakers");
+        let (samples, end) = read_all(&mut capture);
+        assert_eq!(samples, [0.5, -0.25, 0.5, -0.25]);
+        assert_eq!(end, "another output is the default");
+        drop(capture);
+        server.join().unwrap();
+    }
 
-        let before = now_us() * 48 / 1_000 - 20 * PACKET_FRAMES as u64 - 5;
-        let resumed = play(&mut encoder, 0.5, 20);
-        let mut positions = resumed.iter().map(|packet| packet.position);
-        // The pause shows in the position, and the samples count from there.
-        let start = positions.next().unwrap();
-        assert!((before..before + 48_000).contains(&start));
-        for (count, position) in (1..20).zip(positions) {
-            assert_eq!(position, start + count * PACKET_FRAMES as u64);
-        }
+    #[test]
+    fn never_captures_another_source() {
+        let (socket, other) = UnixStream::pair().unwrap();
+        let mut server = Server {
+            capture: BufReader::new(other),
+        };
+        let server = thread::spawn(move || server.accept(c"microphone"));
+        assert!(Capture::start(socket).is_err());
+        server.join().unwrap();
+    }
 
-        // What a capture that starts over hears comes from now on, and shows
-        // that it is there even if it is silent.
-        thread::sleep(Duration::from_millis(20));
-        encoder.restart();
-        let packets = play(&mut encoder, 0.5, 1);
-        assert!(packets[0].position > start + 20 * PACKET_FRAMES as u64);
-        for _ in 0..2 {
-            encoder.restart();
-            let silence = play(&mut encoder, 0.0, 50);
-            assert_eq!(silence.len(), SILENT_PACKETS as usize);
+    #[test]
+    fn ends_when_the_output_or_the_server_is_gone() {
+        let (mut capture, server) = with_server(|server| {
+            server.say(&Command::RecordStreamKilled(0));
+        });
+        for expected in ["the output is gone", "the sound server left"] {
+            let (samples, end) = read_all(&mut capture);
+            assert!(samples.is_empty());
+            assert_eq!(end, expected);
         }
+        server.join().unwrap();
     }
 }
