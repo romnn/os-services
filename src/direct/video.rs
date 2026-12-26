@@ -10,6 +10,7 @@ use crate::video::FIRST_FRAME_TIMEOUT;
 use mio::Waker;
 use std::{
     error::Error,
+    io,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -20,6 +21,8 @@ use std::{
 const FPS: i32 = 60;
 /// How long to wait before a display that changed is captured again.
 const REOPEN_DELAY: Duration = Duration::from_millis(100);
+/// How often to look for a display while none shows a picture.
+const DISPLAY_POLL: Duration = Duration::from_secs(1);
 
 /// The network's order for the next picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,8 +41,10 @@ pub enum Output {
         height: usize,
         source: Source,
     },
-    /// The capture ended. Another one opens, unless the stream ends.
+    /// The capture ended, and another one opens.
     Closed,
+    /// There is no capture for this reason, and nothing follows.
+    Failed(String),
     /// What fills an order: one picture, unless the encoder held one back.
     Pictures(Vec<Picture>),
 }
@@ -94,33 +99,28 @@ impl Video {
     }
 
     pub fn order(&mut self, order: Order) {
-        // `next` tells when the thread has given up the stream.
+        // `next` tells when the capture has failed.
         let _ = self.orders.send(order);
         self.ordered = true;
     }
 
-    /// The next output, if there is one; an error once the capture ended.
-    pub fn next(&mut self) -> Result<Option<Output>, Box<dyn Error>> {
-        match self.output.try_recv() {
-            Ok(output) => {
-                self.ordered &= !matches!(output, Output::Pictures(_));
-                Ok(Some(output))
-            }
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::TryRecvError::Disconnected) => Err("the capture ended".into()),
-        }
+    /// The next output, if there is one.
+    pub fn next(&mut self) -> Option<Output> {
+        let output = self.output.try_recv().ok()?;
+        self.ordered &= !matches!(output, Output::Pictures(_));
+        Some(output)
     }
 }
 
 /// Serves the streams one after the other. `waker` tells the network of
-/// each picture, and of the end of a stream.
+/// each output.
 pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
     for stream in streams {
         if let Err(error) = stream.serve(waker) {
             eprintln!("direct: video ended: {error}");
+            let _ = stream.output.send(Output::Failed(error.to_string()));
+            let _ = waker.wake();
         }
-        drop(stream);
-        let _ = waker.wake();
     }
 }
 
@@ -130,7 +130,9 @@ impl Stream {
         let Ok(mut order) = self.orders.recv() else {
             return Ok(());
         };
-        let display = display()?;
+        let Some(display) = self.wait_for_display()? else {
+            return Ok(());
+        };
         loop {
             let opened = self.open(&display, order.kbps);
             let Some((mut capture, began)) = opened.map_err(|failure| failure.to_string())? else {
@@ -148,6 +150,25 @@ impl Stream {
                 }
             }
         }
+    }
+
+    /// Waits until a display is there to capture. None when the viewer is
+    /// gone.
+    fn wait_for_display(&self) -> io::Result<Option<Display>> {
+        let mut found = display()?;
+        if found.is_none() {
+            eprintln!("direct: no display shows a picture; waiting for one");
+        }
+        while found.is_none() {
+            // No order comes before the last one is filled, so only the end of
+            // the viewer ends this wait early.
+            let waited = self.orders.recv_timeout(DISPLAY_POLL);
+            if waited == Err(mpsc::RecvTimeoutError::Disconnected) {
+                break;
+            }
+            found = display()?;
+        }
+        Ok(found)
     }
 
     /// Whether the viewer is gone. Its channel tells even while an order is
@@ -270,11 +291,10 @@ enum Filled {
 }
 
 /// The display to show: the primary one, or else the first with a picture.
-fn display() -> Result<Display, Box<dyn Error>> {
+fn display() -> io::Result<Option<Display>> {
     let displays = Display::all()?;
     let online = displays.into_iter().filter(Display::is_online);
-    let display = online.min_by_key(|display| !display.is_primary());
-    Ok(display.ok_or("no display shows a picture")?)
+    Ok(online.min_by_key(|display| !display.is_primary()))
 }
 
 #[cfg(test)]
@@ -375,7 +395,7 @@ mod tests {
             poll.poll(&mut events, Some(Duration::from_secs(5)))
                 .unwrap();
             assert!(!events.is_empty(), "the order is not filled");
-            while let Some(output) = video.next().unwrap() {
+            while let Some(output) = video.next() {
                 first |= matches!(output, Output::Began { .. });
             }
         }
@@ -443,7 +463,7 @@ mod tests {
         let mut capture = Fake::new(vec![Answer::Idle, Answer::Ended]);
         let filled = stream.fill(&mut order, &mut capture, began(), &waker);
         assert_eq!(filled, Filled::Nothing);
-        assert!(video.next().unwrap().is_none());
+        assert!(video.next().is_none());
     }
 
     #[test]

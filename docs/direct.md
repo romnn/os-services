@@ -79,6 +79,12 @@ Then sign out and in again. The command gives the access to the group `ipkvm-inp
 
 [Remove](install.md#remove) says how to take the access away again. A program that has `/dev/uinput` open at that time keeps it until it ends, so restart the computer afterwards.
 
+## Sound
+
+You hear what the computer plays on its default output, in stereo and full quality, and its own speakers go on playing. When another output becomes the default, such as headphones that you plug in, the sound follows after a moment. Turning the computer's volume down or muting it can change what you hear too, depending on its sound card.
+
+This needs PipeWire with its PulseAudio server, which nearly all desktops have, or PulseAudio, and a version of the viewer that takes Opus sound. Without one of them you see the screen without sound. The computer's microphone is never sent.
+
 ## Clipboard
 
 Text that you copy on one computer can be pasted on the other. The viewer asks for the text and sends it, and the service only answers. What a password manager marks as secret never leaves the computer. Files and pictures on the clipboard are not shared.
@@ -87,9 +93,15 @@ Text that you copy on one computer can be pasted on the other. The viewer asks f
 
 A file that you drop on the viewer's window is saved in your Downloads folder on the computer, or in the home folder if there is none. A file with the same name stays, and the new one gets another name.
 
+## Terminal
+
+`jetkvm-desktop machine terminal <address>:8080` opens a shell on this computer in your own terminal. It works without a picture too, such as where the capture is not set up, and the screen is not captured meanwhile.
+
+The service serves one viewer at a time, so a terminal takes the place of a window that shows the screen, and the other way round. The shell ends when you close its terminal, when another viewer takes over, and with the service. As with any terminal, a program that ignores this, such as one started with `nohup`, goes on. When the service itself ends, a program that the shell runs in the background can go on too.
+
 ## Who can connect
 
-**Every computer of the tailnet that can reach the port sees and controls the desktop, and reads its clipboard.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
+**Every computer of the tailnet that can reach the port sees and controls the desktop, hears its sound, reads its clipboard, and opens a shell, also while the screen is locked.** The shell runs as the user that the service runs as. The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
 
 The service refuses:
 
@@ -99,4 +111,4 @@ The service refuses:
 
 The firewall of the computer must let the port through on that interface, for TCP and UDP. While your service does not run, another user of the computer can listen at its port, and a viewer cannot tell the difference.
 
-`--serve 127.0.0.1:8080` tries it on one computer. Every user of that computer can then connect.
+`--serve 127.0.0.1:8080` tries it on one computer. Every user of that computer can then connect. The viewer then hears itself too, so the sound echoes: mute it.

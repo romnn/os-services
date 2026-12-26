@@ -1,19 +1,22 @@
 //! Serves a viewer directly over the network, without a KVM: the screen as
-//! WebRTC video. The service takes the place of a JetKVM, so a viewer
-//! connects to it the same way.
+//! WebRTC video, with its sound. The service takes the place of a JetKVM, so a
+//! viewer connects to it the same way.
 //!
-//! Six threads share the work. One takes connections, so that nobody who
+//! Seven threads share the work. One takes connections, so that nobody who
 //! connects can hold up the current viewer. One owns the network connection
 //! of the viewer (`viewer`), one the capture and its encoder (`video`), one
 //! enters keyboard and mouse input (`input`), one reads and writes the
-//! clipboard (`clipboard`), and one writes the files that the viewer drops
-//! (`files`).
+//! clipboard (`clipboard`), one writes the files that the viewer drops
+//! (`files`), and one captures the sound (`sound`). Each shell of the viewer
+//! (`shells`) has threads of its own.
 
 mod access;
 mod clipboard;
 mod files;
 mod input;
+mod shells;
 mod signaling;
+mod sound;
 mod video;
 mod viewer;
 
@@ -147,17 +150,21 @@ fn serve(mut door: Door, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
     let (inputs, controlled) = mpsc::channel();
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
+    let (sounds, heard) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(|| accept(&door, sender, &waker, shutdown));
         scope.spawn(|| video::run(wanted, &waker));
         scope.spawn(|| input::run(controlled, &waker));
         scope.spawn(|| clipboard::run(shared, &waker));
         scope.spawn(|| files::run(received, &waker));
+        scope.spawn(|| sound::run(heard, &waker));
         let threads = viewer::Threads {
             streams,
             inputs,
             clipboards,
             files,
+            sounds,
+            waker: waker.clone(),
         };
         serve_viewers(&door.udp, &mut poll, &arrivals, &threads, shutdown)
     })

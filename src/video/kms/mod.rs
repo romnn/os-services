@@ -15,6 +15,7 @@ mod x11_nvenc;
 
 pub use capture::{h265_enabled, probe, KmsFailure, Probed, Pull};
 pub use target::{AccessUnit, Capture};
+pub use x11_nvenc::now_us;
 
 use super::{
     annex_b::unit_has_parameter_sets,

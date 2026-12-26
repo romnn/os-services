@@ -6,12 +6,14 @@ use super::{
     clipboard::{self, Clipboard},
     files::{self, Files},
     input::{self, Control, Input},
+    shells::Shells,
     signaling::{self, Signal},
+    sound::{self, Sound},
     video::{Order, Output, Picture, Stream, Video},
     Connection, SHUTDOWN_POLL,
 };
 use crate::protocol::{ClipboardCapabilities, VideoCodec};
-use mio::{net::UdpSocket, Events, Poll};
+use mio::{net::UdpSocket, Events, Poll, Waker};
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -20,7 +22,7 @@ use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc,
+        mpsc, Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -31,7 +33,7 @@ use str0m::{
     channel::{ChannelData, ChannelId},
     crypto::dtls::SrtpProfile,
     format::{Codec, PayloadParams},
-    media::{MediaKind, MediaTime, Mid, Pt},
+    media::{Frequency, MediaKind, MediaTime, Mid, Pt},
     net::{Protocol, Receive},
     Candidate, Event, IceConnectionState, Rtc,
 };
@@ -75,12 +77,16 @@ const DATAGRAM: usize = 2_000;
 /// It is enough for the largest text of the clipboard with its escapes, and a
 /// viewer takes no more.
 const LARGEST_MESSAGE: usize = 256 * 1024;
+/// The most output of the viewer's shells that is on its way at once, as a
+/// picture waits for it to pass.
+const SHELL_OUTPUT: usize = 32 * 1024;
 /// The answer to the viewer's HID handshake: its type and version.
 const HID_HANDSHAKE: [u8; 2] = [1, 1];
 
 /// The JSON-RPC errors that a KVM gives too.
 const METHOD_NOT_FOUND: (i32, &str) = (-32601, "Method not found");
 const INVALID_PARAMS: (i32, &str) = (-32602, "Invalid params");
+const INTERNAL_ERROR: (i32, &str) = (-32603, "Internal error");
 
 /// The ways to the other threads, each of which serves one viewer after
 /// another.
@@ -89,6 +95,16 @@ pub struct Threads {
     pub inputs: mpsc::Sender<input::Session>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
+    pub sounds: mpsc::Sender<sound::Session>,
+    /// Wakes the network thread, for the threads of the viewer's shells.
+    pub waker: Arc<Waker>,
+}
+
+/// Something for the network to do on a channel.
+#[derive(Debug, PartialEq)]
+pub enum Outgoing {
+    Message(ChannelData),
+    Close(ChannelId),
 }
 
 pub struct Viewer<'a> {
@@ -99,6 +115,8 @@ pub struct Viewer<'a> {
     rtc: Rtc,
     phase: Phase,
     track: Option<Mid>,
+    /// The track for the sound, if the viewer wants any.
+    sound_track: Option<Mid>,
     bandwidth: Bitrate,
     /// Whether the viewer needs a keyframe to go on.
     keyframe: bool,
@@ -106,12 +124,14 @@ pub struct Viewer<'a> {
     calls: Option<ChannelId>,
     /// The channel for its keyboard and mouse.
     hid: Option<ChannelId>,
-    /// The messages that still have to go out, in order.
-    messages: VecDeque<ChannelData>,
+    /// What still has to go out on the channels, in order.
+    outgoing: VecDeque<Outgoing>,
     /// When something last came from it; None once that is too long ago.
     heard: Option<Instant>,
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
+    /// Why the last capture failed, until another one starts.
+    capture_error: Option<String>,
     payload: Option<Pt>,
     /// What it can control, once that is known.
     control: Option<Control>,
@@ -119,15 +139,24 @@ pub struct Viewer<'a> {
     clipboard: Option<ClipboardCapabilities>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is one viewer at a time, and so one of these"
+)]
 enum Phase {
     /// The viewer connects, until this deadline.
     Setup { until: Instant },
     /// It sees and controls the screen.
     Showing {
-        video: Video,
+        /// None while nothing is captured: the viewer wants no pictures, or
+        /// the capture failed.
+        video: Option<Video>,
         input: Input,
         clipboard: Clipboard,
         files: Files,
+        shells: Shells,
+        /// None while the viewer has no track for it that takes Opus.
+        sound: Option<(Pt, Sound)>,
     },
     /// Another viewer takes its place. This one gets to know that, until
     /// this deadline: otherwise it connects again, and the two replace each
@@ -152,6 +181,9 @@ impl<'a> Viewer<'a> {
             .enable_h265(true)
             .enable_h264(true)
             .set_rtcp_report_interval_video(REPORT_INTERVAL)
+            // Each packet of sound repeats the one before, so that a loss is
+            // made good 10 ms later instead of heard.
+            .enable_opus(true, true)
             .enable_bwe(Some(FIRST_ESTIMATE))
             // The mean of three seconds is too old to follow a network that
             // got slower.
@@ -166,13 +198,15 @@ impl<'a> Viewer<'a> {
             rtc,
             phase: Phase::Setup { until: now + SETUP },
             track: None,
+            sound_track: None,
             bandwidth: FIRST_ESTIMATE,
             keyframe: false,
             calls: None,
             hid: None,
-            messages: VecDeque::new(),
+            outgoing: VecDeque::new(),
             heard: None,
             size: None,
+            capture_error: None,
             payload: None,
             control: None,
             clipboard: None,
@@ -227,7 +261,7 @@ impl<'a> Viewer<'a> {
             }
             self.order_picture();
             let mut wait = due.saturating_duration_since(Instant::now());
-            wait = wait.min(SHUTDOWN_POLL).min(self.watch_silence()?);
+            wait = wait.min(self.shells_due_in()).min(self.watch_silence()?);
             // The system's wait for the sockets rounds up to a millisecond,
             // in which a fast connection sends ten packets.
             if more_packets {
@@ -252,7 +286,7 @@ impl<'a> Viewer<'a> {
                 self.notify("otherSessionConnected", &Value::Null);
                 self.phase = Phase::Leaving { until, told };
             }
-            self.send_messages()?;
+            self.send_outgoing()?;
             self.rtc
                 .handle_input(str0m::Input::Timeout(Instant::now()))?;
         }
@@ -261,10 +295,12 @@ impl<'a> Viewer<'a> {
 
     /// Passes on what the threads have for the viewer.
     fn pass_on(&mut self) -> Result<(), Box<dyn Error>> {
+        self.send_sound()?;
         self.send_pictures()?;
         self.serve_input()?;
         self.serve_clipboard();
         self.serve_files();
+        self.serve_shells();
         Ok(())
     }
 
@@ -298,9 +334,13 @@ impl<'a> Viewer<'a> {
         match event {
             Event::MediaAdded(media) if media.kind == MediaKind::Video => {
                 self.track = Some(media.mid);
-                self.start_video()?;
+                self.start()?;
             }
-            Event::Connected => self.start_video()?,
+            Event::MediaAdded(media) if media.direction.is_sending() => {
+                self.sound_track = Some(media.mid);
+                self.start_sound()?;
+            }
+            Event::Connected => self.start()?,
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 return Err("the connection was lost".into())
             }
@@ -319,13 +359,15 @@ impl<'a> Viewer<'a> {
             }
             Event::ChannelData(data) => self.on_message(data)?,
             Event::ChannelOpen(id, label) => {
-                if let Phase::Showing { files, .. } = &mut self.phase {
+                if let Phase::Showing { files, shells, .. } = &mut self.phase {
                     files.channel_opened(id, &label);
+                    shells.channel_opened(id, &label);
                 }
             }
             Event::ChannelClose(id) => {
-                if let Phase::Showing { files, .. } = &mut self.phase {
+                if let Phase::Showing { files, shells, .. } = &mut self.phase {
                     files.channel_closed(id);
+                    shells.channel_closed(id);
                 }
             }
             _ => {}
@@ -333,23 +375,14 @@ impl<'a> Viewer<'a> {
         Ok(())
     }
 
-    /// Starts the capture once the viewer is connected and its track is
-    /// known, which come in either order. The codecs are those the viewer can
-    /// decode, the better one first.
-    fn start_video(&mut self) -> Result<(), Box<dyn Error>> {
+    /// Starts to serve the viewer once it is connected and its track is
+    /// known, which come in either order.
+    fn start(&mut self) -> Result<(), Box<dyn Error>> {
         let setup = matches!(self.phase, Phase::Setup { .. });
         if !setup || self.track.is_none() || !self.rtc.is_connected() {
             return Ok(());
         }
-        let codecs: Vec<_> = [VideoCodec::H265, VideoCodec::H264]
-            .into_iter()
-            .filter(|&codec| self.payload(codec).is_some())
-            .collect();
-        if codecs.is_empty() {
-            return Err("the viewer takes neither H.265 nor H.264".into());
-        }
-        let (video, stream) = Video::new(codecs);
-        self.threads.streams.send(stream)?;
+        let video = self.start_video()?;
         let (input, session) = Input::new();
         self.threads.inputs.send(session)?;
         let (clipboard, session) = Clipboard::new();
@@ -357,24 +390,97 @@ impl<'a> Viewer<'a> {
         let (files, session) = Files::new();
         self.threads.files.send(session)?;
         self.phase = Phase::Showing {
-            video,
+            video: Some(video),
             input,
             clipboard,
             files,
+            shells: Shells::new(true, self.threads.waker.clone()),
+            sound: None,
         };
+        self.start_sound()
+    }
+
+    /// Starts the capture. The codecs are those the viewer can decode, the
+    /// better one first.
+    fn start_video(&mut self) -> Result<Video, Box<dyn Error>> {
+        let codecs: Vec<_> = [VideoCodec::H265, VideoCodec::H264]
+            .into_iter()
+            .filter(|&codec| self.video_payload(codec).is_some())
+            .collect();
+        if codecs.is_empty() {
+            return Err("the viewer takes neither H.265 nor H.264".into());
+        }
+        let (video, stream) = Video::new(codecs);
+        self.threads.streams.send(stream)?;
+        Ok(video)
+    }
+
+    /// Ends the capture for a viewer that shows no pictures, such as one that
+    /// only has a terminal, or starts it again.
+    fn pause_video(&mut self, paused: bool) -> Result<(), Box<dyn Error>> {
+        let running = matches!(self.phase, Phase::Showing { video: Some(_), .. });
+        match (running, paused) {
+            (true, true) => self.set_video(None, None),
+            (false, false) => {
+                let video = self.start_video()?;
+                self.set_video(Some(video), None)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Replaces the capture, or ends it. `error` says why there is none, if
+    /// the viewer did not ask for that.
+    fn set_video(
+        &mut self,
+        wanted: Option<Video>,
+        error: Option<String>,
+    ) -> Result<(), Box<dyn Error>> {
+        if let Phase::Showing { video, .. } = &mut self.phase {
+            *video = wanted;
+        }
+        self.capture_error = error;
+        self.picture_gone()
+    }
+
+    /// Tells the input and the viewer that there is no picture.
+    fn picture_gone(&mut self) -> Result<(), Box<dyn Error>> {
+        if let Phase::Showing { input, .. } = &self.phase {
+            input.show(None)?;
+        }
+        self.size = None;
+        self.report_state();
+        Ok(())
+    }
+
+    /// Starts the sound once the viewer sees the screen and the track for the
+    /// sound is known, which come in either order.
+    fn start_sound(&mut self) -> Result<(), Box<dyn Error>> {
+        let payload = self.payload(self.sound_track, Codec::Opus);
+        if let (Phase::Showing { sound, .. }, Some(payload)) = (&mut self.phase, payload) {
+            let (packets, session) = Sound::new();
+            self.threads.sounds.send(session)?;
+            *sound = Some((payload, packets));
+        }
         Ok(())
     }
 
     /// How the viewer wants pictures of this codec marked, if it takes them.
-    fn payload(&mut self, codec: VideoCodec) -> Option<Pt> {
-        let wanted = match codec {
+    fn video_payload(&mut self, codec: VideoCodec) -> Option<Pt> {
+        let codec = match codec {
             VideoCodec::H264 => Codec::H264,
             VideoCodec::H265 => Codec::H265,
         };
-        let writer = self.rtc.writer(self.track?)?;
+        self.payload(self.track, codec)
+    }
+
+    /// How the viewer wants what this track carries in `codec` marked, if it
+    /// takes that.
+    fn payload(&mut self, track: Option<Mid>, codec: Codec) -> Option<Pt> {
+        let writer = self.rtc.writer(track?)?;
         let payload = writer
             .payload_params()
-            .find(|params| params.spec().codec == wanted)
+            .find(|params| params.spec().codec == codec)
             .map(PayloadParams::pt);
         payload
     }
@@ -382,32 +488,52 @@ impl<'a> Viewer<'a> {
     fn on_message(&mut self, message: ChannelData) -> Result<(), Box<dyn Error>> {
         if self.calls == Some(message.id) {
             if let Some(data) = self.answer(&message.data) {
-                self.messages.push_back(ChannelData { data, ..message });
+                let answer = ChannelData { data, ..message };
+                self.outgoing.push_back(Outgoing::Message(answer));
             }
         } else if self.hid != Some(message.id) {
-            if let Phase::Showing { files, .. } = &mut self.phase {
+            if let Phase::Showing { files, shells, .. } = &mut self.phase {
                 files.receive(&message);
+                shells.receive(&message);
             }
         } else if message.data.first() == HID_HANDSHAKE.first() {
             let data = HID_HANDSHAKE.to_vec();
-            self.messages.push_back(ChannelData { data, ..message });
+            let answer = ChannelData { data, ..message };
+            self.outgoing.push_back(Outgoing::Message(answer));
         } else if let Phase::Showing { input, .. } = &self.phase {
             input.enter(message.data)?;
         }
         Ok(())
     }
 
-    /// Sends the messages that the connection has room for. The others wait
-    /// until the viewer has received some of those before them.
-    fn send_messages(&mut self) -> Result<(), Box<dyn Error>> {
-        while let Some(ChannelData { id, binary, data }) = self.messages.front() {
-            // The viewer may have closed the channel meanwhile.
-            if let Some(mut channel) = self.rtc.channel(*id) {
-                if data.len() <= LARGEST_MESSAGE && !channel.write(*binary, data)? {
-                    break;
+    /// Sends what the connection has room for. The rest waits until the
+    /// viewer has received some of what went before it.
+    fn send_outgoing(&mut self) -> Result<(), Box<dyn Error>> {
+        while let Some(next) = self.outgoing.front() {
+            let done = match next {
+                Outgoing::Message(ChannelData { id, binary, data }) => {
+                    match self.rtc.channel(*id) {
+                        Some(mut channel) if data.len() <= LARGEST_MESSAGE => {
+                            channel.write(*binary, data)?
+                        }
+                        // The viewer may have closed the channel meanwhile.
+                        _ => true,
+                    }
                 }
+                // What waits in a closed channel can no longer be counted, so
+                // it closes empty.
+                &Outgoing::Close(id) => {
+                    let empty = queued(&mut self.rtc, id) == 0;
+                    if empty {
+                        self.rtc.direct_api().close_data_channel(id);
+                    }
+                    empty
+                }
+            };
+            if !done {
+                break;
             }
-            self.messages.pop_front();
+            self.outgoing.pop_front();
             self.drain()?;
         }
         Ok(())
@@ -442,6 +568,10 @@ impl<'a> Viewer<'a> {
         let id = call.get("id")?;
         let result = match (call["method"].as_str()?, &mut self.phase) {
             ("getVideoState", _) => Ok(self.video_state()),
+            // A KVM is also a sound card of the computer it is plugged into,
+            // which the viewer must not play on. This service is not.
+            ("getUsbConfig", _) => Ok(Value::Null),
+            ("getAudioConfig", _) => Ok(json!({"enabled": sound::is_available()})),
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
                 clipboard.get(id.clone());
                 return None;
@@ -458,6 +588,15 @@ impl<'a> Viewer<'a> {
             ("guestFileDrop", Phase::Showing { files, .. }) => {
                 files.announce(&call["params"]).ok_or(INVALID_PARAMS)
             }
+            ("setVideoStreamPaused", Phase::Showing { .. }) => {
+                match call["params"]["paused"].as_bool() {
+                    Some(paused) => self
+                        .pause_video(paused)
+                        .map(|()| Value::Null)
+                        .map_err(|_| INTERNAL_ERROR),
+                    None => Err(INVALID_PARAMS),
+                }
+            }
             _ => Err(METHOD_NOT_FOUND),
         };
         Some(answer(id, result).to_string().into_bytes())
@@ -465,6 +604,10 @@ impl<'a> Viewer<'a> {
 
     fn video_state(&self) -> Value {
         let (width, height) = self.size.unwrap_or_default();
+        let shells = match &self.phase {
+            Phase::Showing { shells, .. } => Some(shells),
+            _ => None,
+        };
         let clipboard = self.clipboard.map(|allowed| {
             let ClipboardCapabilities { read, write, .. } = allowed;
             json!({"read": read, "write": write})
@@ -473,27 +616,23 @@ impl<'a> Viewer<'a> {
             .control
             .map(|Control { keyboard, mouse }| json!({"keyboard": keyboard, "mouse": mouse}));
         json!({
-            "ready": self.ready(),
+            // The viewer can choose this connection once it knows the size of
+            // the picture and what it can control.
+            "ready": self.size.is_some() && self.control.is_some(),
             "width": width,
             "height": height,
             "source": "guest",
             "guestInput": input,
             "guestClipboard": clipboard,
-            "guestFile": {"receive": matches!(self.phase, Phase::Showing { .. })},
+            "guestFile": {"receive": shells.is_some()},
+            // Not the terminal of a KVM, which asks its viewer for no credit.
+            "guestCreditTerminal": shells.is_some_and(Shells::are_allowed),
+            "captureError": self.capture_error,
         })
     }
 
-    /// Whether the size of the picture and what the viewer can control are
-    /// known: with this it decides what it shows.
-    fn ready(&self) -> bool {
-        self.size.is_some() && self.control.is_some()
-    }
-
-    /// Tells the viewer the state once it is ready.
     fn report_state(&mut self) {
-        if self.ready() {
-            self.notify("videoInputState", &self.video_state());
-        }
+        self.notify("videoInputState", &self.video_state());
     }
 
     /// Sends a JSON-RPC notification, once the viewer has a channel for it.
@@ -504,7 +643,7 @@ impl<'a> Viewer<'a> {
     /// Sends a JSON-RPC message, like `notify`.
     fn tell(&mut self, message: &Value) {
         if let Some(id) = self.calls {
-            self.messages.push_back(text(id, message));
+            self.outgoing.push_back(text(id, message));
         }
     }
 
@@ -537,9 +676,31 @@ impl<'a> Viewer<'a> {
     fn serve_files(&mut self) {
         if let Phase::Showing { files, .. } = &self.phase {
             while let Some((channel, message)) = files.next() {
-                self.messages.push_back(text(channel, &message));
+                self.outgoing.push_back(text(channel, &message));
             }
         }
+    }
+
+    /// Passes on what the shells print, once all else that waits is sent.
+    fn serve_shells(&mut self) {
+        let Phase::Showing { shells, .. } = &mut self.phase else {
+            return;
+        };
+        let mut room = 0;
+        if self.outgoing.is_empty() {
+            let on_its_way: usize = shells.channels().map(|id| queued(&mut self.rtc, id)).sum();
+            room = SHELL_OUTPUT.saturating_sub(on_its_way);
+        }
+        self.outgoing.extend(shells.next(room));
+    }
+
+    /// How long the shells' next output can wait, and the thread at most.
+    fn shells_due_in(&self) -> Duration {
+        let due = match &self.phase {
+            Phase::Showing { shells, .. } => shells.due_in(),
+            _ => None,
+        };
+        due.unwrap_or(SHUTDOWN_POLL)
     }
 
     /// Reads the packets that arrived. Returns whether there can be more.
@@ -610,9 +771,32 @@ impl<'a> Viewer<'a> {
         Ok(self.connection.socket.send(Message::text(message))?)
     }
 
+    fn send_sound(&mut self) -> Result<(), Box<dyn Error>> {
+        while let Phase::Showing {
+            sound: Some((payload, sound)),
+            ..
+        } = &self.phase
+        {
+            let Some(packet) = sound.next() else {
+                break;
+            };
+            let time = MediaTime::new(packet.position, Frequency::FORTY_EIGHT_KHZ);
+            let writer = self.sound_track.and_then(|track| self.rtc.writer(track));
+            let writer = writer.ok_or("the viewer takes no more sound")?;
+            writer.write(*payload, Instant::now(), time, packet.data)?;
+            self.drain()?;
+        }
+        Ok(())
+    }
+
     fn send_pictures(&mut self) -> Result<(), Box<dyn Error>> {
-        while let Phase::Showing { video, input, .. } = &mut self.phase {
-            match video.next()? {
+        while let Phase::Showing {
+            video: Some(video),
+            input,
+            ..
+        } = &mut self.phase
+        {
+            match video.next() {
                 None => break,
                 Some(Output::Began {
                     codec,
@@ -621,14 +805,14 @@ impl<'a> Viewer<'a> {
                     source,
                 }) => {
                     input.show(Some(source))?;
-                    self.payload = self.payload(codec);
+                    self.payload = self.video_payload(codec);
                     self.size = Some((width, height));
                     self.report_state();
                 }
-                Some(Output::Closed) => {
-                    input.show(None)?;
-                    self.size = None;
-                }
+                Some(Output::Closed) => self.picture_gone()?,
+                // The rest of the connection goes on, such as a terminal. A
+                // viewer that wants pictures ends it, and tries again.
+                Some(Output::Failed(error)) => self.set_video(None, Some(error))?,
                 Some(Output::Pictures(pictures)) => {
                     for picture in pictures {
                         self.send_picture(picture)?;
@@ -656,7 +840,13 @@ impl<'a> Viewer<'a> {
     /// encoded costs nothing; one that is encoded already is needed by all
     /// that follow.
     fn order_picture(&mut self) {
-        let (Phase::Showing { video, .. }, Some(track)) = (&mut self.phase, self.track) else {
+        let Phase::Showing {
+            video: Some(video), ..
+        } = &mut self.phase
+        else {
+            return;
+        };
+        let Some(track) = self.track else {
             return;
         };
         if video.ordered {
@@ -677,13 +867,19 @@ impl<'a> Viewer<'a> {
     }
 }
 
+/// The bytes on this channel that the viewer has not received yet.
+fn queued(rtc: &mut Rtc, id: ChannelId) -> usize {
+    rtc.channel(id)
+        .map_or(0, |mut channel| channel.buffered_amount())
+}
+
 /// A JSON message for a channel.
-fn text(id: ChannelId, message: &Value) -> ChannelData {
-    ChannelData {
+fn text(id: ChannelId, message: &Value) -> Outgoing {
+    Outgoing::Message(ChannelData {
         id,
         binary: false,
         data: message.to_string().into_bytes(),
-    }
+    })
 }
 
 /// The JSON-RPC answer to the call with this ID.
