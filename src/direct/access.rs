@@ -5,6 +5,7 @@
 //! every interface, and a computer on the local network can send from any
 //! address.
 
+use nix::{ifaddrs::getifaddrs, net::if_::if_nametoindex};
 use socket2::{Domain, Socket, Type};
 use std::{
     io,
@@ -37,6 +38,36 @@ fn in_tailnet(ip: IpAddr) -> bool {
 /// loopback address to try it on one computer.
 pub fn may_listen_on(ip: IpAddr) -> bool {
     in_tailnet(ip) || ip.is_loopback()
+}
+
+/// Where the service can listen now.
+#[derive(Debug, PartialEq)]
+pub struct Place {
+    pub ip: IpAddr,
+    /// The number of Tailscale's interface, which makes a new one when it
+    /// starts again. None for a loopback address, which is always there.
+    interface: Option<u32>,
+}
+
+/// The place at `ip`, or else at this computer's address in its tailnet.
+pub fn place(ip: Option<IpAddr>) -> io::Result<Place> {
+    if let Some(ip) = ip.filter(IpAddr::is_loopback) {
+        let interface = None;
+        return Ok(Place { ip, interface });
+    }
+    let ip = getifaddrs()?
+        .filter(|interface| interface.interface_name == INTERFACE)
+        .filter_map(|interface| {
+            let address = interface.address?;
+            let v4 = address.as_sockaddr_in().map(|address| address.ip().into());
+            v4.or_else(|| Some(address.as_sockaddr_in6()?.ip().into()))
+        })
+        .filter(|own| in_tailnet(*own) && ip.is_none_or(|ip| ip == *own))
+        // People know the IPv4 address.
+        .min_by_key(IpAddr::is_ipv6)
+        .ok_or_else(|| io::Error::other("waiting for Tailscale"))?;
+    let interface = Some(if_nametoindex(INTERFACE)?);
+    Ok(Place { ip, interface })
 }
 
 /// Binds a socket that takes packets from the tailnet only, or, at a loopback
@@ -111,6 +142,15 @@ mod tests {
         ] {
             assert!(!may_listen_on(ip(refused)), "{refused}");
         }
+    }
+
+    #[test]
+    fn every_loopback_address_is_there() {
+        for there in ["127.0.0.1", "127.0.0.2", "::1"] {
+            assert_eq!(place(Some(ip(there))).unwrap().ip, ip(there));
+        }
+        // An address that no tailnet gives to this computer.
+        assert!(place(Some(ip("100.127.255.254"))).is_err());
     }
 
     #[test]

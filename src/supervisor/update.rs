@@ -641,7 +641,12 @@ mod platform {
         }
         run(
             "systemctl",
-            &["--user", "--no-block", "restart", unit_files::SYSTEMD_UNIT],
+            &[
+                "--user",
+                "--no-block",
+                "restart",
+                unit_files::Service::Kvm.unit(),
+            ],
         )?;
         Ok(())
     }

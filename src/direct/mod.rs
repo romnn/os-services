@@ -33,6 +33,10 @@ use std::{
 };
 use tungstenite::WebSocket;
 
+/// The port without a port in the arguments. Viewers look for the service here.
+const PORT: u16 = 8080;
+/// How long to wait before the service tries to listen again.
+const RETRY: Duration = Duration::from_secs(1);
 /// How many connections can wait to be taken.
 const BACKLOG: i32 = 16;
 /// How long the handshake waits for each part of a viewer's request.
@@ -42,7 +46,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const STATUS_REQUEST: &[u8] = b"GET /device/status ";
 /// The longest request for the status that is read.
 const MOST_STATUS_REQUEST: u64 = 8 * 1024;
-/// The longest that the network thread waits before it looks for a shutdown.
+/// The longest that a thread waits before it looks for a shutdown.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 
 const WAKE: Token = Token(0);
@@ -55,42 +59,88 @@ struct Connection {
     peer: IpAddr,
 }
 
-/// Serves viewers at `address` until the process is asked to stop.
-pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
+/// Serves viewers until the process is asked to stop: at `address`, or else at
+/// this computer's address in its tailnet. While that is not there, it waits.
+/// The service starts with the desktop, which can be before Tailscale, and
+/// Tailscale can stop, start again or change the address at any time.
+pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
     crate::supervisor::linux::announce_bundled_paths();
+    if let Some(ip) = address.map(|address| address.ip()) {
+        if !access::may_listen_on(ip) {
+            return Err(format!("{ip} is not this computer's address in a tailnet").into());
+        }
+    }
     let shutdown = Arc::new(AtomicBool::new(false));
     let asked = shutdown.clone();
     ctrlc::set_handler(move || asked.store(true, Ordering::Relaxed))?;
-    serve(address, &shutdown)
+    let mut told = String::new();
+    while !shutdown.load(Ordering::Relaxed) {
+        match Door::open(address) {
+            Ok(door) => {
+                told.clear();
+                serve(door, &shutdown)?;
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                if reason != told {
+                    eprintln!("direct: {reason}");
+                    told = reason;
+                }
+                thread::sleep(RETRY);
+            }
+        }
+    }
+    Ok(())
 }
 
-/// Serves one viewer after another at `address` until `shutdown`. A new
-/// viewer replaces the one before: that is mostly the same one, back from a
-/// connection it lost.
-fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
-    if !access::may_listen_on(address.ip()) {
-        return Err(format!(
-            "{} is not this computer's address in a tailnet",
-            address.ip()
-        )
-        .into());
+/// Where viewers get in.
+struct Door {
+    /// The address that was asked for.
+    ip: Option<IpAddr>,
+    place: access::Place,
+    listener: TcpListener,
+    udp: UdpSocket,
+}
+
+impl Door {
+    fn open(address: Option<SocketAddr>) -> io::Result<Self> {
+        let ip = address.map(|address| address.ip());
+        // Comes before the sockets, which could otherwise belong to an
+        // interface that Tailscale replaced meanwhile.
+        let place = access::place(ip)?;
+        let address = SocketAddr::new(place.ip, address.map_or(PORT, |address| address.port()));
+        let refused = |error| io::Error::other(format!("cannot listen at {address}: {error}"));
+        let listener = access::bind(address, Type::STREAM).map_err(refused)?;
+        listener.listen(BACKLOG)?;
+        // `accept` looks around after this time.
+        listener.set_read_timeout(Some(SHUTDOWN_POLL))?;
+        let udp = access::bind(address, Type::DGRAM).map_err(refused)?;
+        udp.set_nonblocking(true)?;
+        eprintln!("direct: waiting for a viewer at {address}");
+        Ok(Self {
+            ip,
+            place,
+            listener: listener.into(),
+            udp: UdpSocket::from_std(udp.into()),
+        })
     }
-    let listener = access::bind(address, Type::STREAM)?;
-    listener.listen(BACKLOG)?;
-    let udp = access::bind(address, Type::DGRAM)?;
-    udp.set_nonblocking(true)?;
-    let mut udp = UdpSocket::from_std(udp.into());
+
+    /// Whether viewers still get here. A socket stays bound to the interface
+    /// and the address it had.
+    fn is_open(&self) -> bool {
+        access::place(self.ip).is_ok_and(|place| place == self.place)
+    }
+}
+
+/// Serves one viewer after another until `shutdown`, or until the door is
+/// closed. A new viewer replaces the one before: that is mostly the same one,
+/// back from a connection it lost.
+fn serve(mut door: Door, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
     let mut poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
     poll.registry()
-        .register(&mut udp, PACKETS, Interest::READABLE)?;
-    eprintln!("direct: waiting for a viewer at {address}");
-
+        .register(&mut door.udp, PACKETS, Interest::READABLE)?;
     let (sender, arrivals) = mpsc::channel();
-    thread::spawn({
-        let waker = waker.clone();
-        move || accept(&listener.into(), &sender, &waker)
-    });
     // The scope ends once the threads have: `threads` is gone by then, and
     // with it the last capture and every key that is held.
     let (streams, wanted) = mpsc::channel();
@@ -98,6 +148,7 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
     thread::scope(|scope| {
+        scope.spawn(|| accept(&door, sender, &waker, shutdown));
         scope.spawn(|| video::run(wanted, &waker));
         scope.spawn(|| input::run(controlled));
         scope.spawn(|| clipboard::run(shared, &waker));
@@ -108,7 +159,7 @@ fn serve(address: SocketAddr, shutdown: &AtomicBool) -> Result<(), Box<dyn Error
             clipboards,
             files,
         };
-        serve_viewers(&udp, &mut poll, &arrivals, &threads, shutdown)
+        serve_viewers(&door.udp, &mut poll, &arrivals, &threads, shutdown)
     })
 }
 
@@ -126,7 +177,8 @@ fn serve_viewers(
             None => match arrivals.recv_timeout(SHUTDOWN_POLL) {
                 Ok(connection) => connection,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(error) => return Err(error.into()),
+                // `accept` ended.
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             },
         };
         let peer = connection.peer;
@@ -142,12 +194,21 @@ fn serve_viewers(
     Ok(())
 }
 
-/// Takes connections and hands over those that are a viewer's. A computer
-/// that may connect shakes hands on a thread of its own, or a connection that
-/// says nothing, as a browser opens ahead of time, would hold up the viewers
-/// after it.
-fn accept(listener: &TcpListener, viewers: &mpsc::Sender<Connection>, waker: &Arc<Waker>) {
-    for stream in listener.incoming() {
+/// Takes connections and hands over those that are a viewer's, until
+/// `shutdown` or until the door is closed. A computer that may connect shakes
+/// hands on a thread of its own, or a connection that says nothing, as a
+/// browser opens ahead of time, would hold up the viewers after it.
+fn accept(
+    door: &Door,
+    viewers: mpsc::Sender<Connection>,
+    waker: &Arc<Waker>,
+    shutdown: &AtomicBool,
+) {
+    while !shutdown.load(Ordering::Relaxed) && door.is_open() {
+        let stream = match door.listener.accept() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            accepted => accepted.map(|(stream, _)| stream),
+        };
         let (stream, peer) = match stream.map_err(Into::into).and_then(admit) {
             Ok(admitted) => admitted,
             Err(error) => {
