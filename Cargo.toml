@@ -104,6 +104,10 @@ yuv = "0.8"
 openh264-sys2 = "0.9"
 # The keyboard and mouse that a viewer uses, as input devices of the kernel.
 evdev = "0.13"
+# The sound for a viewer: the protocol of PipeWire and PulseAudio, and a port
+# of libopus. Both are Rust alone, so the program links no library for them.
+pulseaudio = "0.3"
+opus-rs = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.25"
