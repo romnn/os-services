@@ -7,12 +7,14 @@
 //! of the viewer (`viewer`), one the capture and its encoder (`video`), one
 //! enters keyboard and mouse input (`input`), one reads and writes the
 //! clipboard (`clipboard`), one writes the files that the viewer drops
-//! (`files`), and one captures the sound (`sound`).
+//! (`files`), and one captures the sound (`sound`). Each shell of the viewer
+//! (`shells`) has threads of its own.
 
 mod access;
 mod clipboard;
 mod files;
 mod input;
+mod shells;
 mod signaling;
 mod sound;
 mod video;
@@ -162,6 +164,7 @@ fn serve(mut door: Door, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
             clipboards,
             files,
             sounds,
+            waker: waker.clone(),
         };
         serve_viewers(&door.udp, &mut poll, &arrivals, &threads, shutdown)
     })
