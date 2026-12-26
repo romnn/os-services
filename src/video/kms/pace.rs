@@ -1,17 +1,17 @@
-//! When to copy a screen that tells of its changes.
+//! Schedules the copies of the screen.
 
 use std::time::{Duration, Instant};
 
-/// When the stream copies the screen: once in each period of its frame rate,
-/// and as soon in the period as the screen changes.
+/// Schedules copies of the screen at the frame rate of the stream. A change can
+/// bring the next copy forward.
 pub(super) struct Pace {
     /// The time from one copy to the next while nothing changes.
     period: Duration,
-    /// From when on a change is copied at once. One that comes sooner after
-    /// the last copy is left to the next copy, whenever that comes: a copy of
-    /// its own would take the place of the one for the next refresh.
+    /// The earliest time that a change starts a copy. One that comes sooner
+    /// after the last copy is left to the next copy, whenever that comes: a
+    /// copy of its own would take the place of the one for the next refresh.
     pub(super) allowed: Instant,
-    /// When the next copy is made without a change.
+    /// When the next copy starts without a change.
     pub(super) due: Instant,
 }
 
@@ -25,8 +25,27 @@ impl Pace {
         }
     }
 
-    pub(super) fn set_framerate(&mut self, framerate: i32) {
-        self.period = period(framerate);
+    /// Takes a new frame rate, which starts a new schedule. The same one leaves
+    /// the schedule as it is.
+    pub(super) fn set_framerate(&mut self, framerate: i32, now: Instant) {
+        let period = period(framerate);
+        if period != self.period {
+            self.period = period;
+            self.restart(now);
+        }
+    }
+
+    /// Starts a new schedule: the next copy is due after a period, and a change
+    /// is copied at once.
+    pub(super) fn restart(&mut self, now: Instant) {
+        self.allowed = now;
+        self.due = now + self.period;
+    }
+
+    /// Puts the next copy without a change off until `time`, if it is due
+    /// sooner.
+    pub(super) fn rest_until(&mut self, time: Instant) {
+        self.due = self.due.max(time);
     }
 
     /// Sets the times of the next copy, as one is made now, because the screen
@@ -37,7 +56,9 @@ impl Pace {
             // The next refresh is a period away. A copy without a change waits
             // an eighth longer, so that it does not keep the thread busy when
             // the refresh comes. `due` moves on by 31/32 of a period at least,
-            // which keeps the stream within 1/32 of its frame rate.
+            // which keeps the stream within 1/32 of its frame rate. That a
+            // screen at rest is due later does not count.
+            let due = due.min(now + period);
             self.due = (now + period * 9 / 8).max(due + period * 31 / 32);
             self.allowed = (self.due - period).max(now + period * 3 / 4);
         } else {
@@ -153,5 +174,62 @@ mod tests {
         assert!(copies
             .windows(64)
             .all(|copies| copies[63] - copies[0] > second));
+    }
+
+    #[test]
+    fn a_rest_of_any_length_does_not_hold_up_the_changes_after_it() {
+        let rest = Duration::from_millis(50);
+        for framerate in [1, 10, 60] {
+            let period = period(framerate);
+            let mut pace = Pace::new(framerate);
+            let mut last = pace.due;
+            pace.copied(last, false);
+            for _ in 0..1000 {
+                pace.rest_until(last + rest);
+                // A stream at 1 fps does not send more often at rest.
+                assert_eq!(pace.due - last, period.max(rest));
+                last = pace.due;
+                pace.copied(last, false);
+            }
+            pace.rest_until(last + rest);
+
+            let change = last + Duration::from_millis(1);
+            assert!(pace.allowed <= change);
+            pace.copied(change, true);
+
+            assert!(pace.allowed <= change + period, "{framerate} fps");
+            assert!(pace.due <= change + period * 2, "{framerate} fps");
+        }
+    }
+
+    #[test]
+    fn a_new_frame_rate_ends_the_wait_of_the_old_one() {
+        let mut pace = Pace::new(1);
+        let start = pace.due;
+        pace.copied(start, true);
+        let Pace { allowed, due, .. } = pace;
+
+        // A new bitrate comes with the same frame rate.
+        let retarget = start + Duration::from_millis(5);
+        pace.set_framerate(1, retarget);
+        assert_eq!((pace.allowed, pace.due), (allowed, due));
+
+        pace.set_framerate(60, retarget);
+        assert_eq!(pace.allowed, retarget);
+        assert_eq!(pace.due, retarget + super::period(60));
+    }
+
+    #[test]
+    fn a_keyframe_between_two_changes_does_not_hold_up_the_second() {
+        let mut pace = Pace::new(60);
+        let first = pace.due;
+        pace.copied(first, true);
+
+        pace.restart(first + Duration::from_millis(4));
+
+        let second = first + PERIOD;
+        assert!(pace.allowed <= second && second < pace.due);
+        pace.copied(second, true);
+        assert!(pace.allowed <= second + PERIOD);
     }
 }

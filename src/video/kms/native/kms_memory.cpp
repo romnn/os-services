@@ -127,18 +127,16 @@ class Mappings {
   std::vector<Mapping> mappings;
 };
 
-// What the planes of a display show, as the kernel has it: the framebuffer of
-// each, where it is, and what the compositor said it drew. Each picture of a
-// compositor and each move of the cursor changes one of these. The kernel sends
-// no event for them, and has no vertical blank to wait for under most drivers
-// of virtual machines before Linux 6.19. A driver without atomic modesetting
-// tells none of them, and an X server can draw without a word.
+// The properties of a display's planes. Another framebuffer, a cursor that
+// moves and a new list of damage each change one of them, and so wake the
+// capture early. The kernel sends no event for them. The pixels can also change
+// without any of this, so the capture still reads on a timer.
 class Planes {
  public:
-  // The planes that `crtc` can show, or those of all displays when it is 0.
+  // Finds the planes that belong to `crtc` alone.
   void open(int device, uint32_t crtc) {
     fd = device;
-    uint32_t crtc_bit = ~0u;
+    uint32_t crtc_bit = 0;
     if (drmModeRes *resources = drmModeGetResources(fd)) {
       for (int i = 0; i < resources->count_crtcs; ++i) {
         if (resources->crtcs[i] == crtc)
@@ -151,14 +149,16 @@ class Planes {
       return;
     for (uint32_t i = 0; i < listed->count_planes; ++i) {
       drmModePlane *plane = drmModeGetPlane(fd, listed->planes[i]);
-      if (plane && plane->possible_crtcs & crtc_bit)
+      if (plane && plane->possible_crtcs == crtc_bit)
         ids.push_back(plane->plane_id);
       drmModeFreePlane(plane);
     }
     drmModeFreePlaneResources(listed);
   }
 
-  // Whether something differs from the last call.
+  bool empty() const { return ids.empty(); }
+
+  // Whether a property differs from the last call.
   bool changed() {
     std::vector<uint64_t> now;
     for (const uint32_t id : ids) {
@@ -170,7 +170,9 @@ class Planes {
                  properties->prop_values + properties->count_props);
       drmModeFreeObjectProperties(properties);
     }
-    return std::exchange(values, now) != now;
+    const bool changed = values != now;
+    values = std::move(now);
+    return changed;
   }
 
  private:
@@ -336,7 +338,10 @@ struct KmsMemory {
       return opened;
     maps = shows_plain_memory(capture);
     cursor.open(capture);
-    planes.open(capture.lib->drm_fd(capture.ctx), capture.crtc_id);
+    // The kernel names a framebuffer before a GPU has finished it, so only
+    // pixels that the CPU has written are read early.
+    if (maps)
+      planes.open(capture.lib->drm_fd(capture.ctx), capture.crtc_id);
     drmtap_frame_info frame = {};
     Rows rows = {};
     const int ret = grab(frame, rows);
@@ -364,10 +369,12 @@ struct KmsMemory {
 
 extern "C" {
 
-// Opens the scanout behind `connector_id` of `device` and gives its size. On
-// failure returns nullptr and stores why in `failure` (a KmsOpenFailure).
+// Opens the scanout behind `connector_id` of `device`, and gives its size and
+// whether kms_memory_changed can tell of a change. On failure returns nullptr
+// and stores why in `failure` (a KmsOpenFailure).
 void *kms_memory_open(const char *device, uint32_t connector_id,
-                      int32_t *width, int32_t *height, int32_t *failure) {
+                      int32_t *width, int32_t *height, int32_t *watched,
+                      int32_t *failure) {
   auto self = new KmsMemory();
   *failure = self->open(device, connector_id);
   if (*failure != KMS_OPENED) {
@@ -376,6 +383,7 @@ void *kms_memory_open(const char *device, uint32_t connector_id,
   }
   *width = self->capture.width;
   *height = self->capture.height;
+  *watched = !self->planes.empty();
   return self;
 }
 
@@ -401,8 +409,7 @@ int32_t kms_memory_read(void *handle, const uint8_t **pixels) {
   return pull;
 }
 
-// Whether the display shows something else than at the last call, as far as
-// the kernel knows. This takes a few microseconds.
+// Whether a property of the display's planes changed since the last call.
 int32_t kms_memory_changed(void *handle) {
   return static_cast<KmsMemory *>(handle)->planes.changed();
 }

@@ -27,11 +27,10 @@ const MOST_FPS: i32 = 60;
 /// or that asks for a keyframe, waits a read longer than this at most.
 const REPEAT: Duration = Duration::from_millis(250);
 /// How long a screen has not changed when it is read less often, and the time
-/// from one read to the next then. A read finds what the kernel does not tell.
+/// from one read to the next then.
 const REST_AFTER: Duration = Duration::from_secs(1);
 const REST_PERIOD: Duration = Duration::from_millis(50);
-/// The time from one look for a change to the next. A look takes a few
-/// microseconds, and a read milliseconds.
+/// The time from one look for a change to the next.
 const LOOK_PERIOD: Duration = Duration::from_millis(1);
 
 extern "C" {
@@ -40,6 +39,7 @@ extern "C" {
         connector_id: u32,
         width: *mut i32,
         height: *mut i32,
+        watched: *mut i32,
         failure: *mut i32,
     ) -> *mut c_void;
     fn kms_memory_changed(handle: *mut c_void) -> i32;
@@ -53,12 +53,14 @@ struct Scanout {
     handle: *mut c_void,
     width: usize,
     height: usize,
+    /// Whether the kernel can tell of a change.
+    watched: bool,
 }
 
 impl Scanout {
     fn open(device: &str, connector: u32) -> Result<Self, KmsFailure> {
         let device = CString::new(device).expect("device path has no NUL");
-        let (mut width, mut height, mut failure) = (0, 0, 0);
+        let (mut width, mut height, mut watched, mut failure) = (0, 0, 0, 0);
         // SAFETY: the device is a C string, and the rest are places to write
         // to.
         let handle = unsafe {
@@ -67,6 +69,7 @@ impl Scanout {
                 connector,
                 &mut width,
                 &mut height,
+                &mut watched,
                 &mut failure,
             )
         };
@@ -77,17 +80,19 @@ impl Scanout {
             handle,
             width: width as usize,
             height: height as usize,
+            watched: watched != 0,
         })
     }
 
-    /// Waits for a change of the display that comes after `start`, until
-    /// `deadline` at the latest, and tells whether one came. When `start` is
-    /// over, a change since the last wait counts too.
+    /// Waits until the display changes, from `start` on and until `deadline`
+    /// at the latest, and tells whether it did.
     fn change_between(&mut self, start: Instant, deadline: Instant) -> bool {
         let rest = start.saturating_duration_since(Instant::now());
         if !rest.is_zero() {
             thread::sleep(rest);
-            // The changes until now do not count.
+            // A second draw of the refresh that was just read must not take
+            // the read of the next refresh, so what came meanwhile is left to
+            // that one.
             self.changed();
         }
         loop {
@@ -98,12 +103,15 @@ impl Scanout {
             if left.is_zero() {
                 return false;
             }
-            thread::sleep(left.min(LOOK_PERIOD));
+            thread::sleep(if self.watched {
+                left.min(LOOK_PERIOD)
+            } else {
+                left
+            });
         }
     }
 
-    /// Whether the display shows something else than at the last call, as far
-    /// as the kernel knows.
+    /// Whether the kernel tells of a change since the last call.
     fn changed(&mut self) -> bool {
         // SAFETY: the handle is live until drop.
         unsafe { kms_memory_changed(self.handle) != 0 }
@@ -237,21 +245,21 @@ impl Capture for SoftwareEncoder {
         let framerate = framerate.min(MOST_FPS);
         let taken = self.encoder.set_rate(framerate, kbps);
         if taken {
-            self.pace.set_framerate(framerate);
+            self.pace.set_framerate(framerate, Instant::now());
         }
         taken
     }
 
     fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
-        let now = Instant::now();
-        let due = if self.stillness.rests(now) {
-            now + REST_PERIOD
-        } else {
-            self.pace.due
-        };
+        let Pace { allowed, due, .. } = self.pace;
         // A viewer that asks for a keyframe sees nothing until it comes.
-        let shown = force_idr || self.scanout.change_between(self.pace.allowed, due);
-        self.pace.copied(Instant::now(), shown);
+        let told = !force_idr && self.scanout.change_between(allowed, due);
+        let started = Instant::now();
+        if force_idr {
+            self.pace.restart(started);
+        } else {
+            self.pace.copied(started, told);
+        }
         let captured_us = now_us();
         let stride = self.scanout.width as u32 * 4;
         let (pull, pixels) = self.scanout.read();
@@ -262,6 +270,9 @@ impl Capture for SoftwareEncoder {
         let now = Instant::now();
         if changed {
             self.stillness.screen_changed(now);
+        }
+        if !told && self.stillness.rests(now) {
+            self.pace.rest_until(started + REST_PERIOD);
         }
         if !force_idr && !self.stillness.wants_picture(now) {
             return Pull::Idle;
