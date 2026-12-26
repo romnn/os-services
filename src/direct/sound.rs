@@ -4,13 +4,17 @@
 //! The computer's own speakers go on playing. The sound is captured in full
 //! quality and encoded with Opus, in its mode with the least delay.
 
+#[cfg(target_os = "linux")]
 mod pulse;
 
-use crate::video::kms::now_us;
+#[cfg(target_os = "linux")]
+use pulse as platform;
+
+use crate::video::clock::now_us;
 use mio::Waker;
 use opus_rs::{Application, OpusEncoder};
-pub use pulse::is_available;
-use pulse::Capture;
+pub use platform::is_available;
+use platform::Capture;
 use std::{
     error::Error,
     sync::{mpsc, Arc, Weak},

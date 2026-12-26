@@ -164,7 +164,7 @@ impl Action {
             }
             Self::Run => Ok(()),
             #[cfg(target_os = "linux")]
-            Self::Serve(address) => crate::direct::run(address),
+            Self::Serve(address) => platform::serve(address),
             Self::Version => {
                 println!("{}", crate::protocol::SENDER_VERSION);
                 Ok(())
@@ -294,6 +294,7 @@ mod platform {
     use std::{
         ffi::{c_char, CStr, OsStr},
         fs,
+        net::SocketAddr,
         os::unix::ffi::OsStrExt,
         path::{Path, PathBuf},
     };
@@ -324,6 +325,12 @@ mod platform {
                 menu,
             })
         }
+    }
+
+    /// Serves viewers over the network until the process is asked to stop.
+    pub fn serve(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
+        super::linux::announce_bundled_paths();
+        crate::direct::run(address)
     }
 
     /// Registers the service for this user and starts it, or removes the

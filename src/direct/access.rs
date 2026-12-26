@@ -5,9 +5,16 @@
 //! every interface, and a computer on the local network can send from any
 //! address.
 
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+
 use nix::{ifaddrs::getifaddrs, net::if_::if_nametoindex};
 use socket2::{Domain, Socket, Type};
 use std::{
+    collections::BTreeMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
@@ -18,9 +25,6 @@ use tungstenite::{
 
 /// The path a viewer opens, which is a JetKVM's.
 const PATH: &str = "/webrtc/signaling/client";
-
-/// The interface Tailscale brings the tailnet's packets in on.
-const INTERFACE: &str = "tailscale0";
 
 /// The addresses Tailscale gives to the computers of a tailnet:
 /// 100.64.0.0/10 and fd7a:115c:a1e0::/48.
@@ -44,9 +48,16 @@ pub fn may_listen_on(ip: IpAddr) -> bool {
 #[derive(Debug, PartialEq)]
 pub struct Place {
     pub ip: IpAddr,
-    /// The number of Tailscale's interface, which makes a new one when it
-    /// starts again. None for a loopback address, which is always there.
-    interface: Option<u32>,
+    /// The interface that Tailscale brings the tailnet's packets in on. None
+    /// for a loopback address, which is always there.
+    interface: Option<Interface>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Interface {
+    name: String,
+    /// Another one when Tailscale starts again and makes a new interface.
+    number: u32,
 }
 
 /// The place at `ip`, or else at this computer's address in its tailnet.
@@ -55,31 +66,46 @@ pub fn place(ip: Option<IpAddr>) -> io::Result<Place> {
         let interface = None;
         return Ok(Place { ip, interface });
     }
-    let ip = getifaddrs()?
-        .filter(|interface| interface.interface_name == INTERFACE)
-        .filter_map(|interface| {
-            let address = interface.address?;
-            let v4 = address.as_sockaddr_in().map(|address| address.ip().into());
-            v4.or_else(|| Some(address.as_sockaddr_in6()?.ip().into()))
-        })
+    let waiting = || io::Error::other("waiting for Tailscale");
+    let (name, own) = addresses()?
+        .into_iter()
+        .find(|(name, own)| platform::is_tailscale(name, own))
+        .ok_or_else(waiting)?;
+    let ip = own
+        .into_iter()
         .filter(|own| in_tailnet(*own) && ip.is_none_or(|ip| ip == *own))
         // People know the IPv4 address.
         .min_by_key(IpAddr::is_ipv6)
-        .ok_or_else(|| io::Error::other("waiting for Tailscale"))?;
-    let interface = Some(if_nametoindex(INTERFACE)?);
+        .ok_or_else(waiting)?;
+    let number = if_nametoindex(name.as_str())?;
+    let interface = Some(Interface { name, number });
     Ok(Place { ip, interface })
+}
+
+/// The names of this computer's network interfaces, and their addresses.
+fn addresses() -> io::Result<BTreeMap<String, Vec<IpAddr>>> {
+    let mut interfaces = BTreeMap::<_, Vec<_>>::new();
+    for interface in getifaddrs()? {
+        let address = interface.address.and_then(|address| {
+            let v4 = address.as_sockaddr_in().map(|v4| IpAddr::V4(v4.ip()));
+            v4.or_else(|| Some(IpAddr::V6(address.as_sockaddr_in6()?.ip())))
+        });
+        let name = interface.interface_name;
+        interfaces.entry(name).or_default().extend(address);
+    }
+    Ok(interfaces)
 }
 
 /// Binds a socket that takes packets from the tailnet only, or, at a loopback
 /// address, from this computer only.
-pub fn bind(address: SocketAddr, kind: Type) -> io::Result<Socket> {
+pub fn bind(place: &Place, port: u16, kind: Type) -> io::Result<Socket> {
+    let address = SocketAddr::new(place.ip, port);
     let socket = Socket::new(Domain::for_address(address), kind, None)?;
-    if !address.ip().is_loopback() {
-        socket
-            .bind_device(Some(INTERFACE.as_bytes()))
-            .map_err(|error| {
-                io::Error::other(format!("cannot use {INTERFACE} of Tailscale: {error}"))
-            })?;
+    if let Some(interface) = &place.interface {
+        platform::keep_to(&socket, interface, place.ip).map_err(|error| {
+            let name = &interface.name;
+            io::Error::other(format!("cannot use {name} of Tailscale: {error}"))
+        })?;
     }
     // A service that starts again gets its port back at once.
     socket.set_reuse_address(kind == Type::STREAM)?;

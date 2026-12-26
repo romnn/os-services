@@ -6,6 +6,8 @@
 pub mod annex_b;
 pub mod bitrate;
 mod capture_failure;
+#[cfg(target_os = "linux")]
+pub mod clock;
 pub mod display;
 #[cfg(target_os = "linux")]
 pub mod kms;

@@ -7,7 +7,7 @@
 use super::capture::{KmsFailure, Pull};
 use super::openh264::OpenH264;
 use super::target::{AccessUnit, Capture};
-use super::x11_nvenc::now_us;
+use crate::video::clock::now_us;
 use std::{
     ffi::{c_void, CString},
     os::raw::c_char,

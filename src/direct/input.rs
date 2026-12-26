@@ -6,19 +6,17 @@
 //! The thread knows what a viewer holds, and releases it when the viewer is
 //! gone.
 //!
-//! An X server takes input from every program (`x11`). A Wayland compositor
-//! does not, but it takes that of every input device, so there the thread
-//! makes one of its own (`uinput`).
-//!
 //! The mouse needs the place that the shown display has in the desktop. The
 //! thread takes the changes that have arrived before each report of the
 //! pointer and the wheel.
 
-mod uinput;
-mod x11;
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+use linux as platform;
 
 use super::video::Source;
-use crate::services::accessibility::on_x11;
 use keycode::KeyMap;
 use mio::Waker;
 use std::{
@@ -156,7 +154,7 @@ impl Session {
         if self.abandoned() {
             return;
         }
-        match open() {
+        match platform::open() {
             Ok(device) => {
                 if let Err(error) = self.control(Desktop::new(device), waker) {
                     let reason = format!("the desktop takes no more input: {error}");
@@ -206,14 +204,6 @@ impl Session {
             }
         }
     }
-}
-
-fn open() -> Result<Box<dyn Device>, Box<dyn Error>> {
-    Ok(if on_x11() {
-        Box::new(x11::XServer::open(None)?)
-    } else {
-        Box::new(uinput::Uinput::open()?)
-    })
 }
 
 /// The first and the last position in the shown display, from left to right
@@ -413,7 +403,7 @@ impl Desktop {
     }
 }
 
-/// What the kernel and X call the key with this USB usage.
+/// What the systems call the key with this USB usage.
 fn key_map(usage: u8) -> Option<KeyMap> {
     KeyMap::from_usb_code(KEYBOARD_PAGE, usage.into()).ok()
 }
@@ -429,7 +419,6 @@ fn spread(at: u32, (first, last): (i32, i32)) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::video::display::CaptureTarget;
     use std::thread;
 
     const A: u8 = 0x04;
@@ -507,15 +496,6 @@ mod tests {
         (Desktop::new(Box::new(paper)), lines)
     }
 
-    fn display() -> Source {
-        Source {
-            name: "x11-DP-1".into(),
-            target: CaptureTarget::X11 {
-                output: "DP-1".into(),
-            },
-        }
-    }
-
     pub fn waker() -> (mio::Poll, Waker) {
         let poll = mio::Poll::new().unwrap();
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
@@ -584,7 +564,7 @@ mod tests {
         desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
         assert_eq!(read(&lines), "");
 
-        desktop.show(Some(&display())).unwrap();
+        desktop.show(Some(&Source::any())).unwrap();
         desktop.enter(&pointer_report(0, 0, 0b101)).unwrap();
         desktop.enter(&pointer_report(32_767, 0, 0b100)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
@@ -606,7 +586,7 @@ mod tests {
             input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
             // It goes silent: the key goes up by itself, Shift does not.
             assert_eq!(wait_for(3, &lines), "+225 +4 -4");
-            input.show(Some(display())).unwrap();
+            input.show(Some(Source::any())).unwrap();
             input.enter(pointer_report(0, 0, 1)).unwrap();
             assert_eq!(wait_for(2, &lines), "100,0 +b0");
             drop(input);
@@ -644,7 +624,7 @@ mod tests {
             // Nothing is said about the mouse before a display is shown.
             input.enter(pointer_report(0, 0, 0)).unwrap();
             let keyboard = true;
-            for source in [Some(display()), None] {
+            for source in [Some(Source::any()), None] {
                 let mouse = source.is_some();
                 input.show(source).unwrap();
                 assert_eq!(next(&input), Control { keyboard, mouse });
@@ -671,7 +651,7 @@ mod tests {
     #[test]
     fn a_key_goes_up_although_the_desktop_does_not_answer() {
         let (mut desktop, lines) = desktop_that_answers(false);
-        desktop.show(Some(&display())).unwrap();
+        desktop.show(Some(&Source::any())).unwrap();
         desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
         desktop.keyboard_heard -= KEY_TIMEOUT;
         assert!(desktop.do_what_is_due().unwrap() <= ANSWER_LOOK);

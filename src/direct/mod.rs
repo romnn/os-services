@@ -65,7 +65,6 @@ struct Connection {
 /// The service starts with the desktop, which can be before Tailscale, and
 /// Tailscale can stop, start again or change the address at any time.
 pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
-    crate::supervisor::linux::announce_bundled_paths();
     if let Some(ip) = address.map(|address| address.ip()) {
         if !access::may_listen_on(ip) {
             return Err(format!("{ip} is not this computer's address in a tailnet").into());
@@ -109,13 +108,14 @@ impl Door {
         // Comes before the sockets, which could otherwise belong to an
         // interface that Tailscale replaced meanwhile.
         let place = access::place(ip)?;
-        let address = SocketAddr::new(place.ip, address.map_or(PORT, |address| address.port()));
+        let port = address.map_or(PORT, |address| address.port());
+        let address = SocketAddr::new(place.ip, port);
         let refused = |error| io::Error::other(format!("cannot listen at {address}: {error}"));
-        let listener = access::bind(address, Type::STREAM).map_err(refused)?;
+        let listener = access::bind(&place, port, Type::STREAM).map_err(refused)?;
         listener.listen(BACKLOG)?;
         // `accept` looks around after this time.
         listener.set_read_timeout(Some(SHUTDOWN_POLL))?;
-        let udp = access::bind(address, Type::DGRAM).map_err(refused)?;
+        let udp = access::bind(&place, port, Type::DGRAM).map_err(refused)?;
         udp.set_nonblocking(true)?;
         eprintln!("direct: waiting for a viewer at {address}");
         Ok(Self {

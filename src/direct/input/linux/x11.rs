@@ -1,6 +1,6 @@
 //! Input for an X server, through its XTEST extension.
 
-use super::{key_map, Bounds, Device, Source};
+use crate::direct::input::{self, key_map, Bounds, Device, Source};
 use crate::video::x11::Place;
 use std::error::Error;
 use x11rb::{
@@ -18,7 +18,7 @@ use x11rb::{
 };
 
 /// The X buttons for the bits of a pointer report.
-const BUTTONS: [u8; super::BUTTONS] = [1, 3, 2, 8, 9];
+const BUTTONS: [u8; input::BUTTONS] = [1, 3, 2, 8, 9];
 /// The X buttons that turn the wheel: up, down, right and left.
 const WHEEL: [[u8; 2]; 2] = [[4, 5], [7, 6]];
 
@@ -136,11 +136,11 @@ impl Device for XServer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
+    use super::*;
+    use crate::direct::input::{
         tests::{pointer_report, waker},
         Desktop, Input, KEYPRESS_REPORT,
     };
-    use super::*;
     use crate::video::display::CaptureTarget;
     use std::{
         thread,
