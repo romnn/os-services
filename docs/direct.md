@@ -56,7 +56,7 @@ The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then sh
 
 ## With Homebrew
 
-[Homebrew](https://brew.sh) installs and updates the service on an x86-64 Linux computer, which can be a virtual machine. It needs a desktop, with somebody signed in.
+[Homebrew](https://docs.brew.sh/Homebrew-on-Linux) installs and updates the service on an x86-64 Linux computer. It needs a desktop and systemd.
 
 1. Install [Tailscale](https://tailscale.com/download/linux), and connect the computer to your tailnet:
 
@@ -70,34 +70,34 @@ The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then sh
    brew install --cask romnn/tap/os-services
    ```
 
-   It uses the graphics libraries of the system. If `ipkvm-os-services --version` says that one is missing, [install them](install.md#linux).
+   If `ipkvm-os-services --version` says that a library is missing, [install the graphics libraries](install.md#linux) of your system.
 
-3. Let your user capture the screen. `sudo` does not find the programs of Homebrew by their name, so these commands give it the full path:
+3. Let your user capture the screen. The commands name the full path, because `sudo` does not look where Homebrew puts programs:
 
    ```sh
    sudo "$(command -v ipkvm-os-services)" --install-linux-capture-access
    sudo usermod -aG ipkvm-capture "$USER"
    ```
 
-4. On a Wayland desktop, let a viewer use the keyboard and the mouse:
+4. On a Wayland desktop, let a viewer use the keyboard and the mouse. [Allow input on Wayland](#allow-input-on-wayland) says what else this allows:
 
    ```sh
    sudo "$(command -v ipkvm-os-services)" --install-linux-input-access
    ```
 
-5. Sign out and in again. Then start the service, which from then on starts with the desktop:
+5. Sign out and in again, and start the service. From then on it starts with the desktop, and your tailnet can control this computer: see [Who can connect](#who-can-connect).
 
    ```sh
    ipkvm-os-services --install-service --serve
    ```
 
-6. On another computer of the tailnet, connect to the address that `tailscale ip -4` shows on the first one:
+6. On another computer of the tailnet, connect to the address that `tailscale ip -4` shows on the first one, for example:
 
    ```sh
-   jetkvm-desktop <address>:8080
+   jetkvm-desktop 100.64.0.7:8080
    ```
 
-The version before runs until the service starts again, so upgrade with both commands:
+A running service keeps the old version, so upgrade and restart it:
 
 ```sh
 brew upgrade os-services
@@ -106,7 +106,14 @@ ipkvm-os-services --install-service --serve
 
 If the service then says that the installed capture helper is older than it, run the first command of step 3 again.
 
-Before `brew uninstall`, stop the service with `ipkvm-os-services --uninstall-service --serve`. [Remove](install.md#remove) says how to delete the capture helper.
+To remove it:
+
+```sh
+ipkvm-os-services --uninstall-service --serve
+brew uninstall os-services
+```
+
+The capture helper stays, since a service for a KVM uses it too. [Remove](install.md#remove) says how to delete it.
 
 ## Keyboard and mouse
 

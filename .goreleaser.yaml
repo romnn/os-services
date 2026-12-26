@@ -10,76 +10,46 @@ dist: target/goreleaser
 
 before:
   hooks:
-    - mkdir -p target/x86_64-unknown-linux-gnu/release
-    - >-
-      sh -c 'cd target/x86_64-unknown-linux-gnu/release && rm -rf squashfs-root &&
-      ../../../dist/*.AppImage --appimage-extract >/dev/null &&
-      cp squashfs-root/usr/bin/ipkvm-os-services .'
-    # The FFmpeg source that the program is linked with, as vcpkg downloads it.
-    - >-
-      sh -c 'cd target/x86_64-unknown-linux-gnu/release &&
-      port=../../../vendor/vcpkg/ports/ffmpeg &&
-      curl --fail --silent --show-error --location --output ffmpeg-source.tar.gz
-      "https://github.com/ffmpeg/ffmpeg/archive/n$(jq -r .version $port/vcpkg.json).tar.gz" &&
-      echo "$(sed -n "s/^ *SHA512 //p" $port/portfile.cmake)  ffmpeg-source.tar.gz" | sha512sum --check'
+    - packaging/linux/homebrew.sh
 
 builds:
-  - id: ipkvm-os-services
-    builder: rust
+  - builder: rust
     # The program finds its other files in ../lib.
     binary: bin/ipkvm-os-services
     targets: [x86_64-unknown-linux-gnu]
     # The program is built already, and the hook put it where Cargo would.
     tool: "true"
-    command: build
     flags: [--package=ipkvm-os-services]
 
 archives:
-  - name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    files:
+  - files:
       - LICENSE
       - src: target/x86_64-unknown-linux-gnu/release/squashfs-root/usr/lib
         dst: lib
       - src: target/x86_64-unknown-linux-gnu/release/squashfs-root/usr/share/doc
         dst: share/doc
 
-checksum:
-  name_template: checksums.txt
-
 release:
-  # A run that failed after the upload, as on the way to the tap, can run again.
+  # A run that uploaded these and then failed to write the cask can run again.
   replace_existing_artifacts: true
   extra_files:
-    # As its licence asks. The patches are in vendor/vcpkg/ports/ffmpeg.
+    # Its licence asks for the source. The patches are in vendor/vcpkg/ports/ffmpeg.
     - glob: target/x86_64-unknown-linux-gnu/release/ffmpeg-source.tar.gz
 
-changelog:
-  use: github
-  filters:
-    exclude: ["^ci", "^docs", "^test"]
-
 homebrew_casks:
-  - name: os-services
-    description: Shows and controls the screen of this computer from another one
+  - description: Shows and controls the screen of this computer from another one
     homepage: https://github.com/romnn/os-services
     binaries: [bin/ipkvm-os-services]
-    # sudo has a PATH of its own, without the folder of Homebrew.
     caveats: |
-      Let your user capture the screen, then sign out and in again:
-        sudo "$(command -v ipkvm-os-services)" --install-linux-capture-access
-        sudo usermod -aG ipkvm-capture "$USER"
+      How to set it up, and who can then control this computer:
+        https://github.com/romnn/os-services/blob/main/docs/direct.md#with-homebrew
 
-      Wayland only, let a viewer use the keyboard and the mouse:
-        sudo "$(command -v ipkvm-os-services)" --install-linux-input-access
-
-      Start the service now and with the desktop, and again after an upgrade:
+      After an upgrade, start the new version:
         ipkvm-os-services --install-service --serve
-    directory: Casks
     commit_author:
       name: romnn
       email: contact@romnn.com
     repository:
       owner: romnn
       name: homebrew-tap
-      branch: main
       token: "{{ .Env.TAP_GITHUB_TOKEN }}"

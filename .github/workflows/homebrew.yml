@@ -1,23 +1,14 @@
 # Releases the Linux program for Homebrew when a tag such as 0.4.8-1 is pushed
-# (.bumpversion.toml). A pull request that changes the release only builds it.
+# (.bumpversion.toml).
 name: Homebrew
 
 on:
   push:
     tags:
       - '[0-9]+.[0-9]+.[0-9]+-[0-9]+'
-  pull_request:
-    paths:
-      - .github/workflows/homebrew.yml
-      - .goreleaser.yaml
-      - packaging/linux/package.sh
 
 permissions:
   contents: write
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   release:
@@ -37,11 +28,11 @@ jobs:
           target: dist
           outputs: type=local,dest=dist
           cache-from: type=gha,scope=linux-deps
-          build-args: IPKVM_OS_SERVICES_VERSION=${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          build-args: IPKVM_OS_SERVICES_VERSION=${{ github.ref_name }}
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           version: v2.20.6
-          args: release --clean ${{ github.ref_type != 'tag' && '--snapshot' || '' }}
+          args: release --clean
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          TAP_GITHUB_TOKEN: ${{ github.ref_type == 'tag' && secrets.TAP_GITHUB_TOKEN || '' }}
+          TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
