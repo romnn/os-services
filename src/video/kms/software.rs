@@ -6,6 +6,7 @@
 
 use super::capture::{KmsFailure, Pull};
 use super::openh264::OpenH264;
+use super::pace::Pace;
 use super::target::{AccessUnit, Capture};
 use super::x11_nvenc::now_us;
 use std::{
@@ -29,6 +30,8 @@ const REPEAT: Duration = Duration::from_millis(250);
 /// from one read to the next then.
 const REST_AFTER: Duration = Duration::from_secs(1);
 const REST_PERIOD: Duration = Duration::from_millis(50);
+/// The time from one look for a change to the next.
+const LOOK_PERIOD: Duration = Duration::from_millis(1);
 
 extern "C" {
     fn kms_memory_open(
@@ -36,8 +39,10 @@ extern "C" {
         connector_id: u32,
         width: *mut i32,
         height: *mut i32,
+        watched: *mut i32,
         failure: *mut i32,
     ) -> *mut c_void;
+    fn kms_memory_changed(handle: *mut c_void) -> i32;
     fn kms_memory_read(handle: *mut c_void, pixels: *mut *const u8) -> i32;
     fn kms_memory_snapshot(handle: *mut c_void, out: *mut u8, len: usize, pointer: i32) -> i32;
     fn kms_memory_close(handle: *mut c_void);
@@ -48,12 +53,14 @@ struct Scanout {
     handle: *mut c_void,
     width: usize,
     height: usize,
+    /// Whether the kernel can tell of a change.
+    watched: bool,
 }
 
 impl Scanout {
     fn open(device: &str, connector: u32) -> Result<Self, KmsFailure> {
         let device = CString::new(device).expect("device path has no NUL");
-        let (mut width, mut height, mut failure) = (0, 0, 0);
+        let (mut width, mut height, mut watched, mut failure) = (0, 0, 0, 0);
         // SAFETY: the device is a C string, and the rest are places to write
         // to.
         let handle = unsafe {
@@ -62,6 +69,7 @@ impl Scanout {
                 connector,
                 &mut width,
                 &mut height,
+                &mut watched,
                 &mut failure,
             )
         };
@@ -72,7 +80,40 @@ impl Scanout {
             handle,
             width: width as usize,
             height: height as usize,
+            watched: watched != 0,
         })
+    }
+
+    /// Waits until the display changes, from `start` on and until `deadline`
+    /// at the latest, and tells whether it did.
+    fn change_between(&mut self, start: Instant, deadline: Instant) -> bool {
+        let rest = start.saturating_duration_since(Instant::now());
+        if !rest.is_zero() {
+            thread::sleep(rest);
+            // Discard the changes until now, so that a second draw of the same
+            // refresh does not delay the read of the next one.
+            self.changed();
+        }
+        loop {
+            if self.changed() {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            thread::sleep(if self.watched {
+                left.min(LOOK_PERIOD)
+            } else {
+                left
+            });
+        }
+    }
+
+    /// Whether the kernel tells of a change since the last call.
+    fn changed(&mut self) -> bool {
+        // SAFETY: the handle is live until drop.
+        unsafe { kms_memory_changed(self.handle) != 0 }
     }
 
     /// Reads what the display shows now. `Pull::Encoded` comes with a picture
@@ -115,9 +156,7 @@ pub struct SoftwareEncoder {
     /// The last picture, as the encoder takes it.
     planes: YuvPlanarImageMut<'static, u8>,
     encoder: OpenH264,
-    /// The time from one read to the next.
-    period: Duration,
-    last_read: Instant,
+    pace: Pace,
     stillness: Stillness,
 }
 
@@ -180,26 +219,10 @@ impl SoftwareEncoder {
             planes: YuvPlanarImageMut::alloc(width as u32, height as u32, subsampling),
             encoder,
             scanout,
-            period: period(framerate),
-            last_read: Instant::now(),
+            pace: Pace::new(framerate),
             stillness: Stillness::new(Instant::now()),
         })
     }
-
-    /// Sleeps until the next read is due. A late one does not make the next
-    /// ones follow faster.
-    fn wait(&mut self) {
-        let now = Instant::now();
-        let rests = self.stillness.rests(now);
-        let rest = if rests { REST_PERIOD } else { Duration::ZERO };
-        let due = self.last_read + self.period.max(rest);
-        thread::sleep(due.saturating_duration_since(now));
-        self.last_read = due.max(now);
-    }
-}
-
-fn period(framerate: i32) -> Duration {
-    Duration::from_secs(1) / framerate.max(1) as u32
 }
 
 /// The size of the stream: a pixel of color covers two on each axis, so the
@@ -221,18 +244,25 @@ impl Capture for SoftwareEncoder {
         let framerate = framerate.min(MOST_FPS);
         let taken = self.encoder.set_rate(framerate, kbps);
         if taken {
-            self.period = period(framerate);
+            self.pace.set_framerate(framerate, Instant::now());
         }
         taken
     }
 
     fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
-        // A viewer that asks for a keyframe sees nothing until it comes.
-        if force_idr {
-            self.last_read = Instant::now();
+        let told = if force_idr {
+            // A viewer that asks for a keyframe sees nothing until it comes.
+            // It shows all changes until now, so they start no other read.
+            self.scanout.changed();
+            self.pace.restart(Instant::now());
+            false
         } else {
-            self.wait();
-        }
+            let Pace { allowed, due, .. } = self.pace;
+            let told = self.scanout.change_between(allowed, due);
+            self.pace.copied(Instant::now(), told);
+            told
+        };
+        let started = Instant::now();
         let captured_us = now_us();
         let stride = self.scanout.width as u32 * 4;
         let (pull, pixels) = self.scanout.read();
@@ -243,6 +273,9 @@ impl Capture for SoftwareEncoder {
         let now = Instant::now();
         if changed {
             self.stillness.screen_changed(now);
+        }
+        if !told && self.stillness.rests(now) {
+            self.pace.rest_until(started + REST_PERIOD);
         }
         if !force_idr && !self.stillness.wants_picture(now) {
             return Pull::Idle;
