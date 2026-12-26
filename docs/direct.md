@@ -196,7 +196,7 @@ This needs PipeWire with its PulseAudio server, which nearly all desktops have, 
 
 ## Clipboard
 
-Text that you copy on one computer can be pasted on the other. The viewer asks for the text and sends it, and the service only answers. What a password manager marks as secret never leaves the computer. Files and pictures on the clipboard are not shared.
+Text that you copy on one computer can be pasted on the other. The viewer asks for the text and sends it, and the service only answers. When this computer restarts, it loses the text, and the viewer sends it again, unless you copied something here in the meantime. What a password manager marks as secret never leaves the computer. Files and pictures on the clipboard are not shared.
 
 ## Files
 

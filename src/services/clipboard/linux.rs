@@ -52,11 +52,7 @@ pub fn concealed() -> Result<Checked, Box<dyn Error>> {
     {
         return wayland_check();
     }
-    Ok(if x11_offers_hint()? {
-        Checked::Secret
-    } else {
-        Checked::Clear
-    })
+    x11_check()
 }
 
 /// Whether the backend that arboard opens now has a primary selection.
@@ -90,7 +86,7 @@ fn wayland_check() -> Result<Checked, Box<dyn Error>> {
     match paste::get_mime_types(ClipboardType::Regular, seat) {
         Ok(types) if types.contains(HINT) => return Ok(Checked::Secret),
         Ok(_) => {}
-        Err(paste::Error::ClipboardEmpty) => return Ok(Checked::Read(None)),
+        Err(paste::Error::ClipboardEmpty) => return Ok(Checked::Nothing),
         Err(err) => return Err(err.into()),
     }
     match paste::get_contents(ClipboardType::Regular, seat, paste::MimeType::Text) {
@@ -199,12 +195,12 @@ impl Dispatch<wl_seat::WlSeat, ()> for Seats {
 }
 
 /// Converts the CLIPBOARD selection to TARGETS, which yields the owner's
-/// list of types as atoms.
-fn x11_offers_hint() -> Result<bool, Box<dyn Error>> {
+/// list of types as atoms. A clipboard without an owner holds nothing.
+fn x11_check() -> Result<Checked, Box<dyn Error>> {
     let (conn, screen) = RustConnection::connect(None)?;
     let clipboard = conn.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
     if conn.get_selection_owner(clipboard)?.reply()?.owner == NONE {
-        return Ok(false);
+        return Ok(Checked::Nothing);
     }
     let targets = conn.intern_atom(false, b"TARGETS")?.reply()?.atom;
     let window = conn.generate_id()?;
@@ -225,19 +221,23 @@ fn x11_offers_hint() -> Result<bool, Box<dyn Error>> {
     conn.convert_selection(window, clipboard, targets, targets, CURRENT_TIME)?;
     conn.flush()?;
     if !owner_answered(&conn)? {
-        return Ok(false);
+        return Ok(Checked::Clear);
     }
     // The owner interns each type it lists, so a hint atom that does not
     // exist after the answer is not in the list.
     let hint = conn.intern_atom(true, HINT.as_bytes())?.reply()?.atom;
     if hint == NONE {
-        return Ok(false);
+        return Ok(Checked::Clear);
     }
     let list = conn
         .get_property(true, window, targets, AtomEnum::ANY, 0, 4096)?
         .reply()?;
     let mut atoms = list.value32().into_iter().flatten();
-    Ok(atoms.any(|atom| atom == hint))
+    Ok(if atoms.any(|atom| atom == hint) {
+        Checked::Secret
+    } else {
+        Checked::Clear
+    })
 }
 
 /// Waits for the owner's SelectionNotify. False when the owner refuses to
