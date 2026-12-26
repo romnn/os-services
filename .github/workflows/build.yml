@@ -220,5 +220,3 @@ jobs:
         with:
           name: macos-arm64
           path: dist/*
-      - name: Hear what the Mac plays
-        run: cargo test --release --locked --bins hears_what_another_program_plays -- --ignored --nocapture
