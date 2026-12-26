@@ -142,7 +142,7 @@ The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then sh
    jetkvm-desktop 100.64.0.7:8080
    ```
 
-A running service keeps the old version, so upgrade and restart it:
+A running service keeps the old version, so upgrade and restart it, with `--terminal` if you want to keep [the terminal](#terminal):
 
 ```sh
 brew upgrade os-services
