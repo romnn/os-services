@@ -1,28 +1,39 @@
 From: IP-KVM OS Services
-Subject: [PATCH] grab_mapped: read a linear DMA-BUF that does not map on the GPU
+Subject: [PATCH] grab_mapped: read a linear DMA-BUF through EGL when it does not map
 
-The library took a linear framebuffer for finished without a CPU mapping,
-and gave a frame without pixels. That did not happen while the helper sent
-the pixels of such a framebuffer. A tiled one is read through EGL then, and
-so is a linear one now.
+For a linear framebuffer that the CPU cannot map, a mapped grab succeeded
+without pixels. That did not happen while the helper sent the pixels of such
+a framebuffer. Now EGL reads it, as it does a tiled one.
 
 diff --git a/src/drm_grab.c b/src/drm_grab.c
-index afc6af2..d8d599a 100644
+index afc6af2..43078c2 100644
 --- a/src/drm_grab.c
 +++ b/src/drm_grab.c
-@@ -1413,8 +1413,9 @@ static int gpu_auto_process(drmtap_ctx *ctx, void *data,
-     }
+@@ -1403,19 +1403,12 @@ static int gpu_auto_process(drmtap_ctx *ctx, void *data,
+                      (modifier == DRM_FORMAT_MOD_INVALID &&
+                       !drmtap_gpu_egl_available(ctx)));
  
-     /* Linear 8-bit framebuffer: no deswizzle needed (unless a virgl readback is
+-    /* A linear high-bit-depth / HDR scanout still needs reduction to 8-bit
+-     * (the early-return below is only safe for 8-bit RGB). */
++    /* A linear framebuffer needs no deswizzle, only the reduction of a
++     * high-bit-depth / HDR scanout to 8-bit (unless a virgl readback is forced
++     * -- see force_egl above). One that has no CPU mapping is read through EGL. */
+     if (data && is_linear && !force_egl) {
+         int red = reduce_linear_to_xrgb8888(ctx, data, frame);
+-        if (red < 0) return red;
+-        if (red == 1) return 0;
+-        /* red == 0: already 8-bit -> fall through to the early-return. */
+-    }
+-
+-    /* Linear 8-bit framebuffer: no deswizzle needed (unless a virgl readback is
 -     * forced — see force_egl above). */
 -    if (is_linear && !force_egl) {
-+     * forced — see force_egl above). Without a CPU mapping there are no pixels
-+     * yet, and the EGL path below reads them from the DMA-BUF fd. */
-+    if (data && is_linear && !force_egl) {
-         return 0;
+-        return 0;
++        return red < 0 ? red : 0;
      }
  
-@@ -1493,7 +1494,7 @@ static int gpu_auto_process(drmtap_ctx *ctx, void *data,
+     /*
+@@ -1493,7 +1486,7 @@ static int gpu_auto_process(drmtap_ctx *ctx, void *data,
       * than dereference a NULL source. */
      if (!data) {
          drmtap_set_error(ctx,

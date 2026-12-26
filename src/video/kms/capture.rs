@@ -6,7 +6,7 @@
 
 use super::target::{probe_targets, AccessUnit, Capture};
 use crate::protocol::VideoCodec;
-use crate::usb_access::install_command;
+use crate::usb_access::capture_command;
 use crate::video::{display::CaptureTarget, pointer::Reach};
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
@@ -229,7 +229,7 @@ impl fmt::Display for KmsFailure {
             }
             Self::HelperOlder => {
                 f.write_str("the installed capture helper is older than this service")?;
-                return match install_command() {
+                return match capture_command() {
                     Some(command) => write!(f, "; to update it, run: {command}"),
                     None => Ok(()),
                 };
