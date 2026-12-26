@@ -83,8 +83,7 @@ impl UsbAccess {
             return false;
         }
         self.declined = None;
-        let Some(program) = installer(std::env::var_os("APPIMAGE"), std::env::current_exe().ok())
-        else {
+        let Some(program) = this_program() else {
             return false;
         };
         let command = terminal_command(&program);
@@ -185,8 +184,7 @@ pub fn offer_helper_update(shutdown: Arc<AtomicBool>) {
     if linux::helper() != linux::Helper::Older {
         return;
     }
-    let Some(program) = installer(std::env::var_os("APPIMAGE"), std::env::current_exe().ok())
-    else {
+    let Some(program) = this_program() else {
         return;
     };
     let command = terminal_command(&program);
@@ -207,6 +205,15 @@ pub fn offer_helper_update(shutdown: Arc<AtomicBool>) {
             }
         }
     });
+}
+
+/// The command that installs what this build carries, for a message.
+pub fn install_command() -> Option<String> {
+    this_program().map(|program| terminal_command(&program))
+}
+
+fn this_program() -> Option<PathBuf> {
+    installer(std::env::var_os("APPIMAGE"), std::env::current_exe().ok())
 }
 
 /// The program pkexec runs. pkexec needs an absolute path. An AppImage runs

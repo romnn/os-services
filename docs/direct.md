@@ -149,7 +149,7 @@ brew upgrade os-services
 ipkvm-os-services --install-service --serve
 ```
 
-If the service then says that the installed capture helper is older than it, run the first command of step 3 again.
+If the log of the service then says that the installed capture helper is older than the service, run the command that it names and connect again.
 
 To remove it:
 

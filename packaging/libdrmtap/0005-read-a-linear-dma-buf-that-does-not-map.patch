@@ -1,0 +1,33 @@
+From: IP-KVM OS Services
+Subject: [PATCH] grab_mapped: read a linear DMA-BUF that does not map on the GPU
+
+The library took a linear framebuffer for finished without a CPU mapping,
+and gave a frame without pixels. That did not happen while the helper sent
+the pixels of such a framebuffer. A tiled one is read through EGL then, and
+so is a linear one now.
+
+diff --git a/src/drm_grab.c b/src/drm_grab.c
+index afc6af2..d8d599a 100644
+--- a/src/drm_grab.c
++++ b/src/drm_grab.c
+@@ -1413,8 +1413,9 @@ static int gpu_auto_process(drmtap_ctx *ctx, void *data,
+     }
+ 
+     /* Linear 8-bit framebuffer: no deswizzle needed (unless a virgl readback is
+-     * forced — see force_egl above). */
+-    if (is_linear && !force_egl) {
++     * forced — see force_egl above). Without a CPU mapping there are no pixels
++     * yet, and the EGL path below reads them from the DMA-BUF fd. */
++    if (data && is_linear && !force_egl) {
+         return 0;
+     }
+ 
+@@ -1493,7 +1494,7 @@ static int gpu_auto_process(drmtap_ctx *ctx, void *data,
+      * than dereference a NULL source. */
+     if (!data) {
+         drmtap_set_error(ctx,
+-            "tiled scanout has no CPU mapping and EGL detile is unavailable");
++            "scanout has no CPU mapping and the EGL readback is unavailable");
+         return -ENOTSUP;
+     }
+ 
