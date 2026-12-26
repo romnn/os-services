@@ -7,7 +7,8 @@
 //! of the viewer (`viewer`), one the capture and its encoder (`video`), one
 //! enters keyboard and mouse input (`input`), one reads and writes the
 //! clipboard (`clipboard`), one writes the files that the viewer drops
-//! (`files`), and one captures the sound (`sound`).
+//! (`files`), and one captures the sound (`sound`) on a system where the
+//! service can.
 
 mod access;
 mod clipboard;
@@ -151,20 +152,18 @@ fn serve(mut door: Door, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
     let (inputs, controlled) = mpsc::channel();
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
-    let (sounds, heard) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(|| accept(&door, sender, &waker, shutdown));
         scope.spawn(|| video::run(wanted, &waker));
         scope.spawn(|| input::run(controlled, &waker));
         scope.spawn(|| clipboard::run(shared, &waker));
         scope.spawn(|| files::run(received, &waker));
-        scope.spawn(|| sound::run(heard, &waker));
         let threads = viewer::Threads {
             streams,
             inputs,
             clipboards,
             files,
-            sounds,
+            sounds: sound::start(scope, &waker),
         };
         serve_viewers(&door.udp, &mut poll, &arrivals, &threads, shutdown)
     })

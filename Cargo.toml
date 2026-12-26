@@ -62,8 +62,6 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 base64 = "0.22"
 # The codes of the kernel, of X and of macOS for USB key usages.
 keycode = "1.0"
-# The sound for a viewer: a port of libopus in Rust.
-opus-rs = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["accctrl", "aclapi", "d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgiformat", "dxgitype", "handleapi", "jobapi2", "libloaderapi", "processenv", "processthreadsapi", "sddl", "securitybaseapi", "softpub", "synchapi", "timeapi", "unknwnbase", "winbase", "wincrypt", "winerror", "wingdi", "wintrust", "winuser"] }
@@ -105,8 +103,10 @@ yuv = "0.8"
 openh264-sys2 = "0.9"
 # The keyboard and mouse that a viewer uses, as input devices of the kernel.
 evdev = "0.13"
-# The sound for a viewer: the protocol of PipeWire and PulseAudio, in Rust.
+# The sound for a viewer: the protocol of PipeWire and PulseAudio, and a port
+# of libopus. Both are Rust alone, so the program links no library for them.
 pulseaudio = "0.3"
+opus-rs = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.25", features = ["highsierra"] }
