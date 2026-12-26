@@ -581,6 +581,7 @@ mod platform {
     };
     use std::{
         net::SocketAddr,
+        path::PathBuf,
         process::Command,
         sync::mpsc,
         thread,
@@ -590,7 +591,7 @@ mod platform {
     /// Serves viewers over the network until the process is asked to stop.
     /// AppKit has the main thread meanwhile, as when the service has a KVM.
     pub fn serve(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
-        super::limit_log();
+        super::limit_log_at(log_path(Service::Direct)?);
         let (sender, served) = mpsc::channel();
         crate::macos::run_with_event_loop(super::reopened, move || {
             crate::direct::permissions::ask();
@@ -599,6 +600,15 @@ mod platform {
             let _ = sender.send(result);
         });
         Ok(served.recv()??)
+    }
+
+    /// The file that launchd writes the output of a service to.
+    fn log_path(service: Service) -> Result<PathBuf, Box<dyn Error>> {
+        let log = super::log_path()?;
+        Ok(match service {
+            Service::Kvm => log,
+            Service::Direct => log.with_file_name("direct.log"),
+        })
     }
 
     pub fn install(enable: bool) -> Result<(), Box<dyn Error>> {
@@ -634,7 +644,7 @@ mod platform {
             }
             return Ok(());
         }
-        let log = super::log_path(service)?;
+        let log = log_path(service)?;
         std::fs::create_dir_all(log.parent().expect("the log is in a folder"))?;
         std::fs::create_dir_all(&agents)?;
         std::fs::write(
@@ -790,9 +800,18 @@ fn lock_logs() -> std::sync::MutexGuard<'static, Logs> {
 /// and limits itself.
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub fn limit_log() {
+    match log_path() {
+        Ok(path) => limit_log_at(path),
+        Err(error) => eprintln!("ipkvm-os-services: the log has no limit: {error}"),
+    }
+}
+
+/// Does the same for the log at `path`.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn limit_log_at(path: std::path::PathBuf) {
     const INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
-    std::thread::spawn(|| loop {
-        if let Err(error) = start_log_again_if_large() {
+    std::thread::spawn(move || loop {
+        if let Err(error) = start_log_again_if_large(&path) {
             eprintln!("ipkvm-os-services: the log could not start again: {error}");
         }
         std::thread::sleep(INTERVAL);
@@ -800,29 +819,26 @@ pub fn limit_log() {
 }
 
 #[cfg(windows)]
-fn start_log_again_if_large() -> Result<(), Box<dyn Error>> {
-    let path = log_path()?;
+fn start_log_again_if_large(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
     let mut logs = lock_logs();
     // A thread that wrote while the log started again could still hold the
     // handle of the log before it, so that handle stayed open. One check
     // later no thread writes to it. It closes here, before the rename, so
     // that the rename replaces a file that nothing holds open.
     logs.previous = None;
-    if let Some(log) = start_log_again(&path, LOG_LIMIT, || point_streams_at(&path))? {
+    if let Some(log) = start_log_again(path, LOG_LIMIT, || point_streams_at(path))? {
         logs.previous = logs.current.replace(log);
     }
     Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn start_log_again_if_large() -> Result<(), Box<dyn Error>> {
+fn start_log_again_if_large(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
     // launchd, or the keeper on Linux, points the streams at the log. A run
     // from a terminal keeps the streams it has.
-    for path in log_paths()? {
-        if stream_is(libc::STDERR_FILENO, &path) {
-            let streams = [libc::STDOUT_FILENO, libc::STDERR_FILENO];
-            start_log_again(&path, LOG_LIMIT, || point_streams_at(&path, &streams))?;
-        }
+    if stream_is(libc::STDERR_FILENO, path) {
+        let streams = [libc::STDOUT_FILENO, libc::STDERR_FILENO];
+        start_log_again(path, LOG_LIMIT, || point_streams_at(path, &streams))?;
     }
     Ok(())
 }
@@ -926,24 +942,16 @@ fn log_path() -> Result<std::path::PathBuf, Box<dyn Error>> {
 }
 
 #[cfg(target_os = "macos")]
-fn log_path(service: unit_files::Service) -> Result<std::path::PathBuf, Box<dyn Error>> {
+fn log_path() -> Result<std::path::PathBuf, Box<dyn Error>> {
     Ok(dirs::home_dir()
         .ok_or("no home directory")?
-        .join("Library/Logs/IP-KVM OS Services")
-        .join(service.log_file()))
-}
-
-/// The log of each service. Only one of them can be this process's.
-#[cfg(target_os = "macos")]
-fn log_paths() -> Result<[std::path::PathBuf; 2], Box<dyn Error>> {
-    use unit_files::Service;
-    Ok([log_path(Service::Kvm)?, log_path(Service::Direct)?])
+        .join("Library/Logs/IP-KVM OS Services/service.log"))
 }
 
 /// The log on a computer without systemd.
 #[cfg(target_os = "linux")]
-fn log_paths() -> Result<[std::path::PathBuf; 1], Box<dyn Error>> {
-    Ok([keeper::log_path()?])
+fn log_path() -> Result<std::path::PathBuf, Box<dyn Error>> {
+    keeper::log_path()
 }
 
 #[cfg(test)]

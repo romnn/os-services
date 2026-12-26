@@ -37,14 +37,6 @@ impl Service {
             Self::Direct => "com.jetkvm.os-services.direct",
         }
     }
-
-    /// The file name of its log in `~/Library/Logs/IP-KVM OS Services`.
-    pub fn log_file(self) -> &'static str {
-        match self {
-            Self::Kvm => "service.log",
-            Self::Direct => "direct.log",
-        }
-    }
 }
 
 #[cfg(any(not(windows), test))]
@@ -322,7 +314,5 @@ mod tests {
         // Both belong to the app.
         let app = "<key>AssociatedBundleIdentifiers</key><string>com.jetkvm.os-services</string>";
         assert!(kvm.contains(app) && direct.contains(app));
-        // Each starts its own log again when that is large.
-        assert_ne!(Service::Kvm.log_file(), Service::Direct.log_file());
     }
 }
