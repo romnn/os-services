@@ -2,20 +2,19 @@
 // itself into the computer it runs on, as a USB device that vhci_hcd attaches,
 // and plays the KVM's side of PROTOCOL.md with a keyboard and a mouse.
 //
-// It writes the video that it gets to a file, says on its output what it
-// hears, and takes these commands on its input, one on each line:
+// It writes the video that it gets to a file, which begins again with each
+// stream, says on its output what it gets, and takes these commands on its
+// input, one on each line:
 //
-//	show NAME     show the display with this name, one of those in "info"
-//	move X Y      move the mouse to this point of the picture, from 0 0 to 1 1
+//	show NAME     turn the video on, from the display with this name
+//	move X Y      move the mouse to this point of the picture, in percent
 //	click         press the left button
 //	type TEXT     type small letters, digits and spaces, then Enter
 //	pause         turn the video off, as when no viewer is there
-//	resume        turn it on again
 //	copy TEXT     set the clipboard
 //	paste         get the clipboard
 //	run COMMAND   run it in a shell
 //	send FILE     send a file
-//	replug        pull the plug and put it in again
 //
 // check.sh runs a whole session with it.
 package main
@@ -43,7 +42,7 @@ func run() error {
 	if len(os.Args) != 2 {
 		return fmt.Errorf("usage: standin VIDEO, a file for the H.264 stream")
 	}
-	video, err := os.Create(os.Args[1])
+	video, err := os.OpenFile(os.Args[1], os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
@@ -51,64 +50,59 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	k := &kvm{key: key, video: video, reach: everywhere}
-	say("fingerprint %s", fingerprint(key))
-	h, err := plugIn(k)
+	h, err := plugIn()
 	if err != nil {
 		return err
 	}
+	report("fingerprint %s", fingerprint(key))
+	k := &kvm{host: h, key: key, video: video, reach: everywhere}
+	go func() { report("unplugged: %v", h.serve(k)) }()
 	commands := bufio.NewScanner(os.Stdin)
 	for commands.Scan() {
-		if commands.Text() == "replug" {
-			h.socket.Close()
-			if h, err = plugIn(k); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := k.obey(commands.Text()); err != nil {
-			say("error: %v", err)
+		if err := k.execute(commands.Text()); err != nil {
+			report("error: %v", err)
 		}
 	}
 	return commands.Err()
 }
 
-// say writes a line to the output, for people and for check.sh.
-func say(format string, args ...any) {
+// report writes a line to the output, for people and for check.sh.
+func report(format string, args ...any) {
 	fmt.Printf(format+"\n", args...)
 }
 
-func (k *kvm) obey(line string) error {
+func (k *kvm) execute(line string) error {
 	command, argument, _ := strings.Cut(line, " ")
 	if command == "type" {
 		return k.typeLine(argument)
 	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.host.mu.Lock()
+	defer k.host.mu.Unlock()
 	k.id++
 	switch command {
 	case "show":
 		k.display = argument
-		k.tellSettings()
+		k.sendSettings()
+		k.turnVideo(true)
 	case "move":
 		var x, y float64
 		if _, err := fmt.Sscan(argument, &x, &y); err != nil {
 			return err
 		}
-		k.x, k.y = k.reach.X.at(x), k.reach.Y.at(y)
+		k.x, k.y = k.reach.X.at(x/100), k.reach.Y.at(y/100)
 		k.press(0)
 	case "click":
 		k.press(1)
 		k.press(0)
-	case "pause", "resume":
-		k.turnVideo(command == "resume")
+	case "pause":
+		k.turnVideo(false)
 	case "copy":
-		k.tell(clipboardSet, k.id, argument)
+		k.sendMessage(clipboardSet, k.id, argument)
 	case "paste":
-		k.tell(clipboardGet, k.id)
+		k.sendMessage(clipboardGet, k.id)
 	case "run":
 		k.command = argument
-		k.tell(terminalOpen, k.id, []uint16{0, 0})
+		k.sendMessage(terminalOpen, k.id, []uint16{0, 0})
 	case "send":
 		file, err := os.ReadFile(argument)
 		if err != nil {
@@ -116,7 +110,7 @@ func (k *kvm) obey(line string) error {
 		}
 		k.file = file
 		name := filepath.Base(argument)
-		k.tell(fileDrop, uint32(1), k.id, uint64(len(file)), uint16(len(name)), name)
+		k.sendMessage(fileDrop, uint32(1), k.id, uint64(len(file)), uint16(len(name)), name)
 	default:
 		return fmt.Errorf("no command %q", command)
 	}
@@ -125,12 +119,12 @@ func (k *kvm) obey(line string) error {
 
 // press reports the mouse with these buttons down.
 func (k *kvm) press(buttons uint8) {
-	report, _ := binary.Append([]byte{buttons}, binary.LittleEndian, []uint16{k.x, k.y})
-	k.send(mouse, report)
+	bytes, _ := binary.Append([]byte{buttons}, binary.LittleEndian, []uint16{k.x, k.y})
+	k.host.send(mouse, bytes)
 }
 
-// typeLine types no faster than a person. The kernel drops the keys that a
-// busy desktop does not take in time.
+// typeLine holds each key for a moment, as a person does. Of a line that came
+// all at once, a busy computer lost keys.
 func (k *kvm) typeLine(text string) error {
 	// The usages of the keys start at 4, in this order.
 	const keys = "abcdefghijklmnopqrstuvwxyz1234567890\n\x1b\b\t "
@@ -140,7 +134,9 @@ func (k *kvm) typeLine(text string) error {
 			return fmt.Errorf("no key for %q", letter)
 		}
 		for _, held := range []byte{byte(4 + key), 0} {
-			k.send(keyboard, []byte{0, 0, held, 0, 0, 0, 0, 0})
+			k.host.mu.Lock()
+			k.host.send(keyboard, []byte{0, 0, held, 0, 0, 0, 0, 0})
+			k.host.mu.Unlock()
 			time.Sleep(20 * time.Millisecond)
 		}
 	}

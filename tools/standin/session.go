@@ -8,69 +8,74 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
+	"os"
 	"strings"
-	"sync"
 )
 
-// The messages of PROTOCOL.md that the stand-in sends or takes: the service in
-// the upper half, and the kind in the lower one.
-const (
-	sessionHello  = 0<<16 | 1
-	sessionReady  = 0<<16 | 2
-	sessionClose  = 0<<16 | 4
-	sessionConfig = 0<<16 | 5
-	sessionInfo   = 0<<16 | 6
+// messageID is how the envelope in PROTOCOL.md names a message.
+type messageID struct{ Service, Kind uint16 }
 
-	videoCapabilities = 1<<16 | 1
-	videoConfig       = 1<<16 | 3
-	videoStatus       = 1<<16 | 4
-	videoFrame        = 1<<16 | 5
+type envelope struct {
+	ID     messageID
+	Length uint32
+}
 
-	clipboardCapabilities = 2<<16 | 1
-	clipboardGet          = 2<<16 | 2
-	clipboardContent      = 2<<16 | 3
-	clipboardSet          = 2<<16 | 4
-	clipboardStatus       = 2<<16 | 5
-	clipboardConfig       = 2<<16 | 7
+const envelopeLength = 8
 
-	terminalOpen   = 3<<16 | 2
-	terminalOpened = 3<<16 | 3
-	terminalInput  = 3<<16 | 4
-	terminalOutput = 3<<16 | 5
-	terminalExited = 3<<16 | 8
+// The messages that the stand-in sends or takes.
+var (
+	sessionHello  = messageID{0, 1}
+	sessionReady  = messageID{0, 2}
+	sessionClose  = messageID{0, 4}
+	sessionConfig = messageID{0, 5}
+	sessionInfo   = messageID{0, 6}
 
-	fileDrop   = 4<<16 | 2
-	fileReady  = 4<<16 | 3
-	fileChunk  = 4<<16 | 4
-	fileCredit = 4<<16 | 5
-	fileDone   = 4<<16 | 6
+	videoCapabilities = messageID{1, 1}
+	videoConfig       = messageID{1, 3}
+	videoStatus       = messageID{1, 4}
+	videoFrame        = messageID{1, 5}
+
+	clipboardCapabilities = messageID{2, 1}
+	clipboardGet          = messageID{2, 2}
+	clipboardContent      = messageID{2, 3}
+	clipboardSet          = messageID{2, 4}
+	clipboardStatus       = messageID{2, 5}
+	clipboardConfig       = messageID{2, 7}
+
+	terminalOpen   = messageID{3, 2}
+	terminalOpened = messageID{3, 3}
+	terminalInput  = messageID{3, 4}
+	terminalOutput = messageID{3, 5}
+	terminalExited = messageID{3, 8}
+
+	fileDrop   = messageID{4, 2}
+	fileReady  = messageID{4, 3}
+	fileChunk  = messageID{4, 4}
+	fileCredit = messageID{4, 5}
+	fileDone   = messageID{4, 6}
 )
 
 const (
-	protocolMajor  = 5
-	resetSession   = 0x40
-	sessionState   = 0x41
-	mostInChunk    = 65524
-	envelopeLength = 8
-	helloLength    = 52
+	protocolMajor = 5
+	resetSession  = 0x40
+	sessionState  = 0x41
+	mostInChunk   = 65524
+	helloLength   = 52
 )
 
 // kvm is the KVM's side of the protocol.
 type kvm struct {
-	key   ed25519.PrivateKey
-	video io.Writer
+	host *host
+	key  ed25519.PrivateKey
+	// The current stream, from its first picture on.
+	video *os.File
 
-	mu sync.Mutex
-	// Sends to the computer over the endpoint with this number.
-	send func(endpoint uint32, data []byte)
-
-	// The token of the session, whether the handshake is done, and what came
-	// of the next message.
-	token  [16]byte
+	token [16]byte
+	// Whether the handshake is done.
 	active bool
-	came   []byte
+	// The bytes of the messages that are not complete.
+	received []byte
 	// The last ID of a request, a shell or a file.
 	id uint32
 
@@ -89,24 +94,24 @@ type kvm struct {
 	sent, credit uint64
 }
 
-// tell sends a message, whose payload is the fields one after the other.
-func (k *kvm) tell(kind uint32, fields ...any) {
+// sendMessage sends the fields one after the other as the payload.
+func (k *kvm) sendMessage(id messageID, fields ...any) {
 	var payload []byte
 	for _, field := range fields {
 		if text, ok := field.(string); ok {
 			field = []byte(text)
 		}
-		payload, _ = binary.Append(payload, binary.LittleEndian, field)
+		var err error
+		if payload, err = binary.Append(payload, binary.LittleEndian, field); err != nil {
+			panic(err)
+		}
 	}
-	envelope := []uint32{kind>>16 | kind<<16, uint32(len(payload))}
-	message, _ := binary.Append(nil, binary.LittleEndian, envelope)
-	k.send(services, append(message, payload...))
+	message, _ := binary.Append(nil, binary.LittleEndian, envelope{id, uint32(len(payload))})
+	k.host.send(services, append(message, payload...))
 }
 
 // control answers a control request of the computer. False refuses it.
 func (k *kvm) control(s setup) ([]byte, bool) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
 	if s.Type != 0xc1 {
 		return describe(s)
 	}
@@ -116,7 +121,7 @@ func (k *kvm) control(s setup) ([]byte, bool) {
 		return nil, false
 	case s.Request == resetSession:
 		_, _ = rand.Read(k.token[:])
-		k.active, k.came = false, nil
+		k.active, k.received, k.host.data[services] = false, nil, nil
 	case s.Request == sessionState && k.active:
 		phase = 2
 	case s.Request == sessionState:
@@ -127,67 +132,65 @@ func (k *kvm) control(s setup) ([]byte, bool) {
 	return concat([]byte("JKV5"), []byte{phase, 0, 0, 0}, k.token[:]), true
 }
 
-// hear takes what the computer wrote. Messages do not begin where writes do.
-func (k *kvm) hear(written []byte) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	k.came = append(k.came, written...)
-	for len(k.came) >= envelopeLength {
-		service := binary.LittleEndian.Uint16(k.came)
-		kind := binary.LittleEndian.Uint16(k.came[2:])
-		end := envelopeLength + int(binary.LittleEndian.Uint32(k.came[4:]))
-		if len(k.came) < end {
+// receive takes what the computer wrote. Messages do not begin where writes do.
+func (k *kvm) receive(written []byte) {
+	k.received = append(k.received, written...)
+	for len(k.received) >= envelopeLength {
+		var e envelope
+		_, _ = binary.Decode(k.received, binary.LittleEndian, &e)
+		end := envelopeLength + int(e.Length)
+		if len(k.received) < end {
 			return
 		}
-		payload := k.came[envelopeLength:end]
-		k.came = k.came[end:]
-		k.take(uint32(service)<<16|uint32(kind), payload)
+		payload := k.received[envelopeLength:end]
+		k.received = k.received[end:]
+		k.handle(e.ID, payload)
 	}
 }
 
-func (k *kvm) take(kind uint32, payload []byte) {
+func (k *kvm) handle(id messageID, payload []byte) {
 	number := func(at int) uint32 { return binary.LittleEndian.Uint32(payload[at:]) }
-	switch kind {
+	switch id {
 	case sessionHello:
 		if len(payload) != helloLength || !bytes.Equal(payload[4:20], k.token[:]) {
-			say("the hello is not for this session")
+			report("the hello is not for this session")
 			return
 		}
 		k.active = true
-		k.tell(sessionReady, ready(k.key, payload))
-		k.tellSettings()
+		k.sendMessage(sessionReady, ready(k.key, payload))
+		k.sendSettings()
 	case sessionClose:
 		k.active = false
-		say("session closed, reason %d", payload[0])
+		report("session closed, reason %d", payload[0])
 	case sessionInfo:
-		say("info %s", payload)
+		report("info %s", payload)
 
 	case videoCapabilities:
-		say("video offered, codecs %d", number(0))
+		report("video offered, codecs %d", number(0))
 		if number(0) != 0 {
 			k.turnVideo(true)
 		}
 	case videoStatus:
 		k.begins = payload[3] == 1
-		say("video on=%d size %dx%d error %d", payload[0], number(4), number(8), number(28))
+		report("video on=%d size %dx%d error %d", payload[0], number(4), number(8), number(28))
 	case videoFrame:
 		k.picture(number(8), payload[12:])
 
 	case clipboardCapabilities:
-		say("clipboard offered, flags %d", number(0))
-		k.tell(clipboardConfig, uint8(1))
+		report("clipboard offered, flags %d", number(0))
+		k.sendMessage(clipboardConfig, uint8(1))
 	case clipboardStatus:
-		say("clipboard set, status %d", payload[4])
+		report("clipboard set, status %d", payload[4])
 	case clipboardContent:
-		say("clipboard status %d text %q", payload[4], payload[8:])
+		report("clipboard status %d text %q", payload[4], payload[8:])
 
 	case terminalOpened:
-		say("shell opened, status %d", payload[4])
-		k.tell(terminalInput, number(0), k.command+"\n")
+		report("shell opened, status %d", payload[4])
+		k.sendMessage(terminalInput, number(0), k.command+"\n")
 	case terminalOutput:
-		say("shell says %q", payload[4:])
+		report("shell says %q", payload[4:])
 	case terminalExited:
-		say("shell ended, reason %d", payload[4])
+		report("shell ended, reason %d", payload[4])
 
 	case fileReady:
 		k.sent, k.credit = 0, uint64(number(4))
@@ -196,7 +199,7 @@ func (k *kvm) take(kind uint32, payload []byte) {
 		k.credit += uint64(number(4))
 		k.sendFile(number(0))
 	case fileDone:
-		say("file status %d at %s", payload[4], payload[8:])
+		report("file status %d at %s", payload[4], payload[8:])
 	}
 }
 
@@ -213,38 +216,41 @@ func fingerprint(key ed25519.PrivateKey) string {
 	return strings.ReplaceAll(fmt.Sprintf("% X", digest[:8]), " ", ":")
 }
 
-func (k *kvm) tellSettings() {
+func (k *kvm) sendSettings() {
 	settings, _ := json.Marshal(map[string]any{
 		"terminal_enabled": true,
 		"files_enabled":    true,
 		"capture_display":  k.display,
 	})
-	k.tell(sessionConfig, settings)
+	k.sendMessage(sessionConfig, settings)
 }
 
 // turnVideo asks for H.264 at the bitrate and the frame rate of the computer's
 // choice, from a display of 1920x1080 beside its other ones.
 func (k *kvm) turnVideo(on bool) {
 	const extend, h264 = uint8(1), uint8(0)
-	k.tell(videoConfig, on, extend, h264, uint8(0), []uint32{1920, 1080, 0, 0})
+	k.sendMessage(videoConfig, on, extend, h264, uint8(0), []uint32{1920, 1080, 0, 0})
 }
 
 func (k *kvm) picture(flags uint32, unit []byte) {
-	_, _ = k.video.Write(unit)
 	if k.begins {
 		k.begins = false
-		say("stream begins, flags %d", flags)
+		_ = k.video.Truncate(0)
+		report("stream begins, flags %d", flags)
+	}
+	if _, err := k.video.Write(unit); err != nil {
+		report("error: %v", err)
 	}
 	if now := reachOf(unit); now != k.reach {
 		k.reach = now
-		say("mouse x %d-%d y %d-%d", now.X.First, now.X.Last, now.Y.First, now.Y.Last)
+		report("mouse x %d-%d y %d-%d", now.X.First, now.X.Last, now.Y.First, now.Y.Last)
 	}
 }
 
 func (k *kvm) sendFile(id uint32) {
 	for may := min(k.credit, uint64(len(k.file))); k.sent < may; {
 		end := min(may, k.sent+mostInChunk)
-		k.tell(fileChunk, id, k.sent, k.file[k.sent:end])
+		k.sendMessage(fileChunk, id, k.sent, k.file[k.sent:end])
 		k.sent = end
 	}
 }
@@ -277,7 +283,7 @@ func reachOf(unit []byte) reach {
 	return r
 }
 
-// at is the position for a point of the picture, as jetkvm-desktop rounds it.
+// at is the position after this fraction of the span, to the nearest one.
 func (s span) at(fraction float64) uint16 {
 	return uint16(math.Round(float64(s.First) + fraction*float64(s.Last-s.First)))
 }

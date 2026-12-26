@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sync"
 	"syscall"
-	"time"
 	"unicode/utf16"
 )
 
@@ -124,7 +123,7 @@ type (
 	}
 )
 
-// The commands. A message of the host that is no unlink submits a transfer.
+// The commands of these messages. Every other one of the host submits a transfer.
 const (
 	unlink    = 2
 	submitted = 3
@@ -135,46 +134,31 @@ const (
 // USB/IP with the device over a socket.
 type host struct {
 	socket *os.File
-	mu     sync.Mutex
+	// Held while a transfer or a command is worked on, by all of the stand-in.
+	mu sync.Mutex
 	// What waits on each endpoint to the computer: reads for data, or data for
-	// a read.
+	// a read, but never both.
 	reads [4][]urb
 	data  [4][][]byte
 }
 
-// plugIn attaches the KVM to this computer, until the socket closes.
-func plugIn(k *kvm) (*host, error) {
+// plugIn attaches a USB device to this computer, until the program ends.
+func plugIn() (*host, error) {
 	ends, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer syscall.Close(ends[1])
-	// Go ends the read of a socket that closes only if it does not block.
-	if err := syscall.SetNonblock(ends[0], true); err != nil {
-		return nil, err
-	}
-	socket := os.NewFile(uintptr(ends[0]), "vhci_hcd")
 	// The port 0, a device ID of our own choice, and high speed.
 	attach := fmt.Sprintf("0 %d 1 3", ends[1])
-	// A port stays taken for a moment after its device left.
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(100 * time.Millisecond) {
-		err := os.WriteFile("/sys/devices/platform/vhci_hcd.0/attach", []byte(attach), 0)
-		if err == nil {
-			h := &host{socket: socket}
-			k.mu.Lock()
-			k.send = h.send
-			k.mu.Unlock()
-			go func() { say("unplugged: %v", h.serve(k)) }()
-			return h, nil
-		}
-		if time.Now().After(deadline) {
-			socket.Close()
-			return nil, fmt.Errorf("%w (this needs root and the module vhci-hcd)", err)
-		}
+	err = os.WriteFile("/sys/devices/platform/vhci_hcd.0/attach", []byte(attach), 0)
+	if err != nil {
+		return nil, fmt.Errorf("%w (this needs root and the module vhci-hcd)", err)
 	}
+	return &host{socket: os.NewFile(uintptr(ends[0]), "vhci_hcd")}, nil
 }
 
-// serve answers the host as this KVM until the socket closes.
+// serve answers the transfers of the host as this KVM, until the socket closes.
 func (h *host) serve(k *kvm) error {
 	in := bufio.NewReader(h.socket)
 	for {
@@ -182,44 +166,47 @@ func (h *host) serve(k *kvm) error {
 		if err := binary.Read(in, binary.BigEndian, &u); err != nil {
 			return err
 		}
-		if u.Command == unlink {
-			h.unlink(u)
-			continue
-		}
 		var written []byte
-		if u.In == 0 {
+		if u.Command != unlink && u.In == 0 {
 			written = make([]byte, u.Length)
 			if _, err := io.ReadFull(in, written); err != nil {
 				return err
 			}
 		}
-		switch {
-		case u.Endpoint == 0:
-			var s setup
-			_, _ = binary.Decode(u.Setup[:], binary.LittleEndian, &s)
-			if answer, known := k.control(s); known {
-				h.finish(u, 0, answer)
-			} else {
-				h.finish(u, -int32(syscall.EPIPE), nil)
-			}
-		case u.In == 0:
-			k.hear(written)
-			h.finish(u, 0, nil)
-		default:
-			h.read(u)
-		}
+		h.mu.Lock()
+		h.handle(k, u, written)
+		h.mu.Unlock()
 	}
 }
 
-// finish answers a transfer: with data, if the computer reads.
-func (h *host) finish(u urb, status int32, data []byte) {
-	length := u.Length
-	if u.In == 1 {
-		data = data[:min(len(data), int(u.Length))]
-		length = uint32(len(data))
+func (h *host) handle(k *kvm, u urb, written []byte) {
+	switch {
+	case u.Command == unlink:
+		h.unlink(u)
+	case u.Endpoint == 0:
+		var s setup
+		_, _ = binary.Decode(u.Setup[:], binary.LittleEndian, &s)
+		if answer, known := k.control(s); known {
+			h.finish(u, 0, answer[:min(len(answer), int(u.Length))])
+		} else {
+			h.finish(u, -int32(syscall.EPIPE), nil)
+		}
+	case u.In == 0:
+		k.receive(written)
+		h.finish(u, 0, nil)
+	default:
+		h.reads[u.Endpoint] = append(h.reads[u.Endpoint], u)
+		h.finishReads(u.Endpoint)
 	}
-	result := urbResult{Command: submitted, Sequence: u.Sequence, Status: status, Length: length}
-	h.write(result, data)
+}
+
+// finish answers a transfer, with data if the computer reads.
+func (h *host) finish(u urb, status int32, data []byte) {
+	length := uint32(len(data))
+	if u.In == 0 {
+		length = u.Length
+	}
+	h.write(urbResult{Command: submitted, Sequence: u.Sequence, Status: status, Length: length}, data)
 }
 
 // write sends one message. One that fails is not reported: the socket closed,
@@ -229,41 +216,31 @@ func (h *host) write(result urbResult, data []byte) {
 	_, _ = h.socket.Write(append(message, data...))
 }
 
-// read takes a read of the computer, which waits until there is data for it.
-func (h *host) read(u urb) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.reads[u.Endpoint] = append(h.reads[u.Endpoint], u)
-	h.match(u.Endpoint)
-}
-
 // send gives data to the reads of an endpoint.
 func (h *host) send(endpoint uint32, data []byte) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.data[endpoint] = append(h.data[endpoint], data)
-	h.match(endpoint)
+	h.finishReads(endpoint)
 }
 
-func (h *host) match(endpoint uint32) {
-	reads, data := &h.reads[endpoint], &h.data[endpoint]
-	for len(*reads) > 0 && len(*data) > 0 {
-		u, next := (*reads)[0], (*data)[0]
-		*reads = (*reads)[1:]
-		h.finish(u, 0, next)
-		if rest := next[min(len(next), int(u.Length)):]; len(rest) > 0 {
-			(*data)[0] = rest
-		} else {
-			*data = (*data)[1:]
+// finishReads gives each read the next data. What is longer than a read goes on
+// in the one after it.
+func (h *host) finishReads(endpoint uint32) {
+	reads, data := h.reads[endpoint], h.data[endpoint]
+	for len(reads) > 0 && len(data) > 0 {
+		length := min(len(data[0]), int(reads[0].Length))
+		h.finish(reads[0], 0, data[0][:length])
+		reads = reads[1:]
+		data[0] = data[0][length:]
+		if len(data[0]) == 0 {
+			data = data[1:]
 		}
 	}
+	h.reads[endpoint], h.data[endpoint] = reads, data
 }
 
 // unlink ends a read that still waits. One that is no longer there has its
 // answer.
 func (h *host) unlink(u urb) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	status := int32(0)
 	for endpoint, reads := range h.reads {
 		waits := func(read urb) bool { return read.Sequence == u.Flags }

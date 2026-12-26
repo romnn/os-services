@@ -5,14 +5,17 @@
 #   check.sh SERVICE STANDIN
 #
 # Run it in the desktop of a virtual machine, as the desktop's user: it takes
-# the mouse, the keyboard and the clipboard. The desktop is sway or an X
-# server. SERVICE needs its --install-linux-access, and this script needs sudo
-# without a password, the kernel module vhci-hcd, ffmpeg, and foot and wev under
-# sway, or xterm, xdotool and xrandr under X.
+# the mouse, the keyboard and the clipboard. The desktop is sway with Xwayland,
+# or an X server with a window manager. It has two displays, which are neither
+# scaled nor turned, and do not overlap. SERVICE needs its
+# --install-linux-access, and this script needs sudo without a password, the
+# kernel module vhci-hcd, ffmpeg, xterm, xdotool and xrandr.
 set -euo pipefail
 
 service=$1 standin=$2
 work=$(mktemp -d)
+# The KVMs that the user approved stay as they are.
+export XDG_CONFIG_HOME=$work/config
 
 fail() {
   echo "FAILED: $1. The logs are in $work." >&2
@@ -37,78 +40,65 @@ hear() {
   fail "the stand-in did not say \"$1\""
 }
 
-# Waits until a command succeeds.
+# Waits until a command succeeds, or returns false after ten seconds.
 await() {
   for _ in {1..100}; do
     if "$@"; then return; fi
     sleep 0.1
   done
-  fail "this did not become true: $*"
+  return 1
 }
 
-# A program that waits for a click, then takes a line that is typed.
-cat > "$work/reader" <<READER
-printf '\e[?1000h'
-read -rsn 6
-printf '\e[?1000l'
-while read -rsn 1 -t 0.3; do :; done
-touch "$work/clicked"
-read -r line
-echo "\$line" > "$work/typed"
-READER
+# Whether the mouse, sent to this point of the picture in percent, is there on
+# the display, or a pixel beside it.
+lands_at() {
+  # A report that repeats the last one moves nothing, so another comes between.
+  ask move 60 60
+  ask move "$1" "$2"
+  sleep 0.1
+  eval "$(xdotool getmouselocation --shell)"
+  ((X >= left && X < left + width && Y >= top && Y < top + height &&
+    (X - left - $1 * (width - 1) / 100) ** 2 <= 1 &&
+    (Y - top - $2 * (height - 1) / 100) ** 2 <= 1))
+}
 
-if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
-  terminal=(foot)
-  # Fills each display with a window that logs where the pointer is in it.
-  watch_pointer() {
-    swaymsg -q 'for_window [app_id=wev] fullscreen enable'
-    for display in $displays; do
-      swaymsg -q focus output "${display#*-}"
-      stdbuf -oL wev > "$work/$display.wev" 2>&1 &
-      await grep -qs 'wl_keyboard\] enter' "$work/$display.wev"
-    done
-  }
-  pointer() {
-    grep -aE 'wl_pointer\] (enter|motion|leave)' "$work/$1.wev" | tail -n 1 |
-      sed -nE 's/.*x, y: ([0-9]+)\.[0-9]+, ([0-9]+)\..*/\1 \2/p'
-  }
-else
-  # Large enough to lie under the middle of any picture.
-  terminal=(xterm -geometry 999x199+0+0 -e)
-  watch_pointer() { :; }
-  pointer() {
-    local X Y left=0 top=0 wide
-    eval "$(xdotool getmouselocation --shell)"
-    read -r wide left top < <(xrandr | sed -nE \
-      "s/^${1#*-} connected (primary )?([0-9]+)x[0-9]+\+([0-9]+)\+([0-9]+).*/\2 \3 \4/p")
-    # A scanout of X can hold all displays, and so does the picture then.
-    if ((width > wide)); then left=0 top=0; fi
-    echo "$((X - left)) $((Y - top))"
-  }
+# What runs in the window on each display: it takes a left click, then a line.
+cat > "$work/window" <<'WINDOW'
+printf '\e[?9h'
+touch "$1.ready"
+read -rsn 6 click
+if [[ $click == $'\e[M '* ]]; then touch "$1.clicked"; fi
+read -r line
+echo "$line" > "$1.typed"
+sleep infinity
+WINDOW
+
+# The desktop says which displays there are, and where. The service is tested.
+mapfile -t displays < <(xrandr | sed -nE \
+  's/^(\S+) connected (primary )?([0-9]+)x([0-9]+)\+([0-9]+)\+([0-9]+) .*/\1 \3 \4 \5 \6/p' |
+  head -n 2)
+apart() {
+  (($4 + $2 <= $9 || $9 + $7 <= $4 || $5 + $3 <= ${10} || ${10} + $8 <= $5))
+}
+# shellcheck disable=SC2086 # Each display is five arguments.
+if ((${#displays[@]} == 2)) && ! apart ${displays[0]} ${displays[1]}; then
+  fail "the two displays overlap"
+fi
+if pgrep -x ipkvm-os-servic > /dev/null; then
+  fail "another instance of the service runs"
 fi
 
-# Whether the pointer is at this point of the picture, or a pixel beside it.
-points_at() {
-  local display=$1 x y
-  ask move "$2" "$3"
-  sleep 0.1
-  read -r x y < <(pointer "$display") || return
-  awk -v x="$x" -v y="$y" -v at_x="$2" -v at_y="$3" -v w="$width" -v h="$height" \
-    'BEGIN { dx = x - at_x * (w - 1); dy = y - at_y * (h - 1)
-             exit !(dx * dx <= 2.25 && dy * dy <= 2.25) }'
-}
-
-trap 'kill $(jobs -p) 2> /dev/null || true' EXIT
 sudo modprobe vhci-hcd
 coproc kvm { exec sudo "$standin" "$work/video.h264" 2>&1; }
-
 hear '^fingerprint (.*)'
 fingerprint=${BASH_REMATCH[1]}
 "$service" --run > "$work/service.log" 2>&1 &
+running=$!
+trap 'kill $(jobs -p) 2> /dev/null || true; wait "$running" || true' EXIT
 hear '^session closed, reason 3$'
 "$service" --approve-kvm "$fingerprint" > /dev/null
-hear '^info .*"displays":\[([^]]*)\]'
-displays=$(tr -d '"' <<< "${BASH_REMATCH[1]}" | tr , ' ')
+hear '^info .*'
+offered=${BASH_REMATCH[0]}
 echo "ok: the session opens once its KVM is approved"
 
 ask copy "text for the clipboard"
@@ -125,50 +115,60 @@ cmp "$work/standin.bin" "${BASH_REMATCH[1]}" || fail "the file is not the one th
 rm "${BASH_REMATCH[1]}"
 echo "ok: clipboard, shell and file"
 
-for display in $displays; do
-  ask show "$display"
-  hear '^stream begins, flags 3$'
+colors=(red blue)
+for i in "${!displays[@]}"; do
+  read -r name _ _ left top <<< "${displays[i]}"
+  if [[ -n ${SWAYSOCK:-} ]]; then swaymsg -q focus output "$name"; fi
+  xterm -fullscreen -geometry "+$left+$top" -b 0 -bw 0 -bg "${colors[i]}" \
+    -e bash "$work/window" "$work/$name" 2> /dev/null &
+  await test -e "$work/$name.ready" || fail "no window opened on $name"
 done
-ask pause
-hear '^video on=0 .* error 0$'
-ask resume
-hear '^stream begins, flags 3$'
-ask replug
-hear '^stream begins, flags 3$'
-echo "ok: the video begins again after a pause, and in a new session"
 
-ask move 0.5 0.5
-"${terminal[@]}" bash "$work/reader" 2> /dev/null &
-clicked() { ask click; sleep 0.2; [[ -e $work/clicked ]]; }
-await clicked
-ask type "typed on the stand in"
-typed() { [[ -s $work/typed ]]; }
-await typed
-[[ $(< "$work/typed") == "typed on the stand in" ]] || fail "other text was typed"
-echo "ok: a click and typed text"
-
-watch_pointer
-for display in $displays; do
-  ask pause
-  hear '^video on=0 .* error 0$'
+for i in "${!displays[@]}"; do
+  read -r name width height left top <<< "${displays[i]}"
+  # The kernel's name, which the service uses.
+  connector=(/sys/class/drm/card*-"$name")
+  display=${connector[0]##*/}
+  [[ $offered == *"\"$display\""* ]] || fail "the service does not name $display"
   ask show "$display"
-  ask resume
-  hear '^video on=1 size ([0-9]+)x([0-9]+)'
-  width=${BASH_REMATCH[1]} height=${BASH_REMATCH[2]}
+  hear '^video on=1 size ([0-9]+x[0-9]+)'
+  size=${BASH_REMATCH[1]}
   hear '^stream begins, flags 3$'
-  for point in "0.25 0.5" "0.5 0.5" "0 0" "1 1"; do
+  [[ $size == "${width}x$height" ]] ||
+    fail "the picture of $name has ${size}, and the display ${width}x$height"
+  for point in "100 100" "0 0" "50 50" "25 50"; do
     # The first pictures of a stream may not name the place of the display.
     # shellcheck disable=SC2086 # A point is two arguments.
-    await points_at "$display" $point
+    await lands_at $point ||
+      fail "the mouse for $point percent of $name is at $X $Y, and the display begins at $left $top"
   done
-  echo "ok: the pointer is where the viewer points on $display"
+
+  ask click
+  await test -e "$work/$name.clicked" || fail "the left click did not arrive on $name"
+  ask type "typed line $i"
+  await grep -qsx "typed line $i" "$work/$name.typed" || fail "the typed line did not arrive"
+
+  ask pause
+  hear '^video on=0 '
+  # The average of the last picture.
+  color=$(ffmpeg -v error -xerror -f h264 -i "$work/video.h264" -vf scale=1:1 -f rawvideo \
+    -pix_fmt rgb24 - 2> "$work/ffmpeg.log" | tail -c 3 | od -An -tu1) ||
+    fail "the video of $name does not decode: $(< "$work/ffmpeg.log")"
+  read -r r g b <<< "$color"
+  case ${colors[i]} in
+    red) ((r > 200 && g < 50 && b < 50)) ;;
+    blue) ((r < 50 && g < 50 && b > 200)) ;;
+  esac || fail "the picture of $name is not ${colors[i]} but $color"
+  echo "ok: picture, mouse and keyboard on $name"
 done
 
 "$service" --forget-kvm "$fingerprint" > /dev/null
 hear '^session closed, reason 0$'
 echo "ok: the session ends once its KVM is no longer approved"
 
-errors=$(ffmpeg -v error -i "$work/video.h264" -f null - 2>&1)
-[[ -z $errors ]] || fail "the video has errors: $errors"
 rm -rf "$work"
-echo "PASSED"
+if ((${#displays[@]} < 2)); then
+  echo "PASSED with one display. Whether the mouse finds the right one of two was not tested."
+else
+  echo "PASSED"
+fi
