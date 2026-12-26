@@ -315,7 +315,7 @@ impl<'a> Viewer<'a> {
                 self.track = Some(media.mid);
                 self.start_video()?;
             }
-            Event::MediaAdded(media) => {
+            Event::MediaAdded(media) if media.direction.is_sending() => {
                 self.sound_track = Some(media.mid);
                 self.start_sound()?;
             }
@@ -480,8 +480,8 @@ impl<'a> Viewer<'a> {
         let id = call.get("id")?;
         let result = match (call["method"].as_str()?, &mut self.phase) {
             ("getVideoState", _) => Ok(self.video_state()),
-            // This is no USB device, and so none that plays back what the
-            // viewer plays.
+            // A KVM is also a sound card of the computer it is plugged into,
+            // which the viewer must not play on. This service is not.
             ("getUsbConfig", _) => Ok(Value::Null),
             ("getAudioConfig", _) => Ok(json!({"enabled": sound::is_available()})),
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
@@ -653,17 +653,18 @@ impl<'a> Viewer<'a> {
     }
 
     fn send_sound(&mut self) -> Result<(), Box<dyn Error>> {
-        while let Phase::Showing { sound, .. } = &self.phase {
-            let Some((payload, packet)) = sound
-                .as_ref()
-                .and_then(|(payload, sound)| Some((*payload, sound.next()?)))
-            else {
+        while let Phase::Showing {
+            sound: Some((payload, sound)),
+            ..
+        } = &self.phase
+        {
+            let Some(packet) = sound.next() else {
                 break;
             };
             let time = MediaTime::new(packet.position, Frequency::FORTY_EIGHT_KHZ);
             let writer = self.sound_track.and_then(|track| self.rtc.writer(track));
             let writer = writer.ok_or("the viewer takes no more sound")?;
-            writer.write(payload, Instant::now(), time, packet.data)?;
+            writer.write(*payload, Instant::now(), time, packet.data)?;
             self.drain()?;
         }
         Ok(())

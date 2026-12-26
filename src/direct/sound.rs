@@ -4,13 +4,13 @@
 //! The computer's own speakers go on playing. The sound is captured in full
 //! quality and encoded with Opus, in its mode with the least delay.
 
-mod linux;
+mod pulse;
 
 use crate::video::kms::now_us;
-pub use linux::is_available;
-use linux::Capture;
 use mio::Waker;
 use opus_rs::{Application, OpusEncoder};
+pub use pulse::is_available;
+use pulse::Capture;
 use std::{
     error::Error,
     sync::{mpsc, Arc, Weak},
@@ -29,7 +29,10 @@ const PACKET_FRAMES: usize = RATE as usize / 100;
 /// Transparent for stereo in packets this short.
 const BITS_PER_SECOND: i32 = 160_000;
 /// The largest packet Opus makes.
-const MOST_BYTES: usize = 1_275;
+const MOST_BYTES: usize = 1_276;
+/// The packets that wait for the network at most. Later ones are dropped, since
+/// sound that comes late is worse than a gap.
+const MOST_WAITING: usize = 8;
 /// How many silent packets are sent before the sending pauses. Viewers know
 /// this from a KVM, which pauses after 100 ms.
 const SILENT_PACKETS: u32 = 10;
@@ -48,7 +51,7 @@ pub struct Sound {
 /// The thread's end of a viewer's sound.
 pub struct Session {
     viewer: Weak<()>,
-    packets: mpsc::Sender<Packet>,
+    packets: mpsc::SyncSender<Packet>,
 }
 
 /// One encoded packet.
@@ -61,7 +64,7 @@ pub struct Packet {
 
 impl Sound {
     pub fn new() -> (Self, Session) {
-        let (sender, packets) = mpsc::channel();
+        let (sender, packets) = mpsc::sync_channel(MOST_WAITING);
         let viewer = Arc::new(());
         let session = Session {
             viewer: Arc::downgrade(&viewer),
@@ -122,7 +125,7 @@ impl Session {
         while !self.abandoned() {
             capture.read(&mut samples)?;
             for packet in encoder.encode(&mut samples)? {
-                if self.packets.send(packet).is_ok() {
+                if self.packets.try_send(packet).is_ok() {
                     let _ = waker.wake();
                 }
             }
