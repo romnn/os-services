@@ -436,12 +436,10 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
   // import or encoder this machine cannot do should fail the open, not frame
   // one. Drawing the first frame proves that EGL imports the scanout.
   const char *node = self->capture.lib->render_node(self->capture.ctx);
-  const bool adopted = self->capture.adopt(first.desc);
+  self->capture.adopt(first.desc);
   self->width = self->capture.width;
   self->height = self->capture.height;
-  if (!adopted) {
-    *failure = KMS_PIPELINE_FAILED;
-  } else if (!self->gl.init(node, 3) || !make_target(self)) {
+  if (!self->gl.init(node, 3) || !make_target(self)) {
     LOG_ERROR(std::string("EGL on ") + (node ? node : "no render node") +
               " failed");
     *failure = KMS_PIPELINE_FAILED;

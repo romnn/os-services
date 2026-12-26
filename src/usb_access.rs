@@ -83,11 +83,10 @@ impl UsbAccess {
             return false;
         }
         self.declined = None;
-        let Some(program) = installer(std::env::var_os("APPIMAGE"), std::env::current_exe().ok())
-        else {
+        let Some(program) = this_program() else {
             return false;
         };
-        let command = terminal_command(&program);
+        let command = terminal_command(&program, linux::ACCESS_FLAG);
         let waiting = || {
             !shutdown.load(Ordering::Relaxed)
                 && protocol::attached_interfaces() == attached
@@ -185,11 +184,10 @@ pub fn offer_helper_update(shutdown: Arc<AtomicBool>) {
     if linux::helper() != linux::Helper::Older {
         return;
     }
-    let Some(program) = installer(std::env::var_os("APPIMAGE"), std::env::current_exe().ok())
-    else {
+    let Some(program) = this_program() else {
         return;
     };
-    let command = terminal_command(&program);
+    let command = terminal_command(&program, linux::ACCESS_FLAG);
     eprintln!(
         "ipkvm-os-services: the installed capture helper is older than this service; \
          to update it, run: {command}"
@@ -209,6 +207,15 @@ pub fn offer_helper_update(shutdown: Arc<AtomicBool>) {
     });
 }
 
+/// The command that installs the capture helper of this build, for a message.
+pub fn capture_command() -> Option<String> {
+    this_program().map(|program| terminal_command(&program, linux::CAPTURE_ACCESS_FLAG))
+}
+
+fn this_program() -> Option<PathBuf> {
+    installer(std::env::var_os("APPIMAGE"), std::env::current_exe().ok())
+}
+
 /// The program pkexec runs. pkexec needs an absolute path. An AppImage runs
 /// from a temporary mount, so it is the image, which may be on a read-only
 /// disc.
@@ -219,13 +226,9 @@ fn installer(appimage: Option<OsString>, executable: Option<PathBuf>) -> Option<
         .or(executable)
 }
 
-/// The command that does the same install from a terminal.
-fn terminal_command(program: &Path) -> String {
-    format!(
-        "sudo {} {}",
-        shell_quote(&program.to_string_lossy()),
-        linux::ACCESS_FLAG
-    )
+/// The command that does the install of `flag` from a terminal.
+fn terminal_command(program: &Path, flag: &str) -> String {
+    format!("sudo {} {flag}", shell_quote(&program.to_string_lossy()))
 }
 
 /// `text` as one word for a POSIX shell.
@@ -328,11 +331,14 @@ mod tests {
     #[test]
     fn the_terminal_command_survives_a_shell() {
         assert_eq!(
-            terminal_command(Path::new("/usr/bin/ipkvm-os-services")),
+            terminal_command(Path::new("/usr/bin/ipkvm-os-services"), linux::ACCESS_FLAG),
             "sudo /usr/bin/ipkvm-os-services --install-linux-access"
         );
         assert_eq!(
-            terminal_command(Path::new("/media/user/OS Services/x.AppImage")),
+            terminal_command(
+                Path::new("/media/user/OS Services/x.AppImage"),
+                linux::ACCESS_FLAG
+            ),
             "sudo '/media/user/OS Services/x.AppImage' --install-linux-access"
         );
         assert_eq!(shell_quote("/home/o'brien/x"), r"'/home/o'\''brien/x'");

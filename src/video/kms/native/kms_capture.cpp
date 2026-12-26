@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <string>
@@ -255,21 +254,12 @@ void KmsCapture::close() {
   ctx = nullptr;
 }
 
-bool KmsCapture::adopt(const drmtap_dmabuf_desc &desc) {
+void KmsCapture::adopt(const drmtap_dmabuf_desc &desc) {
   width = int(desc.width);
   height = int(desc.height);
   fourcc = desc.format;
   modifier = desc.modifier;
   opened_modifier = desc.modifier;
-  // A later grab is refused unless it has this size and format; one with
-  // another modifier measures its buffer again (grab).
-  off_t size = lseek(desc.dma_buf_fd, 0, SEEK_END);
-  if (size < 0) {
-    LOG_ERROR("dma-buf size query failed");
-    return false;
-  }
-  buffer_size = size_t(size);
-  return true;
 }
 
 void KmsCapture::start_pacing(int fps) {
@@ -315,20 +305,10 @@ int32_t KmsCapture::grab(KmsFrame &frame) {
   // An X server flips between its screen pixmap and a flip buffer of the
   // same size and format with another tiling modifier, for example when a
   // window goes full screen or a flip fails. Each frame carries its own
-  // modifier into the encoder's import, so the stream goes on and only the
-  // buffer's size is measured again. An import that fails while the
-  // modifier is not the one the pipeline was built with rebuilds the
-  // pipeline.
-  if (frame.desc.modifier != modifier) {
-    off_t size = lseek(frame.desc.dma_buf_fd, 0, SEEK_END);
-    if (size < 0) {
-      release(frame);
-      LOG_ERROR("dma-buf size query failed");
-      return KMS_PULL_SCANOUT_CHANGED;
-    }
-    modifier = frame.desc.modifier;
-    buffer_size = size_t(size);
-  }
+  // modifier into the encoder's import, so the stream goes on. An import that
+  // fails while the modifier is not the one the pipeline was built with
+  // rebuilds the pipeline.
+  modifier = frame.desc.modifier;
   return KMS_PULL_ENCODED;
 }
 

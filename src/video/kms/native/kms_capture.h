@@ -133,7 +133,6 @@ struct KmsCapture {
   // The modifier the pipeline was built with. While frames carry another, a
   // failed import rebuilds the pipeline.
   uint64_t opened_modifier = 0;
-  size_t buffer_size = 0;
   std::chrono::steady_clock::time_point next_frame;
   std::chrono::microseconds period{0};
 
@@ -155,8 +154,7 @@ struct KmsCapture {
                       KmsFrame &first);
   void close();
   // Takes the geometry, format and modifier of `desc` as the pipeline's.
-  // False when the dma-buf size cannot be read.
-  bool adopt(const drmtap_dmabuf_desc &desc);
+  void adopt(const drmtap_dmabuf_desc &desc);
   // Grabs are paced at `fps`, starting now.
   void start_pacing(int fps);
   // A new rate takes effect at once: a frame due after one period of the

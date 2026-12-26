@@ -6,6 +6,7 @@
 
 use super::target::{probe_targets, AccessUnit, Capture};
 use crate::protocol::VideoCodec;
+use crate::usb_access::capture_command;
 use crate::video::{display::CaptureTarget, pointer::Reach};
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
@@ -227,8 +228,11 @@ impl fmt::Display for KmsFailure {
                 "this account may not open the GPU's render node; add it to the render group"
             }
             Self::HelperOlder => {
-                "the installed capture helper is older than this service; update it in the \
-                 dialog, or with the command in this log"
+                f.write_str("the installed capture helper is older than this service")?;
+                return match capture_command() {
+                    Some(command) => write!(f, "; to update it, run: {command}"),
+                    None => Ok(()),
+                };
             }
         })
     }

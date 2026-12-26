@@ -8,6 +8,7 @@
 // Mesa, still converts: the NV12 frame then comes to memory and OpenH264
 // encodes it (openh264.h).
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -172,7 +173,8 @@ KmsOpenFailure build_frames(KmsEncoder *self, const drmtap_dmabuf_desc &desc) {
     log_av_error("PRIME frames init", ret);
     return KMS_PIPELINE_FAILED;
   }
-  return self->capture.adopt(desc) ? KMS_OPENED : KMS_PIPELINE_FAILED;
+  self->capture.adopt(desc);
+  return KMS_OPENED;
 }
 
 // H.264 with OpenH264, for a driver without an H.264 encoder.
@@ -434,17 +436,17 @@ class RetargetScope {
 // and the buffer lives as long as the filter graph holds the frame.
 bool wrap_prime_frame(KmsEncoder *self, const drmtap_dmabuf_desc &desc,
                       AVFrame *frame) {
-  int fd = dup(desc.dma_buf_fd);
+  const off_t size = lseek(desc.dma_buf_fd, 0, SEEK_END);
+  const int fd = size < 0 ? -1 : fcntl(desc.dma_buf_fd, F_DUPFD_CLOEXEC, 0);
   if (fd < 0) {
-    LOG_ERROR("dma-buf fd dup failed");
+    LOG_ERROR("dma-buf size query or duplicate failed");
     return false;
   }
-  size_t size = self->capture.buffer_size;
   auto prime = static_cast<AVDRMFrameDescriptor *>(
       av_mallocz(sizeof(AVDRMFrameDescriptor)));
   prime->nb_objects = 1;
   prime->objects[0].fd = fd;
-  prime->objects[0].size = size;
+  prime->objects[0].size = size_t(size);
   prime->objects[0].format_modifier = desc.modifier;
   prime->nb_layers = 1;
   prime->layers[0].format = prime_format(desc.format);
@@ -473,6 +475,22 @@ bool wrap_prime_frame(KmsEncoder *self, const drmtap_dmabuf_desc &desc,
                    std::chrono::steady_clock::now().time_since_epoch())
                    .count();
   return true;
+}
+
+// Imports the grabbed scanout as a VAAPI surface. Returns 0 with `prime_frame`
+// and `vaapi_frame` held, or an FFmpeg error with neither.
+int import_scanout(KmsEncoder *self, const drmtap_dmabuf_desc &desc) {
+  if (!wrap_prime_frame(self, desc, self->prime_frame))
+    return AVERROR(EIO);
+  int ret = av_buffersrc_add_frame_flags(self->source, self->prime_frame, AV_BUFFERSRC_FLAG_KEEP_REF);
+  if (ret >= 0)
+    ret = av_buffersink_get_frame(self->sink, self->vaapi_frame);
+  if (ret < 0) {
+    if (ret != AVERROR(EAGAIN))
+      log_av_error("scanout import", ret);
+    av_frame_unref(self->prime_frame);
+  }
+  return ret;
 }
 
 // Brings the composited NV12 frame to memory and encodes it with OpenH264.
@@ -519,9 +537,15 @@ void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, const cha
     destroy(self);
     return nullptr;
   }
+  self->packet = av_packet_alloc();
+  self->prime_frame = av_frame_alloc();
+  self->vaapi_frame = av_frame_alloc();
+  self->composited_frame = av_frame_alloc();
+  self->download = av_frame_alloc();
   // The scanout's geometry, format and modifier fix the whole pipeline, so
   // everything is built here rather than off the first streamed frame: an
-  // encoder this machine cannot open should fail the open, not frame one.
+  // import or encoder this machine cannot do should fail the open, not frame
+  // one.
   *failure = build_frames(self, first.desc);
   if (*failure == KMS_OPENED) {
     self->output_width = self->capture.width;
@@ -543,16 +567,17 @@ void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, const cha
     }
     *failure = build_graph(self);
   }
+  if (*failure == KMS_OPENED) {
+    if (import_scanout(self, first.desc) < 0)
+      *failure = KMS_FORMAT_UNSUPPORTED;
+    av_frame_unref(self->prime_frame);
+    av_frame_unref(self->vaapi_frame);
+  }
   self->capture.release(first);
   if (*failure != KMS_OPENED) {
     destroy(self);
     return nullptr;
   }
-  self->packet = av_packet_alloc();
-  self->prime_frame = av_frame_alloc();
-  self->vaapi_frame = av_frame_alloc();
-  self->composited_frame = av_frame_alloc();
-  self->download = av_frame_alloc();
   self->capture.start_pacing(self->fps);
   return self;
 }
@@ -613,25 +638,14 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
   if (pull != KMS_PULL_ENCODED)
     return pull;
   const bool other_modifier = self->capture.other_modifier();
-  bool wrapped = wrap_prime_frame(self, grabbed.desc, self->prime_frame);
+  int ret = import_scanout(self, grabbed.desc);
   self->capture.release(grabbed);
-  if (!wrapped)
-    return -2;
-
-  uint64_t pts_us = uint64_t(self->prime_frame->pts);
-  int ret = av_buffersrc_add_frame_flags(self->source, self->prime_frame, AV_BUFFERSRC_FLAG_KEEP_REF);
   if (ret < 0) {
-    log_av_error("filter input", ret);
-    return other_modifier ? KMS_PULL_SCANOUT_CHANGED : -5;
-  }
-  ret = av_buffersink_get_frame(self->sink, self->vaapi_frame);
-  if (ret < 0) {
-    if (ret != AVERROR(EAGAIN))
-      log_av_error("filter output", ret);
     return ret == AVERROR(EAGAIN) ? KMS_PULL_IDLE
            : other_modifier       ? KMS_PULL_SCANOUT_CHANGED
                                   : -6;
   }
+  const uint64_t pts_us = uint64_t(self->prime_frame->pts);
 
   drmtap_cursor_info cursor = {};
   ret = self->capture.lib->get_cursor(self->capture.ctx, &cursor);
