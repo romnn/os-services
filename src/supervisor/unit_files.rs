@@ -42,7 +42,7 @@ impl Service {
 
 /// The systemd user unit that starts the service with the graphical session.
 /// It skips system accounts, such as the display manager's login screen,
-/// which would otherwise claim the KVM before anyone logs in.
+/// which would otherwise run the service before anyone logs in.
 #[cfg(any(target_os = "linux", test))]
 pub fn systemd_unit(service: Service, executable: &str) -> Result<String, &'static str> {
     // systemd refuses a command path that contains one of these characters,

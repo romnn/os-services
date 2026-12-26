@@ -398,9 +398,14 @@ mod platform {
     /// the resolved path is gone after the next update.
     fn started_as() -> Result<PathBuf, Box<dyn Error>> {
         let resolved = std::env::current_exe()?;
-        // SAFETY: the kernel hands every program the path that it was started
+        // SAFETY: this reads a list that the kernel gave to the program.
+        let path = unsafe { libc::getauxval(libc::AT_EXECFN) } as *const c_char;
+        if path.is_null() {
+            return Ok(resolved);
+        }
+        // SAFETY: the kernel puts the path there that the program was started
         // by, as a string that stays for as long as the program runs.
-        let path = unsafe { CStr::from_ptr(libc::getauxval(libc::AT_EXECFN) as *const c_char) };
+        let path = unsafe { CStr::from_ptr(path) };
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
         let link = path
             .parent()

@@ -44,29 +44,29 @@ pub fn may_listen_on(ip: IpAddr) -> bool {
 #[derive(Debug, PartialEq)]
 pub struct Place {
     pub ip: IpAddr,
-    /// The number of the interface that has the address. Tailscale makes a new
-    /// interface when it starts again.
-    interface: u32,
+    /// The number of Tailscale's interface, which makes a new one when it
+    /// starts again. None for a loopback address, which is always there.
+    interface: Option<u32>,
 }
 
 /// The place at `ip`, or else at this computer's address in its tailnet.
 pub fn place(ip: Option<IpAddr>) -> io::Result<Place> {
-    let addresses = getifaddrs()?.filter_map(|interface| {
-        let address = interface.address?;
-        let v4 = address.as_sockaddr_in().map(|address| address.ip().into());
-        let ip: IpAddr = v4.or_else(|| Some(address.as_sockaddr_in6()?.ip().into()))?;
-        let is_tailnets = interface.interface_name == INTERFACE && in_tailnet(ip);
-        (is_tailnets || ip.is_loopback()).then_some((ip, interface.interface_name))
-    });
-    let found = match ip {
-        Some(ip) => addresses.into_iter().find(|(other, _)| *other == ip),
+    if let Some(ip) = ip.filter(IpAddr::is_loopback) {
+        let interface = None;
+        return Ok(Place { ip, interface });
+    }
+    let ip = getifaddrs()?
+        .filter(|interface| interface.interface_name == INTERFACE)
+        .filter_map(|interface| {
+            let address = interface.address?;
+            let v4 = address.as_sockaddr_in().map(|address| address.ip().into());
+            v4.or_else(|| Some(address.as_sockaddr_in6()?.ip().into()))
+        })
+        .filter(|own| in_tailnet(*own) && ip.is_none_or(|ip| ip == *own))
         // People know the IPv4 address.
-        None => addresses
-            .filter(|(ip, _)| !ip.is_loopback())
-            .min_by_key(|(ip, _)| ip.is_ipv6()),
-    };
-    let (ip, name) = found.ok_or_else(|| io::Error::other("waiting for Tailscale"))?;
-    let interface = if_nametoindex(name.as_str())?;
+        .min_by_key(IpAddr::is_ipv6)
+        .ok_or_else(|| io::Error::other("waiting for Tailscale"))?;
+    let interface = Some(if_nametoindex(INTERFACE)?);
     Ok(Place { ip, interface })
 }
 
@@ -142,6 +142,15 @@ mod tests {
         ] {
             assert!(!may_listen_on(ip(refused)), "{refused}");
         }
+    }
+
+    #[test]
+    fn every_loopback_address_is_there() {
+        for there in ["127.0.0.1", "127.0.0.2", "::1"] {
+            assert_eq!(place(Some(ip(there))).unwrap().ip, ip(there));
+        }
+        // An address that no tailnet gives to this computer.
+        assert!(place(Some(ip("100.127.255.254"))).is_err());
     }
 
     #[test]
