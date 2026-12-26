@@ -10,6 +10,7 @@ use crate::video::FIRST_FRAME_TIMEOUT;
 use mio::Waker;
 use std::{
     error::Error,
+    io,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -20,6 +21,8 @@ use std::{
 const FPS: i32 = 60;
 /// How long to wait before a display that changed is captured again.
 const REOPEN_DELAY: Duration = Duration::from_millis(100);
+/// How often to look for a display while none shows a picture.
+const DISPLAY_POLL: Duration = Duration::from_secs(1);
 
 /// The network's order for the next picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,7 +133,9 @@ impl Stream {
         let Ok(mut order) = self.orders.recv() else {
             return Ok(());
         };
-        let display = display()?;
+        let Some(display) = self.wait_for_display()? else {
+            return Ok(());
+        };
         loop {
             let opened = self.open(&display, order.kbps);
             let Some((mut capture, began)) = opened.map_err(|failure| failure.to_string())? else {
@@ -148,6 +153,21 @@ impl Stream {
                 }
             }
         }
+    }
+
+    /// Waits until a display shows a picture, which none does while they
+    /// sleep: the viewer can use the rest meanwhile, such as a terminal. None
+    /// when the viewer is gone.
+    fn wait_for_display(&self) -> io::Result<Option<Display>> {
+        let mut found = display()?;
+        if found.is_none() {
+            eprintln!("direct: no display shows a picture; waiting for one");
+        }
+        while found.is_none() && !self.abandoned() {
+            thread::sleep(DISPLAY_POLL);
+            found = display()?;
+        }
+        Ok(found)
     }
 
     /// Whether the viewer is gone. Its channel tells even while an order is
@@ -270,11 +290,10 @@ enum Filled {
 }
 
 /// The display to show: the primary one, or else the first with a picture.
-fn display() -> Result<Display, Box<dyn Error>> {
+fn display() -> io::Result<Option<Display>> {
     let displays = Display::all()?;
     let online = displays.into_iter().filter(Display::is_online);
-    let display = online.min_by_key(|display| !display.is_primary());
-    Ok(display.ok_or("no display shows a picture")?)
+    Ok(online.min_by_key(|display| !display.is_primary()))
 }
 
 #[cfg(test)]
