@@ -200,10 +200,9 @@ impl Stream {
     ) -> Filled {
         let mut kbps = order.kbps;
         let mut began = Some(began);
-        let mut filled = Filled::Nothing;
         loop {
             if order.kbps != kbps && !capture.set_rate(FPS, order.kbps) {
-                return filled;
+                break;
             }
             kbps = order.kbps;
             let pictures = self.take(capture, order.keyframe);
@@ -211,12 +210,11 @@ impl Stream {
                 return Filled::ViewerLeft;
             }
             if pictures.is_empty() {
-                return filled;
+                break;
             }
             if let Some(began) = began.take() {
                 let _ = self.output.send(began);
             }
-            filled = Filled::UntilCaptureEnded;
             // The encoder can still hold a picture from before the keyframe.
             let keyframe = order.keyframe && !pictures.iter().any(|picture| picture.keyframe);
             if self.output.send(Output::Pictures(pictures)).is_err() {
@@ -228,6 +226,10 @@ impl Stream {
                 Err(_) => return Filled::ViewerLeft,
             }
             order.keyframe |= keyframe;
+        }
+        match began {
+            Some(_) => Filled::Nothing,
+            None => Filled::UntilCaptureEnded,
         }
     }
 
