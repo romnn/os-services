@@ -59,6 +59,10 @@ const DISMISSAL: Duration = Duration::from_secs(2);
 /// It sends more often even while nothing happens, and the connection counts
 /// as lost much later.
 const SILENCE: Duration = Duration::from_secs(4);
+/// How often the viewer hears of its video at least, even while there is no
+/// picture. A viewer that also has a KVM goes over to it when nothing arrives
+/// for two seconds, so a few of these can get lost.
+const REPORT_INTERVAL: Duration = Duration::from_millis(250);
 /// How long packets are sent before the thread looks after the rest of its
 /// work, with more of them due.
 const LONGEST_BURST: Duration = Duration::from_millis(5);
@@ -145,6 +149,7 @@ impl<'a> Viewer<'a> {
             .clear_codecs()
             .enable_h265(true)
             .enable_h264(true)
+            .set_rtcp_report_interval_video(REPORT_INTERVAL)
             .enable_bwe(Some(FIRST_ESTIMATE))
             // The mean of three seconds is too old to follow a network that
             // got slower.
