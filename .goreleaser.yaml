@@ -1,0 +1,55 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+# Releases the Linux program for Homebrew. It packs the files of the AppImage
+# in dist/, so both have the same program, libraries and notices. To try it:
+#   rm -rf dist && cargo xtask docker
+#   goreleaser release --snapshot --clean
+version: 2
+project_name: os-services
+# dist/ holds the AppImage.
+dist: target/goreleaser
+
+before:
+  hooks:
+    - packaging/linux/homebrew.sh
+
+builds:
+  - builder: rust
+    # The program finds its other files in ../lib.
+    binary: bin/ipkvm-os-services
+    targets: [x86_64-unknown-linux-gnu]
+    # The program is built already, and the hook put it where Cargo would.
+    tool: "true"
+    flags: [--package=ipkvm-os-services]
+
+archives:
+  - files:
+      - LICENSE
+      - src: target/x86_64-unknown-linux-gnu/release/squashfs-root/usr/lib
+        dst: lib
+      - src: target/x86_64-unknown-linux-gnu/release/squashfs-root/usr/share/doc
+        dst: share/doc
+
+release:
+  # A run that uploaded these and then failed to write the cask can run again.
+  replace_existing_artifacts: true
+  extra_files:
+    # Its licence asks for the source. The patches are in vendor/vcpkg/ports/ffmpeg.
+    - glob: target/x86_64-unknown-linux-gnu/release/ffmpeg-source.tar.gz
+
+homebrew_casks:
+  - description: Shows and controls the screen of this computer from another one
+    homepage: https://github.com/romnn/os-services
+    binaries: [bin/ipkvm-os-services]
+    caveats: |
+      How to set it up, and who can then control this computer:
+        https://github.com/romnn/os-services/blob/main/docs/direct.md#with-homebrew
+
+      After an upgrade, start the new version:
+        ipkvm-os-services --install-service --serve
+    commit_author:
+      name: romnn
+      email: contact@romnn.com
+    repository:
+      owner: romnn
+      name: homebrew-tap
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
