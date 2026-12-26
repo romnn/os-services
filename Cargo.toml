@@ -93,6 +93,7 @@ object = { version = "0.41", default-features = false, features = ["read_core", 
 zbus = { version = "6", default-features = false, features = ["default-rt"] }
 mio = { version = "1", features = ["net", "os-poll"] }
 socket2 = { version = "0.6", features = ["all"] }
+nix = { version = "0.31", default-features = false, features = ["net"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 base64 = "0.22"
 # The X keycodes of USB key usages.
