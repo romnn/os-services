@@ -583,7 +583,6 @@ mod platform {
         net::SocketAddr,
         path::PathBuf,
         process::Command,
-        sync::mpsc,
         thread,
         time::{Duration, Instant},
     };
@@ -592,14 +591,11 @@ mod platform {
     /// AppKit has the main thread meanwhile, as when the service has a KVM.
     pub fn serve(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
         super::limit_log_at(log_path(Service::Direct)?);
-        let (sender, served) = mpsc::channel();
-        crate::macos::run_with_event_loop(super::reopened, move || {
+        let served = crate::macos::run_with_event_loop(super::reopened, move || {
             crate::direct::permissions::ask();
-            let result = crate::direct::run(address).map_err(|error| error.to_string());
-            // The receiver stays until the end of this function.
-            let _ = sender.send(result);
+            crate::direct::run(address).map_err(|error| error.to_string())
         });
-        Ok(served.recv()??)
+        Ok(served?)
     }
 
     /// The file that launchd writes the output of a service to.
