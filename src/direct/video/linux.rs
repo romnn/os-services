@@ -31,13 +31,19 @@ impl Source {
     }
 }
 
-/// Opens the capture of `display` and its encoder.
-pub fn open(display: &Display, codec: VideoCodec, kbps: i32) -> Result<impl Capture, Failure> {
-    let opened = display.target().open(codec, FPS, kbps, GOP_FRAMES);
-    opened.map_err(|failure| Failure {
-        reason: failure.to_string(),
-        encoder_missing: failure == KmsFailure::EncoderUnavailable,
-    })
+/// Opens the capture of the display to show, and its encoder.
+pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Failure> {
+    let display = super::display().map_err(|error| Failure {
+        reason: error.to_string(),
+        encoder_missing: false,
+    })?;
+    match display.target().open(codec, FPS, kbps, GOP_FRAMES) {
+        Ok(capture) => Ok((display, capture)),
+        Err(failure) => Err(Failure {
+            reason: failure.to_string(),
+            encoder_missing: failure == KmsFailure::EncoderUnavailable,
+        }),
+    }
 }
 
 impl Capture for Box<dyn kms::Capture> {

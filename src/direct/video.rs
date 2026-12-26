@@ -152,16 +152,15 @@ impl Stream {
         let Ok(mut order) = self.orders.recv() else {
             return Ok(());
         };
-        let display = display()?;
         loop {
-            let Some((mut capture, began)) = self.open(&display, order.kbps)? else {
+            let Some((mut capture, began)) = self.open(order.kbps)? else {
                 return Ok(());
             };
             // A display that changed is captured again, but not one that
             // gave no picture at all.
             match self.fill(&mut order, &mut capture, began, waker) {
                 Filled::ViewerLeft => return Ok(()),
-                Filled::Nothing => return Err(format!("no picture from {}", display.name()).into()),
+                Filled::Nothing => return Err("the display gave no picture".into()),
                 Filled::UntilCaptureEnded => {
                     let _ = self.output.send(Output::Closed);
                     let _ = waker.wake();
@@ -180,14 +179,14 @@ impl Stream {
     /// Opens the display with the first codec that this computer has an
     /// encoder for, and says what to send with the first picture. None when
     /// the viewer is gone.
-    fn open(&self, display: &Display, kbps: i32) -> Result<Option<(impl Capture, Output)>, String> {
+    fn open(&self, kbps: i32) -> Result<Option<(impl Capture, Output)>, String> {
         let mut reason = String::new();
         for &codec in &self.codecs {
             if self.abandoned() {
                 return Ok(None);
             }
-            match platform::open(display, codec, kbps) {
-                Ok(capture) => {
+            match platform::open(codec, kbps) {
+                Ok((display, capture)) => {
                     let (width, height) = capture.size();
                     let (name, encoder) = (display.name(), capture.encoder_name());
                     eprintln!("direct: capturing {name} at {width}x{height} with {encoder}");
@@ -195,7 +194,7 @@ impl Stream {
                         codec,
                         width,
                         height,
-                        source: Source::new(display),
+                        source: Source::new(&display),
                     };
                     return Ok(Some((capture, began)));
                 }
@@ -285,7 +284,8 @@ enum Filled {
     ViewerLeft,
 }
 
-/// The display to show: the primary one, or else the first with a picture.
+/// The display to show now: the primary one, or else the first with a picture.
+/// Each capture looks anew, since the one before can be gone.
 fn display() -> Result<Display, Box<dyn Error>> {
     let displays = Display::all()?;
     let online = displays.into_iter().filter(Display::is_online);
