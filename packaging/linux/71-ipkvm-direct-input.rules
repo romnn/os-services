@@ -1,0 +1,7 @@
+# Lets the members of ipkvm-input enter keyboard and mouse input, which
+# `ipkvm-os-services --serve` does for a viewer. Every program that such a user
+# runs may then type and click anywhere on this computer.
+#
+# The option gives the access before the module is loaded, which happens when a
+# program opens the file.
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="ipkvm-input", MODE="0660", OPTIONS+="static_node=uinput"
