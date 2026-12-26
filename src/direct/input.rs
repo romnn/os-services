@@ -227,6 +227,12 @@ trait Device: Send {
     }
     /// Presses or releases the key with this USB usage, if there is one.
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>>;
+    /// Repeats the key that is held, when it is time to. Returns how long that
+    /// can wait the next time; None while there is nothing to repeat, and
+    /// always on a desktop that repeats keys itself.
+    fn repeat_key(&mut self) -> Result<Option<Duration>, Box<dyn Error>> {
+        Ok(None)
+    }
     /// Moves the pointer to a position within the bounds.
     fn point(&mut self, x: i32, y: i32) -> Result<(), Box<dyn Error>>;
     /// Presses or releases the button with this bit in a pointer report.
@@ -297,8 +303,8 @@ impl Desktop {
         Ok(bounds)
     }
 
-    /// Releases the keys and looks for the display when it is time to.
-    /// Returns how long that can wait the next time.
+    /// Releases the keys, repeats one and looks for the display when it is
+    /// time to. Returns how long that can wait the next time.
     fn do_what_is_due(&mut self) -> Result<Duration, Box<dyn Error>> {
         if self.keys_left() == Some(Duration::ZERO) {
             self.release_keys()?;
@@ -306,8 +312,10 @@ impl Desktop {
         if self.next_look <= Instant::now() {
             self.look()?;
         }
+        let repeat = self.device.repeat_key()?;
         let look = self.next_look.saturating_duration_since(Instant::now());
-        Ok(self.keys_left().map_or(look, |keys| keys.min(look)))
+        let waits = [self.keys_left(), repeat].into_iter().flatten();
+        Ok(waits.fold(look, Duration::min))
     }
 
     /// Enters what a HID message says; a message of another type is ignored.
