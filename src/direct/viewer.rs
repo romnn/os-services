@@ -123,6 +123,10 @@ pub struct Viewer<'a> {
     clipboard: Option<ClipboardCapabilities>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is one viewer at a time, and so one of these"
+)]
 enum Phase {
     /// The viewer connects, until this deadline.
     Setup { until: Instant },
