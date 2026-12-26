@@ -1523,6 +1523,7 @@ dependencies = [
  "mio",
  "nix 0.31.3",
  "nusb",
+ "objc2-app-kit",
  "object",
  "openh264-sys2",
  "openssl-sys",

@@ -36,7 +36,8 @@ use crate::{approval::PinStore, protocol::Fingerprint};
 use std::{error::Error, ffi::OsString};
 
 #[cfg(not(any(windows, target_os = "linux")))]
-const USAGE: &str = "usage: ipkvm-os-services [--run | --install-service | --uninstall-service | \
+const USAGE: &str = "usage: ipkvm-os-services [--run | --serve [<address:port>] | \
+                     --install-service | --uninstall-service | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 #[cfg(target_os = "linux")]
 const USAGE: &str = "usage: ipkvm-os-services [--run | --serve [<address:port>] | \
@@ -63,7 +64,7 @@ pub enum Action {
     Run,
     /// Serve a viewer over the network, without a KVM, until stopped: at this
     /// address, or else at this computer's address in its tailnet.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     Serve(Option<std::net::SocketAddr>),
     /// Ask this user's running sender to end its session and exit, and wait
     /// until it has. The registration stays, so the service starts again at
@@ -116,9 +117,9 @@ impl Action {
         match args[..] {
             [] => Ok(Self::Open),
             ["--run"] => Ok(Self::Run),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             ["--serve"] => Ok(Self::Serve(None)),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             ["--serve", address] => address
                 .parse()
                 .map(|address| Self::Serve(Some(address)))
@@ -163,7 +164,7 @@ impl Action {
                 result
             }
             Self::Run => Ok(()),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             Self::Serve(address) => platform::serve(address),
             Self::Version => {
                 println!("{}", crate::protocol::SENDER_VERSION);
@@ -579,10 +580,25 @@ mod platform {
 mod platform {
     use super::{run, unit_files, Error};
     use std::{
+        net::SocketAddr,
         process::Command,
+        sync::mpsc,
         thread,
         time::{Duration, Instant},
     };
+
+    /// Serves viewers over the network until the process is asked to stop.
+    /// AppKit has the main thread meanwhile, as when the service has a KVM.
+    pub fn serve(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
+        let (sender, served) = mpsc::channel();
+        crate::macos::run_with_event_loop(super::reopened, move || {
+            crate::direct::permissions::ask();
+            let result = crate::direct::run(address).map_err(|error| error.to_string());
+            // The receiver stays until the end of this function.
+            let _ = sender.send(result);
+        });
+        Ok(served.recv()??)
+    }
 
     pub fn install(enable: bool) -> Result<(), Box<dyn Error>> {
         let home = dirs::home_dir().ok_or("no home directory")?;

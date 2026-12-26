@@ -4,9 +4,13 @@
 //! The computer's own speakers go on playing. The sound is captured in full
 //! quality and encoded with Opus, in its mode with the least delay.
 
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "linux")]
 mod pulse;
 
+#[cfg(target_os = "macos")]
+use macos as platform;
 #[cfg(target_os = "linux")]
 use pulse as platform;
 
