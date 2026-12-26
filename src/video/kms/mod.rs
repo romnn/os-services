@@ -19,9 +19,9 @@ pub use target::{AccessUnit, Capture};
 use super::{
     annex_b::unit_has_parameter_sets,
     display::{CaptureTarget, Display},
-    pointer::Place,
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
+    wayland::Place,
     within_idr_holdoff, Captured, Configured, EncoderRequest, FramePacer, Pipeline, QualityTarget,
     FIRST_FRAME_TIMEOUT,
 };
@@ -74,7 +74,7 @@ struct Written {
 pub struct KmsPipeline {
     fault: FailureSlot,
     target: Option<CaptureTarget>,
-    /// Where the desktop has the display of a scanout.
+    /// Where a Wayland compositor has the display of a scanout.
     place: Option<Place>,
     live: Option<Live>,
     default_kbps: u32,
@@ -376,7 +376,10 @@ impl Pipeline for KmsPipeline {
         let target = CaptureTarget::for_display(&request.display)
             .map_err(|err| self.fault.record(err.to_string()))?;
         let backend = target.backend();
-        self.place = Place::follow(&request.display, &target);
+        self.place = match target {
+            CaptureTarget::Drm { .. } => Place::follow(&request.display),
+            CaptureTarget::X11 { .. } => None,
+        };
         self.target = Some(target);
         let default_kbps =
             |codec| crate::video::bitrate::default_kbps(codec, request.width, request.height);

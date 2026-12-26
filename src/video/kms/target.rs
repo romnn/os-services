@@ -19,7 +19,8 @@ pub struct AccessUnit<'a> {
     /// When it was captured, on CLOCK_MONOTONIC.
     pub captured_us: u64,
     /// The positions of the KVM's mouse that reach the display it shows.
-    /// None when the capture does not know them, as a scanout does not.
+    /// None when they all do, and when the capture does not know them, as a
+    /// scanout does not.
     pub reach: Option<Reach>,
 }
 

@@ -3,7 +3,7 @@
 //! CAP_SYS_ADMIN: the sender loads libdrmtap in-process, and libdrmtap asks
 //! the helper for scanout buffers. Execution of the helper is limited to the
 //! ipkvm-capture group. Only `--serve` on a Wayland desktop needs the third
-//! one, which lets that group enter keyboard and mouse input.
+//! one, which lets the ipkvm-input group enter keyboard and mouse input.
 
 use super::run;
 use std::{
@@ -52,6 +52,10 @@ const HELPER_VERSION: u32 = 1;
 /// A file capability applies to everyone who can execute the file, so the
 /// mode and group are what keep other local accounts from reading the screen.
 const CAPTURE_GROUP: &str = "ipkvm-capture";
+/// Who may enter input, which every program of such a user then can. Not
+/// everyone who captures the screen needs that: a KVM has a keyboard and a
+/// mouse of its own.
+const INPUT_GROUP: &str = "ipkvm-input";
 /// The library directory of the AppImage's files, relative to the program.
 const BUNDLE_DIR: &str = "../lib/ipkvm-os-services";
 
@@ -82,22 +86,24 @@ fn install_rule(path: &str, rule: &str) -> Result<(), Box<dyn Error>> {
     Ok(run("udevadm", &["control", "--reload-rules"])?)
 }
 
-/// Lets the members of the capture group enter keyboard and mouse input.
-/// The USB access rule does not include it: a KVM has a keyboard and a mouse
-/// of its own, so its users need not give their programs this right.
+/// Lets the user who ran this through sudo enter keyboard and mouse input.
 pub fn install_input_access() -> Result<(), Box<dyn Error>> {
     require_root()?;
-    // udev ignores the group of a rule when there is none with that name.
-    run("groupadd", &["-f", CAPTURE_GROUP])?;
-    install_rule(INPUT_RULE_PATH, INPUT_RULE)?;
-    // The rule applies when the module is loaded, or now if it is already.
+    // Comes first, so that nothing is installed on a kernel without it.
     run("modprobe", &["uinput"])?;
+    run("groupadd", &["-f", INPUT_GROUP])?;
+    install_rule(INPUT_RULE_PATH, INPUT_RULE)?;
     run(
         "udevadm",
         &["trigger", "--action=change", "--sysname-match=uinput"],
     )?;
-    println!("the members of {CAPTURE_GROUP} can enter keyboard and mouse input");
-    Ok(())
+    match invoking_user() {
+        Some(user) => join(&user, INPUT_GROUP, "input"),
+        None => {
+            println!("add each user that may enter input: usermod -aG {INPUT_GROUP} <user>");
+            Ok(())
+        }
+    }
 }
 
 /// Whether udev uses this build's USB access rule. A rule with other content
@@ -122,9 +128,15 @@ pub fn install_access() -> Result<(), Box<dyn Error>> {
     install_usb_access()?;
     install_capture_helper()?;
     if let Some(user) = invoking_user() {
-        run("usermod", &["-aG", CAPTURE_GROUP, &user])?;
-        println!("added {user} to {CAPTURE_GROUP}; capture starts after {user} logs in again");
+        join(&user, CAPTURE_GROUP, "capture")?;
     }
+    Ok(())
+}
+
+/// Adds `user` to the group that may do `what`.
+fn join(user: &str, group: &str, what: &str) -> Result<(), Box<dyn Error>> {
+    run("usermod", &["-aG", group, user])?;
+    println!("added {user} to {group}; {what} starts after {user} logs in again");
     Ok(())
 }
 

@@ -8,11 +8,8 @@
 //! over these alone. PROTOCOL.md describes the message.
 
 use super::annex_b::before_picture;
-use super::display::{Area, CaptureTarget};
-use super::{wayland, x11};
+use super::display::Area;
 use crate::protocol::VideoCodec;
-use crate::services::accessibility::on_x11;
-use std::error::Error;
 
 /// How many positions the KVM's mouse has on each axis.
 const POSITIONS: i64 = 1 << 15;
@@ -24,12 +21,10 @@ const UUID: [u8; 16] = [
 /// Every position there is.
 const ALL: (u16, u16) = (0, (POSITIONS - 1) as u16);
 
-/// A display in its desktop.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The first and the last position that reach the display, from left to right
+/// and from top to bottom.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reach {
-    pub display: Area,
-    /// The first and the last position that reach the display, from left to
-    /// right and from top to bottom.
     pub x: (u16, u16),
     pub y: (u16, u16),
 }
@@ -43,18 +38,12 @@ impl Reach {
             if start < 0 || end <= start || end > total {
                 return None;
             }
-            // A desktop puts position p at p * total / POSITIONS. The edge
-            // between two displays counts as neither: GNOME has a barrier on
-            // it beside its top bar, and holds a pointer that is right there.
-            let first = match start {
-                0 => 0,
-                _ => start * POSITIONS / total + 1,
-            };
-            let last = (end * POSITIONS - 1) / total;
-            Some((first as u16, last as u16))
+            // The first position that reaches a pixel. A desktop gives
+            // position p the pixel p * total / POSITIONS, rounded down.
+            let first = |pixel: i64| (pixel * POSITIONS + total - 1) / total;
+            Some((first(start) as u16, (first(end) - 1) as u16))
         };
         Some(Self {
-            display,
             x: along(display.x, display.width, desktop.x, desktop.width)?,
             y: along(display.y, display.height, desktop.y, desktop.height)?,
         })
@@ -64,7 +53,7 @@ impl Reach {
     /// has no picture, and for a display that every position reaches.
     pub fn mark(self, codec: VideoCodec, unit: &[u8]) -> Option<Vec<u8>> {
         const USER_DATA_UNREGISTERED: u8 = 5;
-        if (self.x, self.y) == (ALL, ALL) {
+        if self == (Self { x: ALL, y: ALL }) {
             return None;
         }
         // The encoder's own units before the picture stay the first ones: a
@@ -91,44 +80,6 @@ impl Reach {
     }
 }
 
-/// Follows the place of a display whose capture does not know it.
-pub enum Place {
-    Wayland(wayland::Place),
-    X11(Box<x11::Place>),
-}
-
-impl Place {
-    /// None for an output of the X screen, whose copies come with their
-    /// reach, and where no desktop tells the place.
-    pub fn follow(display: &str, target: &CaptureTarget) -> Option<Self> {
-        match target {
-            CaptureTarget::X11 { .. } => None,
-            CaptureTarget::Drm { connector, .. } if on_x11() => {
-                x11::Place::follow(*connector).map(|place| Self::X11(Box::new(place)))
-            }
-            CaptureTarget::Drm { .. } => wayland::Place::follow(display).map(Self::Wayland),
-        }
-    }
-
-    /// Waits until the desktop has told the place, so that there is a reach if
-    /// the display has any.
-    pub fn wait(&mut self) -> Result<(), Box<dyn Error>> {
-        match self {
-            Self::Wayland(place) => Ok(place.wait()?),
-            // This one asked before there was a place to follow.
-            Self::X11(_) => Ok(()),
-        }
-    }
-
-    /// None while the place is not known.
-    pub fn reach(&mut self) -> Option<Reach> {
-        match self {
-            Self::Wayland(place) => place.reach(),
-            Self::X11(place) => place.reach(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,14 +95,14 @@ mod tests {
 
     /// Two displays of 1920x1080 side by side. In a virtual machine with
     /// these, Xorg put position 8192 on pixel 960, 16379 on 1919 and 16388 on
-    /// 1920. Position 16384 is their edge.
+    /// 1920.
     #[test]
     fn two_equal_displays_share_the_positions() {
         let desktop = area(0, 0, 3840, 1080);
         let left = Reach::new(area(0, 0, 1920, 1080), desktop).unwrap();
         assert_eq!((left.x, left.y), ((0, 16383), (0, 32767)));
         let right = Reach::new(area(1920, 0, 1920, 1080), desktop).unwrap();
-        assert_eq!((right.x, right.y), ((16385, 32767), (0, 32767)));
+        assert_eq!((right.x, right.y), ((16384, 32767), (0, 32767)));
     }
 
     #[test]
@@ -159,16 +110,15 @@ mod tests {
         // A display above the first one, which is at 0,0.
         let desktop = area(0, -1440, 2560, 2520);
         let below = Reach::new(area(320, 0, 1920, 1080), desktop).unwrap();
-        assert_eq!((below.x, below.y), ((4097, 28671), (18725, 32767)));
+        assert_eq!((below.x, below.y), ((4096, 28671), (18725, 32767)));
     }
 
     #[test]
     fn a_display_that_is_the_whole_desktop_needs_no_message() {
         let whole = area(0, 0, 3840, 2160);
         let reach = Reach::new(whole, whole).unwrap();
-        assert_eq!((reach.x, reach.y), (ALL, ALL));
-        let slice = [0, 0, 1, 0x65, 0x88];
-        assert_eq!(reach.mark(VideoCodec::H264, &slice), None);
+        assert_eq!(reach, Reach { x: ALL, y: ALL });
+        assert_eq!(reach.mark(VideoCodec::H264, &[0, 0, 1, 0x65, 0x88]), None);
     }
 
     #[test]
@@ -181,7 +131,10 @@ mod tests {
 
     #[test]
     fn the_message_comes_right_before_the_picture() {
-        let reach = Reach::new(area(0, 0, 1920, 1080), area(0, 0, 3840, 1080)).unwrap();
+        let reach = Reach {
+            x: (0, 16383),
+            y: (0, 32767),
+        };
         let positions = [0x80, 0x00, 0xbf, 0xff, 0x80, 0x00, 0xff, 0xff, 0x80];
         // A delimiter, a buffering period and a slice of H.264.
         let head = [0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x06, 0x00, 0x01, 0x80];

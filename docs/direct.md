@@ -75,13 +75,9 @@ A Wayland desktop takes no input from programs, so the service adds an input dev
 sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-input-access
 ```
 
-This gives the access to the group `ipkvm-capture`, whose members can already capture the screen. **Every program that a member of the group runs can then type and click everywhere on this computer**: in every window, in a password prompt and at the sign-in screen, whoever is signed in. Wayland alone prevents that; X11 does not. To take the access away again:
+Then sign out and in again. The command gives the access to the group `ipkvm-input` and adds you to it. **Every program that a member of the group runs can then type and click everywhere on this computer**: in every window, in a password prompt and at the sign-in screen, whoever is signed in. Wayland alone prevents that; X11 does not.
 
-```sh
-sudo rm /etc/udev/rules.d/71-ipkvm-direct-input.rules
-sudo udevadm control --reload
-sudo chown root:root /dev/uinput
-```
+[Remove](install.md#remove) says how to take the access away again. A program that has `/dev/uinput` open at that time keeps it until it ends, so restart the computer afterwards.
 
 ## Clipboard
 

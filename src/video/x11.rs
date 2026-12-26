@@ -7,10 +7,9 @@
 //! `x11_nvenc.h` encodes it. The hardware cursor is not in the copy, so it
 //! comes beside it.
 //!
-//! Under every other driver the outputs have a scanout, and the server only
-//! tells where in its screen one is (`Place`).
+//! `Place` tells where in the X screen a display is, under every driver.
 
-use super::display::{Area, EDID_BASE_BLOCK};
+use super::display::{Area, CaptureTarget, EDID_BASE_BLOCK};
 use super::pointer::Reach;
 use crate::services::accessibility::on_x11;
 use std::{
@@ -32,9 +31,7 @@ use x11rb::{
         },
         sync::{self, ConnectionExt as _},
         xfixes::{ConnectionExt as _, CursorNotifyMask},
-        xproto::{
-            Atom, AtomEnum, ConnectionExt as _, CreateGCAux, Gcontext, Pixmap, SubwindowMode,
-        },
+        xproto::{AtomEnum, ConnectionExt as _, CreateGCAux, Gcontext, Pixmap, SubwindowMode},
         Event,
     },
     rust_connection::RustConnection,
@@ -65,6 +62,8 @@ pub struct Shown {
     /// The size of the mode, the way up that the user sees it.
     pub size: (u32, u32),
     pub refresh_hz: u32,
+    /// Whether it shows its part of the X screen turned or mirrored.
+    turned: bool,
 }
 
 impl Shown {
@@ -195,6 +194,7 @@ fn shown(
         },
         size: shown_size(mode, info.rotation),
         refresh_hz: refresh_hz(mode),
+        turned: info.rotation != Rotation::ROTATE0,
     }))
 }
 
@@ -436,7 +436,13 @@ impl Screen {
         }
         let connection = &self.connection;
         if self.desktop.is_none() {
-            self.desktop = Some(desktop(connection, self.root)?);
+            let screen = connection.get_geometry(self.root)?.reply()?;
+            self.desktop = Some(Area {
+                x: 0,
+                y: 0,
+                width: screen.width.into(),
+                height: screen.height.into(),
+            });
         }
         if self.cursor.is_none() {
             let image = connection.xfixes_get_cursor_image()?.reply()?;
@@ -485,124 +491,86 @@ impl Screen {
     }
 }
 
-/// Follows the place in the X screen of a display whose scanout is captured.
+/// Follows the place of one display in the X screen.
 pub struct Place {
     connection: RustConnection,
     root: u32,
-    /// The DRM connector of the display.
-    connector: u32,
-    /// The property that names the connector of an output.
-    connector_id: Atom,
-    reach: Option<Reach>,
+    /// The RandR name of its output.
+    output: String,
+    /// Whether the scanout is captured, and not a copy of the X screen.
+    scanout: bool,
+    /// What it shows; None while that is nothing.
+    shown: Option<Shown>,
 }
 
 impl Place {
-    /// None when the X server does not tell.
-    pub fn follow(connector: u32) -> Option<Self> {
-        let place = Self::open(connector);
-        place
-            .inspect_err(|error| eprintln!("the X server does not place its displays: {error}"))
-            .ok()
-    }
-
-    fn open(connector: u32) -> Result<Self, Box<dyn Error>> {
+    /// None when the X screen has no such output.
+    pub fn follow(target: &CaptureTarget) -> Result<Option<Self>, Box<dyn Error>> {
         let (connection, screen) = x11rb::connect(None)?;
         let root = connection.setup().roots[screen].root;
         connection.randr_query_version(1, 5)?.reply()?;
-        // The changes are asked for before the place, so that none is missed.
-        let changes = NotifyMask::CRTC_CHANGE | NotifyMask::SCREEN_CHANGE;
+        let changes = NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE;
         connection.randr_select_input(root, changes)?;
-        let connector_id = connection.intern_atom(false, b"CONNECTOR_ID")?.reply()?;
-        let mut place = Self {
+        let output = match target {
+            CaptureTarget::X11 { output } => Some(output.clone()),
+            CaptureTarget::Drm { connector, .. } => output_of(&connection, root, *connector)?,
+        };
+        let Some(output) = output else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            shown: shown_by_name(&connection, root, &output)?,
             connection,
             root,
-            connector,
-            connector_id: connector_id.atom,
-            reach: None,
-        };
-        place.reach = place.read()?;
-        Ok(place)
+            output,
+            scanout: matches!(target, CaptureTarget::Drm { .. }),
+        }))
     }
 
-    /// The positions of the mouse that reach the display. None while it is
-    /// off, and while its scanout is not a plain part of the X screen.
-    pub fn reach(&mut self) -> Option<Reach> {
-        self.take_events().unwrap_or_else(|_| self.reach = None);
-        self.reach
-    }
-
-    fn take_events(&mut self) -> Result<(), Box<dyn Error>> {
+    /// The part of the X screen that the display shows now. None while it is
+    /// off, and while its scanout is turned: the viewer sees that on its side.
+    pub fn area(&mut self) -> Result<Option<Area>, Box<dyn Error>> {
         let mut changed = false;
-        while self.connection.poll_for_event()?.is_some() {
-            changed = true;
+        while let Some(event) = self.connection.poll_for_event()? {
+            if let Event::RandrNotify(event) = event {
+                changed |= self.shown.is_none_or(|shown| shown.ended_by(&event));
+            }
         }
         if changed {
-            self.reach = self.read()?;
+            self.shown = shown_by_name(&self.connection, self.root, &self.output)?;
         }
-        Ok(())
-    }
-
-    fn read(&self) -> Result<Option<Reach>, Box<dyn Error>> {
-        let connection = &self.connection;
-        let resources = connection
-            .randr_get_screen_resources_current(self.root)?
-            .reply()?;
-        let mut found = None;
-        for &output in &resources.outputs {
-            let id = connection
-                .randr_get_output_property(
-                    output,
-                    self.connector_id,
-                    AtomEnum::ANY,
-                    0,
-                    1,
-                    false,
-                    false,
-                )?
-                .reply()?;
-            if id.data != self.connector.to_ne_bytes() {
-                continue;
-            }
-            // Connectors of two GPUs can have the same number.
-            if found.replace(output).is_some() {
-                return Ok(None);
-            }
-        }
-        let Some(output) = found else {
-            return Ok(None);
-        };
-        let info = connection
-            .randr_get_output_info(output, resources.config_timestamp)?
-            .reply()?;
-        if info.crtc == x11rb::NONE {
-            return Ok(None);
-        }
-        let crtc = connection
-            .randr_get_crtc_info(info.crtc, resources.config_timestamp)?
-            .reply()?;
-        // The viewer sees the scanout of a rotated display on its side.
-        if crtc.rotation != Rotation::ROTATE0 {
-            return Ok(None);
-        }
-        let shown = Area {
-            x: crtc.x.into(),
-            y: crtc.y.into(),
-            width: crtc.width.into(),
-            height: crtc.height.into(),
-        };
-        Ok(Reach::new(shown, desktop(connection, self.root)?))
+        let shown = self.shown.filter(|shown| !(self.scanout && shown.turned));
+        Ok(shown.map(|shown| shown.area))
     }
 }
 
-/// The whole X screen.
-fn desktop(connection: &RustConnection, root: u32) -> Result<Area, Box<dyn Error>> {
-    let screen = connection.get_geometry(root)?.reply()?;
-    Ok(Area {
-        x: 0,
-        y: 0,
-        width: screen.width.into(),
-        height: screen.height.into(),
-    })
+/// The RandR name of the output on this DRM connector. None when the outputs
+/// do not name their connectors, and when two GPUs have the same number.
+fn output_of(
+    connection: &RustConnection,
+    root: u32,
+    connector: u32,
+) -> Result<Option<String>, Box<dyn Error>> {
+    let property = connection.intern_atom(false, b"CONNECTOR_ID")?.reply()?;
+    let resources = connection
+        .randr_get_screen_resources_current(root)?
+        .reply()?;
+    let mut found = None;
+    for &output in &resources.outputs {
+        let id = connection
+            .randr_get_output_property(output, property.atom, AtomEnum::ANY, 0, 1, false, false)?
+            .reply()?;
+        if id.data == connector.to_ne_bytes() && found.replace(output).is_some() {
+            return Ok(None);
+        }
+    }
+    let Some(output) = found else {
+        return Ok(None);
+    };
+    let info = connection
+        .randr_get_output_info(output, resources.config_timestamp)?
+        .reply()?;
+    Ok(Some(String::from_utf8_lossy(&info.name).into_owned()))
 }
 
 #[cfg(test)]
@@ -655,6 +623,7 @@ mod tests {
             },
             size: (3840, 2160),
             refresh_hz: 60,
+            turned: false,
         }
     }
 

@@ -202,6 +202,15 @@ If the service cannot replace itself, for example because you do not have write 
      sudo udevadm control --reload
      ```
 
+     If you [allowed input on Wayland](direct.md#allow-input-on-wayland), delete that rule and its group too:
+
+     ```sh
+     sudo rm /etc/udev/rules.d/71-ipkvm-direct-input.rules
+     sudo udevadm control --reload
+     sudo chown root:root /dev/uinput
+     sudo groupdel ipkvm-input
+     ```
+
   If you deleted the files before step 1, the registration stays, and the desktop tries to start the service each time you sign in. Remove the registration by hand:
 
   ```sh

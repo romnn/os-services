@@ -1,7 +1,7 @@
 //! Input for an X server, through its XTEST extension.
 
-use super::{key_map, spread, Device};
-use crate::video::pointer::Reach;
+use super::{key_map, Bounds, Device, Source};
+use crate::video::x11::Place;
 use std::error::Error;
 use x11rb::{
     connection::Connection,
@@ -25,6 +25,8 @@ const WHEEL: [[u8; 2]; 2] = [[4, 5], [7, 6]];
 pub struct XServer {
     connection: RustConnection,
     root: Window,
+    /// The place of the display that the viewer sees.
+    place: Option<Place>,
 }
 
 impl XServer {
@@ -38,6 +40,7 @@ impl XServer {
         Ok(Self {
             root: connection.setup().roots[screen].root,
             connection,
+            place: None,
         })
     }
 
@@ -74,6 +77,25 @@ impl Drop for XServer {
 }
 
 impl Device for XServer {
+    fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>> {
+        self.place = match source {
+            Some(source) => Place::follow(&source.target)?,
+            None => None,
+        };
+        Ok(())
+    }
+
+    fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
+        let Some(place) = &mut self.place else {
+            return Ok(None);
+        };
+        let along = |start: i32, length: u32| (start, start + length as i32 - 1);
+        Ok(place.area()?.map(|area| Bounds {
+            x: along(area.x, area.width),
+            y: along(area.y, area.height),
+        }))
+    }
+
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
         let event = [KEY_RELEASE_EVENT, KEY_PRESS_EVENT][usize::from(down)];
         match self.keycode(usage) {
@@ -82,14 +104,8 @@ impl Device for XServer {
         }
     }
 
-    fn point(&mut self, reach: Reach, x: u32, y: u32) -> Result<(), Box<dyn Error>> {
-        let along = |at, start: i32, length: u32| {
-            let start = i64::from(start);
-            spread(at, start, start + i64::from(length) - 1) as i16
-        };
-        let area = reach.display;
-        let (x, y) = (along(x, area.x, area.width), along(y, area.y, area.height));
-        self.fake(MOTION_NOTIFY_EVENT, 0, x, y)
+    fn point(&mut self, x: i32, y: i32) -> Result<(), Box<dyn Error>> {
+        self.fake(MOTION_NOTIFY_EVENT, 0, x as i16, y as i16)
     }
 
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
@@ -111,9 +127,8 @@ impl Device for XServer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{tests::pointer_report, Desktop, Input, KEYPRESS_REPORT, WHEEL_REPORT};
+    use super::super::{Desktop, Input, KEYPRESS_REPORT};
     use super::*;
-    use crate::video::display::Area;
     use std::{
         thread,
         time::{Duration, Instant},
@@ -209,7 +224,7 @@ mod tests {
         let observer = Observer::open(&name);
         let mut desktop = desktop(&name);
         check_keys(&observer, &mut desktop);
-        check_mouse(&observer, &mut desktop);
+        check_mouse(&observer, &name);
         check_end(&observer, &name);
     }
 
@@ -233,23 +248,16 @@ mod tests {
         sends(&[KEYPRESS_REPORT, 0xFF, 1], "");
     }
 
-    fn check_mouse(observer: &Observer, desktop: &mut Desktop) {
-        let area = |x, y, width, height| Area {
-            x,
-            y,
-            width,
-            height,
-        };
-        let reach = Reach::new(area(100, 50, 400, 300), area(0, 0, 1000, 700));
-        desktop.show(reach).unwrap();
-        desktop.enter(&pointer_report(0, 32_767, 0b101)).unwrap();
-        observer.expect("+b1 +b2");
+    fn check_mouse(observer: &Observer, name: &str) {
+        let mut server = XServer::open(Some(name)).unwrap();
+        server.point(100, 349).unwrap();
+        for down in [true, false] {
+            server.button(0, down).unwrap();
+            server.button(2, down).unwrap();
+        }
+        observer.expect("+b1 +b2 -b1 -b2");
         assert_eq!(observer.pointer(), (100, 349));
-        desktop.enter(&pointer_report(32_767, 0, 0)).unwrap();
-        observer.expect("-b1 -b2");
-        assert_eq!(observer.pointer(), (499, 50));
-        let left = (-1_i8).to_be_bytes()[0];
-        desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
+        server.turn_wheel(2, -1).unwrap();
         observer.expect("+b4 -b4 +b4 -b4 +b6 -b6");
     }
 
@@ -260,7 +268,7 @@ mod tests {
             let (input, session) = Input::new();
             let desktop = desktop(name);
             thread::scope(|scope| {
-                scope.spawn(move || session.control(desktop).unwrap());
+                scope.spawn(move || session.control(desktop, |_| {}).unwrap());
                 input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
                 observer.expect("+50");
                 drop(input);

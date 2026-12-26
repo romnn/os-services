@@ -6,14 +6,18 @@
 //! The mouse is absolute, so the desktop spreads its positions over all
 //! displays, as it does those of a KVM's mouse.
 
-use super::{key_map, spread, Device, POINTER_RANGE};
+use super::{key_map, Bounds, Device, Source, POINTER_RANGE};
 use crate::supervisor::linux::INPUT_ACCESS_FLAG;
-use crate::video::pointer::Reach;
+use crate::video::wayland::Place;
 use evdev::{
     uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AbsoluteAxisEvent, AttributeSet, BusType,
     InputEvent, InputId, KeyCode, KeyEvent, RelativeAxisCode, RelativeAxisEvent, UinputAbsSetup,
 };
-use std::{error::Error, io};
+use std::{
+    error::Error,
+    io, thread,
+    time::{Duration, Instant},
+};
 
 /// The buttons for the bits of a pointer report.
 const BUTTONS: [KeyCode; super::BUTTONS] = [
@@ -24,16 +28,23 @@ const BUTTONS: [KeyCode; super::BUTTONS] = [
     KeyCode::BTN_EXTRA,
 ];
 
+/// How long to wait for the place of a display. A compositor answers in a few
+/// milliseconds unless it hangs.
+const PLACE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Keyboard and mouse are one device: a desktop reads each device by itself,
 /// so a click could overtake the Ctrl before it when both come at once.
 pub struct Uinput {
     device: VirtualDevice,
+    /// The place of the display that the viewer sees.
+    place: Option<Place>,
 }
 
 impl Uinput {
     pub fn open() -> Result<Self, Box<dyn Error>> {
         Self::create().map_err(|error| {
-            let help = format!("run this program as root with {INPUT_ACCESS_FLAG} to allow it");
+            let help =
+                format!("run this program with sudo and {INPUT_ACCESS_FLAG}, then sign in again");
             format!("cannot use /dev/uinput: {error}; {help}").into()
         })
     }
@@ -41,7 +52,7 @@ impl Uinput {
     fn create() -> io::Result<Self> {
         let keys: AttributeSet<KeyCode> = (0..=u8::MAX).filter_map(key).chain(BUTTONS).collect();
         let axis = |axis| {
-            let range = AbsInfo::new(0, 0, POINTER_RANGE as i32, 0, 0, 0);
+            let range = AbsInfo::new(0, 0, POINTER_RANGE, 0, 0, 0);
             UinputAbsSetup::new(axis, range)
         };
         let wheel = [RelativeAxisCode::REL_WHEEL, RelativeAxisCode::REL_HWHEEL];
@@ -54,11 +65,37 @@ impl Uinput {
             .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_Y))?
             .with_relative_axes(&wheel)?
             .build()?;
-        Ok(Self { device })
+        Ok(Self {
+            device,
+            place: None,
+        })
     }
 }
 
 impl Device for Uinput {
+    fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>> {
+        self.place = source.and_then(|source| Place::follow(&source.name));
+        if self.place.is_some() {
+            let deadline = Instant::now() + PLACE_TIMEOUT;
+            while self.bounds()?.is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
+    fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
+        let reach = self.place.as_mut().and_then(Place::reach);
+        // GNOME has a barrier on the edge between two displays, beside its
+        // top bar. It holds a pointer that is right there.
+        let along =
+            |(first, last): (u16, u16)| (i32::from(first) + i32::from(first > 0), last.into());
+        Ok(reach.map(|reach| Bounds {
+            x: along(reach.x),
+            y: along(reach.y),
+        }))
+    }
+
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
         if let Some(key) = key(usage) {
             self.device.emit(&[press(key, down)])?;
@@ -66,9 +103,7 @@ impl Device for Uinput {
         Ok(())
     }
 
-    fn point(&mut self, reach: Reach, x: u32, y: u32) -> Result<(), Box<dyn Error>> {
-        let along = |at, (first, last): (u16, u16)| spread(at, first.into(), last.into()) as i32;
-        let (x, y) = (along(x, reach.x), along(y, reach.y));
+    fn point(&mut self, x: i32, y: i32) -> Result<(), Box<dyn Error>> {
         let moved = |axis, to| -> InputEvent { AbsoluteAxisEvent::new(axis, to).into() };
         self.device.emit(&[
             // The kernel drops a position that is the mouse's last one. But
@@ -114,7 +149,6 @@ fn press(key: KeyCode, down: bool) -> InputEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::video::display::Area;
     use evdev::{Device as Node, EventSummary};
 
     /// The kernel's side of a device, for this test alone.
@@ -142,18 +176,11 @@ mod tests {
     fn the_kernel_gets_what_the_viewer_does() {
         let mut input = Uinput::open().unwrap();
         let mut node = node(&mut input.device);
-        let area = |x, width| Area {
-            x,
-            y: 0,
-            width,
-            height: 1080,
-        };
-        let right = Reach::new(area(1920, 1920), area(0, 3840)).unwrap();
         let (x, y) = (AbsoluteAxisCode::ABS_X.0, AbsoluteAxisCode::ABS_Y.0);
-        input.point(right, 32_767, 32_767).unwrap();
+        input.point(32_767, 32_767).unwrap();
         assert_eq!(arrived(&mut node), [(x, 32_766), (x, 32_767), (y, 32_767)]);
         // The same position again: the pointer can be elsewhere by now.
-        input.point(right, 32_767, 32_767).unwrap();
+        input.point(32_767, 32_767).unwrap();
         assert_eq!(arrived(&mut node), [(x, 32_766), (x, 32_767)]);
         input.button(4, true).unwrap();
         input.turn_wheel(-2, 1).unwrap();

@@ -100,8 +100,8 @@ pub enum Action {
     /// sudo. Needs root.
     #[cfg(target_os = "linux")]
     InstallAccess,
-    /// Install the udev rule that lets the capture group enter keyboard and
-    /// mouse input. Needs root.
+    /// Install the udev rule that lets the input group enter keyboard and
+    /// mouse input, and add the user who ran sudo to it. Needs root.
     #[cfg(target_os = "linux")]
     InstallInputAccess,
 }
