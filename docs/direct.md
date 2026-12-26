@@ -30,7 +30,7 @@ To have the service start each time you sign in, register it:
 ipkvm-os-services --install-service --serve
 ```
 
-On Linux, this needs systemd. A window manager without a desktop environment, such as sway or i3, may not start the service. Then add the same command to its configuration, as [for a KVM](install.md#window-managers-and-computers-without-systemd). On a Mac, the log is the file `~/Library/Logs/IP-KVM OS Services/direct.log`. On Linux, it is in the journal:
+On Linux, this needs systemd. A window manager without a desktop environment, such as sway or i3, may not start the service. Then add the same command to its configuration, as [for a KVM](install.md#window-managers-and-computers-without-systemd). The log is in the journal:
 
 ```sh
 journalctl --user -u ipkvm-os-services-direct
@@ -57,7 +57,7 @@ journalctl --user -u ipkvm-os-services-direct
 
    macOS 27.0 to 27.2 calls the second one **Device Control and Data Access**, and from 27.3 on it is **System & App Protection Override**. There you add the app to the list yourself, for all apps.
 
-4. Run the command of step 2 again. The log says which permission is still missing. Without the first one a viewer gets no picture, and without the second one it can only watch.
+4. Run the command of step 2 again. The log, `~/Library/Logs/IP-KVM OS Services/direct.log`, says which permission is still missing. Without the first one a viewer gets no picture, and without the second one it can only watch.
 
 If you start the service in a terminal instead, macOS asks for the permissions of the terminal, and then gives them to every program that you start there.
 
@@ -141,4 +141,4 @@ The service refuses:
 
 The firewall of the computer must let the port through on that interface, for TCP and UDP. That of macOS asks whether the app may accept connections, if you turned it on. While your service does not run, another user of the computer can listen at its port, and a viewer cannot tell the difference.
 
-`--serve 127.0.0.1:8080` tries it on one computer. Every user of that computer can then connect. The viewer then hears itself too, so the sound echoes: mute it.
+`--serve 127.0.0.1:8080` tries it on one computer. Every user of that computer can then connect. On Linux, the viewer then hears itself too, so the sound echoes: mute it.
