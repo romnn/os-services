@@ -2,7 +2,6 @@
 
 #include <dlfcn.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -30,9 +29,6 @@ void log_av_error(const char *operation, int error) {
 }
 
 namespace {
-
-// DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, which older headers lack.
-constexpr uint64_t CLIENT_CAP_CURSOR_PLANE_HOTSPOT = 6;
 
 Drmtap load_drmtap() {
   Drmtap lib;
@@ -88,6 +84,17 @@ Drmtap load_drmtap() {
     lib.handle = nullptr;
   }
   return lib;
+}
+
+// Opens a card. A program that opens one without a DRM master becomes that, and
+// then no compositor can start. libdrmtap stays it without CAP_SYS_ADMIN, to
+// read the scanout without its helper. The capture reads it through the helper,
+// so it gives the master up at once. A compositor that is master stays so.
+drmtap_ctx *open_card(const Drmtap *lib, const drmtap_config &config) {
+  drmtap_ctx *ctx = lib->open(&config);
+  if (ctx)
+    drmDropMaster(lib->drm_fd(ctx));
+  return ctx;
 }
 
 // Copies the rows of a mapped grab of RGB565 into `out` as XRGB8888. The
@@ -196,7 +203,7 @@ KmsOpenFailure KmsCapture::open_display(const char *device,
   const char *helper = getenv("OS_SERVICES_DRMTAP_HELPER");
   if (helper && helper[0])
     config.helper_path = helper;
-  ctx = lib->open(&config);
+  ctx = open_card(lib, config);
   if (!ctx) {
     log_drmtap_error(lib, nullptr, "drmtap open failed");
     return KMS_DEVICE_UNAVAILABLE;
@@ -215,7 +222,7 @@ KmsOpenFailure KmsCapture::open_display(const char *device,
       return KMS_NO_SCANOUT;
     crtc_id = config.crtc_id;
     lib->close(ctx);
-    ctx = lib->open(&config);
+    ctx = open_card(lib, config);
     if (!ctx) {
       log_drmtap_error(lib, nullptr, "selected CRTC open failed");
       return KMS_DEVICE_UNAVAILABLE;
@@ -358,27 +365,16 @@ int32_t KmsCapture::snapshot(uint8_t *out, size_t len,
   return 0;
 }
 
-KmsCursor::~KmsCursor() {
-  if (fd >= 0)
-    ::close(fd);
-}
-
-void KmsCursor::open(const char *device, uint32_t crtc_id) {
-  crtc = crtc_id;
-  if (!device || !device[0])
-    return;
-  fd = ::open(device, O_RDWR | O_CLOEXEC);
-  // Cursor planes are listed only to universal-plane clients, and their
-  // CRTC_X/Y only to atomic ones. Neither takes DRM master.
-  if (fd >= 0 && (drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) != 0 ||
-                  drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0 ||
-                  !load_planes())) {
-    ::close(fd);
+void KmsCursor::open(const KmsCapture &capture) {
+  crtc = capture.crtc_id;
+  // libdrmtap opens the card as a universal-plane client, to which alone the
+  // cursor planes are listed, and as an atomic one, which reads CRTC_X/Y.
+  fd = capture.lib->drm_fd(capture.ctx);
+  if (!load_planes()) {
     fd = -1;
-  }
-  if (fd < 0)
     LOG_ERROR("cursor plane properties unreadable; the cursor comes through "
              "libdrmtap on every frame");
+  }
 }
 
 bool KmsCursor::bound(uint64_t plane_crtc) const {
@@ -386,9 +382,6 @@ bool KmsCursor::bound(uint64_t plane_crtc) const {
 }
 
 bool KmsCursor::load_planes() {
-  // A virtual machine's driver lists its cursor plane to an atomic client
-  // only when that says that it knows of hotspots. Other drivers refuse it.
-  drmSetClientCap(fd, CLIENT_CAP_CURSOR_PLANE_HOTSPOT, 1);
   drmModePlaneRes *resources = drmModeGetPlaneResources(fd);
   if (!resources)
     return false;
@@ -515,7 +508,7 @@ extern "C" int kms_list_displays(const char *device, drmtap_display *out,
     return -1;
   drmtap_config config = {};
   config.device_path = device;
-  drmtap_ctx *ctx = lib->open(&config);
+  drmtap_ctx *ctx = open_card(lib, config);
   if (!ctx)
     return -1;
   const int result = lib->list_displays(ctx, out, count);
