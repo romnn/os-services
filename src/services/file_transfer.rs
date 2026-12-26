@@ -1,7 +1,8 @@
 //! File reception. The browser drops files on the KVM, which relays them
 //! over USB; they are written one at a time into the user's Downloads
 //! folder, or the home folder when there is none. A credit window paces
-//! the transfer, and a partial file is deleted.
+//! the transfer. A file gets its name once it is complete, and one that is
+//! cut off is deleted.
 
 use super::credit::{Credit, WINDOW};
 use crate::protocol::{DroppedFile, FileCapabilities, FileRecord, FileReply, FileStatus};
@@ -11,6 +12,10 @@ use std::{
     io::Write,
     path::{Component, Path, PathBuf},
 };
+
+/// What a file is called until it is complete. It stays when the service is
+/// killed, and then tells who left it there.
+const PARTIAL_NAME: &str = "IP-KVM OS Services.part";
 
 pub fn capabilities(allowed: bool) -> FileCapabilities {
     FileCapabilities {
@@ -24,7 +29,7 @@ struct Active {
     name: String,
     size: u64,
     file: File,
-    path: PathBuf,
+    partial: PathBuf,
     received: u64,
     credit: Credit,
 }
@@ -61,7 +66,7 @@ impl Files {
         if !allowed {
             // Drain queued transfers first: finish must not open the next file.
             while let Some(file) = self.pending.pop_front() {
-                self.done(file.transfer_id, FileStatus::Cancelled, Path::new(""));
+                self.done(file.transfer_id, Err(FileStatus::Cancelled));
             }
             self.finish(FileStatus::Cancelled);
         }
@@ -72,7 +77,7 @@ impl Files {
             FileRecord::Drop { files } => {
                 if !self.allowed {
                     for file in files {
-                        self.done(file.transfer_id, FileStatus::Failed, Path::new(""));
+                        self.done(file.transfer_id, Err(FileStatus::Failed));
                     }
                     return;
                 }
@@ -88,10 +93,11 @@ impl Files {
         }
     }
 
-    fn done(&self, transfer_id: u32, status: FileStatus, path: &Path) {
-        let path = match status {
-            FileStatus::Ok => path.to_string_lossy().into_owned(),
-            _ => String::new(),
+    /// Reports where the file is, or how a transfer ended without one.
+    fn done(&self, transfer_id: u32, saved: Result<PathBuf, FileStatus>) {
+        let (status, path) = match saved {
+            Ok(path) => (FileStatus::Ok, path.to_string_lossy().into_owned()),
+            Err(status) => (status, String::new()),
         };
         (self.reply)(FileReply::Done {
             transfer_id,
@@ -100,7 +106,7 @@ impl Files {
         });
     }
 
-    /// Creates the next queued file once no file is being written.
+    /// Starts the next queued file once no file is being written.
     fn open_next(&mut self) {
         while self.active.is_none() {
             let Some(next) = self.pending.pop_front() else {
@@ -110,34 +116,40 @@ impl Files {
                 .destination
                 .as_deref()
                 .ok_or_else(|| "no Downloads or home folder is available".to_owned())
-                .and_then(|dir| create_unique(dir, &next.name));
-            let (file, path) = match created {
+                .and_then(|dir| {
+                    if !storable(&next.name) {
+                        return Err("this computer cannot store a file with that name".into());
+                    }
+                    create_unique(dir, PARTIAL_NAME)
+                });
+            let (file, partial) = match created {
                 Ok(created) => created,
                 Err(err) => {
                     eprintln!("ipkvm-os-services: could not create {}: {err}", next.name);
-                    self.done(next.transfer_id, FileStatus::Failed, Path::new(""));
+                    self.done(next.transfer_id, Err(FileStatus::Failed));
                     continue;
                 }
             };
-            mark_as_received(&path);
+            mark_as_received(&partial);
             (self.reply)(FileReply::Ready {
                 transfer_id: next.transfer_id,
                 credit: WINDOW,
             });
-            if next.size == 0 {
-                // Nothing will arrive; the file is complete as created.
-                self.done(next.transfer_id, FileStatus::Ok, &path);
-                continue;
-            }
-            self.active = Some(Active {
+            let active = Active {
                 id: next.transfer_id,
                 name: next.name,
                 size: next.size,
                 file,
-                path,
+                partial,
                 received: 0,
                 credit: Credit::new(),
-            });
+            };
+            if active.size == 0 {
+                // Nothing will arrive; the file is complete as created.
+                self.end(active, FileStatus::Ok);
+            } else {
+                self.active = Some(active);
+            }
         }
     }
 
@@ -175,22 +187,40 @@ impl Files {
             .position(|f| f.transfer_id == transfer_id)
         {
             self.pending.remove(at);
-            self.done(transfer_id, FileStatus::Cancelled, Path::new(""));
+            self.done(transfer_id, Err(FileStatus::Cancelled));
         }
     }
 
-    /// Ends the active transfer: keeps a complete file, deletes a partial
-    /// one, reports it, and starts the next file in the queue.
+    /// Ends the active transfer and starts the next file in the queue.
     fn finish(&mut self, status: FileStatus) {
-        let Some(active) = self.active.take() else {
-            return;
-        };
-        drop(active.file);
-        if status != FileStatus::Ok {
-            let _ = fs::remove_file(&active.path);
+        if let Some(active) = self.active.take() {
+            self.end(active, status);
+            self.open_next();
         }
-        self.done(active.id, status, &active.path);
-        self.open_next();
+    }
+
+    /// Gives a complete file its name, deletes one that is not, and reports
+    /// it.
+    fn end(&self, active: Active, status: FileStatus) {
+        let Active {
+            id,
+            name,
+            file,
+            partial,
+            ..
+        } = active;
+        drop(file);
+        let saved = match status {
+            FileStatus::Ok => save(&partial, &name).map_err(|err| {
+                eprintln!("ipkvm-os-services: could not save {name}: {err}");
+                FileStatus::Failed
+            }),
+            status => Err(status),
+        };
+        if saved.is_err() {
+            let _ = fs::remove_file(partial);
+        }
+        self.done(id, saved);
     }
 }
 
@@ -200,7 +230,7 @@ impl Drop for Files {
     fn drop(&mut self) {
         if let Some(active) = self.active.take() {
             drop(active.file);
-            let _ = fs::remove_file(active.path);
+            let _ = fs::remove_file(active.partial);
         }
     }
 }
@@ -291,11 +321,23 @@ fn storable_on_windows(name: &str) -> bool {
     !name.contains(':') && !name.ends_with(['.', ' ']) && !device
 }
 
+/// Gives the file at `partial` its name in the same folder, or the first
+/// "name (n)" that does not exist yet.
+fn save(partial: &Path, name: &str) -> Result<PathBuf, String> {
+    let dir = partial.parent().ok_or("the file is in no folder")?;
+    // A rename replaces what has the name. So the name is taken with an empty
+    // file first, and the rename replaces that one.
+    let (taken, path) = create_unique(dir, name)?;
+    drop(taken);
+    fs::rename(partial, &path).map_err(|err| {
+        let _ = fs::remove_file(&path);
+        err.to_string()
+    })?;
+    Ok(path)
+}
+
 /// Creates `name` in `dir`, or the first "name (n)" that does not exist yet.
 fn create_unique(dir: &Path, name: &str) -> Result<(File, PathBuf), String> {
-    if !storable(name) {
-        return Err("this computer cannot store a file with that name".into());
-    }
     let (stem, extension) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
         _ => (name, None),
@@ -334,6 +376,15 @@ mod tests {
             sink.lock().unwrap().push(reply)
         });
         (files, replies, dir)
+    }
+
+    /// The names of the files in the folder, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let entries = fs::read_dir(dir).unwrap();
+        let name = |entry: fs::DirEntry| entry.file_name().into_string().unwrap();
+        let mut names: Vec<_> = entries.map(|entry| name(entry.unwrap())).collect();
+        names.sort();
+        names
     }
 
     fn take(replies: &Replies) -> Vec<FileReply> {
@@ -415,8 +466,7 @@ mod tests {
         files.handle(chunk(1, 0, b"data"));
         take(&replies);
         files.set_allowed(false);
-        assert!(!dir.join("active.bin").exists());
-        assert!(!dir.join("queued.bin").exists());
+        assert!(names_in(&dir).is_empty());
         let cancelled = take(&replies);
         assert_eq!(cancelled.len(), 2);
         assert!(cancelled.iter().all(|r| matches!(
@@ -697,8 +747,7 @@ mod tests {
         // Cancelling the active transfer deletes its partial file and opens
         // the next; cancelling a queued transfer only reports it.
         files.handle(FileRecord::Cancel { transfer_id: 1 });
-        assert!(!dir.join("a.bin").exists());
-        assert!(dir.join("b.bin").exists());
+        assert_eq!(names_in(&dir), [PARTIAL_NAME]);
         files.handle(FileRecord::Cancel { transfer_id: 3 });
         let ended = take(&replies);
         assert!(matches!(
@@ -728,7 +777,33 @@ mod tests {
                 ..
             }
         ));
-        assert!(!dir.join("b.bin").exists());
+        assert!(names_in(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_complete_file_gets_its_name_and_replaces_no_other() {
+        let (mut files, replies, dir) = files_in_temp_dir("complete");
+        files.handle(FileRecord::Drop {
+            files: vec![dropped(1, 8, "a.bin")],
+        });
+        files.handle(chunk(1, 0, b"some"));
+        assert_eq!(names_in(&dir), [PARTIAL_NAME]);
+        // Somebody else takes the name meanwhile.
+        fs::write(dir.join("a.bin"), b"another").unwrap();
+        take(&replies);
+        files.handle(chunk(1, 4, b"data"));
+        assert_eq!(names_in(&dir), ["a (2).bin", "a.bin"]);
+        assert_eq!(fs::read(dir.join("a (2).bin")).unwrap(), b"somedata");
+        assert_eq!(fs::read(dir.join("a.bin")).unwrap(), b"another");
+        let path = dir.join("a (2).bin").to_string_lossy().into_owned();
+        let status = FileStatus::Ok;
+        let done = FileReply::Done {
+            transfer_id: 1,
+            status,
+            path,
+        };
+        assert_eq!(take(&replies), [done]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -738,9 +813,9 @@ mod tests {
         files.handle(FileRecord::Drop {
             files: vec![dropped(1, 8, "a.bin")],
         });
-        assert!(dir.join("a.bin").exists());
+        assert_eq!(names_in(&dir), [PARTIAL_NAME]);
         drop(files);
-        assert!(!dir.join("a.bin").exists());
+        assert!(names_in(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
