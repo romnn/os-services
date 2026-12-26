@@ -1,9 +1,9 @@
 //! Who may connect. The connection itself asks for no password: the user's
 //! tailnet authenticates every computer on it and encrypts what they send.
-//! So the service takes only what comes through Tailscale's own interface.
-//! An address proves nothing: Linux takes packets for the tailnet address on
-//! every interface, and a computer on the local network can send from any
-//! address.
+//! So the service listens only at the computer's address in it. An address
+//! proves nothing: Linux takes packets for it on every interface, and a
+//! computer on the local network can send from any address. What keeps those
+//! out is with each system (`linux`, `macos`).
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -54,8 +54,8 @@ pub fn may_listen_on(ip: IpAddr) -> bool {
 #[derive(Debug, PartialEq)]
 pub struct Place {
     pub ip: IpAddr,
-    /// The interface that Tailscale brings the tailnet's packets in on. None
-    /// for a loopback address, which is always there.
+    /// Tailscale's interface. None for a loopback address, which is always
+    /// there.
     interface: Option<Interface>,
 }
 
@@ -94,8 +94,7 @@ fn address(interface: &InterfaceAddress) -> Option<IpAddr> {
     v4.or_else(|| Some(address.as_sockaddr_in6()?.ip().into()))
 }
 
-/// Binds a socket that takes packets from the tailnet only, or, at a loopback
-/// address, from this computer only.
+/// Binds a socket for the tailnet, or, at a loopback address, for this computer.
 pub fn bind(place: &Place, port: u16, kind: Type) -> io::Result<Socket> {
     let address = SocketAddr::new(place.ip, port);
     let socket = Socket::new(Domain::for_address(address), kind, None)?;

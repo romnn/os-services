@@ -1,5 +1,6 @@
-//! Tailscale's interface on a Mac. In each of its versions it is a `utun`
-//! interface, as that of every other VPN is, with a number that macOS gives it.
+//! Tailscale's interface on a Mac. The App Store's version, the standalone one
+//! and `tailscaled` each have a `utun` interface, with a number that macOS gives
+//! it. With userspace networking there is none, and the service waits for one.
 
 use super::{address, in_tailnet, Interface};
 use nix::ifaddrs::getifaddrs;
@@ -15,20 +16,18 @@ pub fn interface() -> io::Result<Option<String>> {
     Ok(tailscale.map(|interface| interface.interface_name))
 }
 
-/// Whether Tailscale made the interface with this name and this address.
-/// Another VPN can have IPv4 addresses of the same range, which is for shared
-/// use. The IPv6 range is Tailscale's own, and it gives every computer of a
-/// tailnet an address of it.
+/// Whether an interface with this name and this address is taken for
+/// Tailscale's. The address has to be in the IPv6 range that Tailscale chose for
+/// itself: another VPN can have IPv4 addresses like Tailscale's. This proves
+/// neither who made the interface nor which tailnet it leads to.
 fn is_tailscale(name: &str, own: IpAddr) -> bool {
     name.starts_with("utun") && own.is_ipv6() && in_tailnet(own)
 }
 
-/// Makes everything that the socket sends leave through this interface. What
-/// comes in needs no filter of its own. macOS drops a packet for the address of
-/// a `utun` interface that arrives on another one, except from this computer
-/// itself, which `may_connect` refuses. Only a Mac that forwards packets for
-/// others takes it, and then the answer still goes into the tailnet, so that
-/// its sender never gets a connection.
+/// Makes what the socket sends leave through this interface, the answers of its
+/// connections too. It filters nothing that comes in. That is macOS's own rule: it
+/// drops a packet for the address of a `utun` interface that arrives on another
+/// one, unless the Mac forwards packets for others.
 pub fn keep_to(socket: &Socket, interface: &Interface, ip: IpAddr) -> io::Result<()> {
     let number = NonZeroU32::new(interface.number);
     if ip.is_ipv4() {
