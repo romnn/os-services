@@ -191,9 +191,10 @@ impl SoftwareEncoder {
     fn wait(&mut self) {
         let now = Instant::now();
         let rests = self.stillness.rests(now);
-        let due = self.last_read + if rests { REST_PERIOD } else { self.period };
+        let rest = if rests { REST_PERIOD } else { Duration::ZERO };
+        let due = self.last_read + self.period.max(rest);
         thread::sleep(due.saturating_duration_since(now));
-        self.last_read = due.max(Instant::now() - self.period);
+        self.last_read = due.max(now);
     }
 }
 
@@ -227,7 +228,9 @@ impl Capture for SoftwareEncoder {
 
     fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
         // A viewer that asks for a keyframe sees nothing until it comes.
-        if !force_idr {
+        if force_idr {
+            self.last_read = Instant::now();
+        } else {
             self.wait();
         }
         let captured_us = now_us();
