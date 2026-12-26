@@ -13,21 +13,19 @@ pub enum Service {
 
 #[cfg(target_os = "linux")]
 impl Service {
-    /// The name of its unit and of its autostart entry, without an ending.
-    fn name(self) -> &'static str {
+    pub fn unit(self) -> &'static str {
         match self {
-            Self::Kvm => "ipkvm-os-services",
-            Self::Direct => "ipkvm-os-services-direct",
+            Self::Kvm => "ipkvm-os-services.service",
+            Self::Direct => "ipkvm-os-services-direct.service",
         }
     }
 
-    pub fn unit(self) -> String {
-        format!("{}.service", self.name())
-    }
-
     /// The file name of the XDG autostart entry in `~/.config/autostart`.
-    pub fn autostart_file(self) -> String {
-        format!("{}.desktop", self.name())
+    pub fn autostart_file(self) -> &'static str {
+        match self {
+            Self::Kvm => "ipkvm-os-services.desktop",
+            Self::Direct => "ipkvm-os-services-direct.desktop",
+        }
     }
 }
 

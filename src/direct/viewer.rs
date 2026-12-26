@@ -196,10 +196,16 @@ impl<'a> Viewer<'a> {
                 return Err("the connection was lost".into());
             }
             if next.is_none() {
-                *next = arrivals.try_recv().ok();
-                if next.is_some() {
-                    let until = Instant::now() + DISMISSAL;
-                    self.phase = Phase::Leaving { until, told: false };
+                match arrivals.try_recv() {
+                    Ok(connection) => {
+                        *next = Some(connection);
+                        let until = Instant::now() + DISMISSAL;
+                        self.phase = Phase::Leaving { until, told: false };
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        return Err("the service no longer listens here".into())
+                    }
                 }
             }
             match self.phase {

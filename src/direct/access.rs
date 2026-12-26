@@ -40,27 +40,34 @@ pub fn may_listen_on(ip: IpAddr) -> bool {
     in_tailnet(ip) || ip.is_loopback()
 }
 
-/// This computer's address in its tailnet, if it is in one now.
-pub fn own_address() -> io::Result<Option<IpAddr>> {
-    let mut addresses: Vec<IpAddr> = getifaddrs()?
-        .filter(|interface| interface.interface_name == INTERFACE)
-        .filter_map(|interface| {
-            let address = interface.address?;
-            let v4 = address.as_sockaddr_in().map(|address| address.ip().into());
-            v4.or_else(|| Some(address.as_sockaddr_in6()?.ip().into()))
-        })
-        .filter(|ip| in_tailnet(*ip))
-        .collect();
-    // The one that people know comes first.
-    addresses.sort_by_key(IpAddr::is_ipv6);
-    Ok(addresses.first().copied())
+/// Where the service can listen now.
+#[derive(Debug, PartialEq)]
+pub struct Place {
+    pub ip: IpAddr,
+    /// The number of the interface that has the address. Tailscale makes a new
+    /// interface when it starts again.
+    interface: u32,
 }
 
-/// The number of the interface that a socket bound to `ip` uses. None while
-/// Tailscale has none, and for a loopback address, which needs none.
-pub fn interface(ip: IpAddr) -> Option<u32> {
-    let bound = !ip.is_loopback();
-    bound.then(|| if_nametoindex(INTERFACE).ok()).flatten()
+/// The place at `ip`, or else at this computer's address in its tailnet.
+pub fn place(ip: Option<IpAddr>) -> io::Result<Place> {
+    let addresses = getifaddrs()?.filter_map(|interface| {
+        let address = interface.address?;
+        let v4 = address.as_sockaddr_in().map(|address| address.ip().into());
+        let ip: IpAddr = v4.or_else(|| Some(address.as_sockaddr_in6()?.ip().into()))?;
+        let is_tailnets = interface.interface_name == INTERFACE && in_tailnet(ip);
+        (is_tailnets || ip.is_loopback()).then_some((ip, interface.interface_name))
+    });
+    let found = match ip {
+        Some(ip) => addresses.into_iter().find(|(other, _)| *other == ip),
+        // People know the IPv4 address.
+        None => addresses
+            .filter(|(ip, _)| !ip.is_loopback())
+            .min_by_key(|(ip, _)| ip.is_ipv6()),
+    };
+    let (ip, name) = found.ok_or_else(|| io::Error::other("waiting for Tailscale"))?;
+    let interface = if_nametoindex(name.as_str())?;
+    Ok(Place { ip, interface })
 }
 
 /// Binds a socket that takes packets from the tailnet only, or, at a loopback

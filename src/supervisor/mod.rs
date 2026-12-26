@@ -284,7 +284,9 @@ mod platform {
         Error,
     };
     use std::{
+        ffi::{c_char, CStr, OsStr},
         fs,
+        os::unix::ffi::OsStrExt,
         path::{Path, PathBuf},
     };
 
@@ -293,19 +295,25 @@ mod platform {
         service: Service,
         unit: PathBuf,
         autostart: PathBuf,
-        /// The entry in the applications menu, which is one for the KVM's.
-        menu: PathBuf,
+        /// The entry in the applications menu, which only the KVM's has.
+        menu: Option<PathBuf>,
     }
 
     impl Registration {
         fn of_user(service: Service) -> Result<Self, Box<dyn Error>> {
             let config = dirs::config_dir().ok_or("no user configuration directory")?;
-            let data = dirs::data_dir().ok_or("no user data directory")?;
+            let menu = match service {
+                Service::Kvm => {
+                    let data = dirs::data_dir().ok_or("no user data directory")?;
+                    Some(data.join("applications").join(unit_files::MENU_FILE))
+                }
+                Service::Direct => None,
+            };
             Ok(Self {
                 service,
                 unit: config.join("systemd/user").join(service.unit()),
                 autostart: config.join("autostart").join(service.autostart_file()),
-                menu: data.join("applications").join(unit_files::MENU_FILE),
+                menu,
             })
         }
     }
@@ -322,7 +330,10 @@ mod platform {
             }
             return start(Service::Kvm);
         }
-        for entry in [&registration.autostart, &registration.menu] {
+        for entry in [&registration.autostart]
+            .into_iter()
+            .chain(&registration.menu)
+        {
             if entry.exists() {
                 fs::remove_file(entry)?;
             }
@@ -346,7 +357,13 @@ mod platform {
         let registration = Registration::of_user(Service::Direct)?;
         if enable {
             register(&registration)?;
-            return start(Service::Direct);
+            // Without the desktop's variables it would have no keyboard and
+            // mouse, and the sign-in does not start it a second time.
+            if in_desktop() {
+                return start(Service::Direct);
+            }
+            println!("the service starts when you sign in to the desktop");
+            return Ok(());
         }
         if registration.autostart.exists() {
             fs::remove_file(&registration.autostart)?;
@@ -381,16 +398,19 @@ mod platform {
     /// the resolved path is gone after the next update.
     fn started_as() -> Result<PathBuf, Box<dyn Error>> {
         let resolved = std::env::current_exe()?;
-        let named = PathBuf::from(std::env::args_os().next().unwrap_or_default());
-        let candidates = if named.components().count() > 1 {
-            vec![std::path::absolute(named)?]
-        } else {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let folders = std::env::split_paths(&path);
-            folders.map(|folder| folder.join(&named)).collect()
-        };
-        let is_this = |path: &PathBuf| fs::canonicalize(path).is_ok_and(|path| path == resolved);
-        Ok(candidates.into_iter().find(is_this).unwrap_or(resolved))
+        // SAFETY: the kernel hands every program the path that it was started
+        // by, as a string that stays for as long as the program runs.
+        let path = unsafe { CStr::from_ptr(libc::getauxval(libc::AT_EXECFN) as *const c_char) };
+        let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+        let link = path
+            .parent()
+            .zip(path.file_name())
+            .and_then(|(folder, name)| {
+                // systemd takes only an absolute path without `..`.
+                Some(fs::canonicalize(folder).ok()?.join(name))
+            });
+        let is_this = |link: &PathBuf| fs::canonicalize(link).is_ok_and(|path| path == resolved);
+        Ok(link.filter(is_this).unwrap_or(resolved))
     }
 
     /// Makes the unit start the program. If systemd does not take the new
@@ -425,17 +445,17 @@ mod platform {
         let autostart = if keeper::systemd() {
             run(
                 "systemctl",
-                &["--user", "enable", &registration.service.unit()],
+                &["--user", "enable", registration.service.unit()],
             )?;
             unit_files::autostart_entry(registration.service)
         } else {
             unit_files::autostart_entry_without_systemd(program)?
         };
         write(&registration.autostart, &autostart)?;
-        if let (Service::Kvm, Some(folder)) = (registration.service, folder) {
+        if let (Some(menu), Some(folder)) = (&registration.menu, folder) {
             let icon = installed::icon(folder);
             let icon = icon.to_str().ok_or("icon path is not UTF-8")?;
-            write(&registration.menu, &unit_files::menu_entry(program, icon)?)?;
+            write(menu, &unit_files::menu_entry(program, icon)?)?;
         }
         Ok(())
     }
@@ -447,7 +467,7 @@ mod platform {
 
     fn remove_user_unit(registration: &Registration) -> Result<(), Box<dyn Error>> {
         let unit = registration.service.unit();
-        run("systemctl", &["--user", "disable", "--now", &unit])?;
+        run("systemctl", &["--user", "disable", "--now", unit])?;
         fs::remove_file(&registration.unit)?;
         run("systemctl", &["--user", "daemon-reload"]).map_err(Into::into)
     }
@@ -495,10 +515,19 @@ mod platform {
             eprintln!("ipkvm-os-services: the registration is not complete: {error}");
         }
         let unit = registration.service.unit();
-        let restart = run("systemctl", &["--user", "--no-block", "restart", &unit]);
+        let restart = run("systemctl", &["--user", "--no-block", "restart", unit]);
         // Without the restart, the unit's Restart=on-failure starts the
         // program in the folder after an unsuccessful exit.
         std::process::exit(i32::from(restart.is_err()));
+    }
+
+    /// Whether this user is signed in to the desktop. A session that has no
+    /// such target, as under Xfce, tells it to its own programs only.
+    fn in_desktop() -> bool {
+        let named = |name| std::env::var_os(name).is_some();
+        let target = "graphical-session.target";
+        ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(named)
+            || run("systemctl", &["--user", "--quiet", "is-active", target]).is_ok()
     }
 
     /// Restarts the service with the session's display variables.
@@ -506,7 +535,7 @@ mod platform {
         let mut args = vec!["--user", "import-environment"];
         args.extend(unit_files::SESSION_VARIABLES);
         run("systemctl", &args)?;
-        run("systemctl", &["--user", "restart", &service.unit()]).map_err(Into::into)
+        run("systemctl", &["--user", "restart", service.unit()]).map_err(Into::into)
     }
 
     /// Prints the message, or shows it as a desktop notification when a file

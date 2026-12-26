@@ -645,7 +645,7 @@ mod platform {
                 "--user",
                 "--no-block",
                 "restart",
-                &unit_files::Service::Kvm.unit(),
+                unit_files::Service::Kvm.unit(),
             ],
         )?;
         Ok(())
