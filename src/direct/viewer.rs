@@ -206,8 +206,27 @@ impl<'a> Viewer<'a> {
     /// Serves the viewer until it leaves, until it has made room for the one
     /// from `arrivals`, or until `shutdown`. The other one ends up in `next`,
     /// however this one ends.
+    ///
+    /// Returns why it ended, which the viewer reads too.
     pub fn run(
         mut self,
+        poll: &mut Poll,
+        arrivals: &mpsc::Receiver<Connection>,
+        next: &mut Option<Connection>,
+        shutdown: &AtomicBool,
+    ) -> String {
+        let reason = match self.serve(poll, arrivals, next, shutdown) {
+            Ok(()) => "the service stops".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        // A viewer that left reads no more.
+        let _ = self.connection.socket.close(Some(signaling::end(&reason)));
+        reason
+    }
+
+    /// Serves the viewer until `shutdown`, or until an error ends that.
+    fn serve(
+        &mut self,
         poll: &mut Poll,
         arrivals: &mpsc::Receiver<Connection>,
         next: &mut Option<Connection>,
