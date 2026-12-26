@@ -80,6 +80,8 @@ const LARGEST_MESSAGE: usize = 256 * 1024;
 /// The most output of the viewer's shells that is on its way at once, as a
 /// picture waits for it to pass.
 const SHELL_OUTPUT: usize = 32 * 1024;
+/// What the viewer reads in place of the picture while no display has one.
+const ASLEEP: &str = "the screen is off; a key or a mouse move may wake it";
 /// The answer to the viewer's HID handshake: its type and version.
 const HID_HANDSHAKE: [u8; 2] = [1, 1];
 
@@ -131,6 +133,8 @@ pub struct Viewer<'a> {
     outgoing: VecDeque<Outgoing>,
     /// When something last came from it; None once that is too long ago.
     heard: Option<Instant>,
+    /// Whether no display shows a picture, as while they sleep.
+    asleep: bool,
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
     payload: Option<Pt>,
@@ -187,6 +191,7 @@ impl<'a> Viewer<'a> {
             hid: None,
             outgoing: VecDeque::new(),
             heard: None,
+            asleep: false,
             size: None,
             payload: None,
             control: None,
@@ -568,6 +573,7 @@ impl<'a> Viewer<'a> {
             "width": width,
             "height": height,
             "source": "guest",
+            "error": self.asleep.then_some(ASLEEP),
             "guestInput": input,
             "guestClipboard": clipboard,
             "guestFile": {"receive": matches!(self.phase, Phase::Showing { .. })},
@@ -749,14 +755,16 @@ impl<'a> Viewer<'a> {
                     height,
                     source,
                 }) => {
-                    input.show(Some(source))?;
+                    input.show(source)?;
                     self.payload = self.video_payload(codec);
+                    self.asleep = false;
                     self.size = Some((width, height));
                     self.report_state();
                 }
-                Some(Output::Closed) => {
-                    input.show(None)?;
+                Some(Output::Asleep) => {
+                    self.asleep = true;
                     self.size = None;
+                    self.report_state();
                 }
                 Some(Output::Pictures(pictures)) => {
                     for picture in pictures {

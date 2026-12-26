@@ -48,6 +48,7 @@ extern "C" {
 }
 
 /// The display that the pictures show.
+#[derive(PartialEq)]
 pub struct Source {
     pub id: CGDirectDisplayID,
 }
@@ -66,20 +67,13 @@ impl Source {
 
 /// Opens the capture of the display to show, and its encoder.
 pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Failure> {
-    let failed = |reason| Failure {
-        reason,
-        encoder_missing: false,
-    };
-    permissions::screen().map_err(failed)?;
+    permissions::screen().map_err(Failure::Other)?;
     let mut power = Power::default();
-    let (display, size) = power.turn_on().map_err(failed)?;
-    let (encoder, encoder_name) = open_encoder(codec, size, kbps).map_err(|reason| Failure {
-        reason,
-        encoder_missing: true,
-    })?;
+    let (display, size) = power.turn_on()?;
+    let (encoder, encoder_name) = open_encoder(codec, size, kbps).map_err(Failure::NoEncoder)?;
     let (width, height) = size;
     let screen = ScreenCapture::start(display.id(), width, height, FPS as u64)
-        .map_err(|error| failed(error.to_string()))?;
+        .map_err(|error| Failure::Other(error.to_string()))?;
     let capture = Screen {
         display_id: display.id(),
         size,
@@ -196,9 +190,8 @@ impl Screen {
         }
         self.next_look = now + LOOK;
         self.power.keep_on();
-        let display = super::display().map_err(|error| error.to_string())?;
-        if display.id() != self.display_id {
-            return Err("another display is the main one".into());
+        if !super::display().is_ok_and(|display| display.id() == self.display_id) {
+            return Err("another display is the main one, or none".into());
         }
         if size(self.display_id) != Some(self.size) {
             return Err("the display has another size, or is off".into());
@@ -219,14 +212,13 @@ impl Power {
     /// Turns the display to show on, waits for that, and returns it with its
     /// size. It can become another one meanwhile, as after a laptop left its
     /// dock.
-    fn turn_on(&mut self) -> Result<(Display, (usize, usize)), String> {
+    fn turn_on(&mut self) -> Result<(Display, (usize, usize)), Failure> {
         self.keep_on();
         let deadline = Instant::now() + TURN_ON;
         loop {
-            let found = super::display().map_err(|error| error.to_string());
-            let shown = found.and_then(|display| match size(display.id()) {
+            let shown = super::display().and_then(|display| match size(display.id()) {
                 Some(size) => Ok((display, size)),
-                None => Err("the display does not turn on".into()),
+                None => Err(Failure::Asleep),
             });
             if shown.is_ok() || Instant::now() >= deadline {
                 return shown;

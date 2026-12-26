@@ -8,7 +8,8 @@
 //!
 //! The mouse needs the place that the shown display has in the desktop. The
 //! thread takes the changes that have arrived before each report of the
-//! pointer and the wheel.
+//! pointer and the wheel. The place outlasts the picture, so what the viewer
+//! does also reaches a desktop whose display sleeps, and wakes it.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -94,8 +95,8 @@ type Report = Result<Control, String>;
 enum Order {
     /// Enter what this HID message says.
     Enter(Vec<u8>),
-    /// The viewer sees this display, or none.
-    Show(Option<Source>),
+    /// The viewer sees this display.
+    Show(Source),
     ReleaseAll,
 }
 
@@ -127,8 +128,8 @@ impl Input {
         self.reports.try_recv().ok().transpose()
     }
 
-    /// The viewer sees this display from now on, or none.
-    pub fn show(&self, source: Option<Source>) -> Result<(), Box<dyn Error>> {
+    /// The viewer sees this display from now on.
+    pub fn show(&self, source: Source) -> Result<(), Box<dyn Error>> {
         self.send(Order::Show(source))
     }
 
@@ -197,7 +198,7 @@ impl Session {
             let before = desktop.mouse;
             match order {
                 Ok(Order::Enter(message)) => desktop.enter(&message)?,
-                Ok(Order::Show(source)) => desktop.show(source.as_ref())?,
+                Ok(Order::Show(source)) => desktop.show(source)?,
                 Ok(Order::ReleaseAll) => desktop.release_all()?,
                 Err(_) => {}
             }
@@ -220,8 +221,8 @@ struct Bounds {
 
 /// What takes the keys, the pointer and the buttons.
 trait Device {
-    /// The viewer sees this display from now on, or none.
-    fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>>;
+    /// The viewer sees this display from now on.
+    fn show(&mut self, source: &Source) -> Result<(), Box<dyn Error>>;
     /// Where the display is, if the pointer can reach it.
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>>;
     /// Whether the desktop has said where the display is, or that the pointer
@@ -229,6 +230,8 @@ trait Device {
     fn answered(&self) -> bool {
         true
     }
+    /// The bounds of the whole desktop.
+    fn whole(&self) -> Bounds;
     /// Presses or releases the key with this USB usage, if there is one.
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>>;
     /// Repeats the key that is held, when it is time to. Returns how long that
@@ -252,9 +255,10 @@ struct Desktop {
     /// Whether the pointer reached the display at the last look; None until
     /// that is known of the first one.
     mouse: Option<bool>,
-    /// When the viewer began to see the display, or none; None before the
-    /// first one.
-    shown: Option<Instant>,
+    /// The display that the viewer sees or saw last, and since when; None
+    /// before the first one.
+    source: Option<Source>,
+    shown: Instant,
     next_look: Instant,
     /// The USB usages of the keys that are down.
     keys: BTreeSet<u8>,
@@ -276,7 +280,8 @@ impl Desktop {
         Self {
             device,
             mouse: None,
-            shown: None,
+            source: None,
+            shown: Instant::now(),
             next_look: Instant::now(),
             keys: BTreeSet::new(),
             buttons: 0,
@@ -284,23 +289,28 @@ impl Desktop {
         }
     }
 
-    fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>> {
-        self.device.show(source)?;
-        self.shown = Some(Instant::now());
-        self.look()?;
+    fn show(&mut self, source: Source) -> Result<(), Box<dyn Error>> {
+        // Another capture of the same display, as after a change of its size,
+        // releases no button that the viewer holds.
+        let known = self.source.as_ref() == Some(&source) && self.look()?.is_some();
+        if !known {
+            self.device.show(&source)?;
+            self.source = Some(source);
+            self.shown = Instant::now();
+            self.look()?;
+        }
         Ok(())
     }
 
-    /// Looks where the display is. While that is not known the mouse does
-    /// nothing, since a click could hit anything.
+    /// Looks where the display is. While that is not known the mouse clicks and
+    /// scrolls nothing, since it could hit anything.
     fn look(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
         let bounds = self.device.bounds()?;
         if bounds.is_none() {
             self.hold_buttons(0)?;
         }
-        let late = |shown: Instant| shown.elapsed() > ANSWER_TIMEOUT;
-        let known = self.device.answered() || self.shown.is_some_and(late);
-        if known && self.shown.is_some() {
+        let known = self.device.answered() || self.shown.elapsed() > ANSWER_TIMEOUT;
+        if known && self.source.is_some() {
             self.mouse = Some(bounds.is_some());
         }
         self.next_look = Instant::now() + if known { LOOK } else { ANSWER_LOOK };
@@ -344,13 +354,21 @@ impl Desktop {
                 Ok(())
             }
             [POINTER_REPORT, x0, x1, x2, x3, y0, y1, y2, y3, buttons] => {
-                let Some(Bounds { x, y }) = self.look()? else {
+                let shown = self.look()?;
+                // A viewer that comes while the displays sleep has seen none
+                // yet. The pointer then moves over the whole desktop, which
+                // wakes them, and clicks nothing.
+                let whole = || self.source.is_none().then(|| self.device.whole());
+                let Some(Bounds { x, y }) = shown.or_else(whole) else {
                     return Ok(());
                 };
                 let x = spread(u32::from_be_bytes([x0, x1, x2, x3]), x);
                 let y = spread(u32::from_be_bytes([y0, y1, y2, y3]), y);
                 self.device.point(x, y)?;
-                self.hold_buttons(buttons)
+                match shown {
+                    Some(_) => self.hold_buttons(buttons),
+                    None => Ok(()),
+                }
             }
             [WHEEL_REPORT, vertical, horizontal] => match self.look()? {
                 Some(_) => self.device.turn_wheel(vertical as i8, horizontal as i8),
@@ -463,9 +481,16 @@ mod tests {
     }
 
     impl Device for Paper {
-        fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>> {
-            self.shows = self.answered && source.is_some();
-            Ok(())
+        fn show(&mut self, _: &Source) -> Result<(), Box<dyn Error>> {
+            self.shows = self.answered;
+            self.write("display".into())
+        }
+
+        fn whole(&self) -> Bounds {
+            Bounds {
+                x: (0, 299),
+                y: (0, 99),
+            }
         }
 
         fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
@@ -506,12 +531,16 @@ mod tests {
     /// A desktop is not sent to another thread, so a test that needs one there
     /// makes it there.
     fn desktop_on(lines: mpsc::Sender<String>, answered: bool) -> Desktop {
+        Desktop::new(paper(lines, answered))
+    }
+
+    fn paper(lines: mpsc::Sender<String>, answered: bool) -> Box<dyn Device> {
         let shows = false;
-        Desktop::new(Box::new(Paper {
+        Box::new(Paper {
             lines,
             shows,
             answered,
-        }))
+        })
     }
 
     pub fn waker() -> (mio::Poll, Waker) {
@@ -576,21 +605,34 @@ mod tests {
 
     #[test]
     fn the_mouse_needs_the_place_of_the_display() {
-        let (mut desktop, lines) = desktop();
+        let (sender, lines) = mpsc::channel();
+        let mut desktop = desktop_on(sender.clone(), true);
         let left = (-1_i8).to_be_bytes()[0];
-        desktop.enter(&pointer_report(1, 2, 1)).unwrap();
+        // The pointer only moves, which wakes a display that sleeps.
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
-        assert_eq!(read(&lines), "");
+        assert_eq!(read(&lines), "0,0");
 
-        desktop.show(Some(&Source::any())).unwrap();
+        desktop.show(Source::any()).unwrap();
         desktop.enter(&pointer_report(0, 0, 0b101)).unwrap();
         desktop.enter(&pointer_report(32_767, 0, 0b100)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
-        assert_eq!(read(&lines), "100,0 +b0 +b2 299,0 -b0 up 2 right -1");
+        let entered = "100,0 +b0 +b2 299,0 -b0 up 2 right -1";
+        assert_eq!(read(&lines), format!("display {entered}"));
 
-        // The display is gone while a button is held.
-        desktop.show(None).unwrap();
+        // Another capture shows the same display while a button is held.
+        desktop.show(Source::any()).unwrap();
+        assert_eq!(read(&lines), "");
+        assert_eq!(desktop.mouse, Some(true));
+
+        // The desktop loses the display.
+        desktop.device = paper(sender, true);
+        desktop.enter(&pointer_report(0, 0, 0b100)).unwrap();
         assert_eq!(read(&lines), "-b2");
+        assert_eq!(desktop.mouse, Some(false));
+        desktop.show(Source::any()).unwrap();
+        assert_eq!(read(&lines), "display");
+        assert_eq!(desktop.mouse, Some(true));
     }
 
     #[test]
@@ -604,9 +646,9 @@ mod tests {
             input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
             // It goes silent: the key goes up by itself, Shift does not.
             assert_eq!(wait_for(3, &lines), "+225 +4 -4");
-            input.show(Some(Source::any())).unwrap();
+            input.show(Source::any()).unwrap();
             input.enter(pointer_report(0, 0, 1)).unwrap();
-            assert_eq!(wait_for(2, &lines), "100,0 +b0");
+            assert_eq!(wait_for(3, &lines), "display 100,0 +b0");
             drop(input);
         });
         assert_eq!(read(&lines), "-225 -b0");
@@ -641,12 +683,9 @@ mod tests {
             scope.spawn(move || session.control(desktop_on(sender, true), &waker).unwrap());
             // Nothing is said about the mouse before a display is shown.
             input.enter(pointer_report(0, 0, 0)).unwrap();
-            let keyboard = true;
-            for source in [Some(Source::any()), None] {
-                let mouse = source.is_some();
-                input.show(source).unwrap();
-                assert_eq!(next(&input), Control { keyboard, mouse });
-            }
+            input.show(Source::any()).unwrap();
+            let (keyboard, mouse) = (true, true);
+            assert_eq!(next(&input), Control { keyboard, mouse });
             // The thread ends once the viewer is gone.
             drop(input);
         });
@@ -669,11 +708,11 @@ mod tests {
     #[test]
     fn a_key_goes_up_although_the_desktop_does_not_answer() {
         let (mut desktop, lines) = desktop_that_answers(false);
-        desktop.show(Some(&Source::any())).unwrap();
+        desktop.show(Source::any()).unwrap();
         desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
         desktop.keyboard_heard -= KEY_TIMEOUT;
         assert!(desktop.do_what_is_due().unwrap() <= ANSWER_LOOK);
-        assert_eq!(read(&lines), "+4 -4");
+        assert_eq!(read(&lines), "display +4 -4");
         assert_eq!(desktop.mouse, None);
     }
 }

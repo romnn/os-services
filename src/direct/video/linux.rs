@@ -7,6 +7,7 @@ use crate::video::display::{CaptureTarget, Display};
 use crate::video::kms::{self, KmsFailure, Pull, GOP_FRAMES};
 
 /// The display that the pictures show.
+#[derive(PartialEq)]
 pub struct Source {
     pub name: String,
     pub target: CaptureTarget,
@@ -33,16 +34,14 @@ impl Source {
 
 /// Opens the capture of the display to show, and its encoder.
 pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Failure> {
-    let display = super::display().map_err(|error| Failure {
-        reason: error.to_string(),
-        encoder_missing: false,
-    })?;
+    let display = super::display()?;
     match display.target().open(codec, FPS, kbps, GOP_FRAMES) {
         Ok(capture) => Ok((display, capture)),
-        Err(failure) => Err(Failure {
-            reason: failure.to_string(),
-            encoder_missing: failure == KmsFailure::EncoderUnavailable,
-        }),
+        Err(KmsFailure::NoScanout) => Err(Failure::Asleep),
+        Err(failure @ KmsFailure::EncoderUnavailable) => {
+            Err(Failure::NoEncoder(failure.to_string()))
+        }
+        Err(failure) => Err(Failure::Other(failure.to_string())),
     }
 }
 

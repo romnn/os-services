@@ -27,7 +27,8 @@ use std::{
 /// The pictures of a second. The capture takes no more than the display
 /// shows.
 const FPS: i32 = 60;
-/// How long to wait before a display that changed is captured again.
+/// How long to wait before the display is opened again, when it changed and
+/// while it sleeps.
 const REOPEN_DELAY: Duration = Duration::from_millis(100);
 
 /// The network's order for the next picture.
@@ -39,6 +40,9 @@ pub struct Order {
 
 /// What the thread hands to the network.
 pub enum Output {
+    /// No display shows a picture, as while they sleep. One is captured as soon
+    /// as it does.
+    Asleep,
     /// The capture gives pictures: what those that follow are. One that opens
     /// can still have none, and the viewer must not count on it.
     Began {
@@ -47,8 +51,6 @@ pub enum Output {
         height: usize,
         source: Source,
     },
-    /// The capture ended. Another one opens, unless the stream ends.
-    Closed,
     /// What fills an order: one picture, unless the encoder held one back.
     Pictures(Vec<Picture>),
 }
@@ -72,11 +74,13 @@ trait Capture {
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), String>;
 }
 
-/// Why a display does not open.
-struct Failure {
-    reason: String,
+/// Why no display opens.
+enum Failure {
+    /// None shows a picture now: they sleep, or one changes its size.
+    Asleep,
     /// The computer has no encoder for the codec, but can have one for another.
-    encoder_missing: bool,
+    NoEncoder(String),
+    Other(String),
 }
 
 /// The network's end of a viewer's video. The capture ends once it is
@@ -135,7 +139,7 @@ impl Video {
 }
 
 /// Serves the streams one after the other. `waker` tells the network of
-/// each picture, and of the end of a stream.
+/// what there is for the viewer, and of the end of a stream.
 pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
     for stream in streams {
         if let Err(error) = stream.serve(waker) {
@@ -147,26 +151,36 @@ pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
 }
 
 impl Stream {
-    /// Captures the display until the viewer is gone.
-    fn serve(&self, waker: &Waker) -> Result<(), Box<dyn Error>> {
+    /// Captures the display until the viewer is gone. While none shows a
+    /// picture it waits for one, since the viewer can wake it.
+    fn serve(&self, waker: &Waker) -> Result<(), String> {
         let Ok(mut order) = self.orders.recv() else {
             return Ok(());
         };
+        let mut asleep = false;
         loop {
-            let Some((mut capture, began)) = self.open(order.kbps)? else {
-                return Ok(());
-            };
-            // A display that changed is captured again, but not one that
-            // gave no picture at all.
-            match self.fill(&mut order, &mut capture, began, waker) {
-                Filled::ViewerLeft => return Ok(()),
-                Filled::Nothing => return Err("the display gave no picture".into()),
-                Filled::UntilCaptureEnded => {
-                    let _ = self.output.send(Output::Closed);
-                    let _ = waker.wake();
-                    thread::sleep(REOPEN_DELAY);
+            match self.open(order.kbps) {
+                Ok(None) => return Ok(()),
+                Ok(Some((mut capture, began))) => {
+                    asleep = false;
+                    // A display that changed is captured again, but not one
+                    // that gave no picture at all.
+                    match self.fill(&mut order, &mut capture, began, waker) {
+                        Filled::ViewerLeft => return Ok(()),
+                        Filled::Nothing => return Err("the display gave no picture".into()),
+                        Filled::UntilCaptureEnded => {}
+                    }
                 }
+                Err(Failure::Asleep) if asleep => {}
+                Err(Failure::Asleep) => {
+                    asleep = true;
+                    eprintln!("direct: no display shows a picture; waiting for one");
+                    let _ = self.output.send(Output::Asleep);
+                    let _ = waker.wake();
+                }
+                Err(Failure::NoEncoder(reason) | Failure::Other(reason)) => return Err(reason),
             }
+            thread::sleep(REOPEN_DELAY);
         }
     }
 
@@ -179,8 +193,8 @@ impl Stream {
     /// Opens the display with the first codec that this computer has an
     /// encoder for, and says what to send with the first picture. None when
     /// the viewer is gone.
-    fn open(&self, kbps: i32) -> Result<Option<(impl Capture, Output)>, String> {
-        let mut reason = String::new();
+    fn open(&self, kbps: i32) -> Result<Option<(impl Capture, Output)>, Failure> {
+        let mut missing = Failure::NoEncoder(String::new());
         for &codec in &self.codecs {
             if self.abandoned() {
                 return Ok(None);
@@ -198,15 +212,11 @@ impl Stream {
                     };
                     return Ok(Some((capture, began)));
                 }
-                Err(failure) => {
-                    reason = failure.reason;
-                    if !failure.encoder_missing {
-                        break;
-                    }
-                }
+                Err(failure @ Failure::NoEncoder(_)) => missing = failure,
+                Err(failure) => return Err(failure),
             }
         }
-        Err(reason)
+        Err(missing)
     }
 
     /// Fills orders from a capture that was opened at the bitrate of the
@@ -286,11 +296,11 @@ enum Filled {
 
 /// The display to show now: the primary one, or else the first with a picture.
 /// Each capture looks anew, since the one before can be gone.
-fn display() -> Result<Display, Box<dyn Error>> {
-    let displays = Display::all()?;
+fn display() -> Result<Display, Failure> {
+    let displays = Display::all().map_err(|error| Failure::Other(error.to_string()))?;
     let online = displays.into_iter().filter(Display::is_online);
     let display = online.min_by_key(|display| !display.is_primary());
-    Ok(display.ok_or("no display shows a picture")?)
+    display.ok_or(Failure::Asleep)
 }
 
 #[cfg(test)]
