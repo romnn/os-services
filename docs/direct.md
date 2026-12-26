@@ -73,7 +73,7 @@ These do not work:
 
 ### Update or remove on a Mac
 
-To update, replace the app in **Applications**. Then run the command of step 2 again: until then, the old version goes on running. Opening the app is not enough, because that starts the service for a KVM.
+To update, replace the app in **Applications**. Then run the command of step 2 again, with `--terminal` if you want to keep [the terminal](#terminal): until then, the old version goes on running. Opening the app is not enough, because that starts the service for a KVM.
 
 After you replace a build that is unsigned or only signed ad hoc, macOS may no longer accept its permissions. Then remove it from both lists in the settings, and allow it again.
 
@@ -142,7 +142,7 @@ The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then sh
    jetkvm-desktop 100.64.0.7:8080
    ```
 
-A running service keeps the old version, so upgrade and restart it:
+A running service keeps the old version, so upgrade and restart it, with `--terminal` if you want to keep [the terminal](#terminal):
 
 ```sh
 brew upgrade os-services
@@ -202,9 +202,24 @@ Text that you copy on one computer can be pasted on the other. The viewer asks f
 
 A file that you drop on the viewer's window is saved in your Downloads folder on the computer, or in the home folder if there is none. A file with the same name stays, and the new one gets another name.
 
+## Terminal
+
+A viewer can open a shell only if you start or register the service with `--terminal`:
+
+```sh
+ipkvm-os-services --serve --terminal
+ipkvm-os-services --install-service --serve --terminal
+```
+
+To take that away, register it again without `--terminal`, or stop the one that you started by hand and start it without.
+
+On another computer, `jetkvm-desktop machine terminal <address>:8080` opens the shell in your own terminal. It works without a picture too, such as where the capture is not set up, and the screen is not captured meanwhile.
+
+The service serves one viewer at a time, so a terminal takes the place of a window that shows the screen, and the other way round. The shell ends when you close its terminal, when another viewer takes over, and with the service. As with any terminal, a program that ignores this, such as one started with `nohup`, goes on. When the service itself ends, a program that the shell runs in the background can go on too.
+
 ## Who can connect
 
-**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it and, on Linux, hears its sound.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
+**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it and, on Linux, hears its sound.** With `--terminal`, it can also open a shell as the user that the service runs as, also while the screen is locked. The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
 
 The service refuses:
 
