@@ -41,6 +41,10 @@ pub struct GetResult {
     pub text: String,
     /// The clipboard holds nothing at all, as after a restart of the
     /// computer. The status Empty also stands for a picture or files.
+    #[cfg_attr(
+        windows,
+        expect(dead_code, reason = "only a viewer without a KVM hears of it")
+    )]
     pub nothing: bool,
 }
 
