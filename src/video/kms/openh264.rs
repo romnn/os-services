@@ -115,8 +115,12 @@ impl OpenH264 {
         // The viewer asks for a keyframe when it needs one, and each picture
         // that is ordered is sent.
         parameters.uiIntraPeriod = 0;
-        parameters.bEnableSceneChangeDetect = false;
         parameters.bEnableFrameSkip = false;
+        // A screen that is new all over becomes a keyframe too, though not
+        // within 16 pictures of the last one. Otherwise it is encoded as finely
+        // as the picture before, and a cut in a film comes late: it is several
+        // times as large.
+        parameters.bEnableSceneChangeDetect = true;
         parameters.eSpsPpsIdStrategy = CONSTANT_ID;
         // CABAC, which needs the main profile: a tenth less to send for the
         // same picture.
@@ -258,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_picture_and_one_that_was_asked_for_are_keyframes() {
+    fn a_still_screen_has_a_keyframe_only_at_first_and_when_asked_for() {
         let mut encoder = OpenH264::new(SIZE, 60, 2_000).unwrap();
         let picture = page(0);
         let keyframes = [false, false, true, false].map(|asked| {
@@ -269,6 +273,17 @@ mod tests {
             encoded.keyframe
         });
         assert_eq!(keyframes, [true, false, true, false]);
+    }
+
+    #[test]
+    fn a_screen_that_is_new_all_over_starts_with_a_keyframe() {
+        let mut encoder = OpenH264::new(SIZE, 60, 2_000).unwrap();
+        for _ in 0..20 {
+            encoder.encode(&page(0), false).unwrap();
+        }
+        let mut light = page(0);
+        light.y_plane.borrow_mut().fill(235);
+        assert!(encoder.encode(&light, false).unwrap().keyframe);
     }
 
     #[test]
