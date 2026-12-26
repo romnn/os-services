@@ -6,19 +6,21 @@
 //! The thread knows what a viewer holds, and releases it when the viewer is
 //! gone.
 //!
-//! An X server takes input from every program (`x11`). A Wayland compositor
-//! does not, but it takes that of every input device, so there the thread
-//! makes one of its own (`uinput`).
-//!
 //! The mouse needs the place that the shown display has in the desktop. The
 //! thread takes the changes that have arrived before each report of the
 //! pointer and the wheel.
 
-mod uinput;
-mod x11;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
 
 use super::video::Source;
-use crate::services::accessibility::on_x11;
 use keycode::KeyMap;
 use mio::Waker;
 use std::{
@@ -156,7 +158,7 @@ impl Session {
         if self.abandoned() {
             return;
         }
-        match open() {
+        match platform::open() {
             Ok(device) => {
                 if let Err(error) = self.control(Desktop::new(device), waker) {
                     let reason = format!("the desktop takes no more input: {error}");
@@ -208,14 +210,6 @@ impl Session {
     }
 }
 
-fn open() -> Result<Box<dyn Device>, Box<dyn Error>> {
-    Ok(if on_x11() {
-        Box::new(x11::XServer::open(None)?)
-    } else {
-        Box::new(uinput::Uinput::open()?)
-    })
-}
-
 /// The first and the last position in the shown display, from left to right
 /// and from top to bottom, in the numbers of the device that takes them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -225,7 +219,7 @@ struct Bounds {
 }
 
 /// What takes the keys, the pointer and the buttons.
-trait Device: Send {
+trait Device {
     /// The viewer sees this display from now on, or none.
     fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>>;
     /// Where the display is, if the pointer can reach it.
@@ -237,6 +231,12 @@ trait Device: Send {
     }
     /// Presses or releases the key with this USB usage, if there is one.
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>>;
+    /// Repeats the key that is held, when it is time to. Returns how long that
+    /// can wait the next time; None while there is nothing to repeat, and
+    /// always on a desktop that repeats keys itself.
+    fn repeat_key(&mut self) -> Result<Option<Duration>, Box<dyn Error>> {
+        Ok(None)
+    }
     /// Moves the pointer to a position within the bounds.
     fn point(&mut self, x: i32, y: i32) -> Result<(), Box<dyn Error>>;
     /// Presses or releases the button with this bit in a pointer report.
@@ -307,8 +307,8 @@ impl Desktop {
         Ok(bounds)
     }
 
-    /// Releases the keys and looks for the display when it is time to.
-    /// Returns how long that can wait the next time.
+    /// Releases the keys, repeats one and looks for the display when it is
+    /// time to. Returns how long that can wait the next time.
     fn do_what_is_due(&mut self) -> Result<Duration, Box<dyn Error>> {
         if self.keys_left() == Some(Duration::ZERO) {
             self.release_keys()?;
@@ -316,8 +316,10 @@ impl Desktop {
         if self.next_look <= Instant::now() {
             self.look()?;
         }
+        let repeat = self.device.repeat_key()?;
         let look = self.next_look.saturating_duration_since(Instant::now());
-        Ok(self.keys_left().map_or(look, |keys| keys.min(look)))
+        let waits = [self.keys_left(), repeat].into_iter().flatten();
+        Ok(waits.fold(look, Duration::min))
     }
 
     /// Enters what a HID message says; a message of another type is ignored.
@@ -413,7 +415,7 @@ impl Desktop {
     }
 }
 
-/// What the kernel and X call the key with this USB usage.
+/// What the systems call the key with this USB usage.
 fn key_map(usage: u8) -> Option<KeyMap> {
     KeyMap::from_usb_code(KEYBOARD_PAGE, usage.into()).ok()
 }
@@ -429,7 +431,6 @@ fn spread(at: u32, (first, last): (i32, i32)) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::video::display::CaptureTarget;
     use std::thread;
 
     const A: u8 = 0x04;
@@ -499,21 +500,18 @@ mod tests {
 
     fn desktop_that_answers(answered: bool) -> (Desktop, mpsc::Receiver<String>) {
         let (sender, lines) = mpsc::channel();
-        let paper = Paper {
-            lines: sender,
-            shows: false,
-            answered,
-        };
-        (Desktop::new(Box::new(paper)), lines)
+        (desktop_on(sender, answered), lines)
     }
 
-    fn display() -> Source {
-        Source {
-            name: "x11-DP-1".into(),
-            target: CaptureTarget::X11 {
-                output: "DP-1".into(),
-            },
-        }
+    /// A desktop is not sent to another thread, so a test that needs one there
+    /// makes it there.
+    fn desktop_on(lines: mpsc::Sender<String>, answered: bool) -> Desktop {
+        let shows = false;
+        Desktop::new(Box::new(Paper {
+            lines,
+            shows,
+            answered,
+        }))
     }
 
     pub fn waker() -> (mio::Poll, Waker) {
@@ -584,7 +582,7 @@ mod tests {
         desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
         assert_eq!(read(&lines), "");
 
-        desktop.show(Some(&display())).unwrap();
+        desktop.show(Some(&Source::any())).unwrap();
         desktop.enter(&pointer_report(0, 0, 0b101)).unwrap();
         desktop.enter(&pointer_report(32_767, 0, 0b100)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
@@ -597,16 +595,16 @@ mod tests {
 
     #[test]
     fn nothing_stays_held_without_the_viewer() {
-        let (desktop, lines) = desktop();
+        let (sender, lines) = mpsc::channel();
         let (_poll, waker) = waker();
         let (input, session) = Input::new();
         thread::scope(|scope| {
-            scope.spawn(move || session.control(desktop, &waker).unwrap());
+            scope.spawn(move || session.control(desktop_on(sender, true), &waker).unwrap());
             input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
             input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
             // It goes silent: the key goes up by itself, Shift does not.
             assert_eq!(wait_for(3, &lines), "+225 +4 -4");
-            input.show(Some(display())).unwrap();
+            input.show(Some(Source::any())).unwrap();
             input.enter(pointer_report(0, 0, 1)).unwrap();
             assert_eq!(wait_for(2, &lines), "100,0 +b0");
             drop(input);
@@ -627,7 +625,7 @@ mod tests {
 
     #[test]
     fn the_network_learns_what_the_viewer_can_control() {
-        let (desktop, _lines) = desktop();
+        let (sender, _lines) = mpsc::channel();
         let (input, session) = Input::new();
         let (mut poll, waker) = waker();
         let mut events = mio::Events::with_capacity(1);
@@ -640,11 +638,11 @@ mod tests {
             assert!(!events.is_empty(), "nothing is reported");
         };
         thread::scope(|scope| {
-            scope.spawn(move || session.control(desktop, &waker).unwrap());
+            scope.spawn(move || session.control(desktop_on(sender, true), &waker).unwrap());
             // Nothing is said about the mouse before a display is shown.
             input.enter(pointer_report(0, 0, 0)).unwrap();
             let keyboard = true;
-            for source in [Some(display()), None] {
+            for source in [Some(Source::any()), None] {
                 let mouse = source.is_some();
                 input.show(source).unwrap();
                 assert_eq!(next(&input), Control { keyboard, mouse });
@@ -671,7 +669,7 @@ mod tests {
     #[test]
     fn a_key_goes_up_although_the_desktop_does_not_answer() {
         let (mut desktop, lines) = desktop_that_answers(false);
-        desktop.show(Some(&display())).unwrap();
+        desktop.show(Some(&Source::any())).unwrap();
         desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
         desktop.keyboard_heard -= KEY_TIMEOUT;
         assert!(desktop.do_what_is_due().unwrap() <= ANSWER_LOOK);
