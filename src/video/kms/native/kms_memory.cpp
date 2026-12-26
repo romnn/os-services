@@ -338,8 +338,8 @@ struct KmsMemory {
       return opened;
     maps = shows_plain_memory(capture);
     cursor.open(capture);
-    // The kernel names a framebuffer before a GPU has finished it, so only
-    // pixels that the CPU has written are read early.
+    // A GPU can still be drawing a framebuffer when the kernel names it. So the
+    // planes are watched only on a card whose pictures the CPU should draw.
     if (maps)
       planes.open(capture.lib->drm_fd(capture.ctx), capture.crtc_id);
     drmtap_frame_info frame = {};

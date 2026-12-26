@@ -90,9 +90,8 @@ impl Scanout {
         let rest = start.saturating_duration_since(Instant::now());
         if !rest.is_zero() {
             thread::sleep(rest);
-            // A second draw of the refresh that was just read must not take
-            // the read of the next refresh, so what came meanwhile is left to
-            // that one.
+            // Discard the changes until now, so that a second draw of the same
+            // refresh does not delay the read of the next one.
             self.changed();
         }
         loop {
@@ -251,15 +250,19 @@ impl Capture for SoftwareEncoder {
     }
 
     fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
-        let Pace { allowed, due, .. } = self.pace;
-        // A viewer that asks for a keyframe sees nothing until it comes.
-        let told = !force_idr && self.scanout.change_between(allowed, due);
-        let started = Instant::now();
-        if force_idr {
-            self.pace.restart(started);
+        let told = if force_idr {
+            // A viewer that asks for a keyframe sees nothing until it comes.
+            // It shows all changes until now, so they start no other read.
+            self.scanout.changed();
+            self.pace.restart(Instant::now());
+            false
         } else {
-            self.pace.copied(started, told);
-        }
+            let Pace { allowed, due, .. } = self.pace;
+            let told = self.scanout.change_between(allowed, due);
+            self.pace.copied(Instant::now(), told);
+            told
+        };
+        let started = Instant::now();
         let captured_us = now_us();
         let stride = self.scanout.width as u32 * 4;
         let (pull, pixels) = self.scanout.read();
