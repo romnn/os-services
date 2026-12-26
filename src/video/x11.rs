@@ -491,9 +491,9 @@ impl Screen {
     }
 }
 
-/// Follows the place of one display in the X screen.
+/// The place of one display in the X screen. The caller hands it the RandR
+/// events of the connection, from which it knows when to ask again.
 pub struct Place {
-    connection: RustConnection,
     root: u32,
     /// The RandR name of its output.
     output: String,
@@ -501,43 +501,46 @@ pub struct Place {
     scanout: bool,
     /// What it shows; None while that is nothing.
     shown: Option<Shown>,
+    /// Whether it may show something else since that was read.
+    changed: bool,
 }
 
 impl Place {
     /// None when the X screen has no such output.
-    pub fn follow(target: &CaptureTarget) -> Result<Option<Self>, Box<dyn Error>> {
-        let (connection, screen) = x11rb::connect(None)?;
-        let root = connection.setup().roots[screen].root;
+    pub fn follow(
+        connection: &RustConnection,
+        root: u32,
+        target: &CaptureTarget,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
         connection.randr_query_version(1, 5)?.reply()?;
         let changes = NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE;
         connection.randr_select_input(root, changes)?;
         let output = match target {
             CaptureTarget::X11 { output } => Some(output.clone()),
-            CaptureTarget::Drm { connector, .. } => output_of(&connection, root, *connector)?,
+            CaptureTarget::Drm { connector, .. } => output_of(connection, root, *connector)?,
         };
         let Some(output) = output else {
             return Ok(None);
         };
         Ok(Some(Self {
-            shown: shown_by_name(&connection, root, &output)?,
-            connection,
+            shown: shown_by_name(connection, root, &output)?,
+            changed: false,
             root,
             output,
             scanout: matches!(target, CaptureTarget::Drm { .. }),
         }))
     }
 
-    /// The part of the X screen that the display shows now. None while it is
-    /// off, and while its scanout is turned: the viewer sees that on its side.
-    pub fn area(&mut self) -> Result<Option<Area>, Box<dyn Error>> {
-        let mut changed = false;
-        while let Some(event) = self.connection.poll_for_event()? {
-            if let Event::RandrNotify(event) = event {
-                changed |= self.shown.is_none_or(|shown| shown.ended_by(&event));
-            }
-        }
-        if changed {
-            self.shown = shown_by_name(&self.connection, self.root, &self.output)?;
+    pub fn take(&mut self, event: &NotifyEvent) {
+        self.changed |= self.shown.is_none_or(|shown| shown.ended_by(event));
+    }
+
+    /// The part of the X screen that the display shows, as of the events that
+    /// were taken. None while it is off, and while its scanout is turned: the
+    /// viewer sees that on its side.
+    pub fn area(&mut self, connection: &RustConnection) -> Result<Option<Area>, Box<dyn Error>> {
+        if std::mem::take(&mut self.changed) {
+            self.shown = shown_by_name(connection, self.root, &self.output)?;
         }
         let shown = self.shown.filter(|shown| !(self.scanout && shown.turned));
         Ok(shown.map(|shown| shown.area))

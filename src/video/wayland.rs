@@ -60,6 +60,13 @@ impl Place {
         reach(displays.map(|output| &output.committed), &self.connector)
     }
 
+    /// Whether the compositor has placed every display. One without a reach
+    /// is not part of the desktop then, or it is turned.
+    pub fn answered(&self) -> bool {
+        let outputs = &self.desktop.outputs;
+        !outputs.is_empty() && outputs.iter().all(|output| output.committed.area.width > 0)
+    }
+
     fn take_events(&mut self) -> Result<(), Box<dyn Error>> {
         if let Some(read) = self.connection.prepare_read() {
             now_or_later(read.read())?;

@@ -92,18 +92,14 @@ pub fn install_input_access() -> Result<(), Box<dyn Error>> {
     // Comes first, so that nothing is installed on a kernel without it.
     run("modprobe", &["uinput"])?;
     run("groupadd", &["-f", INPUT_GROUP])?;
-    install_rule(INPUT_RULE_PATH, INPUT_RULE)?;
-    run(
-        "udevadm",
-        &["trigger", "--action=change", "--sysname-match=uinput"],
-    )?;
     match invoking_user() {
-        Some(user) => join(&user, INPUT_GROUP, "input"),
-        None => {
-            println!("add each user that may enter input: usermod -aG {INPUT_GROUP} <user>");
-            Ok(())
-        }
+        Some(user) => join(&user, INPUT_GROUP, "input")?,
+        None => println!("add each user that may enter input: usermod -aG {INPUT_GROUP} <user>"),
     }
+    // Comes last: nobody gets the right when something before it fails.
+    install_rule(INPUT_RULE_PATH, INPUT_RULE)?;
+    let trigger = ["trigger", "--action=change", "--sysname-match=uinput"];
+    Ok(run("udevadm", &trigger)?)
 }
 
 /// Whether udev uses this build's USB access rule. A rule with other content

@@ -608,13 +608,12 @@ impl<'a> Viewer<'a> {
         while let Phase::Showing { video, input, .. } = &mut self.phase {
             match video.next()? {
                 None => break,
-                Some(Output::Opened {
+                Some(Output::Display(source)) => input.show(Some(source))?,
+                Some(Output::Began {
                     codec,
                     width,
                     height,
-                    source,
                 }) => {
-                    input.show(Some(source))?;
                     self.payload = self.payload(codec);
                     self.size = Some((width, height));
                     self.report_state();

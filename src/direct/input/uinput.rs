@@ -13,11 +13,7 @@ use evdev::{
     uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AbsoluteAxisEvent, AttributeSet, BusType,
     InputEvent, InputId, KeyCode, KeyEvent, RelativeAxisCode, RelativeAxisEvent, UinputAbsSetup,
 };
-use std::{
-    error::Error,
-    io, thread,
-    time::{Duration, Instant},
-};
+use std::{error::Error, io};
 
 /// The buttons for the bits of a pointer report.
 const BUTTONS: [KeyCode; super::BUTTONS] = [
@@ -27,10 +23,6 @@ const BUTTONS: [KeyCode; super::BUTTONS] = [
     KeyCode::BTN_SIDE,
     KeyCode::BTN_EXTRA,
 ];
-
-/// How long to wait for the place of a display. A compositor answers in a few
-/// milliseconds unless it hangs.
-const PLACE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Keyboard and mouse are one device: a desktop reads each device by itself,
 /// so a click could overtake the Ctrl before it when both come at once.
@@ -75,13 +67,11 @@ impl Uinput {
 impl Device for Uinput {
     fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>> {
         self.place = source.and_then(|source| Place::follow(&source.name));
-        if self.place.is_some() {
-            let deadline = Instant::now() + PLACE_TIMEOUT;
-            while self.bounds()?.is_none() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
         Ok(())
+    }
+
+    fn answered(&self) -> bool {
+        self.place.as_ref().is_none_or(Place::answered)
     }
 
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {

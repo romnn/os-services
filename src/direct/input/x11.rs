@@ -44,15 +44,23 @@ impl XServer {
         })
     }
 
-    /// Hands one event to the server, and takes what it sent: errors, and
-    /// the events that every client gets.
-    fn fake(&self, event: u8, detail: u8, x: i16, y: i16) -> Result<(), Box<dyn Error>> {
+    /// Hands one event to the server.
+    fn fake(&mut self, event: u8, detail: u8, x: i16, y: i16) -> Result<(), Box<dyn Error>> {
         self.connection
             .xtest_fake_input(event, detail, 0, self.root, x, y, 0)?;
         self.connection.flush()?;
+        self.take_events()
+    }
+
+    /// Takes what the server sent.
+    fn take_events(&mut self) -> Result<(), Box<dyn Error>> {
         while let Some(event) = self.connection.poll_for_event()? {
-            if let Event::Error(error) = event {
-                eprintln!("direct: the X server refused input: {error:?}");
+            match (event, &mut self.place) {
+                (Event::Error(error), _) => {
+                    eprintln!("direct: the X server refused input: {error:?}");
+                }
+                (Event::RandrNotify(event), Some(place)) => place.take(&event),
+                _ => {}
             }
         }
         Ok(())
@@ -79,18 +87,19 @@ impl Drop for XServer {
 impl Device for XServer {
     fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>> {
         self.place = match source {
-            Some(source) => Place::follow(&source.target)?,
+            Some(source) => Place::follow(&self.connection, self.root, &source.target)?,
             None => None,
         };
         Ok(())
     }
 
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
+        self.take_events()?;
         let Some(place) = &mut self.place else {
             return Ok(None);
         };
         let along = |start: i32, length: u32| (start, start + length as i32 - 1);
-        Ok(place.area()?.map(|area| Bounds {
+        Ok(place.area(&self.connection)?.map(|area| Bounds {
             x: along(area.x, area.width),
             y: along(area.y, area.height),
         }))
@@ -127,14 +136,19 @@ impl Device for XServer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Desktop, Input, KEYPRESS_REPORT};
+    use super::super::{
+        tests::{pointer_report, waker},
+        Desktop, Input, KEYPRESS_REPORT,
+    };
     use super::*;
+    use crate::video::display::CaptureTarget;
     use std::{
         thread,
         time::{Duration, Instant},
     };
-    use x11rb::protocol::xproto::{
-        ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, WindowClass,
+    use x11rb::protocol::{
+        randr::{ConnectionExt as _, Rotation},
+        xproto::{ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, WindowClass},
     };
 
     /// A window over the whole screen that tells what input reaches it.
@@ -225,6 +239,7 @@ mod tests {
         let mut desktop = desktop(&name);
         check_keys(&observer, &mut desktop);
         check_mouse(&observer, &name);
+        check_grab(&observer, &mut desktop);
         check_end(&observer, &name);
     }
 
@@ -261,14 +276,68 @@ mod tests {
         observer.expect("+b4 -b4 +b4 -b4 +b6 -b6");
     }
 
+    /// A window manager holds the server while a button moves a window. A
+    /// display that changes meanwhile must not hold up the release.
+    fn check_grab(observer: &Observer, desktop: &mut Desktop) {
+        let connection = &observer.connection;
+        let resources = connection.randr_get_screen_resources_current(observer.root);
+        let resources = resources.unwrap().reply().unwrap();
+        let time = resources.config_timestamp;
+        let output = |&output| {
+            connection
+                .randr_get_output_info(output, time)?
+                .reply_unchecked()
+        };
+        let outputs = resources.outputs.iter().map(output);
+        let output = outputs.flatten().flatten().find(|info| info.crtc != 0);
+        let output = output.unwrap();
+        let crtc = connection.randr_get_crtc_info(output.crtc, time).unwrap();
+        let crtc = crtc.reply().unwrap();
+        let turn = |rotation| {
+            connection
+                .randr_set_crtc_config(
+                    output.crtc,
+                    x11rb::CURRENT_TIME,
+                    time,
+                    crtc.x,
+                    crtc.y,
+                    crtc.mode,
+                    rotation,
+                    &crtc.outputs,
+                )
+                .unwrap()
+                .reply()
+                .unwrap();
+        };
+        let target = CaptureTarget::X11 {
+            output: String::from_utf8(output.name.clone()).unwrap(),
+        };
+        let name = String::new();
+        desktop.show(Some(&Source { name, target })).unwrap();
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        observer.expect("+b1");
+        connection.grab_server().unwrap().check().unwrap();
+        turn(Rotation::ROTATE180);
+        desktop.enter(&pointer_report(32_767, 32_767, 0)).unwrap();
+        observer.expect("-b1");
+        let corner = (
+            crtc.x + crtc.width as i16 - 1,
+            crtc.y + crtc.height as i16 - 1,
+        );
+        assert_eq!(observer.pointer(), corner);
+        connection.ungrab_server().unwrap().check().unwrap();
+        turn(crtc.rotation);
+    }
+
     /// The last releases arrive although the connection ends after them. The
     /// server can see either first, so one time proves nothing.
     fn check_end(observer: &Observer, name: &str) {
         for _ in 0..50 {
             let (input, session) = Input::new();
             let desktop = desktop(name);
+            let (_poll, waker) = waker();
             thread::scope(|scope| {
-                scope.spawn(move || session.control(desktop, |_| {}).unwrap());
+                scope.spawn(move || session.control(desktop, &waker).unwrap());
                 input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
                 observer.expect("+50");
                 drop(input);
