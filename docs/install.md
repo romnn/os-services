@@ -69,7 +69,7 @@ The service starts at sign-in through the systemd user unit and the autostart en
 
 ### Video encoders on Linux
 
-On Linux, the GPU encodes the video with VAAPI (Intel and AMD) or NVENC (NVIDIA). If the computer has no H.264 encoder, for example on Fedora, the service shows a dialog that tells you what to install. Until then, the KVM shows its HDMI capture.
+On Linux, the GPU encodes the video with VAAPI (Intel and AMD) or NVENC (NVIDIA). If the GPU has no H.264 encoder, the CPU encodes the video, which takes about one core while the screen moves. On Fedora, install the `openh264` package: the GPU then does a part of the work.
 
 ### NVIDIA
 

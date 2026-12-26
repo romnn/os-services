@@ -90,6 +90,16 @@ const Drmtap *drmtap();
 
 void log_drmtap_error(const Drmtap *lib, drmtap_ctx *ctx, const char *what);
 
+// Copies the rows of a mapped grab into `out` as XRGB8888, width * 4 bytes a
+// row; alpha is not used. libdrmtap gives the deeper formats as XRGB8888
+// itself. False for another format.
+bool copy_xrgb_rows(const drmtap_frame_info &frame, uint8_t *out);
+// Draws a visible cursor over `out`, `width` x `height` XRGB8888 pixels, as
+// the stream draws it: the image is premultiplied ARGB8888, and x and y are
+// its top left corner.
+void draw_cursor(uint8_t *out, int width, int height,
+                 const drmtap_cursor_info &cursor);
+
 // The shortest side, in pixels, of a scanout that counts as a desktop. KWin
 // has a 32x32 framebuffer on the primary plane while it sets a mode, and the
 // desktop's framebuffer follows it.
@@ -127,11 +137,14 @@ struct KmsCapture {
   ~KmsCapture() { close(); }
 
   // Opens a capture on `device`, of the CRTC behind `connector_id` when it
-  // is not 0, and grabs the first frame into `first`. The first grab must
-  // succeed, with a frame of MIN_SCANOUT_SIDE or more a side, for the display
-  // to count as capturable; a smaller frame is KMS_NO_SCANOUT. The first grab
-  // is also where libdrmtap first runs the helper, so a helper this account
-  // cannot use surfaces here rather than at open.
+  // is not 0, without a grab.
+  KmsOpenFailure open_display(const char *device, uint32_t connector_id);
+  // Opens a capture as open_display does, and grabs the first frame into
+  // `first`. The first grab must succeed, with a frame of MIN_SCANOUT_SIDE or
+  // more a side, for the display to count as capturable; a smaller frame is
+  // KMS_NO_SCANOUT. The first grab is also where libdrmtap first runs the
+  // helper, so a helper this account cannot use surfaces here rather than at
+  // open.
   KmsOpenFailure open(const char *device, uint32_t connector_id,
                       KmsFrame &first);
   void close();

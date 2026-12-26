@@ -97,6 +97,10 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 base64 = "0.22"
 # The X keycodes of USB key usages.
 keycode = "1.0"
+# Video without a GPU's encoder: the conversion of the picture, and Cisco's
+# OpenH264, which is built from source with nasm and linked into the program.
+yuv = "0.8"
+openh264-sys2 = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.25"

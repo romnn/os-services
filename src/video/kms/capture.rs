@@ -187,6 +187,16 @@ impl KmsFailure {
         }
     }
 
+    /// Whether the scanout can still be read into memory and encoded on the
+    /// CPU: the GPU has no encoder that takes it. The other failures are of
+    /// the scanout itself, or of an account that lacks a permission.
+    pub(super) fn leaves_the_cpu(self) -> bool {
+        matches!(
+            self,
+            Self::EncoderUnavailable | Self::FormatUnsupported | Self::PipelineFailed
+        )
+    }
+
     /// How much a failure says about the machine, for choosing which card's
     /// failure to report: shared library and helper problems first, then a
     /// scanout that can come back, then the most specific pipeline error.

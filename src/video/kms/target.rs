@@ -4,6 +4,7 @@
 //! here, so what a source needs is asked in one place.
 
 use super::capture::{probe_order, Backend, KmsEncoder, KmsFailure, Pull};
+use super::software::SoftwareEncoder;
 use super::x11_nvenc::X11Encoder;
 use crate::protocol::VideoCodec;
 use crate::supervisor::linux::{helper, Helper};
@@ -77,10 +78,16 @@ impl CaptureTarget {
                 if helper() == Helper::Older {
                     return Err(KmsFailure::HelperOlder);
                 }
-                let backend = self.backend();
-                let encoder =
-                    KmsEncoder::new(backend, device, *connector, codec, framerate, kbps, gop)?;
-                Ok(Box::new(encoder))
+                let (backend, connector) = (self.backend(), *connector);
+                match KmsEncoder::new(backend, device, connector, codec, framerate, kbps, gop) {
+                    Ok(encoder) => Ok(Box::new(encoder)),
+                    Err(failure) if failure.leaves_the_cpu() => {
+                        let encoder =
+                            SoftwareEncoder::new(device, connector, codec, framerate, kbps)?;
+                        Ok(Box::new(encoder))
+                    }
+                    Err(failure) => Err(failure),
+                }
             }
             Self::X11 { output } => {
                 let encoder = X11Encoder::new(output, codec, framerate, kbps, gop)?;
