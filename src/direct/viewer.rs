@@ -8,7 +8,7 @@ use super::{
     input::{self, Control, Input},
     shells::Shells,
     signaling::{self, Signal},
-    sound::{Sound, Sounds},
+    sound::{self, Sound},
     video::{Order, Output, Picture, Stream, Video},
     Connection, SHUTDOWN_POLL,
 };
@@ -94,8 +94,7 @@ pub struct Threads {
     pub inputs: mpsc::Sender<input::Session>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
-    /// None on a system whose sound the service cannot capture.
-    pub sounds: Option<Sounds>,
+    pub sounds: mpsc::Sender<sound::Session>,
     /// Whether a viewer can open a shell.
     pub terminal: bool,
     /// Wakes the network thread, for the threads of the viewer's shells.
@@ -177,7 +176,7 @@ impl<'a> Viewer<'a> {
             udp,
             address,
             threads,
-            rtc: peer(threads.sounds.is_some(), now),
+            rtc: peer(now),
             phase: Phase::Setup { until: now + SETUP },
             track: None,
             sound_track: None,
@@ -405,13 +404,11 @@ impl<'a> Viewer<'a> {
     /// sound is known, which come in either order.
     fn start_sound(&mut self) -> Result<(), Box<dyn Error>> {
         let payload = self.payload(self.sound_track, Codec::Opus);
-        let (Phase::Showing { sound, .. }, Some(payload), Some(sounds)) =
-            (&mut self.phase, payload, &self.threads.sounds)
-        else {
+        let (Phase::Showing { sound, .. }, Some(payload)) = (&mut self.phase, payload) else {
             return Ok(());
         };
         let (packets, session) = Sound::new();
-        sounds.sessions.send(session)?;
+        self.threads.sounds.send(session)?;
         *sound = Some((payload, packets));
         Ok(())
     }
@@ -522,11 +519,7 @@ impl<'a> Viewer<'a> {
             // A KVM is also a sound card of the computer it is plugged into,
             // which the viewer must not play on. This service is not.
             ("getUsbConfig", _) => Ok(Value::Null),
-            ("getAudioConfig", _) => {
-                let sounds = self.threads.sounds.as_ref();
-                let enabled = sounds.is_some_and(|sounds| (sounds.is_available)());
-                Ok(json!({"enabled": enabled}))
-            }
+            ("getAudioConfig", _) => Ok(json!({"enabled": sound::is_available()})),
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
                 clipboard.get(id.clone());
                 return None;
@@ -812,8 +805,8 @@ impl<'a> Viewer<'a> {
     }
 }
 
-/// The service's end of the WebRTC connection, with `sound` or without.
-fn peer(sound: bool, now: Instant) -> Rtc {
+/// The service's end of the WebRTC connection.
+fn peer(now: Instant) -> Rtc {
     Rtc::builder()
         .set_ice_lite(true)
         // The cheapest to encrypt on a computer; a viewer asks first for the
@@ -825,7 +818,7 @@ fn peer(sound: bool, now: Instant) -> Rtc {
         .set_rtcp_report_interval_video(REPORT_INTERVAL)
         // Each packet of sound repeats the one before, so that a loss is made
         // good 10 ms later instead of heard.
-        .enable_opus(sound, true)
+        .enable_opus(true, true)
         .enable_bwe(Some(FIRST_ESTIMATE))
         // The mean of three seconds is too old to follow a network that got
         // slower.
@@ -878,23 +871,20 @@ mod tests {
     }
 
     #[test]
-    fn a_viewer_that_wants_sound_connects_without_it() {
-        for sound in [true, false] {
-            let now = Instant::now();
-            let mut viewer = Rtc::builder().build(now);
-            let mut wanted = viewer.sdp_api();
-            for kind in [MediaKind::Video, MediaKind::Audio] {
-                wanted.add_media(kind, Direction::RecvOnly, None, None, None);
-            }
-            let (offer, pending) = wanted.apply().unwrap();
-            let mut service = peer(sound, now);
-            let answer = service.sdp_api().accept_offer(offer).unwrap();
-            let answer = answer.to_sdp_string();
-            assert!(answer.contains("H265/90000"));
-            assert_eq!(answer.contains("opus/48000"), sound);
-            // The viewer reads it from a message.
-            let answer = SdpAnswer::from_sdp_string(&answer).unwrap();
-            viewer.sdp_api().accept_answer(pending, answer).unwrap();
+    fn a_viewer_gets_the_picture_and_the_sound_that_it_asks_for() {
+        let now = Instant::now();
+        let mut viewer = Rtc::builder().build(now);
+        let mut wanted = viewer.sdp_api();
+        for kind in [MediaKind::Video, MediaKind::Audio] {
+            wanted.add_media(kind, Direction::RecvOnly, None, None, None);
         }
+        let (offer, pending) = wanted.apply().unwrap();
+        let answer = peer(now).sdp_api().accept_offer(offer).unwrap();
+        let answer = answer.to_sdp_string();
+        assert!(answer.contains("H265/90000"));
+        assert!(answer.contains("opus/48000"));
+        // The viewer reads it from a message.
+        let answer = SdpAnswer::from_sdp_string(&answer).unwrap();
+        viewer.sdp_api().accept_answer(pending, answer).unwrap();
     }
 }

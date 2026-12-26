@@ -1,6 +1,7 @@
-//! The two permissions without which a Mac shows a viewer nothing, or takes no
-//! keys and clicks from it. macOS gives them to an app, and says which one that
-//! is. For a service that was started in a terminal, it can be the terminal.
+//! The two permissions without which a viewer sees and hears nothing of a Mac,
+//! or the Mac takes no keys and clicks from it. macOS gives them to an app, and
+//! says which one that is. For a service that was started in a terminal, it can
+//! be the terminal.
 
 use crate::macos::screen_recording;
 use std::sync::Once;
@@ -19,14 +20,17 @@ pub fn ask() {
     }
 }
 
-/// An error while this program may not capture the screen. The first one makes
-/// macOS ask the user.
+/// An error while this program may not capture the screen, which includes the
+/// sound. The first one makes macOS ask the user.
 pub fn screen() -> Result<(), String> {
     if screen_recording::granted() {
         return Ok(());
     }
     screen_recording::request_once();
-    Err(missing("see the screen", "Screen & System Audio Recording"))
+    Err(missing(
+        "see the screen and hear the sound",
+        "Screen & System Audio Recording",
+    ))
 }
 
 /// An error while this program may not post events of the keyboard and the

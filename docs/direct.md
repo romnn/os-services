@@ -52,12 +52,12 @@ journalctl --user -u ipkvm-os-services-direct
 
    | For the viewer to | Turn it on in |
    | --- | --- |
-   | see the screen | **Screen & System Audio Recording** |
+   | see the screen and hear the sound | **Screen & System Audio Recording** |
    | use the keyboard and the mouse | **Accessibility** |
 
    macOS 27.0 to 27.2 calls the second one **Device Control and Data Access**. From 27.3 on it is **System & App Protection Override**. If the app is not in that list, add it. Then click **Bypass System Protections**, so that the viewer can control the whole desktop.
 
-4. Run the command of step 2 again. The log, `~/Library/Logs/IP-KVM OS Services/direct.log`, says which permission is still missing. Without the first one a viewer gets no picture. Without the second one it cannot type or click, but it still sees the screen, exchanges clipboard text and sends files to the Mac.
+4. Run the command of step 2 again. The log, `~/Library/Logs/IP-KVM OS Services/direct.log`, says which permission is still missing. Without the first one a viewer gets neither picture nor sound. Without the second one it cannot type or click, but it still sees the screen, exchanges clipboard text and sends files to the Mac.
 
 If you start the service in a terminal instead, macOS can ask for the permissions of the terminal. Turn on the app that it names.
 
@@ -68,7 +68,7 @@ The viewer sees the main display. When another one becomes that, for example aft
 These do not work:
 
 - Nobody can connect before you sign in to the Mac, which includes the time after a restart.
-- A Mac without a display has no picture. An HDMI plug that stands in for a display helps.
+- A Mac without a display has neither picture nor sound. An HDMI plug that stands in for a display helps.
 - A Mac that sleeps cannot be reached. To keep it awake, look for **Prevent automatic sleeping** in the energy or battery settings.
 
 ### Update or remove on a Mac
@@ -190,9 +190,13 @@ Then sign out and in again. The command gives the access to the group `ipkvm-inp
 
 ## Sound
 
-On Linux, you hear what the computer plays on its default output, in stereo and full quality, and its own speakers go on playing. When another output becomes the default, such as headphones that you plug in, the sound follows after a moment. Turning the computer's volume down or muting it can change what you hear too, depending on its sound card.
+You hear what the computer plays, in stereo and full quality, and its own speakers go on playing. The computer's microphone is never sent.
 
-This needs PipeWire with its PulseAudio server, which nearly all desktops have, or PulseAudio, and a version of the viewer that takes Opus sound. Without one of them, and on a Mac for now, you see the screen without sound. The computer's microphone is never sent.
+On Linux, this is what goes to the default output. When another output becomes the default, such as headphones that you plug in, the sound follows after a moment. Turning the computer's volume down or muting it can change what you hear too, depending on its sound card.
+
+On a Mac, this is what all its programs play.
+
+Sound needs PipeWire with its PulseAudio server, which nearly all desktops have, or PulseAudio, and on a Mac macOS 13 or later. It also needs a version of the viewer that takes Opus sound. Without one of them, you see the screen without sound.
 
 ## Clipboard
 
@@ -219,7 +223,7 @@ The service serves one viewer at a time, so a terminal takes the place of a wind
 
 ## Who can connect
 
-**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it and, on Linux, hears its sound.** With `--terminal`, it can also open a shell as the user that the service runs as, also while the screen is locked. The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
+**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it and hears its sound.** With `--terminal`, it can also open a shell as the user that the service runs as, also while the screen is locked. The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
 
 The service refuses:
 
@@ -234,4 +238,4 @@ When you switch Tailscale to another tailnet, its computers can connect, and tho
 
 The firewall of the computer must let the port through on that interface, for TCP and UDP. That of macOS asks whether the app may accept connections, if you turned it on. While your service does not run, another user of the computer can listen at its port, and a viewer cannot tell the difference.
 
-`--serve 127.0.0.1:8080` tries it on one computer. Every user of that computer can then connect. On Linux, the viewer then hears itself too, so the sound echoes: mute it.
+`--serve 127.0.0.1:8080` tries it on one computer. Every user of that computer can then connect. The viewer then hears itself too, so the sound echoes: mute it.

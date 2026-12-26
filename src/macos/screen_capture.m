@@ -1,11 +1,12 @@
-// Display capture through ScreenCaptureKit, for screen_capture.rs. The stream
-// delivers NV12 (video range, BT.601) at the configured size with the
+// Capture through ScreenCaptureKit, for screen_capture.rs. A stream of a
+// display delivers NV12 (video range, BT.601) at the configured size with the
 // pointer drawn in, so the encoder reads the frames without a conversion.
-// Compiled with ARC.
+// Another one delivers the sound of the Mac. Compiled with ARC.
 
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <stdbool.h>
 #include <string.h>
 
 static const int64_t kWaitSeconds = 10;
@@ -16,12 +17,12 @@ static void set_error(char *error, size_t length, NSString *text) {
     strlcpy(error, utf8, length);
 }
 
-// Keeps the newest complete frame. The stream calls it on its own queue;
-// guest_capture_next takes the frame on the capture thread.
+// Keeps the newest complete frame, or all the sound. The stream calls it on
+// its own queue; guest_capture_next takes what it keeps on the capture thread.
 @interface GuestCaptureOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
   @public
     NSCondition *condition;
-    CVPixelBufferRef latest;
+    NSMutableArray *captured;
     NSString *stopReason;
 }
 @end
@@ -29,18 +30,24 @@ static void set_error(char *error, size_t length, NSString *text) {
 @implementation GuestCaptureOutput
 
 - (instancetype)init {
-    if ((self = [super init])) condition = [NSCondition new];
+    if ((self = [super init])) {
+        condition = [NSCondition new];
+        captured = [NSMutableArray new];
+    }
     return self;
-}
-
-- (void)dealloc {
-    if (latest) CVPixelBufferRelease(latest);
 }
 
 - (void)stream:(SCStream *)stream
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                    ofType:(SCStreamOutputType)type {
-    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sampleBuffer)) return;
+    if (!CMSampleBufferIsValid(sampleBuffer)) return;
+    if (type != SCStreamOutputTypeScreen) {
+        [condition lock];
+        [captured addObject:(__bridge id)sampleBuffer];
+        [condition signal];
+        [condition unlock];
+        return;
+    }
     // Idle and blank frames carry no new image.
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
     if (!attachments || CFArrayGetCount(attachments) == 0) return;
@@ -49,10 +56,9 @@ static void set_error(char *error, size_t length, NSString *text) {
     if (status == nil || status.integerValue != SCFrameStatusComplete) return;
     CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pixels) return;
-    CVPixelBufferRetain(pixels);
     [condition lock];
-    if (latest) CVPixelBufferRelease(latest);
-    latest = pixels;
+    [captured removeAllObjects];
+    [captured addObject:(__bridge id)pixels];
     [condition signal];
     [condition unlock];
 }
@@ -107,6 +113,61 @@ static SCDisplay *shareable_display(uint32_t display_id, char *error, size_t err
     return nil;
 }
 
+// Starts a stream of what the display shows, or of the sound. Returns NULL and
+// writes the reason into error on failure.
+static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
+                          SCStreamOutputType type, char *error, size_t error_length) {
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
+                                                      excludingWindows:@[]];
+    GuestCapture *capture = [GuestCapture new];
+    capture.output = [GuestCaptureOutput new];
+    capture.queue = dispatch_queue_create("ipkvm-os-services.capture", DISPATCH_QUEUE_SERIAL);
+    capture.stream = [[SCStream alloc] initWithFilter:filter
+                                        configuration:config
+                                             delegate:capture.output];
+    NSError *added = nil;
+    if (![capture.stream addStreamOutput:capture.output
+                                    type:type
+                      sampleHandlerQueue:capture.queue
+                                   error:&added]) {
+        set_error(error, error_length, added.localizedDescription ?: @"no stream output");
+        return NULL;
+    }
+    // A start that finishes after the caller gave up stops the stream
+    // then; the handler keeps the capture alive until it runs.
+    __block NSError *failure = nil;
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    [capture.stream startCaptureWithCompletionHandler:^(NSError *err) {
+      BOOL abandoned;
+      @synchronized(capture) {
+          capture.startFinished = YES;
+          failure = err;
+          abandoned = capture.abandoned;
+      }
+      if (abandoned && err == nil) {
+          [capture.stream stopCaptureWithCompletionHandler:^(NSError *__unused e) {
+            (void)capture;
+          }];
+      }
+      dispatch_semaphore_signal(started);
+    }];
+    dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, kWaitSeconds * NSEC_PER_SEC));
+    BOOL finished;
+    @synchronized(capture) {
+        finished = capture.startFinished;
+        capture.abandoned = !finished;
+    }
+    if (!finished) {
+        set_error(error, error_length, @"the capture did not start");
+        return NULL;
+    }
+    if (failure != nil) {
+        set_error(error, error_length, failure.localizedDescription);
+        return NULL;
+    }
+    return (void *)CFBridgingRetain(capture);
+}
+
 // Starts a stream of the display at width x height pixels, at most fps
 // frames a second. Returns NULL and writes the reason into error on failure.
 void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int32_t fps,
@@ -114,8 +175,6 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
     @autoreleasepool {
         SCDisplay *display = shareable_display(display_id, error, error_length);
         if (display == nil) return NULL;
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
-                                                          excludingWindows:@[]];
         SCStreamConfiguration *config = [SCStreamConfiguration new];
         config.width = width;
         config.height = height;
@@ -126,76 +185,59 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
         // The capture keeps its newest frame and the output one more, so
         // the stream writes into the other two.
         config.queueDepth = 4;
-
-        GuestCapture *capture = [GuestCapture new];
-        capture.output = [GuestCaptureOutput new];
-        capture.queue = dispatch_queue_create("ipkvm-os-services.capture", DISPATCH_QUEUE_SERIAL);
-        capture.stream = [[SCStream alloc] initWithFilter:filter
-                                            configuration:config
-                                                 delegate:capture.output];
-        NSError *added = nil;
-        if (![capture.stream addStreamOutput:capture.output
-                                        type:SCStreamOutputTypeScreen
-                          sampleHandlerQueue:capture.queue
-                                       error:&added]) {
-            set_error(error, error_length, added.localizedDescription ?: @"no stream output");
-            return NULL;
-        }
-        // A start that finishes after the caller gave up stops the stream
-        // then; the handler keeps the capture alive until it runs.
-        __block NSError *failure = nil;
-        dispatch_semaphore_t started = dispatch_semaphore_create(0);
-        [capture.stream startCaptureWithCompletionHandler:^(NSError *err) {
-          BOOL abandoned;
-          @synchronized(capture) {
-              capture.startFinished = YES;
-              failure = err;
-              abandoned = capture.abandoned;
-          }
-          if (abandoned && err == nil) {
-              [capture.stream stopCaptureWithCompletionHandler:^(NSError *__unused e) {
-                (void)capture;
-              }];
-          }
-          dispatch_semaphore_signal(started);
-        }];
-        dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, kWaitSeconds * NSEC_PER_SEC));
-        BOOL finished;
-        @synchronized(capture) {
-            finished = capture.startFinished;
-            capture.abandoned = !finished;
-        }
-        if (!finished) {
-            set_error(error, error_length, @"the capture did not start");
-            return NULL;
-        }
-        if (failure != nil) {
-            set_error(error, error_length, failure.localizedDescription);
-            return NULL;
-        }
-        return (void *)CFBridgingRetain(capture);
+        return start_stream(display, config, SCStreamOutputTypeScreen, error, error_length);
     }
 }
 
-// The newest complete frame, waiting up to timeout_ms for one. Returns a
-// retained pixel buffer, or NULL when no frame arrived; then *stopped is 1
-// and error holds the reason if the stream ended.
+// Whether this macOS has the sound for a stream.
+bool guest_sound_available(void) {
+    if (@available(macOS 13.0, *)) return true;
+    return false;
+}
+
+// Starts a stream of what all programs on the Mac play. Returns NULL and writes
+// the reason into error on failure.
+void *guest_sound_start(char *error, size_t error_length) {
+    @autoreleasepool {
+        if (@available(macOS 13.0, *)) {
+            // A stream needs a display, but a filter that excludes nothing
+            // lets the sound of the whole Mac through, whatever the display.
+            SCDisplay *display = shareable_display(CGMainDisplayID(), error, error_length);
+            if (display == nil) return NULL;
+            // Nobody takes the picture of this stream. Its settings stay at
+            // their defaults: with others, Chromium found that a stream needs
+            // an output for the picture too.
+            SCStreamConfiguration *config = [SCStreamConfiguration new];
+            config.capturesAudio = YES;
+            config.sampleRate = 48000;
+            config.channelCount = 2;
+            return start_stream(display, config, SCStreamOutputTypeAudio, error, error_length);
+        }
+        set_error(error, error_length, @"it needs macOS 13 or later");
+        return NULL;
+    }
+}
+
+// The newest complete frame, or the next buffer of the sound, waiting up to
+// timeout_ms for one. Returns a retained pixel buffer or sample buffer, or
+// NULL when nothing arrived; then *stopped is 1 and error holds the reason if
+// the stream ended.
 void *guest_capture_next(void *handle, int32_t timeout_ms, int32_t *stopped, char *error,
                          size_t error_length) {
     @autoreleasepool {
         GuestCaptureOutput *output = ((__bridge GuestCapture *)handle).output;
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout_ms / 1000.0];
         [output->condition lock];
-        while (!output->latest && output->stopReason == nil) {
+        while (output->captured.count == 0 && output->stopReason == nil) {
             if (![output->condition waitUntilDate:deadline]) break;
         }
-        CVPixelBufferRef pixels = output->latest;
-        output->latest = NULL;
+        id captured = output->captured.firstObject;
+        if (captured != nil) [output->captured removeObjectAtIndex:0];
         NSString *reason = output->stopReason;
         [output->condition unlock];
-        *stopped = pixels == NULL && reason != nil;
+        *stopped = captured == nil && reason != nil;
         if (*stopped) set_error(error, error_length, reason);
-        return pixels;
+        return (void *)CFBridgingRetain(captured);
     }
 }
 
@@ -228,8 +270,46 @@ int32_t guest_capture_copy(void *frame, uint8_t *dst, size_t dst_length, size_t 
     return 0;
 }
 
-void guest_capture_release_frame(void *frame) {
-    CVPixelBufferRelease((CVPixelBufferRef)frame);
+// How the samples of a buffer of sound lie in memory; Layout in Rust.
+typedef struct {
+    double rate;
+    uint32_t channels;
+    // The samples are 32-bit floating-point numbers.
+    bool floats;
+    // All samples of a channel come before those of the next one. Otherwise
+    // the channels take turns.
+    bool planar;
+} GuestSoundLayout;
+
+// The length in bytes of the samples in a buffer from guest_capture_next.
+size_t guest_sound_length(void *sound) {
+    CMBlockBufferRef data = CMSampleBufferGetDataBuffer((CMSampleBufferRef)sound);
+    return data == NULL ? 0 : CMBlockBufferGetDataLength(data);
+}
+
+// Copies the first length bytes of them as they lie there, which is more than
+// none. Returns 0, or -1 when the buffer has no sound that can be read.
+int32_t guest_sound_copy(void *sound, GuestSoundLayout *layout, void *samples, size_t length) {
+    CMSampleBufferRef buffer = (CMSampleBufferRef)sound;
+    CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(buffer);
+    const AudioStreamBasicDescription *stream =
+        format == NULL ? NULL : CMAudioFormatDescriptionGetStreamBasicDescription(format);
+    if (stream == NULL || CMBlockBufferCopyDataBytes(CMSampleBufferGetDataBuffer(buffer), 0, length,
+                                                     samples) != kCMBlockBufferNoErr) {
+        return -1;
+    }
+    layout->rate = stream->mSampleRate;
+    layout->channels = stream->mChannelsPerFrame;
+    layout->floats = stream->mFormatID == kAudioFormatLinearPCM &&
+                     (stream->mFormatFlags & kAudioFormatFlagIsFloat) &&
+                     stream->mBitsPerChannel == 32;
+    layout->planar = stream->mFormatFlags & kAudioFormatFlagIsNonInterleaved;
+    return 0;
+}
+
+// Releases what guest_capture_next returned.
+void guest_capture_release(void *captured) {
+    CFRelease(captured);
 }
 
 // A requested pause waits for the actual completion, even if the KVM has
