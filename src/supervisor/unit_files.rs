@@ -1,8 +1,8 @@
 //! The service definitions the installers write.
 
-/// A service that the program registers on Linux. Each has a unit of its own,
-/// so that neither of them ends with the other.
-#[cfg(any(target_os = "linux", test))]
+/// A service that the program registers on Linux and macOS. Each has a unit, or
+/// an agent, of its own, so that neither of them ends with the other.
+#[cfg(any(not(windows), test))]
 #[derive(Clone, Copy, Debug)]
 pub enum Service {
     /// Serves the KVM.
@@ -29,7 +29,25 @@ impl Service {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "macos", test))]
+impl Service {
+    pub fn launchd_label(self) -> &'static str {
+        match self {
+            Self::Kvm => LAUNCHD_LABEL,
+            Self::Direct => "com.jetkvm.os-services.direct",
+        }
+    }
+
+    /// The file name of its log in `~/Library/Logs/IP-KVM OS Services`.
+    pub fn log_file(self) -> &'static str {
+        match self {
+            Self::Kvm => "service.log",
+            Self::Direct => "direct.log",
+        }
+    }
+}
+
+#[cfg(any(not(windows), test))]
 impl Service {
     /// What the program is started with.
     fn argument(self) -> &'static str {
@@ -184,26 +202,28 @@ fn exec_argument(program: &str) -> Result<String, &'static str> {
     Ok(exec)
 }
 
+/// The label of the agent that serves the KVM, which is also the app's bundle
+/// identifier.
 #[cfg(any(target_os = "macos", test))]
 pub const LAUNCHD_LABEL: &str = "com.jetkvm.os-services";
 
-/// The launchd agent that starts the sender in the user's Aqua session.
-/// Its label is also the app's bundle identifier, which
-/// AssociatedBundleIdentifiers names so that Login Items shows the app.
+/// The launchd agent that starts the service in the user's Aqua session.
+/// AssociatedBundleIdentifiers names the app, so that Login Items shows it.
 /// ProcessType Interactive gives it the scheduling of a foreground app,
 /// which live capture needs to keep its frame rate. KeepAlive also starts
 /// the new program after an update (see `update::RESTART_STATUS`).
 #[cfg(any(target_os = "macos", test))]
-pub fn launchd_plist(executable: &str, log: &str) -> String {
+pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
+    let (label, argument) = (service.launchd_label(), service.argument());
     let (executable, log) = (xml_escape(executable), xml_escape(log));
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>{LAUNCHD_LABEL}</string>
+  <key>Label</key><string>{label}</string>
   <key>AssociatedBundleIdentifiers</key><string>{LAUNCHD_LABEL}</string>
-  <key>ProgramArguments</key><array><string>{executable}</string><string>--run</string></array>
+  <key>ProgramArguments</key><array><string>{executable}</string><string>{argument}</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>StandardErrorPath</key><string>{log}</string>
@@ -285,8 +305,24 @@ mod tests {
 
     #[test]
     fn launchd_plist_escapes_paths() {
-        let plist = launchd_plist("/Applications/A&B.app/x", "/Users/u/<log>");
+        let plist = launchd_plist(Service::Kvm, "/Applications/A&B.app/x", "/Users/u/<log>");
         assert!(plist.contains("<string>/Applications/A&amp;B.app/x</string>"));
         assert!(plist.contains("<string>/Users/u/&lt;log&gt;</string>"));
+    }
+
+    #[test]
+    fn each_service_has_an_agent_of_its_own() {
+        let agent = |service| launchd_plist(service, "/x", "/log");
+        let kvm = agent(Service::Kvm);
+        assert!(kvm.contains("<key>Label</key><string>com.jetkvm.os-services</string>"));
+        assert!(kvm.contains("<string>/x</string><string>--run</string>"));
+        let direct = agent(Service::Direct);
+        assert!(direct.contains("<key>Label</key><string>com.jetkvm.os-services.direct</string>"));
+        assert!(direct.contains("<string>/x</string><string>--serve</string>"));
+        // Both belong to the app.
+        let app = "<key>AssociatedBundleIdentifiers</key><string>com.jetkvm.os-services</string>";
+        assert!(kvm.contains(app) && direct.contains(app));
+        // Each starts its own log again when that is large.
+        assert_ne!(Service::Kvm.log_file(), Service::Direct.log_file());
     }
 }

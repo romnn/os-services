@@ -35,11 +35,7 @@ pub mod windows;
 use crate::{approval::PinStore, protocol::Fingerprint};
 use std::{error::Error, ffi::OsString};
 
-#[cfg(not(any(windows, target_os = "linux")))]
-const USAGE: &str = "usage: ipkvm-os-services [--run | --serve [<address:port>] | \
-                     --install-service | --uninstall-service | \
-                     --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 const USAGE: &str = "usage: ipkvm-os-services [--run | --serve [<address:port>] | \
                      --install-service [--serve] | --uninstall-service [--serve] | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
@@ -76,9 +72,9 @@ pub enum Action {
     UninstallService,
     /// Register and start the service that serves viewers over the network,
     /// beside or without the one that serves the KVM.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     InstallDirectService,
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     UninstallDirectService,
     /// Print the version.
     Version,
@@ -133,9 +129,9 @@ impl Action {
             ["--approval-dialog", text] => Ok(Self::ApprovalDialog(text.into())),
             ["--install-service"] => Ok(Self::InstallService),
             ["--uninstall-service"] => Ok(Self::UninstallService),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             ["--install-service", "--serve"] => Ok(Self::InstallDirectService),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             ["--uninstall-service", "--serve"] => Ok(Self::UninstallDirectService),
             #[cfg(target_os = "linux")]
             [linux::USB_ACCESS_FLAG] => Ok(Self::InstallUsbAccess),
@@ -174,9 +170,9 @@ impl Action {
             Self::Stop => windows::stop_sender(),
             Self::InstallService => install_service(true),
             Self::UninstallService => install_service(false),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             Self::InstallDirectService => install_direct_service(true),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             Self::UninstallDirectService => install_direct_service(false),
             Self::ApproveKvm(kvm) => approve_kvm(&kvm),
             Self::ForgetKvm(kvm) => forget_kvm(&kvm),
@@ -239,7 +235,7 @@ fn install_service(enable: bool) -> Result<(), Box<dyn Error>> {
     platform::install(enable)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 fn install_direct_service(enable: bool) -> Result<(), Box<dyn Error>> {
     refuse_root("install the service")?;
     platform::install_direct(enable)
@@ -578,7 +574,11 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{run, unit_files, Error};
+    use super::{
+        run,
+        unit_files::{self, Service},
+        Error,
+    };
     use std::{
         net::SocketAddr,
         process::Command,
@@ -590,6 +590,7 @@ mod platform {
     /// Serves viewers over the network until the process is asked to stop.
     /// AppKit has the main thread meanwhile, as when the service has a KVM.
     pub fn serve(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
+        super::limit_log();
         let (sender, served) = mpsc::channel();
         crate::macos::run_with_event_loop(super::reopened, move || {
             crate::direct::permissions::ask();
@@ -601,11 +602,21 @@ mod platform {
     }
 
     pub fn install(enable: bool) -> Result<(), Box<dyn Error>> {
+        install_agent(Service::Kvm, enable)
+    }
+
+    /// Does the same for the service that serves viewers over the network.
+    pub fn install_direct(enable: bool) -> Result<(), Box<dyn Error>> {
+        install_agent(Service::Direct, enable)
+    }
+
+    fn install_agent(service: Service, enable: bool) -> Result<(), Box<dyn Error>> {
         let home = dirs::home_dir().ok_or("no home directory")?;
         let agents = home.join("Library/LaunchAgents");
-        let plist = agents.join(format!("{}.plist", unit_files::LAUNCHD_LABEL));
+        let label = service.launchd_label();
+        let plist = agents.join(format!("{label}.plist"));
         let domain = format!("gui/{}", unsafe { libc::getuid() });
-        let target = format!("{domain}/{}", unit_files::LAUNCHD_LABEL);
+        let target = format!("{domain}/{label}");
         let executable = std::env::current_exe()?;
         let path = executable.to_string_lossy();
         // An app opened from the DMG, or from a download folder that macOS
@@ -623,12 +634,12 @@ mod platform {
             }
             return Ok(());
         }
-        let log = super::log_path()?;
+        let log = super::log_path(service)?;
         std::fs::create_dir_all(log.parent().expect("the log is in a folder"))?;
         std::fs::create_dir_all(&agents)?;
         std::fs::write(
             &plist,
-            unit_files::launchd_plist(&path, &log.to_string_lossy()),
+            unit_files::launchd_plist(service, &path, &log.to_string_lossy()),
         )?;
         let plist = plist.to_str().ok_or("invalid agent path")?;
         run("launchctl", &["bootstrap", &domain, plist]).map_err(Into::into)
@@ -805,12 +816,13 @@ fn start_log_again_if_large() -> Result<(), Box<dyn Error>> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn start_log_again_if_large() -> Result<(), Box<dyn Error>> {
-    let path = log_path()?;
     // launchd, or the keeper on Linux, points the streams at the log. A run
     // from a terminal keeps the streams it has.
-    if stream_is(libc::STDERR_FILENO, &path) {
-        let streams = [libc::STDOUT_FILENO, libc::STDERR_FILENO];
-        start_log_again(&path, LOG_LIMIT, || point_streams_at(&path, &streams))?;
+    for path in log_paths()? {
+        if stream_is(libc::STDERR_FILENO, &path) {
+            let streams = [libc::STDOUT_FILENO, libc::STDERR_FILENO];
+            start_log_again(&path, LOG_LIMIT, || point_streams_at(&path, &streams))?;
+        }
     }
     Ok(())
 }
@@ -914,16 +926,24 @@ fn log_path() -> Result<std::path::PathBuf, Box<dyn Error>> {
 }
 
 #[cfg(target_os = "macos")]
-fn log_path() -> Result<std::path::PathBuf, Box<dyn Error>> {
+fn log_path(service: unit_files::Service) -> Result<std::path::PathBuf, Box<dyn Error>> {
     Ok(dirs::home_dir()
         .ok_or("no home directory")?
-        .join("Library/Logs/IP-KVM OS Services/service.log"))
+        .join("Library/Logs/IP-KVM OS Services")
+        .join(service.log_file()))
+}
+
+/// The log of each service. Only one of them can be this process's.
+#[cfg(target_os = "macos")]
+fn log_paths() -> Result<[std::path::PathBuf; 2], Box<dyn Error>> {
+    use unit_files::Service;
+    Ok([log_path(Service::Kvm)?, log_path(Service::Direct)?])
 }
 
 /// The log on a computer without systemd.
 #[cfg(target_os = "linux")]
-fn log_path() -> Result<std::path::PathBuf, Box<dyn Error>> {
-    keeper::log_path()
+fn log_paths() -> Result<[std::path::PathBuf; 1], Box<dyn Error>> {
+    Ok([keeper::log_path()?])
 }
 
 #[cfg(test)]
