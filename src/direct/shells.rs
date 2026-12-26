@@ -2,11 +2,12 @@
 //! and types in binary messages. The channel carries the output back, and
 //! closes when the shell ends.
 //!
-//! Text messages are JSON: the size of the viewer's terminal, and credit for
-//! the output that it has shown. A KVM paces the output by itself. Without one
-//! a shell is much faster than a terminal, so the viewer has to say how far it
-//! is, and a shell that is too far ahead waits.
+//! Text messages are JSON: the size of the viewer's terminal, which starts the
+//! shell, and credit for output. The network can receive output faster than
+//! the viewer can write it to its terminal. So the viewer returns credit as it
+//! consumes the output, and a shell without credit waits.
 
+use super::viewer::Outgoing;
 use crate::protocol::{
     ControlRecord, TerminalExitReason, TerminalOpenStatus, TerminalReply, TerminalSize,
 };
@@ -16,7 +17,6 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use str0m::channel::{ChannelData, ChannelId};
 
-/// The channel that a viewer opens for a shell, by the name a KVM knows it by.
 const LABEL: &str = "guest-terminal";
 
 /// A viewer's shells. They end once this is dropped.
@@ -25,64 +25,76 @@ pub struct Shells {
     replies: Vec<TerminalReply>,
     last_id: u32,
     open: Vec<Shell>,
-    /// The channels to close once the messages for them are sent.
-    pub ended: Vec<ChannelId>,
 }
 
 struct Shell {
     id: u32,
     channel: ChannelId,
+    /// Whether the size of the viewer's terminal has arrived.
+    started: bool,
 }
 
 impl Shells {
-    /// `waker` tells the network when a shell has something for the viewer.
-    pub fn new(waker: Arc<Waker>) -> Self {
+    /// `allowed` says whether the viewer may have a shell. `waker` tells the
+    /// network when a shell has something for the viewer.
+    pub fn new(allowed: bool, waker: Arc<Waker>) -> Self {
         let wake = move || {
             let _ = waker.wake();
         };
         Self {
-            terminals: Terminals::new(true, wake),
+            terminals: Terminals::new(allowed, wake),
             replies: Vec::new(),
             last_id: 0,
             open: Vec::new(),
-            ended: Vec::new(),
         }
     }
 
-    /// The channels of the shells that run.
+    /// Whether the viewer may have a shell.
+    pub fn are_allowed(&self) -> bool {
+        self.terminals.shell_enabled()
+    }
+
+    /// The channels of the shells that have not ended.
     pub fn channels(&self) -> impl Iterator<Item = ChannelId> + '_ {
         self.open.iter().map(|shell| shell.channel)
     }
 
-    /// Starts a shell if this channel is for one.
+    /// Takes a channel if it is for a shell.
     pub fn channel_opened(&mut self, channel: ChannelId, name: &str) {
-        if name != LABEL {
-            return;
+        if name == LABEL {
+            self.last_id += 1;
+            self.open.push(Shell {
+                id: self.last_id,
+                channel,
+                started: false,
+            });
         }
-        self.last_id += 1;
-        let session_id = self.last_id;
-        self.open.push(Shell {
-            id: session_id,
-            channel,
-        });
-        // The viewer's first message is the size.
-        let size = TerminalSize { rows: 0, cols: 0 };
-        self.handle(ControlRecord::TerminalOpen { session_id, size });
     }
 
     /// Takes a message on the channel of a shell.
     pub fn receive(&mut self, message: &ChannelData) {
-        let mut open = self.open.iter();
+        let mut open = self.open.iter_mut();
         let Some(shell) = open.find(|shell| shell.channel == message.id) else {
             return;
         };
         let session_id = shell.id;
-        if message.binary {
+        let record = if message.binary {
             let data = message.data.clone();
-            self.handle(ControlRecord::TerminalInput { session_id, data });
-        } else if let Some(record) = record(session_id, &message.data) {
-            self.handle(record);
-        }
+            ControlRecord::TerminalInput { session_id, data }
+        } else {
+            match Text::decode(&message.data) {
+                None => return,
+                Some(Text::Credit(bytes)) => ControlRecord::TerminalCredit { session_id, bytes },
+                Some(Text::Size(size)) if shell.started => {
+                    ControlRecord::TerminalResize { session_id, size }
+                }
+                Some(Text::Size(size)) => {
+                    shell.started = true;
+                    ControlRecord::TerminalOpen { session_id, size }
+                }
+            }
+        };
+        self.handle(record);
     }
 
     /// Ends the shell of a closed channel.
@@ -98,55 +110,50 @@ impl Shells {
         self.terminals.handle(record, &mut self.replies);
     }
 
-    /// The next messages for the viewer, with about `budget` bytes of output
-    /// at most.
-    pub fn next(&mut self, budget: usize) -> Vec<ChannelData> {
-        self.terminals.poll(budget, &mut self.replies);
-        let mut messages = Vec::new();
+    /// What goes to the viewer next, with `room` bytes of output at most. The
+    /// channel of a shell that ended closes after the last output.
+    pub fn next(&mut self, room: usize) -> Vec<Outgoing> {
+        self.terminals.poll(room, &mut self.replies);
+        let mut outgoing = Vec::new();
         for reply in std::mem::take(&mut self.replies) {
-            match reply {
+            let (session_id, reason) = match reply {
                 TerminalReply::Output { session_id, data } => {
                     if let Some(shell) = self.open.iter().find(|shell| shell.id == session_id) {
-                        messages.push(ChannelData {
+                        outgoing.push(Outgoing::Message(ChannelData {
                             id: shell.channel,
                             binary: true,
                             data,
-                        });
+                        }));
                     }
+                    continue;
                 }
+                TerminalReply::Capabilities { .. } => continue,
                 TerminalReply::Opened { session_id, status } => match status {
-                    TerminalOpenStatus::Ok => {}
-                    TerminalOpenStatus::Busy => {
-                        messages.extend(self.end(session_id, "too many shells are open"));
-                    }
-                    TerminalOpenStatus::Unsupported | TerminalOpenStatus::Failed => {
-                        messages.extend(self.end(session_id, "the shell did not start"));
-                    }
+                    TerminalOpenStatus::Ok => continue,
+                    TerminalOpenStatus::Busy => (session_id, "too many shells are open"),
+                    TerminalOpenStatus::Unsupported => (session_id, "shells are not allowed"),
+                    TerminalOpenStatus::Failed => (session_id, "the shell did not start"),
                 },
-                TerminalReply::Exited { session_id, reason } => {
-                    let reason = match reason {
-                        TerminalExitReason::Exited | TerminalExitReason::Closed => "",
-                        TerminalExitReason::Failed => "the shell takes no more input",
-                    };
-                    messages.extend(self.end(session_id, reason));
-                }
-                TerminalReply::Capabilities { .. } => {}
+                TerminalReply::Exited { session_id, reason } => match reason {
+                    TerminalExitReason::Exited | TerminalExitReason::Closed => (session_id, ""),
+                    TerminalExitReason::Failed => (session_id, "the shell takes no more input"),
+                },
+            };
+            // The viewer may have closed the channel meanwhile.
+            let Some(at) = self.open.iter().position(|shell| shell.id == session_id) else {
+                continue;
+            };
+            let id = self.open.swap_remove(at).channel;
+            if !reason.is_empty() {
+                outgoing.push(Outgoing::Message(ChannelData {
+                    id,
+                    binary: false,
+                    data: reason.into(),
+                }));
             }
+            outgoing.push(Outgoing::Close(id));
         }
-        messages
-    }
-
-    /// Lets the channel of a shell close, and returns the message that says
-    /// why, if there is a `reason`. The viewer may have closed it meanwhile.
-    fn end(&mut self, session_id: u32, reason: &str) -> Option<ChannelData> {
-        let at = self.open.iter().position(|shell| shell.id == session_id)?;
-        let id = self.open.swap_remove(at).channel;
-        self.ended.push(id);
-        (!reason.is_empty()).then(|| ChannelData {
-            id,
-            binary: false,
-            data: reason.into(),
-        })
+        outgoing
     }
 
     /// How long the network can wait before it asks for more output, if any
@@ -156,21 +163,25 @@ impl Shells {
     }
 }
 
-/// What a KVM would send the service for a viewer's text message, which is
-/// `{"rows": 24, "cols": 80}` or `{"credit": 16384}`.
-fn record(session_id: u32, message: &[u8]) -> Option<ControlRecord> {
-    let message: Value = serde_json::from_slice(message).ok()?;
-    if let Some(bytes) = message["credit"].as_u64() {
-        let bytes = bytes.try_into().ok()?;
-        return Some(ControlRecord::TerminalCredit { session_id, bytes });
+/// A viewer's text message: `{"rows": 24, "cols": 80}` or `{"credit": 16384}`.
+enum Text {
+    Size(TerminalSize),
+    Credit(u32),
+}
+
+impl Text {
+    fn decode(message: &[u8]) -> Option<Self> {
+        let message: Value = serde_json::from_slice(message).ok()?;
+        if let Some(bytes) = message["credit"].as_u64() {
+            return Some(Self::Credit(bytes.try_into().ok()?));
+        }
+        let length = |name: &str| {
+            let length = u16::try_from(message[name].as_u64()?).ok()?;
+            (length > 0).then_some(length)
+        };
+        let (rows, cols) = (length("rows")?, length("cols")?);
+        Some(Self::Size(TerminalSize { rows, cols }))
     }
-    let length = |name: &str| {
-        let length = u16::try_from(message[name].as_u64()?).ok()?;
-        (length > 0).then_some(length)
-    };
-    let (rows, cols) = (length("rows")?, length("cols")?);
-    let size = TerminalSize { rows, cols };
-    Some(ControlRecord::TerminalResize { session_id, size })
 }
 
 #[cfg(test)]
@@ -181,11 +192,13 @@ mod tests {
     use std::{fs, thread, time::Instant};
     use str0m::{channel::ChannelConfig, Rtc};
 
+    const SIZE: &str = r#"{"rows": 33, "cols": 101}"#;
+
     /// A viewer's shells, and the end of the network that they wake.
     fn shells() -> (Shells, Poll) {
         let poll = Poll::new().unwrap();
         let waker = Waker::new(poll.registry(), Token(0)).unwrap();
-        (Shells::new(Arc::new(waker)), poll)
+        (Shells::new(true, Arc::new(waker)), poll)
     }
 
     fn channels() -> impl FnMut() -> ChannelId {
@@ -201,6 +214,20 @@ mod tests {
         shells.receive(&ChannelData { id, binary, data });
     }
 
+    fn start(shells: &mut Shells, channel: ChannelId) {
+        shells.channel_opened(channel, LABEL);
+        send(shells, channel, false, SIZE);
+    }
+
+    /// What a shell printed in these messages.
+    fn output(outgoing: &[Outgoing]) -> Vec<u8> {
+        let output = outgoing.iter().filter_map(|it| match it {
+            Outgoing::Message(message) if message.binary => Some(message.data.as_slice()),
+            _ => None,
+        });
+        output.flatten().copied().collect()
+    }
+
     /// Waits until `done`, with a look every few milliseconds.
     fn wait_until(mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -210,18 +237,6 @@ mod tests {
         }
     }
 
-    /// Takes the output of the only shell until it contains `text`.
-    fn read_until(shells: &mut Shells, text: &str) -> String {
-        let mut output = String::new();
-        wait_until(|| {
-            for message in shells.next(1024) {
-                output.push_str(&String::from_utf8_lossy(&message.data));
-            }
-            output.contains(text)
-        });
-        output
-    }
-
     #[test]
     fn a_channel_carries_a_shell_until_that_exits() {
         let (mut shells, _poll) = shells();
@@ -229,18 +244,27 @@ mod tests {
         shells.channel_opened(channel, "guestfile_1");
         assert!(shells.open.is_empty());
 
-        shells.channel_opened(channel, "guest-terminal");
-        send(&mut shells, channel, false, r#"{"rows": 33, "cols": 101}"#);
+        // The shell starts with the size.
+        shells.channel_opened(channel, LABEL);
+        send(&mut shells, channel, true, "exit\r");
         send(&mut shells, channel, false, r#"{"rows": 0, "cols": 0}"#);
+        assert!(!shells.open[0].started);
+        send(&mut shells, channel, false, SIZE);
         send(&mut shells, channel, true, "stty size; exit\r");
-        read_until(&mut shells, "33 101");
+        let mut outgoing = Vec::new();
         wait_until(|| {
-            // An exit needs no explanation.
-            assert!(shells.next(1024).iter().all(|message| message.binary));
-            !shells.ended.is_empty()
+            outgoing.extend(shells.next(1024));
+            shells.open.is_empty()
         });
-        assert_eq!(shells.ended, [channel]);
-        assert!(shells.open.is_empty());
+        let printed = output(&outgoing);
+        let printed = String::from_utf8_lossy(&printed);
+        assert!(printed.contains("33 101"), "{printed:?}");
+
+        // The channel closes last, and an exit needs no explanation.
+        let (last, before) = outgoing.split_last().unwrap();
+        assert_eq!(*last, Outgoing::Close(channel));
+        let is_output = |it: &Outgoing| matches!(it, Outgoing::Message(it) if it.binary);
+        assert!(before.iter().all(is_output));
     }
 
     #[test]
@@ -249,23 +273,16 @@ mod tests {
         let mut channel = channels();
         let mut start = || {
             let channel = channel();
-            shells.channel_opened(channel, "guest-terminal");
+            start(&mut shells, channel);
             // The echo of the command does not have the number.
-            send(
-                &mut shells,
-                channel,
-                true,
-                "echo shell=$$=; exec sleep 1000\r",
-            );
-            let mut output = String::new();
+            let command = "echo shell=$$=; exec sleep 1000\r";
+            send(&mut shells, channel, true, command);
+            let mut printed = Vec::new();
             let mut number = None;
             wait_until(|| {
-                for message in shells.next(1024) {
-                    output.push_str(&String::from_utf8_lossy(&message.data));
-                }
-                let mut parts = output
-                    .split("shell=")
-                    .filter_map(|part| part.split_once('='));
+                printed.extend(output(&shells.next(1024)));
+                let printed = String::from_utf8_lossy(&printed);
+                let mut parts = printed.split("shell=").filter_map(|it| it.split_once('='));
                 number = parts.find_map(|(number, _)| number.parse::<u32>().ok());
                 number.is_some()
             });
@@ -279,7 +296,7 @@ mod tests {
         wait_until(|| !fs::exists(&first).unwrap());
         assert!(fs::exists(&second).unwrap());
         // It says nothing about a channel that the viewer closed.
-        assert!(shells.next(0).is_empty() && shells.ended.is_empty());
+        assert!(shells.next(0).is_empty());
 
         drop(shells);
         wait_until(|| !fs::exists(&second).unwrap());
@@ -287,42 +304,54 @@ mod tests {
 
     #[test]
     fn a_shell_that_is_refused_says_why() {
-        let (mut shells, _poll) = shells();
+        let (mut shells, poll) = shells();
         let mut channel = channels();
         for _ in 0..4 {
-            shells.channel_opened(channel(), "guest-terminal");
+            start(&mut shells, channel());
         }
-        let fifth = channel();
-        shells.channel_opened(fifth, "guest-terminal");
-        let expected = ChannelData {
-            id: fifth,
-            binary: false,
-            data: "too many shells are open".into(),
+        let refused = |shells: &mut Shells, id, reason: &str| {
+            start(shells, id);
+            let data = reason.into();
+            let message = ChannelData {
+                id,
+                binary: false,
+                data,
+            };
+            let expected = [Outgoing::Message(message), Outgoing::Close(id)];
+            assert_eq!(shells.next(0), expected);
         };
-        assert_eq!(shells.next(0), [expected]);
-        assert_eq!(shells.ended, [fifth]);
+        refused(&mut shells, channel(), "too many shells are open");
+
+        let waker = Waker::new(poll.registry(), Token(1)).unwrap();
+        let mut shells = Shells::new(false, Arc::new(waker));
+        refused(&mut shells, channel(), "shells are not allowed");
     }
 
     #[test]
-    fn a_shell_waits_until_the_viewer_has_shown_its_output() {
+    fn output_keeps_to_the_room_and_to_the_credit() {
         let (mut shells, _poll) = shells();
         let channel = channels()();
-        shells.channel_opened(channel, "guest-terminal");
-        send(&mut shells, channel, true, "exec yes\r");
-        let mut taken = 0;
-        let mut take = |shells: &mut Shells, expected: usize| {
-            wait_until(|| {
-                let messages = shells.next(usize::MAX);
-                taken += messages.iter().map(|it| it.data.len()).sum::<usize>();
-                taken >= expected
-            });
-            // There is more, but it stays with the shell.
-            thread::sleep(Duration::from_millis(50));
-            assert!(shells.next(usize::MAX).is_empty());
-            assert_eq!(taken, expected);
+        shells.channel_opened(channel, LABEL);
+        // This stands in for a shell, so no size starts one.
+        shells.open[0].started = true;
+        let print = shells.terminals.printing(shells.open[0].id);
+        for _ in 0..3 {
+            print(&[b'x'; TERMINAL_OUTPUT_WINDOW / 2 + 1]);
+        }
+        let taken = |shells: &mut Shells, room| {
+            // What follows other output goes out a moment later.
+            let mut bytes = output(&shells.next(room)).len();
+            while let (0, Some(due)) = (bytes, shells.due_in()) {
+                thread::sleep(due);
+                bytes = output(&shells.next(room)).len();
+            }
+            bytes
         };
-        take(&mut shells, TERMINAL_OUTPUT_WINDOW);
+        assert_eq!(taken(&mut shells, 1000), 1000);
+        let left = TERMINAL_OUTPUT_WINDOW - 1000;
+        assert_eq!(taken(&mut shells, usize::MAX), left);
+        assert_eq!(taken(&mut shells, usize::MAX), 0);
         send(&mut shells, channel, false, r#"{"credit": 16384}"#);
-        take(&mut shells, TERMINAL_OUTPUT_WINDOW + 16384);
+        assert_eq!(taken(&mut shells, usize::MAX), 16384);
     }
 }

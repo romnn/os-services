@@ -77,8 +77,8 @@ const DATAGRAM: usize = 2_000;
 /// It is enough for the largest text of the clipboard with its escapes, and a
 /// viewer takes no more.
 const LARGEST_MESSAGE: usize = 256 * 1024;
-/// The most output of the viewer's shells that is on its way at once. A
-/// picture waits for it to pass, 13 ms on a network with 20 Mbit/s.
+/// The most output of the viewer's shells that is on its way at once, as a
+/// picture waits for it to pass.
 const SHELL_OUTPUT: usize = 32 * 1024;
 /// The answer to the viewer's HID handshake: its type and version.
 const HID_HANDSHAKE: [u8; 2] = [1, 1];
@@ -100,6 +100,13 @@ pub struct Threads {
     pub waker: Arc<Waker>,
 }
 
+/// Something for the network to do on a channel.
+#[derive(Debug, PartialEq)]
+pub enum Outgoing {
+    Message(ChannelData),
+    Close(ChannelId),
+}
+
 pub struct Viewer<'a> {
     connection: Connection,
     udp: &'a UdpSocket,
@@ -117,12 +124,14 @@ pub struct Viewer<'a> {
     calls: Option<ChannelId>,
     /// The channel for its keyboard and mouse.
     hid: Option<ChannelId>,
-    /// The messages that still have to go out, in order.
-    messages: VecDeque<ChannelData>,
+    /// What still has to go out on the channels, in order.
+    outgoing: VecDeque<Outgoing>,
     /// When something last came from it; None once that is too long ago.
     heard: Option<Instant>,
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
+    /// Why the last capture failed, until another one starts.
+    capture_error: Option<String>,
     payload: Option<Pt>,
     /// What it can control, once that is known.
     control: Option<Control>,
@@ -139,7 +148,8 @@ enum Phase {
     Setup { until: Instant },
     /// It sees and controls the screen.
     Showing {
-        /// None while the viewer wants no pictures.
+        /// None while nothing is captured: the viewer wants no pictures, or
+        /// the capture failed.
         video: Option<Video>,
         input: Input,
         clipboard: Clipboard,
@@ -193,9 +203,10 @@ impl<'a> Viewer<'a> {
             keyframe: false,
             calls: None,
             hid: None,
-            messages: VecDeque::new(),
+            outgoing: VecDeque::new(),
             heard: None,
             size: None,
+            capture_error: None,
             payload: None,
             control: None,
             clipboard: None,
@@ -275,7 +286,7 @@ impl<'a> Viewer<'a> {
                 self.notify("otherSessionConnected", &Value::Null);
                 self.phase = Phase::Leaving { until, told };
             }
-            self.send_messages()?;
+            self.send_outgoing()?;
             self.rtc
                 .handle_input(str0m::Input::Timeout(Instant::now()))?;
         }
@@ -383,7 +394,7 @@ impl<'a> Viewer<'a> {
             input,
             clipboard,
             files,
-            shells: Shells::new(self.threads.waker.clone()),
+            shells: Shells::new(true, self.threads.waker.clone()),
             sound: None,
         };
         self.start_sound()
@@ -407,16 +418,38 @@ impl<'a> Viewer<'a> {
     /// Ends the capture for a viewer that shows no pictures, such as one that
     /// only has a terminal, or starts it again.
     fn pause_video(&mut self, paused: bool) -> Result<(), Box<dyn Error>> {
-        let wanted = if paused {
-            None
-        } else {
-            Some(self.start_video()?)
-        };
-        if let Phase::Showing { video, input, .. } = &mut self.phase {
+        let running = matches!(self.phase, Phase::Showing { video: Some(_), .. });
+        match (running, paused) {
+            (true, true) => self.set_video(None, None),
+            (false, false) => {
+                let video = self.start_video()?;
+                self.set_video(Some(video), None)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Replaces the capture, or ends it. `error` says why there is none, if
+    /// the viewer did not ask for that.
+    fn set_video(
+        &mut self,
+        wanted: Option<Video>,
+        error: Option<String>,
+    ) -> Result<(), Box<dyn Error>> {
+        if let Phase::Showing { video, .. } = &mut self.phase {
             *video = wanted;
+        }
+        self.capture_error = error;
+        self.picture_gone()
+    }
+
+    /// Tells the input and the viewer that there is no picture.
+    fn picture_gone(&mut self) -> Result<(), Box<dyn Error>> {
+        if let Phase::Showing { input, .. } = &self.phase {
             input.show(None)?;
         }
         self.size = None;
+        self.report_state();
         Ok(())
     }
 
@@ -455,7 +488,8 @@ impl<'a> Viewer<'a> {
     fn on_message(&mut self, message: ChannelData) -> Result<(), Box<dyn Error>> {
         if self.calls == Some(message.id) {
             if let Some(data) = self.answer(&message.data) {
-                self.messages.push_back(ChannelData { data, ..message });
+                let answer = ChannelData { data, ..message };
+                self.outgoing.push_back(Outgoing::Message(answer));
             }
         } else if self.hid != Some(message.id) {
             if let Phase::Showing { files, shells, .. } = &mut self.phase {
@@ -464,30 +498,43 @@ impl<'a> Viewer<'a> {
             }
         } else if message.data.first() == HID_HANDSHAKE.first() {
             let data = HID_HANDSHAKE.to_vec();
-            self.messages.push_back(ChannelData { data, ..message });
+            let answer = ChannelData { data, ..message };
+            self.outgoing.push_back(Outgoing::Message(answer));
         } else if let Phase::Showing { input, .. } = &self.phase {
             input.enter(message.data)?;
         }
         Ok(())
     }
 
-    /// Sends the messages that the connection has room for. The others wait
-    /// until the viewer has received some of those before them.
-    fn send_messages(&mut self) -> Result<(), Box<dyn Error>> {
-        while let Some(ChannelData { id, binary, data }) = self.messages.front() {
-            // The viewer may have closed the channel meanwhile.
-            if let Some(mut channel) = self.rtc.channel(*id) {
-                if data.len() <= LARGEST_MESSAGE && !channel.write(*binary, data)? {
-                    break;
+    /// Sends what the connection has room for. The rest waits until the
+    /// viewer has received some of what went before it.
+    fn send_outgoing(&mut self) -> Result<(), Box<dyn Error>> {
+        while let Some(next) = self.outgoing.front() {
+            let done = match next {
+                Outgoing::Message(ChannelData { id, binary, data }) => {
+                    match self.rtc.channel(*id) {
+                        Some(mut channel) if data.len() <= LARGEST_MESSAGE => {
+                            channel.write(*binary, data)?
+                        }
+                        // The viewer may have closed the channel meanwhile.
+                        _ => true,
+                    }
                 }
+                // What waits in a closed channel can no longer be counted, so
+                // it closes empty.
+                &Outgoing::Close(id) => {
+                    let empty = queued(&mut self.rtc, id) == 0;
+                    if empty {
+                        self.rtc.direct_api().close_data_channel(id);
+                    }
+                    empty
+                }
+            };
+            if !done {
+                break;
             }
-            self.messages.pop_front();
+            self.outgoing.pop_front();
             self.drain()?;
-        }
-        if let (Phase::Showing { shells, .. }, true) = (&mut self.phase, self.messages.is_empty()) {
-            for channel in shells.ended.drain(..) {
-                self.rtc.direct_api().close_data_channel(channel);
-            }
         }
         Ok(())
     }
@@ -557,7 +604,10 @@ impl<'a> Viewer<'a> {
 
     fn video_state(&self) -> Value {
         let (width, height) = self.size.unwrap_or_default();
-        let served = matches!(self.phase, Phase::Showing { .. });
+        let shells = match &self.phase {
+            Phase::Showing { shells, .. } => Some(shells),
+            _ => None,
+        };
         let clipboard = self.clipboard.map(|allowed| {
             let ClipboardCapabilities { read, write, .. } = allowed;
             json!({"read": read, "write": write})
@@ -566,17 +616,18 @@ impl<'a> Viewer<'a> {
             .control
             .map(|Control { keyboard, mouse }| json!({"keyboard": keyboard, "mouse": mouse}));
         json!({
-            // With this the viewer decides what it shows.
+            // The viewer can choose this connection once it knows the size of
+            // the picture and what it can control.
             "ready": self.size.is_some() && self.control.is_some(),
             "width": width,
             "height": height,
             "source": "guest",
             "guestInput": input,
             "guestClipboard": clipboard,
-            "guestFile": {"receive": served},
-            "guestTerminal": served,
-            // A KVM has nothing like it: its viewers return no credit.
-            "guestTerminalCredit": true,
+            "guestFile": {"receive": shells.is_some()},
+            // Not the terminal of a KVM, which asks its viewer for no credit.
+            "guestCreditTerminal": shells.is_some_and(Shells::are_allowed),
+            "captureError": self.capture_error,
         })
     }
 
@@ -592,7 +643,7 @@ impl<'a> Viewer<'a> {
     /// Sends a JSON-RPC message, like `notify`.
     fn tell(&mut self, message: &Value) {
         if let Some(id) = self.calls {
-            self.messages.push_back(text(id, message));
+            self.outgoing.push_back(text(id, message));
         }
     }
 
@@ -625,7 +676,7 @@ impl<'a> Viewer<'a> {
     fn serve_files(&mut self) {
         if let Phase::Showing { files, .. } = &self.phase {
             while let Some((channel, message)) = files.next() {
-                self.messages.push_back(text(channel, &message));
+                self.outgoing.push_back(text(channel, &message));
             }
         }
     }
@@ -636,16 +687,11 @@ impl<'a> Viewer<'a> {
             return;
         };
         let mut room = 0;
-        if self.messages.is_empty() {
-            let queued = |id| {
-                self.rtc
-                    .channel(id)
-                    .map_or(0, |mut it| it.buffered_amount())
-            };
-            let on_its_way = shells.channels().map(queued).sum();
+        if self.outgoing.is_empty() {
+            let on_its_way: usize = shells.channels().map(|id| queued(&mut self.rtc, id)).sum();
             room = SHELL_OUTPUT.saturating_sub(on_its_way);
         }
-        self.messages.extend(shells.next(room));
+        self.outgoing.extend(shells.next(room));
     }
 
     /// How long the shells' next output can wait, and the thread at most.
@@ -750,7 +796,7 @@ impl<'a> Viewer<'a> {
             ..
         } = &mut self.phase
         {
-            match video.next()? {
+            match video.next() {
                 None => break,
                 Some(Output::Began {
                     codec,
@@ -763,10 +809,10 @@ impl<'a> Viewer<'a> {
                     self.size = Some((width, height));
                     self.report_state();
                 }
-                Some(Output::Closed) => {
-                    input.show(None)?;
-                    self.size = None;
-                }
+                Some(Output::Closed) => self.picture_gone()?,
+                // The rest of the connection goes on, such as a terminal. A
+                // viewer that wants pictures ends it, and tries again.
+                Some(Output::Failed(error)) => self.set_video(None, Some(error))?,
                 Some(Output::Pictures(pictures)) => {
                     for picture in pictures {
                         self.send_picture(picture)?;
@@ -821,13 +867,19 @@ impl<'a> Viewer<'a> {
     }
 }
 
+/// The bytes on this channel that the viewer has not received yet.
+fn queued(rtc: &mut Rtc, id: ChannelId) -> usize {
+    rtc.channel(id)
+        .map_or(0, |mut channel| channel.buffered_amount())
+}
+
 /// A JSON message for a channel.
-fn text(id: ChannelId, message: &Value) -> ChannelData {
-    ChannelData {
+fn text(id: ChannelId, message: &Value) -> Outgoing {
+    Outgoing::Message(ChannelData {
         id,
         binary: false,
         data: message.to_string().into_bytes(),
-    }
+    })
 }
 
 /// The JSON-RPC answer to the call with this ID.

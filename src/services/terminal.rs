@@ -284,7 +284,8 @@ impl Terminals {
             };
             match event {
                 Event::Output { session_id, data } => {
-                    let Some(data) = self.take_credit(session_id, data) else {
+                    let room = budget - forwarded;
+                    let Some(data) = self.take_credit(session_id, data, room) else {
                         continue;
                     };
                     if data.is_empty() {
@@ -354,12 +355,13 @@ impl Terminals {
         Some(event)
     }
 
-    /// The part of `data` the session's credit covers; the rest is held.
-    /// None for a session that has ended.
-    fn take_credit(&mut self, session_id: u32, mut data: Vec<u8>) -> Option<Vec<u8>> {
+    /// The part of `data` that the session's credit covers and that fits in
+    /// `room`; the rest is held. None for a session that has ended.
+    fn take_credit(&mut self, session_id: u32, mut data: Vec<u8>, room: usize) -> Option<Vec<u8>> {
         let credit = self.credit.get_mut(&session_id)?;
-        if data.len() > *credit {
-            self.held = Some((session_id, data.split_off(*credit)));
+        let most = room.min(*credit);
+        if data.len() > most {
+            self.held = Some((session_id, data.split_off(most)));
         }
         *credit -= data.len();
         Some(data)
