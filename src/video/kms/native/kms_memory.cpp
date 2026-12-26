@@ -281,7 +281,7 @@ struct KmsMemory {
     if (opened != KMS_OPENED)
       return opened;
     maps = shows_plain_memory(capture);
-    cursor.open(device, capture.crtc_id);
+    cursor.open(capture);
     drmtap_frame_info frame = {};
     Rows rows = {};
     const int ret = grab(frame, rows);
