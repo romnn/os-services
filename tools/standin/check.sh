@@ -155,18 +155,20 @@ for i in "${!displays[@]}"; do
 
   ask pause
   hear '^video on=0 '
-  # The average color of the last picture, of its left edge and of its right one.
+  # The average color of the last picture and of each of its four edges.
   averages=$(ffmpeg -v error -xerror -f h264 -i "$work/video.h264" -filter_complex \
-    "format=rgb24,split=3[a][b][c]; [a]scale=1:1[all]; [b]crop=4:ih:0:0,scale=1:1[left];
-     [c]crop=4:ih:iw-4:0,scale=1:1[right]; [all][left][right]hstack=3" \
-    -f rawvideo - 2> "$work/ffmpeg.log" | tail -c 9 | od -v -An -tu1 -w3) &&
+    "format=rgb24,split=5[a][b][c][d][e]; [a]scale=1:1[all];
+     [b]crop=4:ih:0:0,scale=1:1[left]; [c]crop=4:ih:iw-4:0,scale=1:1[right];
+     [d]crop=iw:4:0:0,scale=1:1[top]; [e]crop=iw:4:0:ih-4,scale=1:1[bottom];
+     [all][left][right][top][bottom]hstack=5" \
+    -f rawvideo - 2> "$work/ffmpeg.log" | tail -c 15 | od -v -An -tu1 -w3) &&
     [[ ! -s $work/ffmpeg.log ]] ||
     fail "the video of $name does not decode: $(< "$work/ffmpeg.log")"
   while read -r r g b; do
     case ${colors[i]} in
       red) ((r > 200 && g < 50 && b < 50)) ;;
       blue) ((r < 50 && g < 50 && b > 200)) ;;
-    esac || fail "the picture of $name is not ${colors[i]} in all, left and right:"$'\n'"$averages"
+    esac || fail "the picture of $name is not ${colors[i]} in all, left, right, top and bottom:"$'\n'"$averages"
   done <<< "$averages"
   echo "ok: picture, mouse and keyboard on $name"
 done
