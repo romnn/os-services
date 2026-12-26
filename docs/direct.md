@@ -55,7 +55,7 @@ journalctl --user -u ipkvm-os-services-direct
    | see the screen | **Screen & System Audio Recording** |
    | use the keyboard and the mouse | **Accessibility** |
 
-   macOS 27.0 to 27.2 calls the second one **Device Control and Data Access**. From 27.3 on it is **System & App Protection Override**. If the app is not in that list, add it. Then click **Bypass System Protections**: with **Choose Apps**, macOS limits the app, and so the viewer, to the apps that you select.
+   macOS 27.0 to 27.2 calls the second one **Device Control and Data Access**. From 27.3 on it is **System & App Protection Override**. If the app is not in that list, add it. Then click **Bypass System Protections**, so that the viewer can control the whole desktop.
 
 4. Run the command of step 2 again. The log, `~/Library/Logs/IP-KVM OS Services/direct.log`, says which permission is still missing. Without the first one a viewer gets no picture. Without the second one it cannot type or click, but it still sees the screen, exchanges clipboard text and sends files to the Mac.
 
@@ -75,7 +75,7 @@ These do not work:
 
 To update, replace the app in **Applications**. Then run the command of step 2 again: until then, the old version goes on running. Opening the app is not enough, because that starts the service for a KVM.
 
-A build that is not signed with a Developer ID loses both permissions with each new version. Remove it from both lists in the settings, and allow it again.
+After you replace a build that is unsigned or only signed ad hoc, macOS may no longer accept its permissions. Then remove it from both lists in the settings, and allow it again.
 
 To remove the service, run this before you delete the app:
 
@@ -152,7 +152,7 @@ The service refuses:
 - connections from web pages
 - on Linux, everything that does not come in through Tailscale's network interface, `tailscale0`
 
-A Mac has no such name to go by. There the service listens at the address of the first `utun` interface that has one in Tailscale's range `fd7a:115c:a1e0::/48`. macOS drops packets for that address that come in elsewhere, unless the Mac forwards packets for other computers.
+A Mac has no such name to go by. There the service listens at the address of the first `utun` interface that has one in Tailscale's range `fd7a:115c:a1e0::/48`. With its default network settings, macOS drops packets for that address that come in elsewhere, unless the Mac forwards packets for other computers.
 
 When you switch Tailscale to another tailnet, its computers can connect, and those of the one before cannot. Tailscale needs a network interface on the computer: with its [userspace networking](https://tailscale.com/docs/concepts/userspace-networking) the service only waits.
 

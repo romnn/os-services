@@ -151,7 +151,8 @@ impl Capture for Screen {
         let wait = if began {
             // A viewer that needs a keyframe sees nothing until it comes.
             let pause = if keyframe { FRAME } else { REPEAT };
-            pause.saturating_sub(Duration::from_micros(now_us() - self.submitted_us))
+            let since = now_us().saturating_sub(self.submitted_us);
+            pause.saturating_sub(Duration::from_micros(since))
         } else {
             REPEAT
         };
@@ -167,7 +168,9 @@ impl Capture for Screen {
         if keyframe {
             self.encoder.request_keyframe();
         }
-        self.submitted_us = now_us();
+        // VideoToolbox takes no two pictures with the same time, which is in
+        // milliseconds.
+        self.submitted_us = now_us().max(self.submitted_us + 1_000);
         let encoded = self
             .encoder
             .encode(&self.nv12, self.submitted_us as i64 / 1_000);

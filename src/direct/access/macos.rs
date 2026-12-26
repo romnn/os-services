@@ -25,9 +25,9 @@ fn is_tailscale(name: &str, own: IpAddr) -> bool {
 }
 
 /// Makes what the socket sends leave through this interface, the answers of its
-/// connections too. It filters nothing that comes in. That is macOS's own rule: it
-/// drops a packet for the address of a `utun` interface that arrives on another
-/// one, unless the Mac forwards packets for others.
+/// connections too. It filters nothing that comes in. That is macOS's own rule: with
+/// its default network settings, and without forwarding, it drops a packet for the
+/// address of a `utun` interface that arrives on another one.
 pub fn keep_to(socket: &Socket, interface: &Interface, ip: IpAddr) -> io::Result<()> {
     let number = NonZeroU32::new(interface.number);
     if ip.is_ipv4() {
