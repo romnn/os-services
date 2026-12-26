@@ -136,7 +136,7 @@ On Windows, a service that has an Authenticode signature runs only an installer 
 If the service cannot replace itself, for example because you do not have write access to its folder, update it manually with the installer from a [release](https://github.com/jetkvm/os-services/releases/latest):
 
 - **Windows:** Install the new release over the old one. The installer starts the service again.
-- **macOS:** Replace the app in **Applications**. Then open the app to start the service again.
+- **macOS:** Replace the app in **Applications**. Then open the app to start the service again. The service [without a KVM](direct.md#update-or-remove-on-a-mac) needs another command.
 - **Linux:** Open the AppImage of the new release. It replaces the installed files and starts the service again.
 
 ## Remove
@@ -156,6 +156,8 @@ If the service cannot replace itself, for example because you do not have write 
      ```sh
      "/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services" --uninstall-service
      ```
+
+     If you registered the service [without a KVM](direct.md#update-or-remove-on-a-mac), remove that too.
 
   2. Delete the app from **Applications**.
   3. Open **System Settings > Privacy & Security > Screen & System Audio Recording**. Select **IP-KVM OS Services**, and then click the remove button (**−**).

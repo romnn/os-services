@@ -6,7 +6,7 @@
 //! The mouse is absolute, so the desktop spreads its positions over all
 //! displays, as it does those of a KVM's mouse.
 
-use super::{key_map, Bounds, Device, Source, POINTER_RANGE};
+use crate::direct::input::{self, key_map, Bounds, Device, Source, POINTER_RANGE};
 use crate::supervisor::linux::INPUT_ACCESS_FLAG;
 use crate::video::wayland::Place;
 use evdev::{
@@ -16,7 +16,7 @@ use evdev::{
 use std::{error::Error, io};
 
 /// The buttons for the bits of a pointer report.
-const BUTTONS: [KeyCode; super::BUTTONS] = [
+const BUTTONS: [KeyCode; input::BUTTONS] = [
     KeyCode::BTN_LEFT,
     KeyCode::BTN_RIGHT,
     KeyCode::BTN_MIDDLE,

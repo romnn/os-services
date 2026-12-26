@@ -1,10 +1,10 @@
 # Connect without a KVM
 
-On Linux, a viewer can show and control the screen straight over [Tailscale](https://tailscale.com), without a KVM in between. The computer and the viewer then need no hardware, and the video is not limited by what a KVM can carry.
+On Linux, and on a Mac with Apple silicon, a viewer can show and control the screen straight over [Tailscale](https://tailscale.com), without a KVM in between. The computer and the viewer then need no hardware, and the video is not limited by what a KVM can carry.
 
 This is experimental. Use [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) as the viewer.
 
-1. Let your user capture the screen: run the last two commands of [Install on Linux](install.md#linux), then sign out and in again. Under NVIDIA's X server this is not needed.
+1. On Linux, let your user capture the screen: run the last two commands of [Install on Linux](install.md#linux), then sign out and in again. Under NVIDIA's X server this is not needed. A Mac needs [other steps](#on-a-mac).
 
 2. On the computer to show, start the service:
 
@@ -30,7 +30,7 @@ To have the service start each time you sign in, register it:
 ipkvm-os-services --install-service --serve
 ```
 
-This needs systemd. A window manager without a desktop environment, such as sway or i3, may not start the service. Then add the same command to its configuration, as [for a KVM](install.md#window-managers-and-computers-without-systemd). The log is in the journal:
+On Linux, this needs systemd. A window manager without a desktop environment, such as sway or i3, may not start the service. Then add the same command to its configuration, as [for a KVM](install.md#window-managers-and-computers-without-systemd). The log is in the journal:
 
 ```sh
 journalctl --user -u ipkvm-os-services-direct
@@ -38,9 +38,54 @@ journalctl --user -u ipkvm-os-services-direct
 
 `--uninstall-service --serve` removes it. The service for a KVM is another one, so a computer can have both, and neither ends with the other. Nobody can connect before you sign in.
 
+## On a Mac
+
+1. Drag the app to **Applications**. You need not open it: that sets up the service for a KVM.
+
+2. Register the service, so that it starts each time you sign in:
+
+   ```sh
+   "/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services" --install-service --serve
+   ```
+
+3. macOS asks for two permissions. Turn on **IP-KVM OS Services** for both in **System Settings > Privacy & Security**:
+
+   | For the viewer to | Turn it on in |
+   | --- | --- |
+   | see the screen | **Screen & System Audio Recording** |
+   | use the keyboard and the mouse | **Accessibility** |
+
+   macOS 27.0 to 27.2 calls the second one **Device Control and Data Access**. From 27.3 on it is **System & App Protection Override**. If the app is not in that list, add it. Then click **Bypass System Protections**, so that the viewer can control the whole desktop.
+
+4. Run the command of step 2 again. The log, `~/Library/Logs/IP-KVM OS Services/direct.log`, says which permission is still missing. Without the first one a viewer gets no picture. Without the second one it cannot type or click, but it still sees the screen, exchanges clipboard text and sends files to the Mac.
+
+If you start the service in a terminal instead, macOS can ask for the permissions of the terminal. Turn on the app that it names.
+
+macOS 15 and later asks again from time to time whether the app may go on recording the screen. Until you allow that at the Mac, a viewer may get no picture.
+
+The viewer sees the main display. When another one becomes that, for example after you unplug a dock, the picture and the mouse follow. The picture is as sharp as macOS draws the desktop, also on a Retina display. The display turns on when a viewer connects, and stays on while it is there.
+
+These do not work:
+
+- Nobody can connect before you sign in to the Mac, which includes the time after a restart.
+- A Mac without a display has no picture. An HDMI plug that stands in for a display helps.
+- A Mac that sleeps cannot be reached. To keep it awake, look for **Prevent automatic sleeping** in the energy or battery settings.
+
+### Update or remove on a Mac
+
+To update, replace the app in **Applications**. Then run the command of step 2 again: until then, the old version goes on running. Opening the app is not enough, because that starts the service for a KVM.
+
+After you replace a build that is unsigned or only signed ad hoc, macOS may no longer accept its permissions. Then remove it from both lists in the settings, and allow it again.
+
+To remove the service, run this before you delete the app:
+
+```sh
+"/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services" --uninstall-service --serve
+```
+
 ## Virtual machines
 
-The computer can be a virtual machine, or another computer whose graphics hardware has no video encoder. The processor then captures and encodes the screen, in H.264. This needs no setting, and hardware that can do it always comes first.
+A Linux computer can be a virtual machine, or another computer whose graphics hardware has no video encoder. The processor then captures and encodes the screen, in H.264. This needs no setting, and hardware that can do it always comes first.
 
 These are the pictures a second while the screen scrolls, measured in a virtual machine on a processor of 2017:
 
@@ -60,10 +105,13 @@ The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then sh
 | --- | --- | --- |
 | X11 | Yes | Yes |
 | Wayland | [After one step](#allow-input-on-wayland) | After the same step |
+| macOS | [With a permission](#on-a-mac) | With the same permission |
 
-The mouse does nothing while the display is rotated, except under NVIDIA's X server.
+On Linux, the mouse does nothing while the display is rotated, except under NVIDIA's X server.
 
-A key does what the same key on the computer's own keyboard does, in the layout of the whole desktop. A layout that is set for one keyboard only does not apply. When the viewer or its connection is gone, the service releases every key and button that it holds: at once when the viewer leaves, and after about 4 seconds when nothing comes from it any more. If the service itself is killed, a Wayland desktop releases them, but an X server keeps them held.
+A key does what the same key on the computer's own keyboard does, in the layout of the whole desktop. A layout that is set for one keyboard only does not apply. On a Mac, the Windows key is Command and Alt is Option, and Caps Lock counts only for what the viewer types. The viewer sends no Fn key. A viewer that runs on a Mac swaps Command and Control for every computer it shows, also for another Mac.
+
+When the viewer or its connection is gone, the service releases every key and button that it holds: at once when the viewer leaves, and after about 4 seconds when nothing comes from it any more. If the service itself is killed, a Wayland desktop releases them, but an X server keeps them held.
 
 Typing a text, as the viewer does to paste, does not work yet.
 
@@ -81,9 +129,9 @@ Then sign out and in again. The command gives the access to the group `ipkvm-inp
 
 ## Sound
 
-You hear what the computer plays on its default output, in stereo and full quality, and its own speakers go on playing. When another output becomes the default, such as headphones that you plug in, the sound follows after a moment. Turning the computer's volume down or muting it can change what you hear too, depending on its sound card.
+On Linux, you hear what the computer plays on its default output, in stereo and full quality, and its own speakers go on playing. When another output becomes the default, such as headphones that you plug in, the sound follows after a moment. Turning the computer's volume down or muting it can change what you hear too, depending on its sound card.
 
-This needs PipeWire with its PulseAudio server, which nearly all desktops have, or PulseAudio, and a version of the viewer that takes Opus sound. Without one of them you see the screen without sound. The computer's microphone is never sent.
+This needs PipeWire with its PulseAudio server, which nearly all desktops have, or PulseAudio, and a version of the viewer that takes Opus sound. Without one of them, and on a Mac for now, you see the screen without sound. The computer's microphone is never sent.
 
 ## Clipboard
 
@@ -95,14 +143,19 @@ A file that you drop on the viewer's window is saved in your Downloads folder on
 
 ## Who can connect
 
-**Every computer of the tailnet that can reach the port sees and controls the desktop, hears its sound, and reads its clipboard.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
+**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it and, on Linux, hears its sound.** The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
 
 The service refuses:
 
 - to listen on any other address, such as one of the local network
-- everything that does not come in through Tailscale's network interface, `tailscale0`, and connections from other users of the same computer
+- connections from other users of the same computer
 - connections from web pages
+- on Linux, everything that does not come in through Tailscale's network interface, `tailscale0`
 
-The firewall of the computer must let the port through on that interface, for TCP and UDP. While your service does not run, another user of the computer can listen at its port, and a viewer cannot tell the difference.
+A Mac has no such name to go by. There the service listens at the address of the first `utun` interface that has one in Tailscale's range `fd7a:115c:a1e0::/48`. With its default network settings, macOS drops packets for that address that come in elsewhere, unless the Mac forwards packets for other computers.
 
-`--serve 127.0.0.1:8080` tries it on one computer. Every user of that computer can then connect. The viewer then hears itself too, so the sound echoes: mute it.
+When you switch Tailscale to another tailnet, its computers can connect, and those of the one before cannot. Tailscale needs a network interface on the computer: with its [userspace networking](https://tailscale.com/docs/concepts/userspace-networking) the service only waits.
+
+The firewall of the computer must let the port through on that interface, for TCP and UDP. That of macOS asks whether the app may accept connections, if you turned it on. While your service does not run, another user of the computer can listen at its port, and a viewer cannot tell the difference.
+
+`--serve 127.0.0.1:8080` tries it on one computer. Every user of that computer can then connect. On Linux, the viewer then hears itself too, so the sound echoes: mute it.

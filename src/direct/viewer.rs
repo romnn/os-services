@@ -7,7 +7,7 @@ use super::{
     files::{self, Files},
     input::{self, Control, Input},
     signaling::{self, Signal},
-    sound::{self, Sound},
+    sound::{Sound, Sounds},
     video::{Order, Output, Picture, Stream, Video},
     Connection, SHUTDOWN_POLL,
 };
@@ -90,7 +90,8 @@ pub struct Threads {
     pub inputs: mpsc::Sender<input::Session>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
-    pub sounds: mpsc::Sender<sound::Session>,
+    /// None on a system whose sound the service cannot capture.
+    pub sounds: Option<Sounds>,
 }
 
 pub struct Viewer<'a> {
@@ -153,30 +154,12 @@ impl<'a> Viewer<'a> {
     ) -> Result<Self, Box<dyn Error>> {
         let address = udp.local_addr()?;
         let now = Instant::now();
-        let rtc = Rtc::builder()
-            .set_ice_lite(true)
-            // The cheapest to encrypt on a computer; a viewer asks first for
-            // the cheapest on a KVM.
-            .set_srtp_profiles(&[SrtpProfile::AEAD_AES_128_GCM])
-            .clear_codecs()
-            .enable_h265(true)
-            .enable_h264(true)
-            .set_rtcp_report_interval_video(REPORT_INTERVAL)
-            // Each packet of sound repeats the one before, so that a loss is
-            // made good 10 ms later instead of heard.
-            .enable_opus(true, true)
-            .enable_bwe(Some(FIRST_ESTIMATE))
-            // The mean of three seconds is too old to follow a network that
-            // got slower.
-            .set_bwe_smoothing(false)
-            .set_sctp_max_buffered_amount(LARGEST_MESSAGE)
-            .build(now);
         let mut viewer = Self {
             connection,
             udp,
             address,
             threads,
-            rtc,
+            rtc: peer(threads.sounds.is_some(), now),
             phase: Phase::Setup { until: now + SETUP },
             track: None,
             sound_track: None,
@@ -389,11 +372,14 @@ impl<'a> Viewer<'a> {
     /// sound is known, which come in either order.
     fn start_sound(&mut self) -> Result<(), Box<dyn Error>> {
         let payload = self.payload(self.sound_track, Codec::Opus);
-        if let (Phase::Showing { sound, .. }, Some(payload)) = (&mut self.phase, payload) {
-            let (packets, session) = Sound::new();
-            self.threads.sounds.send(session)?;
-            *sound = Some((payload, packets));
-        }
+        let (Phase::Showing { sound, .. }, Some(payload), Some(sounds)) =
+            (&mut self.phase, payload, &self.threads.sounds)
+        else {
+            return Ok(());
+        };
+        let (packets, session) = Sound::new();
+        sounds.sessions.send(session)?;
+        *sound = Some((payload, packets));
         Ok(())
     }
 
@@ -483,7 +469,11 @@ impl<'a> Viewer<'a> {
             // A KVM is also a sound card of the computer it is plugged into,
             // which the viewer must not play on. This service is not.
             ("getUsbConfig", _) => Ok(Value::Null),
-            ("getAudioConfig", _) => Ok(json!({"enabled": sound::is_available()})),
+            ("getAudioConfig", _) => {
+                let sounds = self.threads.sounds.as_ref();
+                let enabled = sounds.is_some_and(|sounds| (sounds.is_available)());
+                Ok(json!({"enabled": enabled}))
+            }
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
                 clipboard.get(id.clone());
                 return None;
@@ -737,6 +727,28 @@ impl<'a> Viewer<'a> {
     }
 }
 
+/// The service's end of the WebRTC connection, with `sound` or without.
+fn peer(sound: bool, now: Instant) -> Rtc {
+    Rtc::builder()
+        .set_ice_lite(true)
+        // The cheapest to encrypt on a computer; a viewer asks first for the
+        // cheapest on a KVM.
+        .set_srtp_profiles(&[SrtpProfile::AEAD_AES_128_GCM])
+        .clear_codecs()
+        .enable_h265(true)
+        .enable_h264(true)
+        .set_rtcp_report_interval_video(REPORT_INTERVAL)
+        // Each packet of sound repeats the one before, so that a loss is made
+        // good 10 ms later instead of heard.
+        .enable_opus(sound, true)
+        .enable_bwe(Some(FIRST_ESTIMATE))
+        // The mean of three seconds is too old to follow a network that got
+        // slower.
+        .set_bwe_smoothing(false)
+        .set_sctp_max_buffered_amount(LARGEST_MESSAGE)
+        .build(now)
+}
+
 /// A JSON message for a channel.
 fn text(id: ChannelId, message: &Value) -> ChannelData {
     ChannelData {
@@ -765,11 +777,33 @@ fn encoder_kbps(bandwidth: Bitrate) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use str0m::{change::SdpAnswer, media::Direction};
 
     #[test]
     fn the_encoder_gets_its_share_within_bounds() {
         assert_eq!(encoder_kbps(Bitrate::mbps(20)), 14_000);
         assert_eq!(encoder_kbps(Bitrate::kbps(100)), 1_000);
         assert_eq!(encoder_kbps(Bitrate::mbps(500)), 50_000);
+    }
+
+    #[test]
+    fn a_viewer_that_wants_sound_connects_without_it() {
+        for sound in [true, false] {
+            let now = Instant::now();
+            let mut viewer = Rtc::builder().build(now);
+            let mut wanted = viewer.sdp_api();
+            for kind in [MediaKind::Video, MediaKind::Audio] {
+                wanted.add_media(kind, Direction::RecvOnly, None, None, None);
+            }
+            let (offer, pending) = wanted.apply().unwrap();
+            let mut service = peer(sound, now);
+            let answer = service.sdp_api().accept_offer(offer).unwrap();
+            let answer = answer.to_sdp_string();
+            assert!(answer.contains("H265/90000"));
+            assert_eq!(answer.contains("opus/48000"), sound);
+            // The viewer reads it from a message.
+            let answer = SdpAnswer::from_sdp_string(&answer).unwrap();
+            viewer.sdp_api().accept_answer(pending, answer).unwrap();
+        }
     }
 }
