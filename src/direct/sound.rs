@@ -7,6 +7,7 @@
 mod linux;
 
 use crate::video::kms::now_us;
+pub use linux::is_available;
 use linux::Capture;
 use mio::Waker;
 use opus_rs::{Application, OpusEncoder};

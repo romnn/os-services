@@ -476,6 +476,10 @@ impl<'a> Viewer<'a> {
         let id = call.get("id")?;
         let result = match (call["method"].as_str()?, &mut self.phase) {
             ("getVideoState", _) => Ok(self.video_state()),
+            // This is no USB device, and so none that plays back what the
+            // viewer plays.
+            ("getUsbConfig", _) => Ok(Value::Null),
+            ("getAudioConfig", _) => Ok(json!({"enabled": sound::is_available()})),
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
                 clipboard.get(id.clone());
                 return None;

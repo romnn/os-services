@@ -29,6 +29,11 @@ const COMMANDS: u32 = u32::MAX;
 const SUBSCRIBE: u32 = 100;
 const DEFAULT_OUTPUT: u32 = 101;
 
+/// Whether there is a sound server to capture from.
+pub fn is_available() -> bool {
+    pulseaudio::socket_path_from_env().is_some()
+}
+
 /// A stream of what the default output plays.
 pub struct Capture {
     server: BufReader<UnixStream>,
