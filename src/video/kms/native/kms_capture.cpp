@@ -86,10 +86,10 @@ Drmtap load_drmtap() {
   return lib;
 }
 
-// Opens a card. A program that opens one without a DRM master becomes that, and
-// then no compositor can start. libdrmtap stays it without CAP_SYS_ADMIN, to
-// read the scanout without its helper. The capture reads it through the helper,
-// so it gives the master up at once. A compositor that is master stays so.
+// Opening a card that has no DRM master makes this program the master, and then
+// no compositor can start. libdrmtap stays master to read the scanout without
+// its helper. This capture uses the helper, so it gives the master up at once.
+// The kernel refuses that when a compositor is the master.
 drmtap_ctx *open_card(const Drmtap *lib, const drmtap_config &config) {
   drmtap_ctx *ctx = lib->open(&config);
   if (ctx)
@@ -367,8 +367,8 @@ int32_t KmsCapture::snapshot(uint8_t *out, size_t len,
 
 void KmsCursor::open(const KmsCapture &capture) {
   crtc = capture.crtc_id;
-  // libdrmtap opens the card as a universal-plane client, to which alone the
-  // cursor planes are listed, and as an atomic one, which reads CRTC_X/Y.
+  // libdrmtap has asked the kernel for all planes, their atomic properties and
+  // the cursor's hotspot, without which virtual GPUs hide the cursor's plane.
   fd = capture.lib->drm_fd(capture.ctx);
   if (!load_planes()) {
     fd = -1;

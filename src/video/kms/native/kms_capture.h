@@ -218,7 +218,7 @@ class KmsCursor {
                    int32_t &x, int32_t &y);
   int fetch_image(const KmsCapture &capture);
 
-  // The capture's file of the card, or -1 without the plane queries.
+  // Borrowed from the capture. Without the plane queries it is -1.
   int fd = -1;
   uint32_t crtc = 0;
   // Every cursor plane of the device; the one last bound to the CRTC first.
