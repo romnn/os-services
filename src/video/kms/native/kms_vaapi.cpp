@@ -129,7 +129,6 @@ void destroy(KmsEncoder *self) {
   av_frame_free(&self->download);
   av_buffer_unref(&self->frames_ref);
   av_buffer_unref(&self->device_ref);
-  self->capture.close();
   delete self;
 }
 
@@ -559,7 +558,7 @@ void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, const cha
   self->vaapi_frame = av_frame_alloc();
   self->composited_frame = av_frame_alloc();
   self->download = av_frame_alloc();
-  self->hw_cursor.open(device, self->capture.crtc_id);
+  self->hw_cursor.open(self->capture);
   self->capture.start_pacing(self->fps);
   return self;
 }
