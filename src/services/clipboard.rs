@@ -346,7 +346,7 @@ fn read(clipboard: &mut arboard::Clipboard) -> GetResult {
     }
 }
 
-fn without_text(status: ClipboardStatus) -> GetResult {
+pub fn without_text(status: ClipboardStatus) -> GetResult {
     GetResult {
         status,
         truncated: false,

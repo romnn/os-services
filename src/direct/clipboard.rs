@@ -120,16 +120,27 @@ fn name(status: ClipboardStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::clipboard::without_text;
 
     #[test]
     fn the_viewer_gets_the_result_of_a_kvm_and_whether_nothing_is_there() {
         let text = GetResult {
-            status: ClipboardStatus::Ok,
             truncated: true,
             text: "text".into(),
-            nothing: false,
+            ..without_text(ClipboardStatus::Ok)
         };
         let expected = json!({"status": "ok", "truncated": true, "text": "text", "nothing": false});
         assert_eq!(content(text), expected);
+
+        let empty = GetResult {
+            nothing: true,
+            ..without_text(ClipboardStatus::Empty)
+        };
+        let expected = json!({"status": "empty", "truncated": false, "text": "", "nothing": true});
+        assert_eq!(content(empty), expected);
+
+        for status in [ClipboardStatus::Denied, ClipboardStatus::Failed] {
+            assert_eq!(content(without_text(status))["nothing"], json!(false));
+        }
     }
 }
