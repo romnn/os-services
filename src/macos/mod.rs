@@ -31,12 +31,15 @@ extern "C" fn guest_reopened() {
 }
 
 /// Runs `service` on a new thread while AppKit runs on the main thread, and
-/// returns when the service does. AppKit processes display events on the
+/// returns what the service does. AppKit processes display events on the
 /// main thread even for an application without windows; without it,
 /// CoreGraphics can keep a stale display mode across a hotplug and report
 /// logical pixels as capture pixels. Opening the app while the service runs
 /// calls `on_reopen`.
-pub fn run_with_event_loop(on_reopen: fn(), service: impl FnOnce() + Send + 'static) {
+pub fn run_with_event_loop<T: Send + 'static>(
+    on_reopen: fn(),
+    service: impl FnOnce() -> T + Send + 'static,
+) -> T {
     let _ = ON_REOPEN.set(on_reopen);
     unsafe { guest_appkit_initialize() };
     let service = std::thread::spawn(move || {
@@ -47,10 +50,10 @@ pub fn run_with_event_loop(on_reopen: fn(), service: impl FnOnce() + Send + 'sta
             }
         }
         let _stop = StopAppKit;
-        service();
+        service()
     });
     unsafe { guest_appkit_run() };
-    if let Err(panic) = service.join() {
-        std::panic::resume_unwind(panic);
-    }
+    service
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }

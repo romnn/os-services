@@ -7,7 +7,7 @@
 | `clipboard-win-BSL-1.0.txt` | `LICENSE` of <https://github.com/DoumanAsh/clipboard-win> |
 | `crc-catalog-MIT.txt` | `LICENSES/MIT.txt` of <https://github.com/akhilles/crc-catalog> |
 | `objc2-MIT.txt` | `LICENSE-MIT.txt` of <https://github.com/madsmtm/objc2>, which holds `objc2`, `block2`, `dispatch2` and the framework crates |
-| `openssl-Apache-2.0.txt` | `LICENSE.txt` of <https://github.com/openssl/openssl>, which `openssl-sys` builds from source and links into the service on Linux |
+| `openssl-Apache-2.0.txt` | `LICENSE.txt` of <https://github.com/openssl/openssl>, which `openssl-sys` builds from source and links into the service on Linux and macOS |
 
 The AppImage notices also list the AppImage runtime with these texts:
 
