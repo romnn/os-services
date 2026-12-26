@@ -12,8 +12,8 @@
 
 static const int64_t kWaitSeconds = 10;
 
-// The buffers of sound that wait at most, of 20 ms each. Sound that comes late
-// is worse than a gap.
+// The buffers of sound that wait at most. Sound that comes late is worse than a
+// gap.
 static const NSUInteger kMostSounds = 4;
 
 static void set_error(char *error, size_t length, NSString *text) {
@@ -290,15 +290,18 @@ int64_t guest_sound_samples(void *sound, const float **samples, char *error, siz
     CMBlockBufferRef data = CMSampleBufferGetDataBuffer(buffer);
     size_t length = 0, in_one_piece = 0;
     char *bytes = NULL;
-    if (data) CMBlockBufferGetDataPointer(data, 0, &in_one_piece, &length, &bytes);
-    bool ready = CMSampleBufferDataIsReady(buffer);
+    bool ready = CMSampleBufferDataIsReady(buffer) && data &&
+                 CMBlockBufferGetDataPointer(data, 0, &in_one_piece, &length, &bytes) ==
+                     kCMBlockBufferNoErr &&
+                 bytes;
     const AudioFormatFlags kind =
         kAudioFormatFlagIsFloat | kAudioFormatFlagIsBigEndian | kAudioFormatFlagIsNonInterleaved;
     if (ready && format.mFormatID == kAudioFormatLinearPCM &&
         (format.mFormatFlags & kind) == (kAudioFormatFlagIsFloat | kAudioFormatFlagIsNonInterleaved) &&
         format.mSampleRate == 48000 && format.mChannelsPerFrame == 2 &&
-        format.mBitsPerChannel == 32 && length == frames * 2 * sizeof(float) &&
-        in_one_piece == length && (uintptr_t)bytes % sizeof(float) == 0) {
+        format.mBitsPerChannel == 32 && format.mBytesPerFrame == sizeof(float) &&
+        length == frames * 2 * sizeof(float) && in_one_piece == length &&
+        (uintptr_t)bytes % sizeof(float) == 0) {
         *samples = (const float *)bytes;
         return frames;
     }
