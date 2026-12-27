@@ -119,6 +119,8 @@ Some steps in this document and in [Troubleshooting](troubleshooting.md) run the
 
 ## Update
 
+This fork takes no update from a KVM: a KVM has JetKVM's packages, which would replace the program with one that cannot connect [without a KVM](direct.md). Install each new [release](https://github.com/romnn/os-services/releases) by hand, as the end of this section describes. The rest is about JetKVM's own program.
+
 A KVM that implements the update service of the [protocol](../PROTOCOL.md#update-service) keeps the service up to date. The KVM sends each release over USB, so the computer needs no network access. The KVM selects the release and verifies its signature. The service checks the size and the hash of the package, installs it and starts again. The KVM decides when to update, so see the KVM's documentation for its update settings.
 
 On macOS, the service also checks the code signature of the new app. A service from a release installs only an app that the same Developer ID team signed. The check needs no network access. If the check fails, the service keeps the installed version and reports the failure to the KVM.
