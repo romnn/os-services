@@ -24,6 +24,8 @@ The service listens at port 8080 of the computer's Tailscale address, for exampl
 
 When the screen sleeps on Linux, as after a time without input or when you lock it, the viewer stays connected and says that there is no picture. A key or a mouse move wakes the screen, as at the computer itself.
 
+On Linux, a viewer sees and controls only your own desktop. While another user has the screen, as after **Switch User**, the viewer stays connected and says so, and the picture comes back with your desktop. It still sees the sign-in screen, because some desktops lock the screen with that. Your clipboard, your sound and a shell go on meanwhile. This needs systemd-logind: without it, a viewer sees and controls whatever the screen shows. On a computer that several people use at the same time, each at a seat of their own, the service looks only at who has the first seat.
+
 ## Start with the desktop
 
 To have the service start each time you sign in, register it:
