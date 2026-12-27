@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"syscall"
+	"time"
 	"unicode/utf16"
 )
 
@@ -140,6 +141,8 @@ type host struct {
 	// a read, but never both.
 	reads [4][]urb
 	data  [4][][]byte
+	// The writes that wait until the KVM reads again.
+	late []uint32
 }
 
 // plugIn attaches a USB device to this computer, until the program ends.
@@ -192,6 +195,17 @@ func (h *host) handle(k *kvm, u urb, written []byte) {
 			h.finish(u, -int32(syscall.EPIPE), nil)
 		}
 	case u.In == 0:
+		if wait := time.Until(k.line.reads); wait > 0 && u.Endpoint == services {
+			h.late = append(h.late, u.Sequence)
+			time.AfterFunc(wait, func() {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				if h.forget(u.Sequence) {
+					h.handle(k, u, written)
+				}
+			})
+			return
+		}
 		k.receive(written)
 		h.finish(u, 0, nil)
 	default:
@@ -238,10 +252,22 @@ func (h *host) finishReads(endpoint uint32) {
 	h.reads[endpoint], h.data[endpoint] = reads, data
 }
 
-// unlink ends a read that still waits. One that is no longer there has its
-// answer.
+// forget takes a write from those that wait. False if it is not among them.
+func (h *host) forget(sequence uint32) bool {
+	i := slices.Index(h.late, sequence)
+	if i >= 0 {
+		h.late = slices.Delete(h.late, i, i+1)
+	}
+	return i >= 0
+}
+
+// unlink ends a read or a write that still waits. One that is no longer there
+// has its answer.
 func (h *host) unlink(u urb) {
 	status := int32(0)
+	if h.forget(u.Flags) {
+		status = -int32(syscall.ECONNRESET)
+	}
 	for endpoint, reads := range h.reads {
 		waits := func(read urb) bool { return read.Sequence == u.Flags }
 		if i := slices.IndexFunc(reads, waits); i >= 0 {

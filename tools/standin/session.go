@@ -70,6 +70,7 @@ type kvm struct {
 	key  ed25519.PrivateKey
 	// The current stream, from its first picture on.
 	video *os.File
+	line  line
 
 	token [16]byte
 	// Whether the handshake is done.
@@ -174,6 +175,7 @@ func (k *kvm) handle(id messageID, payload []byte) {
 		k.begins = payload[3] == 1
 		report("video on=%d size %dx%d error %d", payload[0], number(4), number(8), number(28))
 	case videoFrame:
+		k.line.pass(binary.LittleEndian.Uint64(payload), len(payload))
 		k.picture(number(8), payload[12:])
 
 	case clipboardCapabilities:

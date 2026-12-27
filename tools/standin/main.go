@@ -10,6 +10,8 @@
 //	move X Y      move the mouse to this point of the picture, in percent
 //	click         press the left button
 //	type TEXT     type small letters, digits and spaces, then Enter
+//	slow MBIT     pass on only so many Mbit/s to the viewer, or 0 for all
+//	ages          say how old the pictures were at the viewer since the last time
 //	pause         turn the video off, as when no viewer is there
 //	copy TEXT     set the clipboard
 //	paste         get the clipboard
@@ -94,6 +96,12 @@ func (k *kvm) execute(line string) error {
 	case "click":
 		k.press(1)
 		k.press(0)
+	case "slow":
+		if _, err := fmt.Sscan(argument, &k.line.rate); err != nil {
+			return err
+		}
+	case "ages":
+		k.line.report()
 	case "pause":
 		k.turnVideo(false)
 	case "copy":
