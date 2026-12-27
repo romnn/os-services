@@ -63,10 +63,20 @@ lands_at() {
     (Y - top - $2 * (height - 1) / 100) ** 2 <= 1))
 }
 
+# Whether window $id fills the display, after it was moved there. A window
+# manager can open a full-screen window on any display.
+fills_display() {
+  xdotool windowmove "$id" "$left" "$top"
+  sleep 0.1
+  eval "$(xdotool getwindowgeometry --shell "$id")"
+  # shellcheck disable=SC2153 # xdotool names the size of the window so.
+  ((X == left && Y == top && WIDTH == width && HEIGHT == height))
+}
+
 # What runs in the window on each display: it takes a left click, then a line.
 cat > "$work/window" <<'WINDOW'
 printf '\e[?9h'
-touch "$1.ready"
+echo "$WINDOWID" > "$1.window"
 read -rsn 6 click
 if [[ $click == $'\e[M '* ]]; then touch "$1.clicked"; fi
 read -r line
@@ -122,11 +132,13 @@ echo "ok: clipboard, shell and file"
 
 colors=(red blue)
 for i in "${!displays[@]}"; do
-  read -r name _ _ left top <<< "${displays[i]}"
+  read -r name width height left top <<< "${displays[i]}"
   if [[ -n ${SWAYSOCK:-} ]]; then swaymsg -q focus output "$name"; fi
-  xterm -fullscreen -geometry "+$left+$top" -b 0 -bw 0 -bg "${colors[i]}" \
+  xterm -fullscreen -b 0 -bw 0 -bg "${colors[i]}" \
     -e bash "$work/window" "$work/$name" 2> /dev/null &
-  await test -e "$work/$name.ready" || fail "no window opened on $name"
+  await test -s "$work/$name.window" || fail "no window opened for $name"
+  id=$(< "$work/$name.window")
+  await fills_display || fail "the window does not fill $name"
 done
 
 for i in "${!displays[@]}"; do
