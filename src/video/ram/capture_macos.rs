@@ -150,8 +150,6 @@ impl Source {
         self.clock.sent();
         worker.submit(FrameJob {
             nv12,
-            width: self.layout.width,
-            height: self.layout.height,
             capture_us,
             capture_wait,
             convert: started.elapsed(),

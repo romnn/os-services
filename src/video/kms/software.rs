@@ -5,10 +5,13 @@
 //! is not encoded.
 
 use super::capture::{KmsFailure, Pull};
-use super::openh264::OpenH264;
 use super::pace::Pace;
 use super::target::{AccessUnit, Capture};
-use crate::video::{clock::now_us, schedule::Slot};
+use crate::video::{
+    clock::now_us,
+    openh264::{self, OpenH264, MOST_FPS},
+    schedule::Slot,
+};
 use std::{
     ffi::{c_void, CString},
     os::raw::c_char,
@@ -20,9 +23,6 @@ use yuv::{
     YuvStandardMatrix,
 };
 
-/// OpenH264 reckons with no more pictures a second, so more of them would take
-/// more than the bitrate.
-const MOST_FPS: i32 = 60;
 /// How often a still screen is sent again. A viewer that lost the last picture,
 /// or that asks for a keyframe, waits a read longer than this at most.
 const REPEAT: Duration = Duration::from_millis(250);
@@ -162,13 +162,12 @@ pub struct SoftwareEncoder {
 
 /// How long the screen has been still, and what is left to do for it.
 struct Stillness {
-    /// Whether the last picture showed nothing new, and as finely as the
-    /// encoder can.
+    /// Whether another picture of the screen would look the same.
     settled: bool,
     /// When the screen last changed.
     changed: Instant,
-    /// When a picture was last encoded.
-    encoded: Instant,
+    /// When the screen as it is gets the next picture.
+    next: Instant,
 }
 
 impl Stillness {
@@ -176,23 +175,24 @@ impl Stillness {
         Self {
             settled: false,
             changed: now,
-            encoded: now,
+            next: now,
         }
     }
 
     fn screen_changed(&mut self, now: Instant) {
         self.settled = false;
         self.changed = now;
+        self.next = now;
     }
 
-    fn picture_encoded(&mut self, changed: bool, finest: bool, now: Instant) {
-        self.settled = finest && !changed;
-        self.encoded = now;
+    fn picture_encoded(&mut self, refine_after: Option<Duration>, now: Instant) {
+        self.settled = refine_after.is_none();
+        self.next = now + refine_after.unwrap_or(REPEAT);
     }
 
     /// Whether the screen as it is now is worth a picture.
     fn wants_picture(&self, now: Instant) -> bool {
-        !self.settled || now.duration_since(self.encoded) >= REPEAT
+        now >= self.next
     }
 
     /// Whether to read the screen less often.
@@ -237,16 +237,14 @@ impl Capture for SoftwareEncoder {
     }
 
     fn encoder_name(&self) -> String {
-        "openh264".into()
+        openh264::NAME.into()
     }
 
     fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
         let framerate = framerate.min(MOST_FPS);
-        let taken = self.encoder.set_rate(framerate, kbps);
-        if taken {
-            self.pace.set_framerate(framerate, Instant::now());
-        }
-        taken
+        (self.encoder.framerate, self.encoder.kbps) = (framerate, kbps);
+        self.pace.set_framerate(framerate, Instant::now());
+        true
     }
 
     fn set_slot(&mut self, slot: Slot) {
@@ -305,11 +303,12 @@ impl Capture for SoftwareEncoder {
                 return Pull::Failed(-2);
             }
         }
-        let Some(picture) = self.encoder.encode(&self.planes, force_idr) else {
+        let planes = self.planes.to_fixed();
+        let Some(picture) = self.encoder.encode(&planes, !changed, force_idr) else {
             return Pull::Failed(-3);
         };
         self.stillness
-            .picture_encoded(changed, picture.finest, Instant::now());
+            .picture_encoded(picture.refine_after, Instant::now());
         callback(AccessUnit {
             data: picture.data,
             keyframe: picture.keyframe,
@@ -339,14 +338,11 @@ mod tests {
         let start = Instant::now();
         let mut stillness = Stillness::new(start);
         assert!(stillness.wants_picture(start));
-        // Even when this picture is as fine as can be, one more follows: it
-        // tells a viewer that lost the first.
-        stillness.picture_encoded(true, true, start);
-        assert!(stillness.wants_picture(start + FRAME));
-        stillness.picture_encoded(false, false, start + FRAME);
+        stillness.picture_encoded(Some(2 * FRAME), start);
+        assert!(!stillness.wants_picture(start + FRAME));
         assert!(stillness.wants_picture(start + 2 * FRAME));
         let last = start + 2 * FRAME;
-        stillness.picture_encoded(false, true, last);
+        stillness.picture_encoded(None, last);
         assert!(!stillness.wants_picture(last + FRAME));
         assert!(stillness.wants_picture(last + REPEAT));
         stillness.screen_changed(last + FRAME);
@@ -358,9 +354,9 @@ mod tests {
         let start = Instant::now();
         let later = start + REST_AFTER;
         let mut stillness = Stillness::new(start);
-        stillness.picture_encoded(false, false, start);
+        stillness.picture_encoded(Some(FRAME), start);
         assert!(!stillness.rests(later));
-        stillness.picture_encoded(false, true, later);
+        stillness.picture_encoded(None, later);
         assert!(!stillness.rests(start + FRAME));
         assert!(stillness.rests(later));
         stillness.screen_changed(later);

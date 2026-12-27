@@ -1,6 +1,6 @@
 //! H.264 on the CPU, with Cisco's OpenH264 in the program itself. No system
-//! needs to have the library, unlike the encoder in `native/openh264.h`, which
-//! takes the frames of a VAAPI driver.
+//! needs to have the library, unlike the encoder in `kms/native/openh264.h`,
+//! which takes the frames of a VAAPI driver.
 
 use openh264_sys2::{
     source::APILoader, videoFormatI420, videoFrameTypeIDR, ISVCEncoder, ISVCEncoderVtbl,
@@ -10,9 +10,20 @@ use openh264_sys2::{
     ENCODER_OPTION_GET_STATISTICS, ENCODER_OPTION_TRACE_LEVEL, LOW_COMPLEXITY, PRO_MAIN,
     RC_BITRATE_MODE, SM_FIXEDSLCNUM_SLICE, SPATIAL_LAYER_ALL, TRC_SMPTE170M, WELS_LOG_ERROR,
 };
-use std::{ptr, thread};
-use yuv::YuvPlanarImageMut;
+use std::{ptr, thread, time::Duration};
+use yuv::YuvPlanarImage;
 
+/// What the logs call it.
+pub const NAME: &str = "openh264";
+/// OpenH264 reckons with no more pictures a second, so more of them would take
+/// more than the bitrate.
+pub const MOST_FPS: i32 = 60;
+/// The bitrate that OpenH264 shares out while the screen is still: among so
+/// many pictures a second, and at least a kilobit a second for so many pixels.
+/// With less for each picture, some never get finer. `Encoded::refine_after`
+/// keeps them within the real bitrate.
+const STILL_FPS: i32 = 4;
+const STILL_PIXELS: i32 = 2_000;
 /// The bounds of the quantizer. At the lower one, text looks like the
 /// original. Without it a still picture is refined far beyond that, and the
 /// next one that changes much is encoded as finely: on a page of small text it
@@ -30,6 +41,9 @@ const COMPLETE: &str = "every OpenH264 encoder has all functions";
 pub struct OpenH264 {
     encoder: *mut ISVCEncoder,
     size: (i32, i32),
+    /// The rates of the stream, from the next picture on.
+    pub framerate: i32,
+    pub kbps: i32,
     frame: Box<SFrameBSInfo>,
     unit: Vec<u8>,
 }
@@ -38,8 +52,9 @@ pub struct OpenH264 {
 pub struct Encoded<'a> {
     pub data: &'a [u8],
     pub keyframe: bool,
-    /// Whether another picture of the same screen would look no better.
-    pub finest: bool,
+    /// How long after this picture the same screen is worth another one. None
+    /// once that would look the same.
+    pub refine_after: Option<Duration>,
 }
 
 impl OpenH264 {
@@ -55,6 +70,8 @@ impl OpenH264 {
         let mut this = Self {
             encoder,
             size: (size.0 as i32, size.1 as i32),
+            framerate,
+            kbps,
             frame: Box::default(),
             unit: Vec::new(),
         };
@@ -117,6 +134,15 @@ impl OpenH264 {
         parameters.uiIntraPeriod = 0;
         parameters.bEnableSceneChangeDetect = false;
         parameters.bEnableFrameSkip = false;
+        // OpenH264 would add up what the pictures take above the bitrate, and
+        // keep the next ones coarse until they have saved it again. After text
+        // had scrolled for ten seconds at 5 Mbit/s, a page could not be read for
+        // eight.
+        parameters.bFixRCOverShoot = false;
+        // It would skip every block that does not change, unless the quantizer
+        // falls by more than the three steps that it takes at a time. Such a
+        // block would never get finer.
+        parameters.bEnableBackgroundDetection = false;
         parameters.eSpsPpsIdStrategy = CONSTANT_ID;
         // CABAC, which needs the main profile: a tenth less to send for the
         // same picture.
@@ -140,8 +166,13 @@ impl OpenH264 {
         parameters
     }
 
-    /// Changes the frame rate and the bitrate from the next picture on.
-    pub fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
+    /// Gives the next picture its share of the bitrate.
+    fn share(&mut self, still: bool) -> bool {
+        let (mut framerate, mut kbps) = (self.framerate, self.kbps);
+        if still {
+            framerate = framerate.min(STILL_FPS);
+            kbps = kbps.max(self.size.0 * self.size.1 / STILL_PIXELS);
+        }
         let bitrate = SBitrateInfo {
             iLayer: SPATIAL_LAYER_ALL,
             iBitrate: kbps * 1000,
@@ -153,17 +184,26 @@ impl OpenH264 {
         }
     }
 
-    /// Encodes a picture of the size that the encoder was opened for. None
-    /// when that fails; the log says why.
+    /// Encodes a picture of the size that the encoder was opened for. `still`
+    /// tells that it shows the same as the last one. None when that fails; the
+    /// log says why.
     pub fn encode(
         &mut self,
-        picture: &YuvPlanarImageMut<'_, u8>,
+        picture: &YuvPlanarImage<'_, u8>,
+        still: bool,
         keyframe: bool,
     ) -> Option<Encoded<'_>> {
+        // Who asks for a keyframe sees nothing until it comes, so it does not
+        // get the larger share.
+        let still = still && !keyframe;
+        if !self.share(still) {
+            eprintln!("OpenH264 refused {} kbit/s", self.kbps);
+            return None;
+        }
         let planes = [
-            (&picture.y_plane, picture.y_stride),
-            (&picture.u_plane, picture.u_stride),
-            (&picture.v_plane, picture.v_stride),
+            (picture.y_plane, picture.y_stride),
+            (picture.u_plane, picture.u_stride),
+            (picture.v_plane, picture.v_stride),
         ];
         let mut source = SSourcePicture {
             iColorFormat: videoFormatI420,
@@ -172,7 +212,7 @@ impl OpenH264 {
             ..SSourcePicture::default()
         };
         for (index, (plane, stride)) in planes.into_iter().enumerate() {
-            source.pData[index] = plane.borrow().as_ptr().cast_mut();
+            source.pData[index] = plane.as_ptr().cast_mut();
             source.iStride[index] = stride as i32;
         }
         if keyframe {
@@ -189,10 +229,17 @@ impl OpenH264 {
             return None;
         }
         self.collect();
+        let bytes = self.unit.len() as u64;
+        // Less than a byte for each block of 16x16 pixels: hardly any of them
+        // got finer.
+        let settled = bytes < (self.size.0 * self.size.1 / 256) as u64;
+        let finest = still && settled && self.quantizer() <= FINEST_QUANTIZER as u32;
+        let taken = Duration::from_millis(bytes * 8 / self.kbps as u64);
+        let pause = taken.min(Duration::from_secs(1) / STILL_FPS as u32);
         Some(Encoded {
             data: &self.unit,
             keyframe: self.frame.eFrameType == videoFrameTypeIDR,
-            finest: self.quantizer() <= FINEST_QUANTIZER as u32,
+            refine_after: (!finest).then_some(pause),
         })
     }
 
@@ -239,13 +286,13 @@ impl Drop for OpenH264 {
 mod tests {
     use super::*;
     use crate::{protocol::VideoCodec, video::annex_b::unit_has_parameter_sets};
-    use yuv::YuvChromaSubsampling;
+    use yuv::{YuvChromaSubsampling, YuvPlanarImageMut};
 
     const SIZE: (usize, usize) = (320, 240);
 
     /// A picture with dots all over, in other places on another `page`.
-    fn page(page: u32) -> YuvPlanarImageMut<'static, u8> {
-        let (width, height) = (SIZE.0 as u32, SIZE.1 as u32);
+    fn page(size: (usize, usize), page: u32) -> YuvPlanarImageMut<'static, u8> {
+        let (width, height) = (size.0 as u32, size.1 as u32);
         let mut picture = YuvPlanarImageMut::alloc(width, height, YuvChromaSubsampling::Yuv420);
         let mut state = page + 1;
         for sample in picture.y_plane.borrow_mut() {
@@ -260,9 +307,9 @@ mod tests {
     #[test]
     fn only_the_first_picture_and_one_that_was_asked_for_are_keyframes() {
         let mut encoder = OpenH264::new(SIZE, 60, 2_000).unwrap();
-        let picture = page(0);
+        let picture = page(SIZE, 0);
         let keyframes = [false, false, true, false].map(|asked| {
-            let encoded = encoder.encode(&picture, asked).unwrap();
+            let encoded = encoder.encode(&picture.to_fixed(), true, asked).unwrap();
             // A viewer that joins starts with one, and needs these.
             let complete = unit_has_parameter_sets(VideoCodec::H264, encoded.data);
             assert_eq!(complete, encoded.keyframe);
@@ -272,13 +319,57 @@ mod tests {
     }
 
     #[test]
-    fn a_still_picture_is_refined_until_it_cannot_look_better() {
-        let mut encoder = OpenH264::new(SIZE, 60, 1_000).unwrap();
-        // The first picture is too large for the bitrate, which makes it a
-        // coarse one.
-        assert!(!encoder.encode(&page(0), false).unwrap().finest);
-        let finest = (0..600).any(|_| encoder.encode(&page(0), false).unwrap().finest);
-        assert!(finest);
+    fn a_still_screen_gets_fine_and_then_rests_at_every_bitrate() {
+        const HD: (usize, usize) = (1920, 1080);
+        // The last value is for how long it may take, in seconds.
+        for (size, kbps, most) in [(HD, 5_100, 1), (HD, 1_000, 5), ((3840, 2160), 128, 60)] {
+            let mut encoder = OpenH264::new(size, 60, kbps).unwrap();
+            // Pictures that take far more than the bitrate.
+            for n in 0..20 {
+                let motion = page(size, n);
+                encoder.encode(&motion.to_fixed(), false, false).unwrap();
+            }
+            let screen = page(size, 20);
+            let mut encode = |still| {
+                let encoded = encoder.encode(&screen.to_fixed(), still, false);
+                encoded.unwrap().refine_after
+            };
+            let mut next = encode(false);
+            let mut time = Duration::ZERO;
+            while let Some(wait) = next {
+                time += wait.max(Duration::from_secs(1) / 60);
+                assert!(time.as_secs() < most, "{size:?} at {kbps} kbit/s");
+                next = encode(true);
+            }
+        }
+    }
+
+    /// The time between two changes goes to repeats, which must not fill a line
+    /// that has just room for the changes.
+    #[test]
+    fn a_picture_that_changes_a_quarter_as_often_takes_less_than_a_third() {
+        const TURN: Duration = Duration::from_micros(16_667);
+        let size = (1280, 720);
+        // What a second takes in which each picture is there for so many turns.
+        let bytes = |turns: u32| {
+            let mut encoder = OpenH264::new(size, 60, 1_000).unwrap();
+            let (mut bytes, mut next) = (0, None);
+            for turn in 0..60 {
+                let still = turn % turns != 0;
+                if still && next.is_none_or(|next| TURN * turn < next) {
+                    continue;
+                }
+                let picture = page(size, turn / turns);
+                let encoded = encoder.encode(&picture.to_fixed(), still, false).unwrap();
+                bytes += encoded.data.len();
+                next = encoded
+                    .refine_after
+                    .map(|pause| TURN * turn + pause.max(TURN));
+            }
+            bytes
+        };
+        let (often, seldom) = (bytes(1), bytes(4));
+        assert!(seldom * 3 < often, "{seldom} and {often} bytes");
     }
 
     #[test]
@@ -286,11 +377,15 @@ mod tests {
         let mut encoder = OpenH264::new(SIZE, 60, 1_000).unwrap();
         let bytes = |encoder: &mut OpenH264, pages: std::ops::Range<u32>| -> usize {
             pages
-                .map(|n| encoder.encode(&page(n), false).unwrap().data.len())
+                .map(|n| {
+                    let page = page(SIZE, n);
+                    let encoded = encoder.encode(&page.to_fixed(), false, false);
+                    encoded.unwrap().data.len()
+                })
                 .sum()
         };
         let small = bytes(&mut encoder, 0..60);
-        assert!(encoder.set_rate(60, 8_000));
+        encoder.kbps = 8_000;
         let large = bytes(&mut encoder, 60..120);
         assert!(large > 2 * small, "{small} and then {large} bytes");
     }

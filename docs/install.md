@@ -18,7 +18,9 @@ After you install the service, allow the KVM. See [Allow the KVM](#allow-the-kvm
 
 Run the installer. It installs the service for the current user, in `%LOCALAPPDATA%\IP-KVM OS Services`, and starts it. The service then starts each time you sign in.
 
-On a computer with an ARM processor, the service has everything but video of its own: it has no encoder there yet, so the KVM shows the picture of its HDMI input. Only the [releases of this fork](https://github.com/romnn/os-services/releases) have the installer for it. Its tests pass on one of GitHub's computers, but nobody has tried it with a KVM yet.
+The graphics card encodes the video, with Quick Sync (Intel), NVENC (NVIDIA) or AMF (AMD). If none of them opens, as in most virtual machines, the CPU encodes the video, up to 3840x2160. While the screen moves, that takes about one core at 1920x1080.
+
+On a computer with an ARM processor, the CPU always encodes the video. Only the [releases of this fork](https://github.com/romnn/os-services/releases) have the installer for it. A session with a simulated KVM works on one of GitHub's computers, but nobody has tried it on a real one yet.
 
 ## macOS
 

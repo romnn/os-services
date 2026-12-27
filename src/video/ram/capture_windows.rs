@@ -196,7 +196,7 @@ impl Source {
             capturer.frame_due();
         }
         let started = Instant::now();
-        let layout = self.layout();
+        let layout = self.encoder_layout;
         let grabbed = capturer
             .frame(
                 window.unwrap_or(FRAME_INTERVAL),
@@ -208,8 +208,6 @@ impl Source {
         let (capture_us, capture_wait) = self.clock.pass(started);
         let job = |nv12, capture_wait, convert, fresh, keyframe_resend| FrameJob {
             nv12,
-            width: layout.width,
-            height: layout.height,
             capture_us,
             capture_wait,
             convert,
@@ -274,14 +272,6 @@ impl Source {
         self.cursor.reset();
     }
 
-    fn layout(&self) -> Nv12Layout {
-        Nv12Layout {
-            width: self.width,
-            height: self.height,
-            ..self.encoder_layout
-        }
-    }
-
     /// The fresh frame that the capturer wrote into the cached NV12 frame,
     /// with the pointer drawn, in a recycled buffer.
     fn fresh_frame(&mut self, worker: &Worker) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -291,7 +281,7 @@ impl Source {
             self.cursor.invalidate();
             nv12.extend_from_slice(&self.last_frame);
         } else {
-            let (layout, origin) = (self.layout(), self.origin);
+            let (layout, origin) = (self.encoder_layout, self.origin);
             self.cursor
                 .draw(true, layout, origin, &mut self.last_frame, |frame| {
                     nv12.extend_from_slice(frame)
@@ -332,7 +322,7 @@ impl Source {
             nv12.extend_from_slice(frame);
             nv12
         };
-        let (layout, origin) = (self.layout(), self.origin);
+        let (layout, origin) = (self.encoder_layout, self.origin);
         let redrawn = if self.pointer_in_frame {
             None
         } else {

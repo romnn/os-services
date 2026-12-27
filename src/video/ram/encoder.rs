@@ -1,54 +1,85 @@
-//! Hardware encoding of RAM frames with FFmpeg's AMF, NVENC, QSV and
-//! VideoToolbox encoders (`ffmpeg`).
+//! Encoding of RAM frames: in hardware with FFmpeg's AMF, NVENC, QSV and
+//! VideoToolbox encoders (`ffmpeg`), or else on the CPU (`software`).
 
-use super::ffmpeg::{self, Codec, Packet};
-use crate::protocol::VideoCodec;
+use super::{
+    ffmpeg::{self, Codec, Packet},
+    software::SoftwareCodec,
+};
+use crate::protocol::{VideoCodec, VideoConfig};
 use crate::session::worker::{Wire, WorkerFailure};
 use crate::video::{
     annex_b::{extract_parameter_sets, is_annex_b, unit_has_idr, unit_has_parameter_sets},
     CaptureFailure, QualityTarget,
 };
-use crate::video::{bitrate, nv12::Nv12Layout};
+use crate::video::{bitrate, nv12::Nv12Layout, openh264};
 use std::{
     error::Error,
     sync::Mutex,
     time::{Duration, Instant},
 };
 
-/// The FFmpeg names of the hardware encoders this machine has. H.265 is
-/// optional and offered to the KVM only when present.
+/// The names of the encoders for this machine: FFmpeg's hardware encoders, or
+/// `openh264::NAME`. H.265 is optional and offered to the KVM only when
+/// present.
 #[derive(Clone)]
 pub struct EncoderCodecs {
     pub h264: String,
     pub h265: Option<String>,
 }
 
-/// The encoders the last probe found. A later session starts video with them
-/// and skips the probe, which takes seconds (2.2 s with AMF). An encoder that
-/// fails to open or to encode clears them, so the next probe looks again and
-/// a session does not register video on a stale answer.
-static FOUND: Mutex<Option<EncoderCodecs>> = Mutex::new(None);
+/// The hardware encoders of this computer.
+enum Hardware {
+    /// No probe has found one. The CPU encodes, and each probe looks again.
+    NeverFound,
+    /// The ones the last probe found. A later stream starts with them and
+    /// skips the probe, which takes seconds (2.2 s with AMF).
+    Found(EncoderCodecs),
+    /// One that was found failed to open or to encode, as while its driver is
+    /// updated. The next probe looks again and does not take the CPU, on which
+    /// the stream would stay.
+    Failed,
+}
 
-/// Finds the hardware encoders, or reports that there is no H.264 one.
+static HARDWARE: Mutex<Hardware> = Mutex::new(Hardware::NeverFound);
+
+/// Finds the hardware encoders, or takes the CPU where there never was one.
 pub fn probe() -> Result<EncoderCodecs, CaptureFailure> {
-    if let Some(found) = FOUND.lock().unwrap().clone() {
-        return Ok(found);
+    if let Hardware::Found(found) = &*HARDWARE.lock().unwrap() {
+        return Ok(found.clone());
     }
-    let h264 = ffmpeg::first_encoder("h264").ok_or(CaptureFailure::EncoderUnavailable)?;
+    let Some(h264) = ffmpeg::first_encoder("h264") else {
+        return match *HARDWARE.lock().unwrap() {
+            Hardware::NeverFound => Ok(EncoderCodecs {
+                h264: openh264::NAME.into(),
+                h265: None,
+            }),
+            _ => Err(CaptureFailure::EncoderUnavailable),
+        };
+    };
     let h265 = ffmpeg::first_encoder("hevc");
     if let Some(h265) = &h265 {
         eprintln!("hardware H.265 encoder available: {h265}");
     }
     let found = EncoderCodecs { h264, h265 };
-    *FOUND.lock().unwrap() = Some(found.clone());
+    *HARDWARE.lock().unwrap() = Hardware::Found(found.clone());
     Ok(found)
 }
 
-fn forget_probe() {
-    *FOUND.lock().unwrap() = None;
+fn hardware_failed() {
+    *HARDWARE.lock().unwrap() = Hardware::Failed;
 }
 
 impl EncoderCodecs {
+    /// The quality that `config` asks for, at a frame rate that the encoders
+    /// keep up with.
+    pub fn quality(&self, config: VideoConfig) -> QualityTarget {
+        let mut quality = QualityTarget::from_config(config);
+        if self.h264 == openh264::NAME {
+            quality.max_fps = Some(quality.effective_fps().min(openh264::MOST_FPS as u64));
+        }
+        quality
+    }
+
     /// The codec this machine encodes for a requested one.
     pub fn resolve(&self, requested: VideoCodec) -> VideoCodec {
         match requested {
@@ -70,12 +101,17 @@ impl EncoderCodecs {
             VideoCodec::H265 => self.h265.as_ref().expect("resolve returned H.265"),
             VideoCodec::H264 => &self.h264,
         };
-        VideoEncoder::new(name, codec, width, height, quality).inspect_err(|_| forget_probe())
+        VideoEncoder::new(name, codec, width, height, quality)
     }
 }
 
+enum Inner {
+    Hardware(Codec),
+    Software(SoftwareCodec),
+}
+
 pub struct VideoEncoder {
-    inner: Codec,
+    inner: Inner,
     codec: VideoCodec,
     pub bitrate: u32,
     pub default_kbps: u32,
@@ -85,6 +121,8 @@ pub struct VideoEncoder {
     /// no allocation.
     repeated: Vec<u8>,
     pub last_encode: Duration,
+    #[cfg(windows)]
+    _timer: ffmpeg::FineTimer,
 }
 
 impl VideoEncoder {
@@ -98,10 +136,18 @@ impl VideoEncoder {
         let default_kbps = bitrate::default_kbps(codec, width, height);
         let bitrate = quality.effective_kbps(default_kbps);
         let fps = quality.effective_fps();
-        let inner = Codec::open(name, (width, height), fps, bitrate)
-            .ok_or("failed to create the hardware video encoder")?;
+        let size = (width, height);
+        let inner = if name == openh264::NAME {
+            SoftwareCodec::open(size, fps, bitrate).map(Inner::Software)
+        } else {
+            let opened = Codec::open(name, size, fps, bitrate);
+            if opened.is_none() {
+                hardware_failed();
+            }
+            opened.map(Inner::Hardware)
+        };
         Ok(Self {
-            inner,
+            inner: inner.ok_or_else(|| format!("{name} did not open for {width}x{height}"))?,
             codec,
             bitrate,
             default_kbps,
@@ -109,6 +155,8 @@ impl VideoEncoder {
             parameter_sets: Vec::new(),
             repeated: Vec::new(),
             last_encode: Duration::ZERO,
+            #[cfg(windows)]
+            _timer: ffmpeg::FineTimer::start(),
         })
     }
 
@@ -118,26 +166,47 @@ impl VideoEncoder {
     /// desktop (about 500 KB at 1080p) holds the next frames on a KVM's USB
     /// link longer than a viewer waits before it counts a freeze.
     pub fn request_keyframe(&mut self) {
-        self.inner.request_keyframe();
+        match &mut self.inner {
+            Inner::Hardware(codec) => codec.request_keyframe(),
+            Inner::Software(codec) => codec.request_keyframe(),
+        }
     }
 
     /// Changes the bitrate of the running encoder.
     pub fn set_bitrate(&mut self, kbps: u32) {
-        self.inner.set_bitrate(kbps);
+        match &mut self.inner {
+            Inner::Hardware(codec) => codec.set_bitrate(kbps),
+            Inner::Software(codec) => codec.set_bitrate(kbps),
+        }
         self.bitrate = kbps;
     }
 
     /// The NV12 layout the encoder reads.
     pub fn nv12_layout(&self) -> Nv12Layout {
-        self.inner.layout
+        match &self.inner {
+            Inner::Hardware(codec) => codec.layout,
+            Inner::Software(codec) => codec.layout,
+        }
+    }
+
+    /// When the last frame looks better if it is encoded again, how long after
+    /// it that may be. The hardware does not tell.
+    pub fn refine_after(&self) -> Option<Duration> {
+        match &self.inner {
+            Inner::Hardware(_) => None,
+            Inner::Software(codec) => codec.refine_after,
+        }
     }
 
     pub fn encode(&mut self, yuv: &[u8], pts_ms: i64) -> Result<Vec<Packet>, Box<dyn Error>> {
         let started = Instant::now();
-        let packets = self.inner.encode(yuv, pts_ms).map_err(|code| {
-            forget_probe();
-            format!("hardware video encode failed: {code}")
-        })?;
+        let packets = match &mut self.inner {
+            Inner::Hardware(codec) => codec.encode(yuv, pts_ms).map_err(|code| {
+                hardware_failed();
+                format!("hardware video encode failed: {code}")
+            })?,
+            Inner::Software(codec) => vec![codec.encode(yuv).ok_or("software encode failed")?],
+        };
         self.last_encode = started.elapsed();
         Ok(packets)
     }
@@ -203,6 +272,7 @@ mod tests {
     /// The encoders the probe finds on this computer, with their codecs.
     fn probed() -> Vec<(String, VideoCodec)> {
         let codecs = probe().expect("a hardware H.264 encoder");
+        assert_ne!(codecs.h264, openh264::NAME, "no hardware H.264 encoder");
         let mut found = vec![(codecs.h264, VideoCodec::H264)];
         found.extend(codecs.h265.map(|name| (name, VideoCodec::H265)));
         found
@@ -219,7 +289,7 @@ mod tests {
             };
             let mut encoder =
                 VideoEncoder::new(&name, codec, 1280, 720, quality).expect("encoder opens");
-            let mut pixels = vec![128; encoder.inner.layout.buffer_len()];
+            let mut pixels = vec![128; encoder.nv12_layout().buffer_len()];
             for pts in [0, 17, 34, 51, 2000, 2017] {
                 pixels[..1280].fill((pts % 200 + 16) as u8);
                 let packets = encoder.encode(&pixels, pts).expect("frame encodes");
@@ -249,7 +319,7 @@ mod tests {
             };
             let mut encoder =
                 VideoEncoder::new(&name, codec, 1280, 720, quality).expect("encoder opens");
-            let mut pixels = vec![128; encoder.inner.layout.buffer_len()];
+            let mut pixels = vec![128; encoder.nv12_layout().buffer_len()];
             // A new bitrate applies to the running session, without an IDR.
             let idrs: Vec<i64> = (0..200)
                 .filter(|&frame| {
@@ -284,7 +354,7 @@ mod tests {
         };
         let mut encoder =
             VideoEncoder::new(name, codec, 1280, 720, quality).expect("encoder opens");
-        let mut pixels = vec![128; encoder.inner.layout.buffer_len()];
+        let mut pixels = vec![128; encoder.nv12_layout().buffer_len()];
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
         (0..frames)
             .map(|frame| {

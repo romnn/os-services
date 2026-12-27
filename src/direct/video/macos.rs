@@ -22,7 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How often a still screen is sent again, which makes it sharper.
+/// How often a still screen is sent again, which makes it sharper, unless the
+/// encoder knows a time for that.
 const REPEAT: Duration = Duration::from_millis(250);
 /// How long the encoder has for a picture before it gets the same one again, for
 /// a viewer that needs a keyframe.
@@ -153,7 +154,8 @@ impl Capture for Screen {
         let began = !self.nv12.is_empty();
         let wait = if began {
             // A viewer that needs a keyframe sees nothing until it comes.
-            let pause = if keyframe { FRAME } else { REPEAT };
+            let repeat = self.encoder.refine_after().unwrap_or(REPEAT);
+            let pause = if keyframe { FRAME } else { repeat.max(FRAME) };
             let since = now_us().saturating_sub(self.submitted_us);
             pause.saturating_sub(Duration::from_micros(since))
         } else {

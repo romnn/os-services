@@ -1,9 +1,10 @@
-use std::{env, path::PathBuf};
+use std::{env, path::PathBuf, process::Command};
 
 #[path = "xtask/src/vcpkg_layout.rs"]
 mod vcpkg_layout;
 
 fn main() {
+    require_nasm();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "macos" {
         let sources = [
@@ -47,6 +48,16 @@ fn main() {
         println!("cargo:rerun-if-changed=packaging/windows/app.manifest");
     }
     build_ffmpeg_users(&target_os);
+}
+
+/// On x86-64, nasm builds the assembly of OpenH264. The crate builds it without
+/// that and says nothing when nasm is missing, and then a picture takes twice as
+/// long.
+fn require_nasm() {
+    let x86_64 = env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "x86_64");
+    if x86_64 && Command::new("nasm").arg("-v").output().is_err() {
+        panic!("nasm is not in the PATH; install it, then run `cargo clean -p openh264-sys2`");
+    }
 }
 
 /// Compiles the native code that calls FFmpeg, and links FFmpeg from the

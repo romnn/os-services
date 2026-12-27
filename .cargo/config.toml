@@ -7,3 +7,6 @@ rustflags = ["-Ctarget-feature=+crt-static"]
 # The sender captures through ScreenCaptureKit, which needs macOS 12.3.
 [env]
 MACOSX_DEPLOYMENT_TARGET = "12.3"
+# Microsoft's compiler cannot assemble the NEON code of OpenH264, without which
+# the CPU is too slow to encode video. clang-cl can, and comes with LLVM.
+CXX_aarch64_pc_windows_msvc = "clang-cl"

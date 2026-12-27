@@ -1,7 +1,8 @@
 //! The video service: display selection, capture, encoding and the stream
 //! the KVM receives. Linux captures the scanout through KMS and encodes it
 //! with VAAPI or NVENC without a CPU copy (`kms`); Windows and macOS capture into RAM
-//! and encode with a hardware encoder (`ram`).
+//! and encode with a hardware encoder (`ram`). Without one, the CPU encodes
+//! (`openh264`).
 
 pub mod annex_b;
 pub mod bitrate;
@@ -15,6 +16,7 @@ pub mod kms;
 pub mod missing_encoder;
 #[cfg(any(not(target_os = "linux"), test))]
 pub(crate) mod nv12;
+pub mod openh264;
 #[cfg(target_os = "linux")]
 pub mod pointer;
 #[cfg(not(target_os = "linux"))]

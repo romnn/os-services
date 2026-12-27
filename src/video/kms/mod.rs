@@ -8,7 +8,6 @@
 
 mod capture;
 pub mod capture_test;
-pub mod openh264;
 mod pace;
 mod software;
 mod target;

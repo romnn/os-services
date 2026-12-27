@@ -11,8 +11,8 @@ The first release of the fork. It is based on version 0.4.8 of upstream.
 - **On Linux, programs hear you** while you have the microphone on in the viewer: they find one named **jetkvm-desktop**. This needs PipeWire 1.0 or PulseAudio 16.
 - **Starts with the desktop** after `--install-service --serve`.
 - **On Linux, the viewer stays connected while the screen sleeps,** and a key or a mouse move wakes it.
-- **Works under NVIDIA's X server,** and in a virtual machine or on a computer whose graphics card cannot encode.
-- **Builds for 64-bit ARM** on [Linux](docs/install.md#computers-with-an-arm-processor), and on [Windows](docs/install.md#windows) without video of its own.
+- **Works under NVIDIA's X server,** and, on Windows too, in a virtual machine or on a computer whose graphics card cannot encode.
+- **Builds for 64-bit ARM** on [Linux](docs/install.md#computers-with-an-arm-processor), and on [Windows](docs/install.md#windows).
 - **Installs with Homebrew** on Linux and on a Mac, with Apple silicon or an Intel processor: `brew install romnn/tap/os-services`.
 - **A text that a password manager marks as secret stays on the computer,** also when you copy it at the very moment when the clipboard is read.
 - **Dropped files always land in the Downloads folder,** which is created if it is missing, and never in the home folder.
