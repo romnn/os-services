@@ -28,7 +28,7 @@ The service and the [IP-KVM OS Services protocol](PROTOCOL.md) are vendor-neutra
   | OS | Architecture | Video encoder |
   |---|---|---|
   | Windows 11 | x64, or ARM [without video](docs/install.md#windows) | Intel Quick Sync, NVIDIA NVENC or AMD AMF |
-  | macOS 12.3 or later | Apple silicon | VideoToolbox |
+  | macOS 12.3 or later | Apple silicon or [Intel](docs/install.md#macos) | VideoToolbox |
   | Linux with KMS | x64, or ARM ([not tried on a real board](docs/install.md#computers-with-an-arm-processor)) | VAAPI (Intel or AMD graphics), or NVENC (NVIDIA proprietary driver). If the GPU has no H.264 encoder, the CPU encodes with OpenH264. |
 - For video, a display on the computer: the KVM's display over HDMI, or a display of the computer itself, such as a laptop panel or a monitor. The service sends the picture of a display, so a computer with no display gets no video.
 
@@ -44,6 +44,8 @@ Download the installer for your operating system from the [latest release](https
 To remove: **Settings > Apps > IP-KVM OS Services > Uninstall**.
 
 ### macOS
+
+On any Mac, [Homebrew](https://brew.sh) puts the app of this fork into **Applications**: `brew install romnn/tap/os-services`. Then go on with step 2. The disk image in step 1 is for Apple silicon only.
 
 1. Open `macos-aarch64.dmg` and drag **IP-KVM OS Services** to **Applications**.
 2. Open **IP-KVM OS Services**.

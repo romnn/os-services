@@ -1,6 +1,7 @@
 //! Installers for the platform this runs on, checked and checksummed into
-//! dist/. Windows gets an NSIS installer, macOS an app bundle and a DMG, and
-//! Linux an AppImage.
+//! dist/. Windows gets an NSIS installer and Linux an AppImage. For Homebrew,
+//! Linux and macOS get an archive with the command `bin/ipkvm-os-services` and
+//! what belongs to it (.goreleaser.yaml).
 
 use crate::{native, notices, process, root, Result};
 use sha2::{Digest, Sha256};
@@ -67,17 +68,16 @@ fn vcpkg_notices() -> Result {
     )
 }
 
-/// Runs the Tauri bundler for these formats. The bundle directory keeps
-/// installers from earlier builds, so their directories are emptied first.
-fn tauri_bundle(formats: &[&str]) -> Result {
-    for format in formats {
-        let dir = bundle_dir().join(if *format == "app" { "macos" } else { format });
-        if dir.exists() {
-            fs::remove_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-        }
+/// Runs the Tauri bundler for this format and returns the folder of what it
+/// makes. The folder keeps the installers of earlier builds, so it is emptied
+/// first.
+fn tauri_bundle(format: &str) -> Result<PathBuf> {
+    let dir = bundle_dir().join(if format == "app" { "macos" } else { format });
+    if dir.exists() {
+        fs::remove_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
     let mut command = process::cargo();
-    command.args(["tauri", "bundle", "--bundles", &formats.join(",")]);
+    command.args(["tauri", "bundle", "--bundles", format]);
     if cfg!(windows) {
         command.arg("--no-sign");
     }
@@ -93,8 +93,10 @@ fn tauri_bundle(formats: &[&str]) -> Result {
         }
     }
     if cfg!(target_os = "macos") && !set("APPLE_SIGNING_IDENTITY") {
-        // An ad-hoc signature. With a certificate in the environment, Tauri
-        // imports and uses that one.
+        println!(
+            "Without APPLE_SIGNING_IDENTITY, the app is signed ad hoc: macOS forgets its \
+             permissions when another build replaces it"
+        );
         command.env("APPLE_SIGNING_IDENTITY", "-");
     }
     // Tauri sends the app to Apple whenever these are set, even to empty
@@ -109,25 +111,25 @@ fn tauri_bundle(formats: &[&str]) -> Result {
     ] {
         command.env_remove(name);
     }
-    process::run(&mut command)
+    process::run(&mut command)?;
+    Ok(dir)
 }
 
 fn windows(dist: &Path) -> Result {
     vcpkg_notices()?;
-    tauri_bundle(&["nsis"])?;
+    let installers = tauri_bundle("nsis")?;
     smoke_test(&mut Command::new(
         root()
             .join("target/release")
             .join(format!("{EXECUTABLE}.exe")),
     ))?;
-    copy_into(dist, &only_file(&bundle_dir().join("nsis"), "exe")?)
+    copy_into(dist, &only_file(&installers, "exe")?)
 }
 
 fn macos(dist: &Path) -> Result {
     vcpkg_notices()?;
-    tauri_bundle(&["app", "dmg"])?;
-    let app = bundle_dir().join("macos").join(format!("{PRODUCT}.app"));
-    let dmg = only_file(&bundle_dir().join("dmg"), "dmg")?;
+    let folder = tauri_bundle("app")?;
+    let app = folder.join(format!("{PRODUCT}.app"));
     check_app(&app)?;
     process::run(
         Command::new("codesign")
@@ -137,20 +139,38 @@ fn macos(dist: &Path) -> Result {
     smoke_test(&mut Command::new(
         app.join("Contents/MacOS").join(EXECUTABLE),
     ))?;
-    let archive = dist.join(format!("{}_arm64.app.tar.gz", PRODUCT.replace(' ', "-")));
+    // The command is a link into the app. Homebrew leaves such a link where the
+    // app was, so it also works after Homebrew moved that.
+    let bin = folder.join("bin");
+    fs::create_dir(&bin).map_err(|error| format!("{}: {error}", bin.display()))?;
+    process::run(
+        Command::new("ln")
+            .arg("-s")
+            .arg(format!("../{PRODUCT}.app/Contents/MacOS/{EXECUTABLE}"))
+            .arg(bin.join(EXECUTABLE)),
+    )?;
+    archive(
+        dist,
+        "app.tar.gz",
+        &folder,
+        &[&format!("{PRODUCT}.app"), "bin"],
+    )
+}
+
+/// Packs these files of a folder into dist/, for the processor this runs on.
+fn archive(dist: &Path, extension: &str, folder: &Path, files: &[&str]) -> Result {
+    let name = format!(
+        "{}_{}.{extension}",
+        PRODUCT.replace(' ', "-"),
+        std::env::consts::ARCH
+    );
     process::run(
         Command::new("tar")
             .arg("-czf")
-            .arg(&archive)
+            .arg(dist.join(name))
             .arg("-C")
-            .arg(app.parent().expect("the app is in a directory"))
-            .arg(format!("{PRODUCT}.app")),
-    )?;
-    copy_into(dist, &dmg)?;
-    process::run(
-        Command::new("hdiutil")
-            .arg("verify")
-            .arg(dist.join(dmg.file_name().expect("a file"))),
+            .arg(folder)
+            .args(files),
     )
 }
 
@@ -201,7 +221,13 @@ fn linux(dist: &Path) -> Result {
     process::run(Command::new(&script).arg("appimage"))?;
     let appimage = only_file(&dir, "AppImage")?;
     check_appimage(&appimage)?;
-    copy_into(dist, &appimage)
+    copy_into(dist, &appimage)?;
+    archive(
+        dist,
+        "tar.gz",
+        &appdir.join("usr"),
+        &["bin", "lib", "share/doc"],
+    )
 }
 
 /// Where the AppImage keeps the notices.

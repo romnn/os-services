@@ -1,6 +1,6 @@
 # Connect without a KVM
 
-On Linux, and on a Mac with Apple silicon, a viewer can show and control the screen straight over [Tailscale](https://tailscale.com), without a KVM in between. The computer and the viewer then need no hardware, and the video is not limited by what a KVM can carry.
+On Linux, and on a Mac, a viewer can show and control the screen straight over [Tailscale](https://tailscale.com), without a KVM in between. The computer and the viewer then need no hardware, and the video is not limited by what a KVM can carry.
 
 This is experimental. Use [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) as the viewer.
 
@@ -44,13 +44,23 @@ journalctl --user -u ipkvm-os-services-direct
 
 ## On a Mac
 
-1. Drag the app to **Applications**. You need not open it: that sets up the service for a KVM.
+1. If the Mac already has **IP-KVM OS Services**, from JetKVM or an older build of this one, [remove it](install.md#remove) first, because Homebrew does not replace it. macOS then asks for the permissions again.
+
+   Install the service with [Homebrew](https://brew.sh):
+
+   ```sh
+   brew install romnn/tap/os-services
+   ```
+
+   This also puts **IP-KVM OS Services** into **Applications**, since macOS gives the permissions of step 3 only to an app. You need not open it: that sets up the service for a KVM.
 
 2. Register the service, so that it starts each time you sign in:
 
    ```sh
-   "/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services" --install-service --serve
+   ipkvm-os-services --install-service --serve
    ```
+
+   macOS may say that the app added items that run in the background. If the service does not start after you sign in, turn the app on in **System Settings > General > Login Items & Extensions**.
 
 3. macOS asks for two permissions. Turn on **IP-KVM OS Services** for both in **System Settings > Privacy & Security**:
 
@@ -69,6 +79,8 @@ macOS 15 and later asks again from time to time whether the app may go on record
 
 The viewer sees the main display. When another one becomes that, for example after you unplug a dock, the picture and the mouse follow. The picture is as sharp as macOS draws the desktop, also on a Retina display. The display turns on when a viewer connects, and stays on while it is there.
 
+Nobody has used the service on a Mac with an Intel processor yet. Homebrew warns that it no longer supports such a Mac, but installs the service. The Mac needs a hardware encoder for H.264, which most have since 2011. Where macOS has one for H.265 too, as with Apple's T2 chip, the viewer can get H.265.
+
 These do not work:
 
 - Nobody can connect before you sign in to the Mac, which includes the time after a restart.
@@ -77,14 +89,27 @@ These do not work:
 
 ### Update or remove on a Mac
 
-To update, replace the app in **Applications**. Then run the command of step 2 again, with `--terminal` if you want to keep [the terminal](#terminal): until then, the old version goes on running. Opening the app is not enough, because that starts the service for a KVM.
-
-After you replace a build that is unsigned or only signed ad hoc, macOS may no longer accept its permissions. Then remove it from both lists in the settings, and allow it again.
-
-To remove the service, run this before you delete the app:
+To update, run the command of step 2 again after the upgrade, with `--terminal` if you want to keep [the terminal](#terminal). Until then the old version goes on running, and macOS may no longer let it see the screen:
 
 ```sh
-"/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services" --uninstall-service --serve
+brew upgrade os-services
+ipkvm-os-services --install-service --serve
+```
+
+Every release is signed with the same certificate, so macOS keeps the permissions. A build of your own is not, and macOS may no longer accept them after you replace the app. Then remove it from both lists in the settings, and allow it again.
+
+To remove it:
+
+```sh
+ipkvm-os-services --uninstall-service --serve
+brew uninstall os-services
+```
+
+If you forgot the first command, macOS tries to start the missing program each time you sign in. Remove the registration by hand:
+
+```sh
+launchctl bootout gui/$(id -u)/com.jetkvm.os-services.direct
+rm ~/Library/LaunchAgents/com.jetkvm.os-services.direct.plist
 ```
 
 ## Virtual machines
@@ -118,7 +143,7 @@ A computer that sleeps cannot be reached either. In GNOME, turn off **Settings >
 
 ## With Homebrew
 
-[Homebrew](https://docs.brew.sh/Homebrew-on-Linux) installs and updates the service on an x86-64 Linux computer. It needs a desktop and systemd.
+[Homebrew](https://docs.brew.sh/Homebrew-on-Linux) installs and updates the service on a Linux computer with an x86-64 or an [ARM processor](install.md#computers-with-an-arm-processor). It needs a desktop and systemd. A Mac has [its own steps](#on-a-mac).
 
 1. Install [Tailscale](https://tailscale.com/download/linux), and connect the computer to your tailnet:
 
@@ -129,7 +154,7 @@ A computer that sleeps cannot be reached either. In GNOME, turn off **Settings >
 2. Install the service:
 
    ```sh
-   brew install --cask romnn/tap/os-services
+   brew install romnn/tap/os-services
    ```
 
    If `ipkvm-os-services --version` says that a library is missing, [install the graphics libraries](install.md#linux) of your system.

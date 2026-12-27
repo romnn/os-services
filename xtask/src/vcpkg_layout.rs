@@ -23,6 +23,7 @@ pub fn triplet(target_os: &str, target_arch: &str) -> &'static str {
         ("windows", _) => "x64-windows-static",
         ("linux", "aarch64") => "arm64-linux",
         ("linux", _) => "x64-linux",
+        (_, "x86_64") => "x64-osx",
         _ => "arm64-osx",
     }
 }

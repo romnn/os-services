@@ -9,7 +9,7 @@ Each [release](https://github.com/jetkvm/os-services/releases/latest) has the in
 | OS | Installer |
 |---|---|
 | Windows | The `windows-x86_64-setup.exe` file |
-| macOS | The `macos-aarch64.dmg` file |
+| macOS | The `macos-aarch64.dmg` file, for Apple silicon |
 | Linux | The `linux-x86_64.tar.gz` file, which contains the AppImage |
 
 After you install the service, allow the KVM. See [Allow the KVM](#allow-the-kvm).
@@ -18,7 +18,7 @@ After you install the service, allow the KVM. See [Allow the KVM](#allow-the-kvm
 
 Run the installer. It installs the service for the current user, in `%LOCALAPPDATA%\IP-KVM OS Services`, and starts it. The service then starts each time you sign in.
 
-On a computer with an ARM processor, the service has everything but video of its own: it has no encoder there yet, so the KVM shows the picture of its HDMI input. The [releases](#get-the-installer) have no installer for it, so [build it](development.md) on such a computer with `cargo xtask ci --skip-go`. Its tests pass on one of GitHub's computers, but nobody has tried it with a KVM yet.
+On a computer with an ARM processor, the service has everything but video of its own: it has no encoder there yet, so the KVM shows the picture of its HDMI input. Only the [releases of this fork](https://github.com/romnn/os-services/releases) have the installer for it. Its tests pass on one of GitHub's computers, but nobody has tried it with a KVM yet.
 
 ## macOS
 
@@ -29,6 +29,8 @@ On a computer with an ARM processor, the service has everything but video of its
 Without the permission, the KVM shows its HDMI capture.
 
 The [screen elements](#screen-elements) need one more permission.
+
+The [releases of this fork](https://github.com/romnn/os-services/releases) also have the app for a Mac with an Intel processor, and `brew install romnn/tap/os-services` puts it into **Applications**. Nobody has tried that one with a KVM yet.
 
 ## Linux
 
@@ -78,7 +80,7 @@ On Linux, the GPU encodes the video with VAAPI (Intel and AMD) or NVENC (NVIDIA)
 
 ### Computers with an ARM processor
 
-The service also runs on 64-bit ARM, such as servers and single-board computers. Its tests pass there on one of GitHub's computers, but nobody has tried it on a real board yet. The [releases](#get-the-installer) have no AppImage for it, so [build it](development.md) on such a computer with `cargo xtask docker`.
+The service also runs on 64-bit ARM, such as servers and single-board computers. Its tests pass there on one of GitHub's computers, but nobody has tried it on a real board yet. Only the [releases of this fork](https://github.com/romnn/os-services/releases) have the AppImage for it.
 
 An AMD card encodes with VAAPI, and an NVIDIA card with NVENC, as on x86-64. The service does not use the encoders of boards, such as that of a Jetson. There the CPU encodes, if it can read the picture of the display. Drivers such as those for Raspberry Pi, Rockchip and Apple computers may keep the picture in a layout that only the GPU can turn into pixels, and nobody knows yet where that works.
 
@@ -120,7 +122,7 @@ If you remove a KVM that is connected, the service ends its session in approxima
 
 ## Where the program is
 
-Some steps in this document and in [Troubleshooting](troubleshooting.md) run the program from a terminal. No installer adds the program to the `PATH`. Use the full path:
+Some steps in this document and in [Troubleshooting](troubleshooting.md) run the program from a terminal. Only Homebrew adds the program to the `PATH`. Otherwise, use the full path:
 
 | OS | Program |
 |---|---|
@@ -170,7 +172,11 @@ If the service cannot replace itself, for example because you do not have write 
      "/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services" --uninstall-service
      ```
 
-     If you registered the service [without a KVM](direct.md#update-or-remove-on-a-mac), remove that too.
+     If you registered the service [without a KVM](direct.md#update-or-remove-on-a-mac), remove that too:
+
+     ```sh
+     "/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services" --uninstall-service --serve
+     ```
 
   2. Delete the app from **Applications**.
   3. Open **System Settings > Privacy & Security > Screen & System Audio Recording**. Select **IP-KVM OS Services**, and then click the remove button (**−**).

@@ -6,12 +6,12 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 The first release of the fork. It is based on version 0.4.8 of upstream.
 
-- **Shows and controls a computer without a KVM**, over Tailscale: `--serve` lets [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) connect straight to it, on Linux and on a Mac with Apple silicon. [How to set it up](docs/direct.md)
+- **Shows and controls a computer without a KVM**, over Tailscale: `--serve` lets [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) connect straight to it, on Linux and on a Mac. [How to set it up](docs/direct.md)
 - **Picture, keyboard, mouse, sound, clipboard and files** go over that connection, and with `--terminal` a shell does too.
 - **Starts with the desktop** after `--install-service --serve`.
 - **On Linux, the viewer stays connected while the screen sleeps,** and a key or a mouse move wakes it.
 - **Works under NVIDIA's X server,** and in a virtual machine or on a computer whose graphics card cannot encode.
 - **Builds for 64-bit ARM** on [Linux](docs/install.md#computers-with-an-arm-processor), and on [Windows](docs/install.md#windows) without video of its own.
-- **Installs with Homebrew** on Linux: `brew install --cask romnn/tap/os-services`.
+- **Installs with Homebrew** on Linux and on a Mac, with Apple silicon or an Intel processor: `brew install romnn/tap/os-services`.
 - **On Windows, a password that you copy from a password manager stays on the computer,** also at the moment when the KVM asks for the clipboard.
 - **Through a KVM too:** the video of an NVIDIA card stays at its bitrate. On Linux with several monitors, the mouse lands where it points under NVIDIA's X server, and under Wayland unless the monitor is turned.
