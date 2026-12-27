@@ -56,7 +56,7 @@ impl Installation {
     }
 
     /// The same installation with its program at `target`.
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn with_target(mut self, target: PathBuf) -> Self {
         self.target = target;
         self
@@ -570,7 +570,7 @@ mod platform {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 mod platform {
     use super::{Error, Path, PathBuf, UpdatePackage};
     use crate::supervisor::{installed, keeper, publisher, run, unit_files};
@@ -582,8 +582,11 @@ mod platform {
 
     /// The program runs from its folder (see `installed`), or from an
     /// AppImage that could not move there. Any other program is a
-    /// development build.
+    /// development build. The protocol names a package for x86-64 alone.
     pub fn current() -> Option<(UpdatePackage, PathBuf)> {
+        if !cfg!(target_arch = "x86_64") {
+            return None;
+        }
         let target =
             installed::current().or_else(|| std::env::var_os("APPIMAGE").map(PathBuf::from))?;
         Some((UpdatePackage::LinuxX86_64AppImage, target))
@@ -660,7 +663,7 @@ mod platform {
 #[cfg(not(any(
     all(windows, target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
+    target_os = "linux"
 )))]
 mod platform {
     use super::{Error, Path, PathBuf, UpdatePackage};
