@@ -48,7 +48,7 @@ const INSTALLED_HELPER_VERSION: &str = "/usr/local/libexec/drmtap-helper.version
 /// with a helper of this version or a newer one. Raise the number with each
 /// change to the helper that `packaging/libdrmtap/build.sh` builds: its
 /// commit, a patch to `helper/`, or a build option.
-const HELPER_VERSION: u32 = 2;
+const HELPER_VERSION: u32 = 3;
 /// A file capability applies to everyone who can execute the file, so the
 /// mode and group are what keep other local accounts from reading the screen.
 const CAPTURE_GROUP: &str = "ipkvm-capture";
