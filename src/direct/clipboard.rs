@@ -139,7 +139,9 @@ mod tests {
         let expected = json!({"status": "empty", "truncated": false, "text": "", "nothing": true});
         assert_eq!(content(empty), expected);
 
-        for status in [ClipboardStatus::Denied, ClipboardStatus::Failed] {
+        // Empty alone is a picture or files.
+        use ClipboardStatus::{Denied, Empty, Failed};
+        for status in [Empty, Denied, Failed] {
             assert_eq!(content(without_text(status))["nothing"], json!(false));
         }
     }
