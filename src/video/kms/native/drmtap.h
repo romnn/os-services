@@ -151,6 +151,10 @@ typedef struct {
     uint32_t format;        /**< DRM fourcc (e.g., DRM_FORMAT_XRGB8888) */
     uint64_t modifier;      /**< Format modifier (e.g., DRM_FORMAT_MOD_LINEAR) */
     uint32_t fb_id;         /**< KMS framebuffer id — changes on compositor page flip */
+    uint32_t shown_x;       /**< The part of the framebuffer that the CRTC shows */
+    uint32_t shown_y;       /**< when its plane does not scale. The width is 0 */
+    uint32_t shown_width;   /**< when the CRTC does not tell. */
+    uint32_t shown_height;
     void *_priv;            /**< Internal — do not touch */
 } drmtap_frame_info;
 

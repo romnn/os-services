@@ -4,11 +4,12 @@
 //! A picture costs a good part of the processor here, so what does not change
 //! is not encoded.
 
-use super::capture::{KmsFailure, Pull};
+use super::capture::{KmsFailure, KmsPlace, Pull};
 use super::openh264::OpenH264;
 use super::pace::Pace;
 use super::target::{AccessUnit, Capture};
-use crate::video::clock::now_us;
+use crate::services::accessibility::on_x11;
+use crate::video::{clock::now_us, pointer::Reach};
 use std::{
     ffi::{c_void, CString},
     os::raw::c_char,
@@ -37,8 +38,8 @@ extern "C" {
     fn kms_memory_open(
         device: *const c_char,
         connector_id: u32,
-        width: *mut i32,
-        height: *mut i32,
+        x11: i32,
+        place: *mut KmsPlace,
         watched: *mut i32,
         failure: *mut i32,
     ) -> *mut c_void;
@@ -53,6 +54,8 @@ struct Scanout {
     handle: *mut c_void,
     width: usize,
     height: usize,
+    /// None when the capture does not know the desktop around the picture.
+    reach: Option<Reach>,
     /// Whether the kernel can tell of a change.
     watched: bool,
 }
@@ -60,15 +63,16 @@ struct Scanout {
 impl Scanout {
     fn open(device: &str, connector: u32) -> Result<Self, KmsFailure> {
         let device = CString::new(device).expect("device path has no NUL");
-        let (mut width, mut height, mut watched, mut failure) = (0, 0, 0, 0);
+        let x11 = on_x11();
+        let (mut place, mut watched, mut failure) = (KmsPlace::default(), 0, 0);
         // SAFETY: the device is a C string, and the rest are places to write
         // to.
         let handle = unsafe {
             kms_memory_open(
                 device.as_ptr(),
                 connector,
-                &mut width,
-                &mut height,
+                x11.into(),
+                &mut place,
                 &mut watched,
                 &mut failure,
             )
@@ -78,8 +82,9 @@ impl Scanout {
         }
         Ok(Self {
             handle,
-            width: width as usize,
-            height: height as usize,
+            width: place.width as usize,
+            height: place.height as usize,
+            reach: place.reach().filter(|_| x11),
             watched: watched != 0,
         })
     }
@@ -211,7 +216,7 @@ impl SoftwareEncoder {
     ) -> Result<Self, KmsFailure> {
         let framerate = framerate.min(MOST_FPS);
         let scanout = Scanout::open(device, connector)?;
-        let (width, height) = even(scanout.width, scanout.height);
+        let (width, height) = (scanout.width, scanout.height);
         let encoder =
             OpenH264::new((width, height), framerate, kbps).ok_or(KmsFailure::PipelineFailed)?;
         let subsampling = YuvChromaSubsampling::Yuv420;
@@ -225,15 +230,9 @@ impl SoftwareEncoder {
     }
 }
 
-/// The size of the stream: a pixel of color covers two on each axis, so the
-/// last row or column of an odd size is left out.
-fn even(width: usize, height: usize) -> (usize, usize) {
-    (width & !1, height & !1)
-}
-
 impl Capture for SoftwareEncoder {
     fn size(&self) -> (usize, usize) {
-        even(self.scanout.width, self.scanout.height)
+        (self.scanout.width, self.scanout.height)
     }
 
     fn encoder_name(&self) -> String {
@@ -298,7 +297,7 @@ impl Capture for SoftwareEncoder {
             data: picture.data,
             keyframe: picture.keyframe,
             captured_us,
-            reach: None,
+            reach: self.scanout.reach,
         });
         Pull::Encoded
     }

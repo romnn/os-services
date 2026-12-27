@@ -174,7 +174,7 @@ KmsOpenFailure build_frames(KmsEncoder *self, const KmsFrame &frame) {
     log_av_error("PRIME frames init", ret);
     return KMS_PIPELINE_FAILED;
   }
-  self->capture.adopt(frame);
+  self->capture.adopt(frame.info);
   return KMS_OPENED;
 }
 
@@ -204,8 +204,8 @@ KmsOpenFailure build_graph(KmsEncoder *self) {
     return KMS_PIPELINE_FAILED;
   }
   params->format = AV_PIX_FMT_DRM_PRIME;
-  params->width = self->capture.buffer_width;
-  params->height = self->capture.buffer_height;
+  params->width = int(self->capture.place.buffer_width);
+  params->height = int(self->capture.place.buffer_height);
   params->time_base = av_make_q(1, 1000000);
   params->hw_frames_ctx = self->frames_ref;
   ret = av_buffersrc_parameters_set(self->source, params);
@@ -469,8 +469,8 @@ bool wrap_prime_frame(KmsEncoder *self, const drmtap_dmabuf_desc &desc,
   }
   frame->data[0] = reinterpret_cast<uint8_t *>(prime);
   frame->format = AV_PIX_FMT_DRM_PRIME;
-  frame->width = self->capture.buffer_width;
-  frame->height = self->capture.buffer_height;
+  frame->width = int(self->capture.place.buffer_width);
+  frame->height = int(self->capture.place.buffer_height);
   frame->hw_frames_ctx = av_buffer_ref(self->frames_ref);
   frame->pts = std::chrono::duration_cast<std::chrono::microseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
@@ -520,12 +520,13 @@ int32_t encode_in_software(KmsEncoder *self, int32_t force_idr, uint64_t pts_us,
 
 extern "C" {
 
-// Opens a capture on `device` and builds the whole pipeline behind it. On
-// failure returns nullptr and stores why in `failure` (a KmsOpenFailure).
-void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, const char *encoder_name,
-                            int32_t framerate, int32_t kbs, int32_t gop,
-                            int32_t *failure) {
+// Opens a capture on `device`, whose desktop an X server draws when `x11` is
+// not 0, and builds the whole pipeline behind it. On failure returns nullptr and stores why in `failure` (a KmsOpenFailure).
+void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, int32_t x11,
+                            const char *encoder_name, int32_t framerate, int32_t kbs,
+                            int32_t gop, int32_t *failure) {
   auto self = new KmsEncoder();
+  self->capture.x11 = x11 != 0;
   self->kbs = kbs;
   self->fps = framerate;
   self->gop = gop;
@@ -583,11 +584,9 @@ void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, const cha
   return self;
 }
 
-int32_t kms_vaapi_snapshot_dimensions(void *handle, int32_t *width, int32_t *height) {
-  auto self = static_cast<KmsEncoder *>(handle);
-  *width = self->capture.width;
-  *height = self->capture.height;
-  return 0;
+// The place of the picture, which has the size of a snapshot.
+void kms_vaapi_place(void *handle, KmsPlace *place) {
+  *place = static_cast<KmsEncoder *>(handle)->capture.place;
 }
 
 int32_t kms_vaapi_dimensions(void *handle, int32_t *width, int32_t *height) {
@@ -651,7 +650,8 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
   drmtap_cursor_info cursor = {};
   ret = self->capture.lib->get_cursor(self->capture.ctx, &cursor);
   if (ret >= 0)
-    ret = self->cursor.compose(self->vaapi_frame, self->prime_frame, self->composited_frame, grabbed.shown, cursor);
+    ret = self->cursor.compose(self->vaapi_frame, self->prime_frame, self->composited_frame,
+                               self->capture.place, cursor);
   self->capture.lib->cursor_release(self->capture.ctx, &cursor);
   av_frame_unref(self->prime_frame);
   av_frame_unref(self->vaapi_frame);

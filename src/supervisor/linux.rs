@@ -481,7 +481,7 @@ mod tests {
     /// SHA-256 of the source that `HELPER_VERSION` stands for: the commit
     /// line of `packaging/libdrmtap/build.sh` and each patch there that
     /// changes a file under `helper/`.
-    const HELPER_SOURCE: &str = "aa59a433f5c6b5683d1d04b836e73a7323ec0e0a024d4c34fbe40fcde9a57ed9";
+    const HELPER_SOURCE: &str = "4fdacaeabae139f9536e7404dff66a53b363a9f93c4405a4d2a850d252492709";
 
     /// An installed helper is replaced only when the version rises, so a
     /// change to the helper's source without a new version would stay on the

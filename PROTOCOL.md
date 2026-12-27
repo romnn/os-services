@@ -373,7 +373,7 @@ They are an SEI message of the type `user_data_unregistered` (5), directly befor
 
 - Each position is big-endian, with bit 15 set. So the message contains no two zero bytes in a row, and needs no emulation prevention.
 - The message applies to the picture of its access unit only. Without a message, every position reaches the display, or the sender does not know which ones do.
-- At this time, the sender adds the message on Linux only. It adds none for a rotated display, except under the X server of NVIDIA's driver.
+- At this time, the sender adds the message on Linux only: in a Wayland session, for a display that the X server of NVIDIA's driver runs, and for one of several displays that another X server draws in one framebuffer. It adds none for a rotated display under Wayland, and none where such an X server draws each display on its own, as for a rotated or scaled one.
 
 ### `video.snapshot` and `video.image`
 

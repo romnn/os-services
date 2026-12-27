@@ -49,9 +49,9 @@ class CursorVpp {
     return 0;
   }
 
-  // Draws the part `part` of a scanout over `output`, with the cursor.
+  // Draws the picture at `place` in a scanout over `output`, with the cursor.
   int compose(AVFrame *input, AVFrame *prime, AVFrame *output,
-              const KmsPart &part, const drmtap_cursor_info &cursor) {
+              const KmsPlace &place, const drmtap_cursor_info &cursor) {
     av_frame_unref(output);
     int ret = av_hwframe_get_buffer(frames, output, 0);
     if (ret < 0)
@@ -60,8 +60,8 @@ class CursorVpp {
       return ret;
 
     VASurfaceID desktop_surface = surface(input);
-    VARectangle desktop = {int16_t(part.x), int16_t(part.y),
-                           uint16_t(part.width), uint16_t(part.height)};
+    VARectangle desktop = {int16_t(place.x), int16_t(place.y),
+                           uint16_t(place.width), uint16_t(place.height)};
     av_frame_unref(rgb);
     auto scanout = reinterpret_cast<AVDRMFrameDescriptor *>(prime->data[0]);
     const bool shown = cursor.visible && cursor.pixels && cursor.width && cursor.height;
@@ -70,7 +70,7 @@ class CursorVpp {
     if (shown || has_auxiliary_planes(scanout)) {
       if ((ret = av_hwframe_get_buffer(rgb_frames, rgb, 0)) < 0)
         return ret;
-      if (!gl.compose(display, scanout, input->width, input->height, part, surface(rgb), cursor)) {
+      if (!gl.compose(display, scanout, place, surface(rgb), cursor)) {
         LOG_ERROR("scanout EGL composition failed");
         return AVERROR(EIO);
       }

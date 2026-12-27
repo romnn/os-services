@@ -412,12 +412,13 @@ int32_t submit(NvencPipeline *self, uint64_t pts_us, bool force_idr,
 
 extern "C" {
 
-// Opens a capture on `device` and builds the whole pipeline behind it. On
-// failure returns nullptr and stores why in `failure` (a KmsOpenFailure).
-void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
+// Opens a capture on `device`, whose desktop an X server draws when `x11` is
+// not 0, and builds the whole pipeline behind it. On failure returns nullptr and stores why in `failure` (a KmsOpenFailure).
+void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id, int32_t x11,
                             const char *encoder_name, int32_t framerate,
                             int32_t kbs, int32_t gop, int32_t *failure) {
   auto self = new KmsNvenc();
+  self->capture.x11 = x11 != 0;
   self->kbs = kbs;
   self->fps = framerate;
   self->gop = gop;
@@ -436,7 +437,7 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
   // import or encoder this machine cannot do should fail the open, not frame
   // one. Drawing the first frame proves that EGL imports the scanout.
   const char *node = self->capture.lib->render_node(self->capture.ctx);
-  self->capture.adopt(first);
+  self->capture.adopt(first.info);
   self->width = self->capture.width;
   self->height = self->capture.height;
   if (!self->gl.init(node, 3) || !make_target(self)) {
@@ -444,8 +445,7 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
               " failed");
     *failure = KMS_PIPELINE_FAILED;
   } else {
-    switch (self->gl.draw_scanout(first.desc, first.shown, self->target,
-                                  self->capture.width, self->capture.height,
+    switch (self->gl.draw_scanout(first.desc, self->capture.place, self->target,
                                   drmtap_cursor_info{})) {
     case CursorGL::Drawn::Ok:
       break;
@@ -468,6 +468,11 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
   }
   self->capture.start_pacing(self->fps);
   return self;
+}
+
+// The place of the picture, which has the size of a snapshot.
+void kms_nvenc_place(void *handle, KmsPlace *place) {
+  *place = static_cast<KmsNvenc *>(handle)->capture.place;
 }
 
 int32_t kms_nvenc_dimensions(void *handle, int32_t *width, int32_t *height) {
@@ -527,8 +532,7 @@ int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
   }
   self->cursor_missing = !drawable;
   CursorGL::Drawn drawn = self->gl.draw_scanout(
-      grabbed.desc, grabbed.shown, self->target, self->capture.width, self->capture.height,
-      drawable ? cursor : drmtap_cursor_info{});
+      grabbed.desc, self->capture.place, self->target, drawable ? cursor : drmtap_cursor_info{});
   self->capture.release(grabbed);
   self->stages.mark(StageTimer::DRAW);
   if (drawn != CursorGL::Drawn::Ok) {

@@ -6,8 +6,12 @@
 
 use super::target::{probe_targets, AccessUnit, Capture};
 use crate::protocol::VideoCodec;
+use crate::services::accessibility::on_x11;
 use crate::usb_access::capture_command;
-use crate::video::{display::CaptureTarget, pointer::Reach};
+use crate::video::{
+    display::{Area, CaptureTarget},
+    pointer::Reach,
+};
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
@@ -19,14 +23,14 @@ extern "C" {
     fn kms_vaapi_new_encoder(
         device: *const c_char,
         connector_id: u32,
+        x11: i32,
         encoder_name: *const c_char,
         framerate: i32,
         kbs: i32,
         gop: i32,
         failure: *mut i32,
     ) -> *mut c_void;
-    fn kms_vaapi_snapshot_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32)
-        -> i32;
+    fn kms_vaapi_place(handle: *mut c_void, place: *mut KmsPlace);
     fn kms_vaapi_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32) -> i32;
     fn kms_vaapi_set_rate(handle: *mut c_void, framerate: i32, kbs: i32) -> i32;
     fn kms_vaapi_next(
@@ -42,12 +46,14 @@ extern "C" {
     fn kms_nvenc_new_encoder(
         device: *const c_char,
         connector_id: u32,
+        x11: i32,
         encoder_name: *const c_char,
         framerate: i32,
         kbs: i32,
         gop: i32,
         failure: *mut i32,
     ) -> *mut c_void;
+    fn kms_nvenc_place(handle: *mut c_void, place: *mut KmsPlace);
     fn kms_nvenc_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32) -> i32;
     fn kms_nvenc_set_rate(handle: *mut c_void, framerate: i32, kbs: i32) -> i32;
     fn kms_nvenc_next(
@@ -61,14 +67,50 @@ extern "C" {
     fn kms_nvenc_destroy(handle: *mut c_void);
 }
 
-type NewEncoder =
-    unsafe extern "C" fn(*const c_char, u32, *const c_char, i32, i32, i32, *mut i32) -> *mut c_void;
+type NewEncoder = unsafe extern "C" fn(
+    *const c_char,
+    u32,
+    i32,
+    *const c_char,
+    i32,
+    i32,
+    i32,
+    *mut i32,
+) -> *mut c_void;
+
+/// Which part of a framebuffer is the picture. `KmsPlace` in kms_capture.h has
+/// the same layout.
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct KmsPlace {
+    x: u32,
+    y: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    buffer_width: u32,
+    buffer_height: u32,
+}
+
+impl KmsPlace {
+    /// The positions of the KVM's mouse that reach the picture, when the
+    /// framebuffer is the desktop of an X server.
+    pub(super) fn reach(&self) -> Option<Reach> {
+        let area = |x: u32, y: u32, width, height| Area {
+            x: x as i32,
+            y: y as i32,
+            width,
+            height,
+        };
+        let desktop = area(0, 0, self.buffer_width, self.buffer_height);
+        Reach::new(area(self.x, self.y, self.width, self.height), desktop)
+    }
+}
 
 /// The C functions of one backend; both backends have the same signatures.
 struct Functions {
     new_encoder: NewEncoder,
     dimensions: unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> i32,
-    snapshot_dimensions: unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> i32,
+    place: unsafe extern "C" fn(*mut c_void, *mut KmsPlace),
     set_rate: unsafe extern "C" fn(*mut c_void, i32, i32) -> i32,
     next: unsafe extern "C" fn(*mut c_void, PacketCallback, *const c_void, i32) -> i32,
     snapshot: unsafe extern "C" fn(*mut c_void, *mut u8, usize, i32) -> i32,
@@ -79,7 +121,7 @@ struct Functions {
 const VAAPI: Functions = Functions {
     new_encoder: kms_vaapi_new_encoder,
     dimensions: kms_vaapi_dimensions,
-    snapshot_dimensions: kms_vaapi_snapshot_dimensions,
+    place: kms_vaapi_place,
     set_rate: kms_vaapi_set_rate,
     next: kms_vaapi_next,
     snapshot: kms_vaapi_snapshot,
@@ -90,7 +132,7 @@ const VAAPI: Functions = Functions {
 const NVENC: Functions = Functions {
     new_encoder: kms_nvenc_new_encoder,
     dimensions: kms_nvenc_dimensions,
-    snapshot_dimensions: kms_nvenc_dimensions,
+    place: kms_nvenc_place,
     set_rate: kms_nvenc_set_rate,
     next: kms_nvenc_next,
     snapshot: kms_nvenc_snapshot,
@@ -277,6 +319,10 @@ pub struct KmsEncoder {
     handle: *mut c_void,
     pub width: u32,
     pub height: u32,
+    /// The size of a snapshot.
+    picture: (usize, usize),
+    /// None when the capture does not know the desktop around the picture.
+    reach: Option<Reach>,
 }
 
 // The handle is used only from the worker thread that owns the pipeline.
@@ -317,11 +363,13 @@ impl KmsEncoder {
         let functions = backend.functions();
         let c_device = CString::new(device).expect("device path has no NUL");
         let c_encoder = CString::new(backend.encoder(codec)).expect("encoder name has no NUL");
+        let x11 = on_x11();
         let mut failure = 0i32;
         let handle = unsafe {
             (functions.new_encoder)(
                 c_device.as_ptr(),
                 connector_id,
+                x11.into(),
                 c_encoder.as_ptr(),
                 framerate,
                 kbps,
@@ -334,11 +382,15 @@ impl KmsEncoder {
         }
         let (mut width, mut height) = (0i32, 0i32);
         unsafe { (functions.dimensions)(handle, &mut width, &mut height) };
+        let mut place = KmsPlace::default();
+        unsafe { (functions.place)(handle, &mut place) };
         Ok(Self {
             functions,
             handle,
             width: width as u32,
             height: height as u32,
+            picture: (place.width as usize, place.height as usize),
+            reach: place.reach().filter(|_| x11),
         })
     }
 }
@@ -361,7 +413,7 @@ impl Capture for KmsEncoder {
     fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
         let mut state = CallbackState {
             callback,
-            reach: None,
+            reach: self.reach,
         };
         let code = unsafe {
             (self.functions.next)(
@@ -375,9 +427,7 @@ impl Capture for KmsEncoder {
     }
 
     fn snapshot_size(&self) -> (usize, usize) {
-        let (mut width, mut height) = (0, 0);
-        unsafe { (self.functions.snapshot_dimensions)(self.handle, &mut width, &mut height) };
-        (width as usize, height as usize)
+        self.picture
     }
 
     fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {

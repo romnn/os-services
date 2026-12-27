@@ -100,7 +100,7 @@ class CursorGL {
       return fail("eglMakeCurrent");
     const char *vertex = "attribute vec2 position; attribute vec2 uv; varying vec2 tex;"
                          "void main(){gl_Position=vec4(position,0.,1.);tex=uv;}";
-    const char *fragment = "precision mediump float; varying vec2 tex; uniform sampler2D image;"
+    const char *fragment = "precision highp float; varying vec2 tex; uniform sampler2D image;"
                            "uniform bool cursor; void main(){vec4 c=texture2D(image,tex);"
                            "gl_FragColor=cursor?c.bgra:vec4(c.rgb,1.);}";
     GLuint vs = shader(GL_VERTEX_SHADER, vertex), fs = shader(GL_FRAGMENT_SHADER, fragment);
@@ -141,10 +141,10 @@ class CursorGL {
   // its size and place in the pixels of `source`.
   bool draw_texture(GLuint source, int source_width, int source_height, GLuint target,
                     int width, int height, const drmtap_cursor_info &cursor) {
+    const uint32_t from_width = source_width, from_height = source_height;
     return make_current() &&
-           draw(source, source_width, source_height,
-                {0, 0, uint32_t(source_width), uint32_t(source_height)}, target, width, height,
-                cursor);
+           draw(source, {0, 0, from_width, from_height, from_width, from_height}, target, width,
+                height, cursor);
   }
 
   // Reads `target` into `out` as XRGB8888 rows of width * 4 bytes.
@@ -156,36 +156,36 @@ class CursorGL {
     return glGetError() == GL_NO_ERROR;
   }
 
-  // Draws the part `part` of a scanout of width x height over `output`, which
-  // has the size of that part, with the cursor on top when it is visible.
-  bool compose(VADisplay va, const AVDRMFrameDescriptor *input, int width, int height,
-               const KmsPart &part, VASurfaceID output, const drmtap_cursor_info &cursor) {
+  // Draws the picture at `place` in a scanout over `output`, which has its
+  // size, with the cursor on top when it is visible.
+  bool compose(VADisplay va, const AVDRMFrameDescriptor *input, const KmsPlace &place,
+               VASurfaceID output, const drmtap_cursor_info &cursor) {
     if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context))
       return false;
     Imported source(this), target(this);
     // Complete any previous VA use before GL accesses these surfaces.
     if (vaSyncSurface(va, output) != VA_STATUS_SUCCESS ||
-        !source.load_prime(input, width, height) ||
+        !source.load_prime(input, place.buffer_width, place.buffer_height) ||
         !target.load(va, output, VA_EXPORT_SURFACE_WRITE_ONLY))
       return false;
-    return draw(source.texture, width, height, part, target.texture, part.width, part.height,
-                cursor);
+    return draw(source.texture, place, target.texture, place.width, place.height, cursor);
   }
 
   bool make_current() {
     return eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context);
   }
 
-  // Draws the part `part` of the scanout `desc` describes into `target`, a
-  // texture of this context, with the cursor on top when it is visible.
-  Drawn draw_scanout(const drmtap_dmabuf_desc &desc, const KmsPart &part, GLuint target,
-                     int width, int height, const drmtap_cursor_info &cursor) {
+  // Draws the picture at `place` in the scanout `desc` describes into `target`,
+  // a texture of this context with its size, with the cursor on top when it is
+  // visible.
+  Drawn draw_scanout(const drmtap_dmabuf_desc &desc, const KmsPlace &place, GLuint target,
+                     const drmtap_cursor_info &cursor) {
     if (!make_current())
       return Drawn::Failed;
     Imported source(this);
     if (!source.load_dmabuf(desc))
       return Drawn::ImportRefused;
-    return draw(source.texture, desc.width, desc.height, part, target, width, height, cursor)
+    return draw(source.texture, place, target, place.width, place.height, cursor)
                ? Drawn::Ok
                : Drawn::Failed;
   }
@@ -206,11 +206,11 @@ class CursorGL {
     return false;
   }
 
-  // Draws the part `part` of `source` over the whole of `target` and the cursor
-  // on top, and waits until the GPU has finished. The cursor has its size and
-  // place in the pixels of that part.
-  bool draw(GLuint source, float source_width, float source_height, const KmsPart &part,
-            GLuint target, int width, int height, const drmtap_cursor_info &cursor) {
+  // Draws the picture at `place` in `source` over the whole of `target` and the
+  // cursor on top, and waits until the GPU has finished. The cursor has its
+  // size and place in the pixels of the picture.
+  bool draw(GLuint source, const KmsPlace &place, GLuint target, int width, int height,
+            const drmtap_cursor_info &cursor) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
@@ -220,10 +220,11 @@ class CursorGL {
     glUseProgram(program);
     glUniform1i(glGetUniformLocation(program, "cursor"), 0);
     glBindTexture(GL_TEXTURE_2D, source);
-    quad(-1, -1, 1, 1, part.x / source_width, part.y / source_height,
-         (part.x + part.width) / source_width, (part.y + part.height) / source_height);
+    const float across = place.buffer_width, down = place.buffer_height;
+    quad(-1, -1, 1, 1, place.x / across, place.y / down, (place.x + place.width) / across,
+         (place.y + place.height) / down);
     if (cursor.visible && cursor.pixels && cursor.width && cursor.height)
-      blend_cursor(part.width, part.height, cursor);
+      blend_cursor(place.width, place.height, cursor);
     glFinish(); // VA and CUDA consume the completed result on another API/context.
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
     return glGetError() == GL_NO_ERROR;

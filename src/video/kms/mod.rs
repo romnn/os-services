@@ -20,12 +20,11 @@ pub use target::{AccessUnit, Capture};
 use super::{
     annex_b::unit_has_parameter_sets,
     display::{CaptureTarget, Display},
-    pointer::Reach,
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
-    wayland, within_idr_holdoff,
-    x11::ScanoutReach,
-    Captured, Configured, EncoderRequest, FramePacer, Pipeline, QualityTarget, FIRST_FRAME_TIMEOUT,
+    wayland::Place,
+    within_idr_holdoff, Captured, Configured, EncoderRequest, FramePacer, Pipeline, QualityTarget,
+    FIRST_FRAME_TIMEOUT,
 };
 use crate::protocol::{SnapshotRequest, VideoCodec, VideoConfig};
 use crate::session::worker::{FailureSlot, ServiceReplier, Wire, Worker, WorkerFailure};
@@ -64,31 +63,6 @@ struct Live {
     config: VideoConfig,
 }
 
-/// What tells where the desktop has the display of a scanout.
-enum Place {
-    Wayland(wayland::Place),
-    X11(Box<ScanoutReach>),
-}
-
-impl Place {
-    fn follow(display: &str, target: &CaptureTarget) -> Option<Self> {
-        if let Some(place) = wayland::Place::follow(display) {
-            return Some(Self::Wayland(place));
-        }
-        let reach = ScanoutReach::follow(target)
-            .inspect_err(|error| eprintln!("no place of {display} on the X screen: {error}"));
-        reach.ok()?.map(Box::new).map(Self::X11)
-    }
-
-    /// The positions of the KVM's mouse that reach the display.
-    fn reach(&mut self) -> Option<Reach> {
-        match self {
-            Self::Wayland(place) => place.reach(),
-            Self::X11(scanout) => scanout.reach(),
-        }
-    }
-}
-
 /// What one pull wrote to the wire.
 #[derive(Default)]
 struct Written {
@@ -101,7 +75,7 @@ struct Written {
 pub struct KmsPipeline {
     fault: FailureSlot,
     target: Option<CaptureTarget>,
-    /// Where the desktop has the display of a scanout.
+    /// Where a Wayland compositor has the display of a scanout.
     place: Option<Place>,
     live: Option<Live>,
     default_kbps: u32,
@@ -404,7 +378,7 @@ impl Pipeline for KmsPipeline {
             .map_err(|err| self.fault.record(err.to_string()))?;
         let backend = target.backend();
         self.place = match target {
-            CaptureTarget::Drm { .. } => Place::follow(&request.display, &target),
+            CaptureTarget::Drm { .. } => Place::follow(&request.display),
             CaptureTarget::X11 { .. } => None,
         };
         self.target = Some(target);

@@ -1,0 +1,126 @@
+From: IP-KVM OS Services
+Subject: [PATCH] grab: tell which part of the framebuffer the CRTC shows
+
+An X server has all its displays in one framebuffer. A grab narrowed the
+width of the frame to the display only for one at the left edge of a linear
+framebuffer, never the height, and kept that answer when the displays moved.
+Now a frame has the size of its framebuffer, and says beside it which part
+the CRTC shows. The kernel gives both in one answer.
+
+diff --git a/helper/drmtap-helper.c b/helper/drmtap-helper.c
+index 4328b3b..b79f557 100644
+--- a/helper/drmtap-helper.c
++++ b/helper/drmtap-helper.c
+@@ -138,6 +138,10 @@ struct grab_metadata {
+     uint32_t flags;
+     uint32_t hdr_eotf;      /* DRM EOTF of the scanout: 0=SDR, 2=PQ (ST2084), 3=HLG */
+     uint32_t hdr_max_nits;  /* mastering/content peak luminance (cd/m2), 0=unknown */
++    uint32_t shown_x;       /* see drmtap_frame_info */
++    uint32_t shown_y;
++    uint32_t shown_width;
++    uint32_t shown_height;
+ };
+ 
+ /* Send a file descriptor via SCM_RIGHTS (shared framing; see src/wire.h). */
+@@ -687,6 +691,19 @@ static int grab_and_send(int sock, int drm_fd, uint32_t target_crtc, int is_virt
+         return send_error(sock, "no active framebuffer found");
+     }
+ 
++    /* The kernel reads the framebuffer of a CRTC and the place in it that is
++     * shown together, so they belong to each other also during a page flip. */
++    struct grab_metadata meta = {0};
++    drmModeCrtc *crtc = drmModeGetCrtc(drm_fd, matched_crtc);
++    if (crtc && crtc->buffer_id != 0) {
++        fb_id = crtc->buffer_id;
++        meta.shown_x = crtc->x;
++        meta.shown_y = crtc->y;
++        meta.shown_width = crtc->width;
++        meta.shown_height = crtc->height;
++    }
++    drmModeFreeCrtc(crtc);
++
+     /* Use persistent DRM fd for ALL operations.
+      * On virtio-gpu 3D (virgl), fresh fds don't maintain the GPU context
+      * needed for transfer_from_host to actually refresh pixel data.
+@@ -766,7 +783,6 @@ static int grab_and_send(int sock, int drm_fd, uint32_t target_crtc, int is_virt
+ 
+     /* Build metadata from the framebuffer (independent of how we move pixels). */
+     mapped_size = (size_t)fb2->pitches[0] * fb2->height;
+-    struct grab_metadata meta = {0};
+     meta.width = fb2->width;
+     meta.height = fb2->height;
+     meta.stride = fb2->pitches[0];
+diff --git a/include/drmtap.h b/include/drmtap.h
+index dfa5a58..15f8b98 100644
+--- a/include/drmtap.h
++++ b/include/drmtap.h
+@@ -151,6 +151,10 @@ typedef struct {
+     uint32_t format;        /**< DRM fourcc (e.g., DRM_FORMAT_XRGB8888) */
+     uint64_t modifier;      /**< Format modifier (e.g., DRM_FORMAT_MOD_LINEAR) */
+     uint32_t fb_id;         /**< KMS framebuffer id — changes on compositor page flip */
++    uint32_t shown_x;       /**< The part of the framebuffer that the CRTC shows */
++    uint32_t shown_y;       /**< when its plane does not scale. The width is 0 */
++    uint32_t shown_width;   /**< when the CRTC does not tell. */
++    uint32_t shown_height;
+     void *_priv;            /**< Internal — do not touch */
+ } drmtap_frame_info;
+ 
+diff --git a/src/drm_grab.c b/src/drm_grab.c
+index 5367c17..e3bcf22 100644
+--- a/src/drm_grab.c
++++ b/src/drm_grab.c
+@@ -993,16 +993,16 @@ static int do_grab(drmtap_ctx *ctx, drmtap_frame_info *frame, int do_mmap) {
+ 
+         /* Fill frame info from helper metadata */
+         memset(frame, 0, sizeof(*frame));
+-        /* Narrow to what the CRTC scans out, exactly as the direct path does.
+-         * The helper reports the framebuffer, and the padding is the driver's,
+-         * so it is present on this path too. */
+-        frame->width = drmtap_scanout_width(ctx, hresult.wire.width,
+-                                            hresult.wire.modifier);
++        frame->width = hresult.wire.width;
+         frame->height = hresult.wire.height;
+         frame->stride = hresult.wire.stride;
+         frame->format = hresult.wire.format;
+         frame->modifier = hresult.wire.modifier;
+         frame->fb_id = hresult.wire.fb_id;
++        frame->shown_x = hresult.wire.shown_x;
++        frame->shown_y = hresult.wire.shown_y;
++        frame->shown_width = hresult.wire.shown_width;
++        frame->shown_height = hresult.wire.shown_height;
+         /* HDR transfer the helper read from the connector — drives tone-mapping. */
+         ctx->cur_hdr_eotf = hresult.wire.hdr_eotf;
+         ctx->cur_hdr_max_nits = hresult.wire.hdr_max_nits;
+@@ -1171,8 +1171,15 @@ static int do_grab(drmtap_ctx *ctx, drmtap_frame_info *frame, int do_mmap) {
+ 
+     /* Fill frame info */
+     memset(frame, 0, sizeof(*frame));
+-    frame->width = drmtap_scanout_width(ctx, fb2->width,
+-                                        fb2_effective_modifier(fb2));
++    drmModeCrtc *crtc = drmModeGetCrtc(ctx->drm_fd, ctx->crtc_id);
++    if (crtc && crtc->buffer_id == fb_id) {
++        frame->shown_x = crtc->x;
++        frame->shown_y = crtc->y;
++        frame->shown_width = crtc->width;
++        frame->shown_height = crtc->height;
++    }
++    drmModeFreeCrtc(crtc);
++    frame->width = fb2->width;
+     frame->height = fb2->height;
+     frame->stride = fb2->pitches[0];
+     frame->format = fb2->pixel_format;
+diff --git a/src/drmtap_internal.h b/src/drmtap_internal.h
+index 10ea009..4b1ac73 100644
+--- a/src/drmtap_internal.h
++++ b/src/drmtap_internal.h
+@@ -226,6 +226,10 @@ typedef struct {
+     uint32_t flags;         /* HELPER_FLAG_* bits */
+     uint32_t hdr_eotf;      /* DRM EOTF of the scanout: 0=SDR, 2=PQ (ST2084), 3=HLG */
+     uint32_t hdr_max_nits;  /* mastering/content peak luminance (cd/m2), 0=unknown */
++    uint32_t shown_x;       /* see drmtap_frame_info */
++    uint32_t shown_y;
++    uint32_t shown_width;
++    uint32_t shown_height;
+ } helper_grab_wire_t;  /* wire-format: this is what goes over the socket */
+ 
+ typedef struct {

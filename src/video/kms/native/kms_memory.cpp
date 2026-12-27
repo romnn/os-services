@@ -31,8 +31,8 @@ extern "C" {
 namespace {
 
 // The largest picture that OpenH264 encodes, either way up.
-constexpr uint32_t MOST_LONG_SIDE = 3840;
-constexpr uint32_t MOST_SHORT_SIDE = 2160;
+constexpr int MOST_LONG_SIDE = 3840;
+constexpr int MOST_SHORT_SIDE = 2160;
 // The largest cursor that the captures draw.
 constexpr uint32_t MOST_CURSOR_SIDE = 1024;
 
@@ -293,10 +293,7 @@ struct KmsMemory {
       if (ret == 0) {
         rows = mappings.find(desc);
         if (rows.data) {
-          frame.data = const_cast<uint8_t *>(rows.data);
-          frame.stride = uint32_t(rows.stride);
-          capture.cut(frame);
-          rows.data = static_cast<const uint8_t *>(frame.data);
+          rows = cut(rows, frame);
           return 0;
         }
         lib->frame_release(capture.ctx, &frame);
@@ -312,19 +309,26 @@ struct KmsMemory {
       log_drmtap_error(lib, capture.ctx, "drmtap mapped grab failed");
       return ret;
     }
-    capture.cut(frame);
-    rows = {static_cast<const uint8_t *>(frame.data), frame.stride};
-    if (is_xrgb(frame.format))
+    if (is_xrgb(frame.format)) {
+      rows = cut({static_cast<const uint8_t *>(frame.data), frame.stride}, frame);
       return 0;
-    const size_t stride = size_t(frame.width) * 4;
-    converted.resize(stride * frame.height);
+    }
+    const KmsPlace place = capture.find(frame);
+    const size_t stride = size_t(place.width) * 4;
+    converted.resize(stride * place.height);
     rows = {converted.data(), stride};
-    if (copy_xrgb_rows(frame, converted.data()))
+    if (copy_xrgb_rows(frame, place, converted.data()))
       return 0;
     LOG_ERROR("scanout format " + std::to_string(frame.format) +
               " is not one that is read");
     lib->frame_release(capture.ctx, &frame);
     return -ENOTSUP;
+  }
+
+  // The rows of the picture in those of `frame`.
+  Rows cut(const Rows &rows, const drmtap_frame_info &frame) const {
+    const KmsPlace place = capture.find(frame);
+    return {rows.data + place.y * rows.stride + place.x * 4, rows.stride};
   }
 
   // The cursor as the display shows it now; empty when it shows none, and
@@ -351,8 +355,9 @@ struct KmsMemory {
     drmtap_frame_info frame = {};
     Rows rows = {};
     const int ret = grab(frame, rows);
-    const uint32_t width = frame.width, height = frame.height;
-    const KmsOpenFailure grabbed = check_first_grab(ret, width, height);
+    capture.adopt(frame);
+    const int width = capture.width, height = capture.height;
+    const KmsOpenFailure grabbed = check_first_grab(ret, frame);
     if (ret == 0)
       capture.lib->frame_release(capture.ctx, &frame);
     if (grabbed != KMS_OPENED)
@@ -364,9 +369,7 @@ struct KmsMemory {
                 ", and the CPU encodes no more than 3840x2160");
       return KMS_FORMAT_UNSUPPORTED;
     }
-    capture.width = int(width);
-    capture.height = int(height);
-    picture.resize(capture.width, capture.height);
+    picture.resize(width, height);
     return KMS_OPENED;
   }
 };
@@ -375,20 +378,19 @@ struct KmsMemory {
 
 extern "C" {
 
-// Opens the scanout behind `connector_id` of `device`, and gives its size and
-// whether kms_memory_changed can tell of a change. On failure returns nullptr
+// Opens the scanout behind `connector_id` of `device`, which an X server draws
+// when `x11` is not 0, and gives the place of its picture and whether kms_memory_changed can tell of a change. On failure returns nullptr
 // and stores why in `failure` (a KmsOpenFailure).
-void *kms_memory_open(const char *device, uint32_t connector_id,
-                      int32_t *width, int32_t *height, int32_t *watched,
-                      int32_t *failure) {
+void *kms_memory_open(const char *device, uint32_t connector_id, int32_t x11,
+                      KmsPlace *place, int32_t *watched, int32_t *failure) {
   auto self = new KmsMemory();
+  self->capture.x11 = x11 != 0;
   *failure = self->open(device, connector_id);
   if (*failure != KMS_OPENED) {
     delete self;
     return nullptr;
   }
-  *width = self->capture.width;
-  *height = self->capture.height;
+  *place = self->capture.place;
   *watched = !self->planes.empty();
   return self;
 }
@@ -407,7 +409,7 @@ int32_t kms_memory_read(void *handle, const uint8_t **pixels) {
   if (self->grab(frame, rows) < 0)
     return KMS_PULL_GRAB_FAILED;
   int32_t pull = KMS_PULL_SCANOUT_CHANGED;
-  if (int(frame.width) == capture.width && int(frame.height) == capture.height)
+  if (capture.find(frame) == capture.place)
     pull = self->picture.update(rows, self->read_cursor()) ? KMS_PULL_ENCODED
                                                            : KMS_PULL_IDLE;
   capture.lib->frame_release(capture.ctx, &frame);

@@ -98,12 +98,13 @@ drmtap_ctx *open_card(const Drmtap *lib, const drmtap_config &config) {
 
 // Copies the rows of a mapped grab of RGB565 into `out` as XRGB8888. The
 // high bits of each channel fill its low bits, so white stays white.
-void copy_rgb565_rows(const drmtap_frame_info &frame, uint8_t *out) {
-  for (uint32_t y = 0; y < frame.height; ++y) {
-    const auto *from =
-        static_cast<const uint8_t *>(frame.data) + size_t(y) * frame.stride;
-    uint8_t *to = out + size_t(y) * frame.width * 4;
-    for (uint32_t x = 0; x < frame.width; ++x, from += 2, to += 4) {
+void copy_rgb565_rows(const drmtap_frame_info &frame, const KmsPlace &place,
+                      uint8_t *out) {
+  for (uint32_t y = 0; y < place.height; ++y) {
+    const auto *from = static_cast<const uint8_t *>(frame.data) +
+                       size_t(place.y + y) * frame.stride + place.x * 2;
+    uint8_t *to = out + size_t(y) * place.width * 4;
+    for (uint32_t x = 0; x < place.width; ++x, from += 2, to += 4) {
       const uint32_t pixel = from[0] | uint32_t(from[1]) << 8;
       const uint32_t red = pixel >> 11, green = (pixel >> 5) & 0x3F,
                      blue = pixel & 0x1F;
@@ -117,9 +118,10 @@ void copy_rgb565_rows(const drmtap_frame_info &frame, uint8_t *out) {
 
 } // namespace
 
-bool copy_xrgb_rows(const drmtap_frame_info &frame, uint8_t *out) {
+bool copy_xrgb_rows(const drmtap_frame_info &frame, const KmsPlace &place,
+                    uint8_t *out) {
   if (frame.format == DRM_FORMAT_RGB565) {
-    copy_rgb565_rows(frame, out);
+    copy_rgb565_rows(frame, place, out);
     return true;
   }
   const bool bgr = frame.format == DRM_FORMAT_XBGR8888 ||
@@ -127,10 +129,10 @@ bool copy_xrgb_rows(const drmtap_frame_info &frame, uint8_t *out) {
   if (!bgr && frame.format != DRM_FORMAT_XRGB8888 &&
       frame.format != DRM_FORMAT_ARGB8888)
     return false;
-  const size_t row = size_t(frame.width) * 4;
-  for (uint32_t y = 0; y < frame.height; ++y) {
-    const auto *from =
-        static_cast<const uint8_t *>(frame.data) + size_t(y) * frame.stride;
+  const size_t row = size_t(place.width) * 4;
+  for (uint32_t y = 0; y < place.height; ++y) {
+    const auto *from = static_cast<const uint8_t *>(frame.data) +
+                       size_t(place.y + y) * frame.stride + place.x * 4;
     uint8_t *to = out + y * row;
     memcpy(to, from, row);
     if (bgr) {
@@ -174,58 +176,16 @@ void log_drmtap_error(const Drmtap *lib, drmtap_ctx *ctx, const char *what) {
   LOG_ERROR(std::string(what) + ": " + (why ? why : "unknown"));
 }
 
-void PlaneStates::open(int device) {
-  fd = device;
-  drmModePlaneRes *listed = drmModeGetPlaneResources(fd);
-  if (!listed)
-    return;
-  all.assign(listed->planes, listed->planes + listed->count_planes);
-  drmModeFreePlaneResources(listed);
-  if (all.empty())
-    return;
-  static const char *const names[PROPERTY_COUNT] = {
-      "type", "CRTC_ID", "FB_ID", "CRTC_X", "CRTC_Y", "SRC_X", "SRC_Y", "SRC_W", "SRC_H"};
-  // Every plane has them under the same ids.
-  drmModeObjectProperties *props =
-      drmModeObjectGetProperties(fd, all[0], DRM_MODE_OBJECT_PLANE);
-  for (uint32_t p = 0; props && p < props->count_props; ++p) {
-    drmModePropertyRes *prop = drmModeGetProperty(fd, props->props[p]);
-    for (int i = 0; prop && i < PROPERTY_COUNT; ++i) {
-      if (strcmp(prop->name, names[i]) == 0)
-        ids[i] = prop->prop_id;
-    }
-    drmModeFreeProperty(prop);
-  }
-  drmModeFreeObjectProperties(props);
-}
-
-std::optional<PlaneState> PlaneStates::read(uint32_t plane) const {
-  PlaneState state = {};
-  int found = 0;
-  drmModeObjectProperties *props =
-      drmModeObjectGetProperties(fd, plane, DRM_MODE_OBJECT_PLANE);
-  for (uint32_t p = 0; props && p < props->count_props; ++p) {
-    for (int i = 0; i < PROPERTY_COUNT; ++i) {
-      if (props->props[p] == ids[i]) {
-        state[i] = props->prop_values[p];
-        ++found;
-      }
-    }
-  }
-  drmModeFreeObjectProperties(props);
-  return found == PROPERTY_COUNT ? std::optional(state) : std::nullopt;
-}
-
-KmsOpenFailure check_first_grab(int ret, uint32_t width, uint32_t height) {
+KmsOpenFailure check_first_grab(int ret, const drmtap_frame_info &frame) {
   if (ret < 0)
     return ret == -ENODEV    ? KMS_NO_SCANOUT
            : ret == -EACCES  ? KMS_HELPER_UNAVAILABLE
            : ret == -ENOTSUP ? KMS_FORMAT_UNSUPPORTED
                              : KMS_PIPELINE_FAILED;
-  if (std::min(width, height) >= MIN_SCANOUT_SIDE)
+  if (std::min(frame.width, frame.height) >= MIN_SCANOUT_SIDE)
     return KMS_OPENED;
-  LOG_ERROR("the scanout is " + std::to_string(width) + "x" +
-            std::to_string(height) + ", not a desktop yet");
+  LOG_ERROR("the scanout is " + std::to_string(frame.width) + "x" +
+            std::to_string(frame.height) + ", not a desktop yet");
   return KMS_NO_SCANOUT;
 }
 
@@ -250,30 +210,24 @@ KmsOpenFailure KmsCapture::open_display(const char *device,
     return KMS_DEVICE_UNAVAILABLE;
   }
 
-  drmtap_display displays[64] = {};
-  const int count = lib->list_displays(ctx, displays, 64);
-  for (int i = 0; i < count && i < 64; ++i) {
-    if (displays[i].active &&
-        (!connector_id || displays[i].connector_id == connector_id)) {
-      config.crtc_id = displays[i].crtc_id;
-      break;
+  if (connector_id) {
+    drmtap_display displays[64] = {};
+    const int count = lib->list_displays(ctx, displays, 64);
+    for (int i = 0; i < count && i < 64; ++i) {
+      if (displays[i].connector_id == connector_id && displays[i].active) {
+        config.crtc_id = displays[i].crtc_id;
+        break;
+      }
     }
-  }
-  if (!config.crtc_id)
-    return KMS_NO_SCANOUT;
-  crtc_id = config.crtc_id;
-  lib->close(ctx);
-  ctx = open_card(lib, config);
-  if (!ctx) {
-    log_drmtap_error(lib, nullptr, "selected CRTC open failed");
-    return KMS_DEVICE_UNAVAILABLE;
-  }
-  planes.open(lib->drm_fd(ctx));
-  for (const uint32_t candidate : planes.all) {
-    const auto state = planes.read(candidate);
-    if (state && (*state)[TYPE] == DRM_PLANE_TYPE_PRIMARY &&
-        (*state)[CRTC_ID] == crtc_id)
-      plane = candidate;
+    if (!config.crtc_id)
+      return KMS_NO_SCANOUT;
+    crtc_id = config.crtc_id;
+    lib->close(ctx);
+    ctx = open_card(lib, config);
+    if (!ctx) {
+      log_drmtap_error(lib, nullptr, "selected CRTC open failed");
+      return KMS_DEVICE_UNAVAILABLE;
+    }
   }
 
   // Establish the display configuration before publishing any captured frame.
@@ -290,10 +244,7 @@ KmsOpenFailure KmsCapture::open(const char *device, uint32_t connector_id,
   int ret = lib->grab_desc(ctx, &first.desc, &first.info);
   if (ret < 0)
     log_drmtap_error(lib, ctx, "drmtap grab failed");
-  else
-    first.shown = shown_part(first.desc.width, first.desc.height);
-  const KmsOpenFailure grabbed =
-      check_first_grab(ret, first.shown.width, first.shown.height);
+  const KmsOpenFailure grabbed = check_first_grab(ret, first.info);
   if (ret >= 0 && grabbed != KMS_OPENED)
     release(first);
   return grabbed;
@@ -305,42 +256,30 @@ void KmsCapture::close() {
   ctx = nullptr;
 }
 
-KmsPart KmsCapture::shown_part(uint32_t fb_width, uint32_t fb_height) const {
-  KmsPart part = {};
-  if (const auto state = planes.read(plane)) {
-    // In 16.16 fixed point.
-    const auto pixels = [&](PlaneProperty property) {
-      return uint32_t((*state)[property] >> 16);
-    };
-    part = {pixels(SRC_X), pixels(SRC_Y), pixels(SRC_W), pixels(SRC_H)};
-  } else if (drmModeCrtc *crtc = drmModeGetCrtc(lib->drm_fd(ctx), crtc_id)) {
-    // Such a driver does not scale the plane.
-    part = {crtc->x, crtc->y, crtc->width, crtc->height};
-    drmModeFreeCrtc(crtc);
+void KmsCapture::adopt(const drmtap_frame_info &frame) {
+  place = find(frame);
+  width = int(place.width);
+  height = int(place.height);
+  fourcc = frame.format;
+  modifier = frame.modifier;
+  opened_modifier = frame.modifier;
+}
+
+KmsPlace KmsCapture::find(const drmtap_frame_info &frame) const {
+  KmsPlace found = {0, 0, frame.width, frame.height, frame.width, frame.height};
+  // The shown part has the size of the display's mode. An X server that turns
+  // or scales a display draws a framebuffer of that size for it.
+  if (x11 && frame.shown_width &&
+      frame.shown_x + frame.shown_width <= frame.width &&
+      frame.shown_y + frame.shown_height <= frame.height) {
+    found.x = frame.shown_x;
+    found.y = frame.shown_y;
+    found.width = frame.shown_width;
+    found.height = frame.shown_height;
   }
-  const bool inside = uint64_t(part.x) + part.width <= fb_width &&
-                      uint64_t(part.y) + part.height <= fb_height;
-  return inside ? part : KmsPart{};
-}
-
-void KmsCapture::cut(drmtap_frame_info &frame) const {
-  const KmsPart part = shown_part(frame.width, frame.height);
-  const size_t pixel = frame.format == DRM_FORMAT_RGB565 ? 2 : 4;
-  frame.data = static_cast<uint8_t *>(frame.data) +
-               size_t(part.y) * frame.stride + part.x * pixel;
-  frame.width = part.width;
-  frame.height = part.height;
-}
-
-void KmsCapture::adopt(const KmsFrame &frame) {
-  const drmtap_dmabuf_desc &desc = frame.desc;
-  width = int(frame.shown.width);
-  height = int(frame.shown.height);
-  buffer_width = int(desc.width);
-  buffer_height = int(desc.height);
-  fourcc = desc.format;
-  modifier = desc.modifier;
-  opened_modifier = desc.modifier;
+  found.width &= ~1u;
+  found.height &= ~1u;
+  return found;
 }
 
 void KmsCapture::start_pacing(int fps) {
@@ -376,12 +315,9 @@ int32_t KmsCapture::grab(KmsFrame &frame) {
     log_drmtap_error(lib, ctx, "drmtap grab failed");
     return KMS_PULL_GRAB_FAILED;
   }
-  frame.shown = shown_part(frame.desc.width, frame.desc.height);
-  // A scanout of another size or format is another display configuration;
+  // A scanout of another geometry or format is another display configuration;
   // the caller rebuilds the pipeline for it.
-  if (int(frame.shown.width) != width || int(frame.shown.height) != height ||
-      int(frame.desc.width) != buffer_width ||
-      int(frame.desc.height) != buffer_height || frame.desc.format != fourcc) {
+  if (!(find(frame.info) == place) || frame.info.format != fourcc) {
     release(frame);
     return KMS_PULL_SCANOUT_CHANGED;
   }
@@ -410,15 +346,12 @@ int32_t KmsCapture::snapshot(uint8_t *out, size_t len,
     log_drmtap_error(lib, ctx, "drmtap mapped grab failed");
     return -1;
   }
-  cut(frame);
   // A scanout of another size is a new display configuration, which the
   // next pull finds.
-  const bool fits = int(frame.width) == width && int(frame.height) == height;
-  const bool copied = fits && copy_xrgb_rows(frame, out);
+  const bool fits = find(frame) == place;
+  const bool copied = fits && copy_xrgb_rows(frame, place, out);
   if (!fits)
-    LOG_ERROR("the mapped scanout is " + std::to_string(frame.width) + "x" +
-              std::to_string(frame.height) + ", not the capture's " +
-              std::to_string(width) + "x" + std::to_string(height));
+    LOG_ERROR("the mapped scanout has another geometry than the capture");
   else if (!copied)
     LOG_ERROR("scanout format " + std::to_string(frame.format) +
               " is not one a snapshot reads");
@@ -430,16 +363,78 @@ int32_t KmsCapture::snapshot(uint8_t *out, size_t len,
 }
 
 void KmsCursor::open(const KmsCapture &capture) {
+  crtc = capture.crtc_id;
   // libdrmtap has asked the kernel for all planes, their atomic properties and
   // the cursor's hotspot, without which virtual GPUs hide the cursor's plane.
-  for (const uint32_t plane : capture.planes.all) {
-    const auto state = capture.planes.read(plane);
-    if (state && (*state)[TYPE] == DRM_PLANE_TYPE_CURSOR)
-      planes.push_back(plane);
-  }
-  if (planes.empty())
+  fd = capture.lib->drm_fd(capture.ctx);
+  if (!load_planes()) {
+    fd = -1;
     LOG_ERROR("cursor plane properties unreadable; the cursor comes through "
              "libdrmtap on every frame");
+  }
+}
+
+bool KmsCursor::bound(uint64_t plane_crtc) const {
+  return crtc ? plane_crtc == crtc : plane_crtc != 0;
+}
+
+bool KmsCursor::load_planes() {
+  drmModePlaneRes *resources = drmModeGetPlaneResources(fd);
+  if (!resources)
+    return false;
+  for (uint32_t i = 0; i < resources->count_planes; ++i) {
+    uint32_t id = resources->planes[i];
+    drmModeObjectProperties *props =
+        drmModeObjectGetProperties(fd, id, DRM_MODE_OBJECT_PLANE);
+    if (!props)
+      continue;
+    bool cursor = false;
+    for (uint32_t p = 0; p < props->count_props; ++p) {
+      drmModePropertyRes *prop = drmModeGetProperty(fd, props->props[p]);
+      if (!prop)
+        continue;
+      std::string name = prop->name;
+      if (name == "type")
+        cursor = props->prop_values[p] == DRM_PLANE_TYPE_CURSOR;
+      else if (name == "FB_ID")
+        prop_fb = prop->prop_id;
+      else if (name == "CRTC_ID")
+        prop_crtc = prop->prop_id;
+      else if (name == "CRTC_X")
+        prop_x = prop->prop_id;
+      else if (name == "CRTC_Y")
+        prop_y = prop->prop_id;
+      drmModeFreeProperty(prop);
+    }
+    drmModeFreeObjectProperties(props);
+    if (cursor)
+      planes.push_back(id);
+  }
+  drmModeFreePlaneResources(resources);
+  return !planes.empty() && prop_fb && prop_crtc && prop_x && prop_y;
+}
+
+bool KmsCursor::plane_state(uint32_t plane, uint64_t &fb, uint64_t &plane_crtc,
+                            int32_t &x, int32_t &y) {
+  drmModeObjectProperties *props =
+      drmModeObjectGetProperties(fd, plane, DRM_MODE_OBJECT_PLANE);
+  if (!props)
+    return false;
+  fb = plane_crtc = 0;
+  x = y = 0;
+  for (uint32_t p = 0; p < props->count_props; ++p) {
+    const uint64_t value = props->prop_values[p];
+    if (props->props[p] == prop_fb)
+      fb = value;
+    else if (props->props[p] == prop_crtc)
+      plane_crtc = value;
+    else if (props->props[p] == prop_x)
+      x = int32_t(value);
+    else if (props->props[p] == prop_y)
+      y = int32_t(value);
+  }
+  drmModeFreeObjectProperties(props);
+  return true;
 }
 
 int KmsCursor::fetch_image(const KmsCapture &capture) {
@@ -460,7 +455,7 @@ int KmsCursor::fetch_image(const KmsCapture &capture) {
 
 int KmsCursor::read(const KmsCapture &capture, drmtap_cursor_info &out) {
   out = {};
-  if (planes.empty()) {
+  if (fd < 0) {
     int ret = fetch_image(capture);
     if (ret < 0 || !image.visible)
       return ret;
@@ -470,11 +465,11 @@ int KmsCursor::read(const KmsCapture &capture, drmtap_cursor_info &out) {
   }
   // The plane bound last is checked first; another plane is looked for only
   // when that one has left the CRTC, as when the cursor hides.
-  std::optional<PlaneState> state;
+  uint64_t fb = 0, plane_crtc = 0;
+  int32_t x = 0, y = 0;
   bool found = false;
   for (size_t i = 0; i < planes.size() && !found; ++i) {
-    state = capture.planes.read(planes[i]);
-    found = state && (*state)[FB_ID] && (*state)[CRTC_ID] == capture.crtc_id;
+    found = plane_state(planes[i], fb, plane_crtc, x, y) && fb && bound(plane_crtc);
     if (found && i > 0)
       std::swap(planes[0], planes[i]);
   }
@@ -484,7 +479,6 @@ int KmsCursor::read(const KmsCapture &capture, drmtap_cursor_info &out) {
     image_fb = 0;
     return 0;
   }
-  const uint64_t fb = (*state)[FB_ID];
   const auto now = std::chrono::steady_clock::now();
   if (fb != image_fb || now - image_at >= CURSOR_REFRESH) {
     image_fb = 0;
@@ -498,8 +492,8 @@ int KmsCursor::read(const KmsCapture &capture, drmtap_cursor_info &out) {
   }
   out = image;
   out.visible = 1;
-  out.x = int32_t((*state)[CRTC_X]);
-  out.y = int32_t((*state)[CRTC_Y]);
+  out.x = x;
+  out.y = y;
   out.pixels = pixels.data();
   return 0;
 }
