@@ -15,7 +15,7 @@
         },
         {
           "name": "nvcodec",
-          "platform": "(windows & !arm & static) | (linux & x64)"
+          "platform": "(windows & !arm & static) | linux"
         },
         {
           "name": "qsv",

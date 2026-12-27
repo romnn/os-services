@@ -17,6 +17,21 @@ cache="${XDG_CACHE_HOME:-$HOME/.cache}/ipkvm-os-services-packaging"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# Each tool is a fixed release with a fixed SHA-256.
+machine=$(uname -m)
+case "$machine" in
+  x86_64)
+    arch=amd64
+    linuxdeploy_sha256=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+    plugin_sha256=992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3
+    ;;
+  aarch64)
+    arch=arm64
+    linuxdeploy_sha256=620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
+    plugin_sha256=83c292149274965a865dcd44c135cfca8ba28c6b7de3eb628d4b8b5f248af17c
+    ;;
+esac
+
 case "${1:-}" in
   deploy)
     rm -rf "$appdir"
@@ -25,15 +40,14 @@ case "${1:-}" in
     library=$(find packaging/linux/drmtap -name "libdrmtap.so.0.*" | head -1)
     install -m644 "$library" "$bundled/libdrmtap.so.0"
     mkdir -p "$cache"
-    # Each tool is a fixed release with a fixed SHA-256, and a cached copy
-    # is checked too.
+    # A cached copy is checked too.
     for tool in \
-      "linuxdeploy 1-alpha-20251107-1 c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d" \
-      "linuxdeploy-plugin-appimage 1-alpha-20250213-1 992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3"; do
+      "linuxdeploy 1-alpha-20251107-1 $linuxdeploy_sha256" \
+      "linuxdeploy-plugin-appimage 1-alpha-20250213-1 $plugin_sha256"; do
       read -r name release sha256 <<< "$tool"
-      file="$cache/$name-x86_64.AppImage"
+      file="$cache/$name-$machine.AppImage"
       if ! echo "$sha256  $file" | sha256sum --check --status 2>/dev/null; then
-        curl -fL --retry 3 "https://github.com/linuxdeploy/$name/releases/download/$release/$name-x86_64.AppImage" -o "$file"
+        curl -fL --retry 3 "https://github.com/linuxdeploy/$name/releases/download/$release/$name-$machine.AppImage" -o "$file"
         echo "$sha256  $file" | sha256sum --check --quiet
       fi
       chmod +x "$file"
@@ -59,7 +73,7 @@ Terminal=false
 EOF
 export APPIMAGE_EXTRACT_AND_RUN=1
 export PATH="$cache:$PATH"
-export OUTPUT="$output/appimage/IP-KVM-OS-Services_${version}_amd64.AppImage"
+export OUTPUT="$output/appimage/IP-KVM-OS-Services_${version}_$arch.AppImage"
 arguments=(
   --appdir "$appdir" --executable target/release/ipkvm-os-services
   --deploy-deps-only "$bundled"
@@ -72,7 +86,7 @@ arguments=(
 if [[ "$1" == appimage ]]; then
   arguments+=(--output appimage)
 fi
-"$cache/linuxdeploy-x86_64.AppImage" --appimage-extract-and-run "${arguments[@]}"
+"$cache/linuxdeploy-$machine.AppImage" --appimage-extract-and-run "${arguments[@]}"
 
 # The AppImage runs on glibc 2.35 and newer (docs/install.md). A bundled
 # library that needs a newer one would raise that minimum, so the build

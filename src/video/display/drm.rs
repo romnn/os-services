@@ -13,7 +13,7 @@ use std::{
 struct RawDisplay {
     crtc: u32,
     connector: u32,
-    name: [c_char; 32],
+    name: [u8; 32],
     x: u32,
     y: u32,
     width: u32,
@@ -60,8 +60,7 @@ impl Display {
             }
             for raw in outputs.into_iter().take(count.max(0) as usize) {
                 // The bridge terminates every name; skip one that is not.
-                let bytes = raw.name.map(|c| c as u8);
-                let Ok(output) = CStr::from_bytes_until_nul(&bytes) else {
+                let Ok(output) = CStr::from_bytes_until_nul(&raw.name) else {
                     continue;
                 };
                 displays.push(Self {

@@ -333,7 +333,7 @@ mod tests {
 
     /// The update of a release AppImage: the installed image is signed by
     /// the test release key of the publisher fixtures.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     fn release_harness(tag: &str) -> Harness {
         let mut h = harness(tag);
         let installed = h.dir.join("installed.AppImage");
@@ -344,7 +344,7 @@ mod tests {
         h
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_release_stages_a_package_of_its_publisher() {
         let mut h = release_harness("publisher");
@@ -356,7 +356,7 @@ mod tests {
         assert!(h.staged.lock().unwrap().is_some());
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_release_deletes_a_package_of_another_publisher() {
         let mut h = release_harness("other-publisher");

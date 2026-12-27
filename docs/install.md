@@ -71,6 +71,14 @@ The service starts at sign-in through the systemd user unit and the autostart en
 
 On Linux, the GPU encodes the video with VAAPI (Intel and AMD) or NVENC (NVIDIA). If the GPU has no H.264 encoder, the CPU encodes the video, which takes about one core while the screen moves. On Fedora, the `openh264` package lets the GPU do a part of the work, and with AMD graphics, `mesa-va-drivers-freeworld` from RPM Fusion all of it.
 
+### Computers with an ARM processor
+
+The service also runs on 64-bit ARM, such as servers and single-board computers. Its tests pass there on one of GitHub's computers, but nobody has tried it on a real board or with a display yet. The [releases](#get-the-installer) have no AppImage for it. [Homebrew](direct.md#with-homebrew) installs it for a connection without a KVM, or [build it](development.md) on such a computer with `cargo xtask docker`.
+
+The encoder is chosen as on x86-64: VAAPI for an AMD card, NVENC for an NVIDIA card with NVIDIA's own driver, and otherwise the CPU. The display chip of most boards, such as a Raspberry Pi, has no encoder that the service can use, so there the CPU encodes, as in [a virtual machine](direct.md#virtual-machines).
+
+A KVM cannot update the service on ARM, because the protocol has no package for it. Update it by hand.
+
 ### NVIDIA
 
 On the NVIDIA proprietary driver, the service sends video in Wayland and X11 sessions. In an X11 session, it copies the picture from the X server and does not use the capture helper.
