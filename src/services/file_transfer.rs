@@ -319,8 +319,8 @@ fn create(dir: &Path, name: &str) -> io::Result<NamedTempFile> {
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
     // Windows takes a path of more than 260 characters only in the form that
-    // this gives.
-    builder.tempfile_in(dir.canonicalize()?)
+    // this gives. A folder on a share can refuse to tell it.
+    builder.tempfile_in(dir.canonicalize().unwrap_or_else(|_| dir.to_owned()))
 }
 
 /// Gives a complete file its name in `dir`, or the first other one that does
