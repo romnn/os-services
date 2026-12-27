@@ -11,7 +11,7 @@ use super::{
     shells::Shells,
     signaling::{self, Signal},
     sound::{Sound, Sounds},
-    video::{Order, Output, Picture, Stream, Video},
+    video::{Dark, Order, Output, Picture, Stream, Video},
     SHUTDOWN_POLL, SIGNALS,
 };
 use crate::protocol::{ClipboardCapabilities, VideoCodec};
@@ -144,7 +144,7 @@ pub struct Viewer<'a> {
     /// When something last came from it; None once that is too long ago.
     heard: Option<Instant>,
     /// Why no display shows a picture, while none does.
-    dark: Option<String>,
+    dark: Option<Dark>,
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
     payload: Option<Pt>,
@@ -181,7 +181,7 @@ enum Phase {
 /// there, so it always has every part.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct VideoInputState<'a> {
+struct VideoInputState {
     /// The viewer chooses this connection once it knows the picture size and
     /// the available controls.
     ready: bool,
@@ -189,7 +189,9 @@ struct VideoInputState<'a> {
     height: usize,
     source: &'static str,
     /// Why there is no picture now.
-    error: Option<&'a str>,
+    error: Option<&'static str>,
+    /// None until that is known. While there is no picture, false means that
+    /// nothing that the viewer enters brings it back.
     guest_input: Option<Control>,
     guest_clipboard: Option<GuestClipboard>,
     guest_file: GuestFile,
@@ -678,7 +680,7 @@ impl<'a> Viewer<'a> {
         Some(answer(id, result).to_string().into_bytes())
     }
 
-    fn video_state(&self) -> VideoInputState<'_> {
+    fn video_state(&self) -> VideoInputState {
         let (width, height) = self.size.unwrap_or_default();
         let shell = match &self.phase {
             Phase::Showing { shells, .. } => shells.are_allowed(),
@@ -688,13 +690,18 @@ impl<'a> Viewer<'a> {
             let ClipboardCapabilities { read, write, .. } = allowed;
             GuestClipboard { read, write }
         });
+        let takes_input = self.dark.is_none_or(|dark| dark.takes_input);
         VideoInputState {
             ready: self.size.is_some() && self.control.is_some(),
             width,
             height,
             source: "guest",
-            error: self.dark.as_deref(),
-            guest_input: self.control,
+            error: self.dark.map(|dark| dark.reason),
+            guest_input: if takes_input {
+                self.control
+            } else {
+                Some(Control::NONE)
+            },
             guest_clipboard: clipboard,
             guest_file: GuestFile {
                 receive: matches!(self.phase, Phase::Showing { .. }),
@@ -909,9 +916,9 @@ impl<'a> Viewer<'a> {
                     self.size = Some((width, height));
                     self.report_state();
                 }
-                Some(Output::Dark(reason)) => {
+                Some(Output::Dark(dark)) => {
                     input.show(None)?;
-                    self.dark = Some(reason);
+                    self.dark = Some(dark);
                     self.size = None;
                     self.report_state();
                 }

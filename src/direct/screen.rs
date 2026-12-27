@@ -1,6 +1,7 @@
 //! What the displays of a Windows computer show in place of the user's desktop. No
 //! program of the user can see that, or enter input there.
 
+use super::video::Dark;
 use windows::{
     core::PWSTR,
     Win32::{
@@ -16,19 +17,22 @@ use windows::{
     },
 };
 
-/// Why the user's desktop is not on the displays, for the viewer to read; None
-/// while it is.
-pub fn hides_the_desktop() -> Option<&'static str> {
+/// Why the user's desktop is not on the displays; None while it is.
+pub fn hides_the_desktop() -> Option<Dark> {
     let session = Session::own();
-    if !session.at_the_screen {
-        Some("another user has the screen, or nobody; the picture comes back with your own desktop")
+    let reason = if !session.at_the_screen {
+        "another user has the screen, or nobody; the picture comes back with your own desktop"
     } else if session.locked {
-        Some("the computer is locked; someone has to unlock it there, or through a KVM")
+        "the computer is locked; someone has to unlock it there, or through a KVM"
     } else if !takes_input() {
-        Some("Windows asks for permission; someone has to answer at the computer, or through a KVM")
+        "Windows asks for permission; someone has to answer at the computer, or through a KVM"
     } else {
-        None
-    }
+        return None;
+    };
+    Some(Dark {
+        reason,
+        takes_input: false,
+    })
 }
 
 /// Whether this user is the one at the screen, who may have locked it.

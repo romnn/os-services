@@ -1,7 +1,7 @@
 //! The picture of a Linux computer, through the captures for a KVM
 //! (`video::kms`).
 
-use super::{Capture, Failure, Picture, FPS};
+use super::{Capture, Dark, Failure, Picture, FPS};
 use crate::direct::logind;
 use crate::protocol::VideoCodec;
 use crate::video::display::{CaptureTarget, Display};
@@ -13,8 +13,18 @@ use std::time::Duration;
 const PULL_WAIT: Duration = Duration::from_micros(1_000_000 / FPS as u64);
 /// What the viewer reads while no display shows a picture. A monitor that
 /// sleeps can count as one that is not connected.
-const ASLEEP: &str = "the screen is off; a key or a mouse move may wake it";
-const NONE: &str = "no display is connected, or it sleeps; a key or a mouse move may wake it";
+const ASLEEP: Dark = Dark {
+    reason: "the screen is off; a key or a mouse move may wake it",
+    takes_input: true,
+};
+const NONE: Dark = Dark {
+    reason: "no display is connected, or it sleeps; a key or a mouse move may wake it",
+    takes_input: true,
+};
+const ANOTHERS: Dark = Dark {
+    reason: logind::ANOTHERS,
+    takes_input: false,
+};
 
 /// The display that the pictures show.
 #[derive(Clone, PartialEq)]
@@ -64,11 +74,11 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
         displays.retain(|display| !is_shared(display));
     }
     let dark = if displays.is_empty() { NONE } else { ASLEEP };
-    let display = super::choose(displays).ok_or_else(|| match failure {
+    let display = super::choose(displays).ok_or(match failure {
         // A user can have no right to the graphics card meanwhile.
-        _ if anothers => Failure::Dark(logind::ANOTHERS.into()),
+        _ if anothers => Failure::Dark(ANOTHERS),
         Some(failure) => Failure::Fatal(failure),
-        None => Failure::Dark(dark.into()),
+        None => Failure::Dark(dark),
     })?;
     let shared = is_shared(&display);
     let fps = display.shown_fps(FPS as u64) as i32;
@@ -82,7 +92,7 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
             };
             Ok((display, screen))
         }
-        Err(KmsFailure::NoScanout) => Err(Failure::Dark(ASLEEP.into())),
+        Err(KmsFailure::NoScanout) => Err(Failure::Dark(ASLEEP)),
         Err(failure @ KmsFailure::EncoderUnavailable) => {
             Err(Failure::NoEncoder(failure.to_string()))
         }
