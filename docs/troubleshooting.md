@@ -331,12 +331,3 @@ On Linux, the service does not set the resolution. Each time that you turn on vi
 **Fix:** Drag the app to **Applications**, then open it from there.
 
 </details>
-
-<details>
-<summary><code>this installation cannot update itself from the KVM</code></summary>
-
-**Cause:** The program does not come from an OS Services installer, for example a development build. On macOS, the cause can also be a service that you started manually.
-
-**Fix:** No action is necessary. To get updates from the KVM, use an installer from a [release](https://github.com/jetkvm/os-services/releases/latest), and let the operating system start the service.
-
-</details>
