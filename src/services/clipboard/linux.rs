@@ -233,7 +233,7 @@ fn x11_read(clipboard: &mut arboard::Clipboard) -> Result<Checked, Box<dyn Error
     }
     conn.convert_selection(window, selection, targets, targets, CURRENT_TIME)?;
     conn.flush()?;
-    if owner_answered(&conn)? && lists_hint(&conn, window, targets)? {
+    if !owner_answered(&conn)? || lists_hint(&conn, window, targets)? {
         return Ok(Checked::Secret);
     }
     let text = text(clipboard)?;
@@ -247,15 +247,19 @@ fn x11_read(clipboard: &mut arboard::Clipboard) -> Result<Checked, Box<dyn Error
     Ok(Checked::Read(text))
 }
 
-/// Whether the hint is in the list of types that the owner put on `window`.
+/// Whether the hint is in the list of types that the owner put on `window`, or
+/// may be, as the list is not whole.
 fn lists_hint(conn: &RustConnection, window: u32, targets: u32) -> Result<bool, Box<dyn Error>> {
     // The owner interns each type it lists, so a hint atom that does not
     // exist after the answer is not in the list.
     let hint = conn.intern_atom(true, HINT.as_bytes())?.reply()?.atom;
     let list = conn
-        .get_property(true, window, targets, AtomEnum::ANY, 0, 4096)?
+        .get_property(true, window, targets, AtomEnum::ATOM, 0, 4096)?
         .reply()?;
-    let mut atoms = list.value32().into_iter().flatten();
+    let whole = list.type_ == u32::from(AtomEnum::ATOM) && list.bytes_after == 0;
+    let Some(mut atoms) = list.value32().filter(|_| whole) else {
+        return Ok(true);
+    };
     Ok(hint != NONE && atoms.any(|atom| atom == hint))
 }
 

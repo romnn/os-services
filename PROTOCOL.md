@@ -560,7 +560,7 @@ The clipboard service copies plain text between the browser and the target. The 
 - Sharing is off until the sender receives `clipboard.config`. The KVM sends it after each `clipboard.capabilities` and after each change of the sharing setting. While sharing is off, the KVM sends no requests, and the sender answers each request with Unsupported.
 - A `request_id` identifies one open request. The sender answers each request exactly one time, in any order. After 2 seconds, the KVM stops waiting and ignores a late answer.
 - Text is at most 65,528 bytes. The sender cuts longer text at a character boundary and sets `truncated`.
-- The sender answers Denied for content that a password manager marks as secret: `org.nspasteboard.ConcealedType` on macOS, `ExcludeClipboardContentFromMonitorProcessing` on Windows, and `x-kde-passwordManagerHint` on Linux (X11 and Wayland).
+- The sender answers Denied for content that a password manager marks as secret: `org.nspasteboard.ConcealedType` or `com.agilebits.onepassword` on macOS, `x-kde-passwordManagerHint` on Linux (X11 and Wayland), and on Windows `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or `CanIncludeInClipboardHistory` or `CanUploadToCloudClipboard` with any value but 1.
 
 ## Terminal service
 
