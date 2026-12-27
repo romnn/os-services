@@ -1,7 +1,7 @@
 //! The service and its viewers on one computer. The threads that capture and
 //! control it do not run, so nothing of the computer is read or changed.
 
-use super::{video::Stream, *};
+use super::{microphone::Microphones, video::Stream, *};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::{
@@ -71,6 +71,11 @@ fn with_service(test: impl FnOnce(&Service)) {
             clipboards,
             files,
             sounds: None,
+            microphones: Some(Microphones {
+                // Its thread is gone.
+                sessions: mpsc::channel().0,
+                is_available: || true,
+            }),
             terminal: false,
             waker: waker.clone(),
         };
@@ -405,6 +410,19 @@ fn a_viewer_of_another_version_is_understood() {
         // Nothing but the state came by itself.
         let itself = |message: &Value| message["method"] == "videoInputState";
         assert!(client.told.iter().all(itself), "{:?}", client.told);
+    });
+}
+
+/// Without the thread for it, there is no microphone here, as on a Mac.
+#[test]
+fn a_viewer_is_served_without_the_microphones_thread() {
+    with_service(|&Service { address, .. }| {
+        let mut client = Client::connect(address);
+        for (id, method) in [(1, "getMicrophoneState"), (2, "guestMicrophoneSet")] {
+            let answer = client.call(id, method, &json!({"enabled": true}));
+            assert_eq!(answer["error"]["code"], -32601, "{method}");
+        }
+        assert!(client.is_served());
     });
 }
 

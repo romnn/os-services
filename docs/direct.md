@@ -232,13 +232,25 @@ Then sign out and in again. The command gives the access to the group `ipkvm-inp
 
 ## Sound
 
-You hear what the computer plays, in stereo and full quality, and its own speakers go on playing. The computer's microphone is never sent.
+You hear what the computer plays, in stereo and full quality, and its own speakers go on playing. The computer's own microphone is never sent.
 
 On Linux, this is what goes to the default output. When another output becomes the default, such as headphones that you plug in, the sound follows after a moment. Turning the computer's volume down or muting it can change what you hear too, depending on its sound card. This needs PipeWire with its PulseAudio server, which nearly all desktops have, or PulseAudio.
 
 On a Mac, this is what all its programs play. This needs macOS 13 or later.
 
 Without these, or with a version of the viewer that does not take Opus sound, you see the screen without sound.
+
+## Microphone
+
+On Linux, you can talk to programs on the computer, for example in a call. Turn on the microphone in the viewer, and choose the microphone **jetkvm-desktop** in the program on the computer.
+
+It is there only while you have it turned on. It goes when you turn it off, when the viewer disconnects, and when the service ends, however that happens. After you connect again, turn it on again.
+
+**A program that goes on recording can then get another microphone, such as the one of the computer itself.** The sound server of the computer decides that, and it also remembers the microphone that you chose for a program. If nobody may be heard, mute the call itself.
+
+This needs PipeWire 1.0 with its PulseAudio server, or PulseAudio 16. Older ones have not been tried. A program hears you about 70 ms late with PipeWire and 50 ms late with PulseAudio, besides the time that your microphone and the network take. If the network varies a lot, it is later than that, and once the network is even again, the voice catches up within seconds.
+
+On a Mac, programs cannot hear you, because macOS lets only an installed driver add a microphone.
 
 ## Clipboard
 
@@ -265,7 +277,7 @@ The service serves one viewer at a time, so a terminal takes the place of a wind
 
 ## Who can connect
 
-**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it and hears its sound.** With `--terminal`, it can also open a shell as the user that the service runs as, also while the screen is locked. The service asks for no password. It cannot tell apart who uses an address of the tailnet, so all of these can connect:
+**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it, hears its sound and, on Linux, talks to its programs.** With `--terminal`, it can also open a shell as the user that the service runs as, also while the screen is locked. The service asks for no password. It cannot tell apart who uses an address of the tailnet, so all of these can connect:
 
 - every program and every user on such a computer
 - every container on it, which Docker by default lets out under the address of the computer
