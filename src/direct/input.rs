@@ -8,8 +8,9 @@
 //!
 //! The mouse needs the place that the shown display has in the desktop. The
 //! thread takes the changes that have arrived before each report of the
-//! pointer and the wheel. The place outlasts the picture, so what the viewer
-//! does also reaches a desktop whose display sleeps, and wakes it.
+//! pointer and the wheel. While the viewer sees no picture, as when the
+//! display sleeps, its keys and the moves of its mouse still arrive, which
+//! wakes the display. It clicks and scrolls nothing that it does not see.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -95,8 +96,8 @@ type Report = Result<Control, String>;
 enum Order {
     /// Enter what this HID message says.
     Enter(Vec<u8>),
-    /// The viewer sees this display.
-    Show(Source),
+    /// The viewer sees this display, or none.
+    Show(Option<Source>),
     ReleaseAll,
 }
 
@@ -128,8 +129,8 @@ impl Input {
         self.reports.try_recv().ok().transpose()
     }
 
-    /// The viewer sees this display from now on.
-    pub fn show(&self, source: Source) -> Result<(), Box<dyn Error>> {
+    /// The viewer sees this display from now on, or none.
+    pub fn show(&self, source: Option<Source>) -> Result<(), Box<dyn Error>> {
         self.send(Order::Show(source))
     }
 
@@ -230,8 +231,11 @@ trait Device {
     fn answered(&self) -> bool {
         true
     }
-    /// The bounds of the whole desktop.
-    fn whole(&self) -> Bounds;
+    /// The whole desktop, for a pointer that has no display to move on and is
+    /// to wake one. None on a Mac, whose capture wakes the display.
+    fn whole(&self) -> Option<Bounds> {
+        None
+    }
     /// Presses or releases the key with this USB usage, if there is one.
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>>;
     /// Repeats the key that is held, when it is time to. Returns how long that
@@ -255,6 +259,8 @@ struct Desktop {
     /// Whether the pointer reached the display at the last look; None until
     /// that is known of the first one.
     mouse: Option<bool>,
+    /// Whether the viewer sees a picture.
+    seen: bool,
     /// The display that the viewer sees or saw last, and since when; None
     /// before the first one.
     source: Option<Source>,
@@ -264,6 +270,9 @@ struct Desktop {
     keys: BTreeSet<u8>,
     /// The bits of the buttons that are down.
     buttons: u8,
+    /// The bits of those that the viewer last said are down. Only one that was
+    /// not among them is a press.
+    reported: u8,
     /// When the viewer last said something about the keyboard.
     keyboard_heard: Instant,
 }
@@ -280,25 +289,32 @@ impl Desktop {
         Self {
             device,
             mouse: None,
+            seen: false,
             source: None,
             shown: Instant::now(),
             next_look: Instant::now(),
             keys: BTreeSet::new(),
             buttons: 0,
+            reported: 0,
             keyboard_heard: Instant::now(),
         }
     }
 
-    fn show(&mut self, source: Source) -> Result<(), Box<dyn Error>> {
-        // Another capture of the same display, as after a change of its size,
-        // releases no button that the viewer holds.
-        let known = self.source.as_ref() == Some(&source) && self.look()?.is_some();
-        if !known {
-            self.device.show(&source)?;
-            self.source = Some(source);
-            self.shown = Instant::now();
-            self.look()?;
+    fn show(&mut self, source: Option<Source>) -> Result<(), Box<dyn Error>> {
+        self.seen = source.is_some();
+        let Some(source) = source else {
+            return Ok(());
+        };
+        if self.source.as_ref() != Some(&source) {
+            // What the viewer drags stays on the display where it began.
+            self.hold_buttons(0)?;
+        } else if self.look()?.is_some() {
+            return Ok(());
         }
+        self.device.show(&source)?;
+        self.source = Some(source);
+        self.shown = Instant::now();
+        self.look()?;
         Ok(())
     }
 
@@ -306,9 +322,6 @@ impl Desktop {
     /// scrolls nothing, since it could hit anything.
     fn look(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
         let bounds = self.device.bounds()?;
-        if bounds.is_none() {
-            self.hold_buttons(0)?;
-        }
         let known = self.device.answered() || self.shown.elapsed() > ANSWER_TIMEOUT;
         if known && self.source.is_some() {
             self.mouse = Some(bounds.is_some());
@@ -354,25 +367,27 @@ impl Desktop {
                 Ok(())
             }
             [POINTER_REPORT, x0, x1, x2, x3, y0, y1, y2, y3, buttons] => {
-                let shown = self.look()?;
-                // A viewer that comes while the displays sleep has seen none
-                // yet. The pointer then moves over the whole desktop, which
-                // wakes them, and clicks nothing.
-                let whole = || self.source.is_none().then(|| self.device.whole());
-                let Some(Bounds { x, y }) = shown.or_else(whole) else {
-                    return Ok(());
-                };
-                let x = spread(u32::from_be_bytes([x0, x1, x2, x3]), x);
-                let y = spread(u32::from_be_bytes([y0, y1, y2, y3]), y);
-                self.device.point(x, y)?;
-                match shown {
-                    Some(_) => self.hold_buttons(buttons),
-                    None => Ok(()),
+                let bounds = self.look()?;
+                let mut held = buttons & self.buttons;
+                if self.seen && bounds.is_some() {
+                    held |= buttons & !self.reported;
                 }
+                self.reported = buttons;
+                let bounds = match bounds {
+                    // Any move wakes the display, wherever it goes.
+                    None if !self.seen => self.device.whole(),
+                    bounds => bounds,
+                };
+                if let Some(Bounds { x, y }) = bounds {
+                    let x = spread(u32::from_be_bytes([x0, x1, x2, x3]), x);
+                    let y = spread(u32::from_be_bytes([y0, y1, y2, y3]), y);
+                    self.device.point(x, y)?;
+                }
+                self.hold_buttons(held)
             }
             [WHEEL_REPORT, vertical, horizontal] => match self.look()? {
-                Some(_) => self.device.turn_wheel(vertical as i8, horizontal as i8),
-                None => Ok(()),
+                Some(_) if self.seen => self.device.turn_wheel(vertical as i8, horizontal as i8),
+                _ => Ok(()),
             },
             _ => Ok(()),
         }
@@ -486,11 +501,9 @@ mod tests {
             self.write("display".into())
         }
 
-        fn whole(&self) -> Bounds {
-            Bounds {
-                x: (0, 299),
-                y: (0, 99),
-            }
+        fn whole(&self) -> Option<Bounds> {
+            let (x, y) = ((0, 299), (0, 99));
+            Some(Bounds { x, y })
         }
 
         fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
@@ -608,31 +621,63 @@ mod tests {
         let (sender, lines) = mpsc::channel();
         let mut desktop = desktop_on(sender.clone(), true);
         let left = (-1_i8).to_be_bytes()[0];
-        // The pointer only moves, which wakes a display that sleeps.
-        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
-        desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
-        assert_eq!(read(&lines), "0,0");
-
-        desktop.show(Source::any()).unwrap();
+        desktop.show(Some(Source::numbered(1))).unwrap();
         desktop.enter(&pointer_report(0, 0, 0b101)).unwrap();
         desktop.enter(&pointer_report(32_767, 0, 0b100)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
         let entered = "100,0 +b0 +b2 299,0 -b0 up 2 right -1";
         assert_eq!(read(&lines), format!("display {entered}"));
 
-        // Another capture shows the same display while a button is held.
-        desktop.show(Source::any()).unwrap();
-        assert_eq!(read(&lines), "");
-        assert_eq!(desktop.mouse, Some(true));
-
         // The desktop loses the display.
         desktop.device = paper(sender, true);
-        desktop.enter(&pointer_report(0, 0, 0b100)).unwrap();
-        assert_eq!(read(&lines), "-b2");
+        desktop.enter(&pointer_report(0, 0, 0b101)).unwrap();
+        desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
+        assert_eq!(read(&lines), "");
         assert_eq!(desktop.mouse, Some(false));
-        desktop.show(Source::any()).unwrap();
-        assert_eq!(read(&lines), "display");
-        assert_eq!(desktop.mouse, Some(true));
+        desktop.enter(&pointer_report(0, 0, 0)).unwrap();
+        assert_eq!(read(&lines), "-b2");
+    }
+
+    #[test]
+    fn a_button_stays_down_on_its_own_display_alone() {
+        let (mut desktop, lines) = desktop();
+        desktop.show(Some(Source::numbered(1))).unwrap();
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        assert_eq!(read(&lines), "display 100,0 +b0");
+        // Another capture of the same display
+        desktop.show(Some(Source::numbered(1))).unwrap();
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        assert_eq!(read(&lines), "100,0");
+
+        desktop.show(Some(Source::numbered(2))).unwrap();
+        assert_eq!(read(&lines), "-b0 display");
+        // It is still the press from before.
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        assert_eq!(read(&lines), "100,0");
+        desktop.enter(&pointer_report(0, 0, 0)).unwrap();
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        assert_eq!(read(&lines), "100,0 100,0 +b0");
+    }
+
+    #[test]
+    fn without_a_picture_the_mouse_only_moves_and_lets_go() {
+        let (mut desktop, lines) = desktop();
+        // The viewer comes while the display sleeps, and wakes it with a click.
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        desktop.enter(&[WHEEL_REPORT, 1, 0]).unwrap();
+        assert_eq!(read(&lines), "0,0");
+        desktop.show(Some(Source::numbered(1))).unwrap();
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        assert_eq!(read(&lines), "display 100,0");
+
+        // The display falls asleep while the right button is held.
+        desktop.enter(&pointer_report(0, 0, 0b10)).unwrap();
+        assert_eq!(read(&lines), "100,0 +b1");
+        desktop.show(None).unwrap();
+        desktop.enter(&pointer_report(0, 0, 0b11)).unwrap();
+        desktop.enter(&[WHEEL_REPORT, 1, 0]).unwrap();
+        desktop.enter(&pointer_report(0, 0, 0b1)).unwrap();
+        assert_eq!(read(&lines), "100,0 100,0 -b1");
     }
 
     #[test]
@@ -646,7 +691,7 @@ mod tests {
             input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
             // It goes silent: the key goes up by itself, Shift does not.
             assert_eq!(wait_for(3, &lines), "+225 +4 -4");
-            input.show(Source::any()).unwrap();
+            input.show(Some(Source::numbered(1))).unwrap();
             input.enter(pointer_report(0, 0, 1)).unwrap();
             assert_eq!(wait_for(3, &lines), "display 100,0 +b0");
             drop(input);
@@ -683,7 +728,7 @@ mod tests {
             scope.spawn(move || session.control(desktop_on(sender, true), &waker).unwrap());
             // Nothing is said about the mouse before a display is shown.
             input.enter(pointer_report(0, 0, 0)).unwrap();
-            input.show(Source::any()).unwrap();
+            input.show(Some(Source::numbered(1))).unwrap();
             let (keyboard, mouse) = (true, true);
             assert_eq!(next(&input), Control { keyboard, mouse });
             // The thread ends once the viewer is gone.
@@ -708,7 +753,7 @@ mod tests {
     #[test]
     fn a_key_goes_up_although_the_desktop_does_not_answer() {
         let (mut desktop, lines) = desktop_that_answers(false);
-        desktop.show(Source::any()).unwrap();
+        desktop.show(Some(Source::numbered(1))).unwrap();
         desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
         desktop.keyboard_heard -= KEY_TIMEOUT;
         assert!(desktop.do_what_is_due().unwrap() <= ANSWER_LOOK);

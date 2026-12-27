@@ -70,9 +70,9 @@ impl Device for Uinput {
         Ok(())
     }
 
-    fn whole(&self) -> Bounds {
+    fn whole(&self) -> Option<Bounds> {
         let all = (0, POINTER_RANGE);
-        Bounds { x: all, y: all }
+        Some(Bounds { x: all, y: all })
     }
 
     fn answered(&self) -> bool {

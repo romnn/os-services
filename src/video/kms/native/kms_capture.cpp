@@ -211,6 +211,8 @@ KmsOpenFailure KmsCapture::open_display(const char *device,
   if (connector_id) {
     drmtap_display displays[64] = {};
     const int count = lib->list_displays(ctx, displays, 64);
+    if (count < 0)
+      return KMS_DEVICE_UNAVAILABLE;
     for (int i = 0; i < count && i < 64; ++i) {
       if (displays[i].connector_id == connector_id && displays[i].active) {
         config.crtc_id = displays[i].crtc_id;
@@ -240,7 +242,8 @@ KmsOpenFailure KmsCapture::open(const char *device, uint32_t connector_id,
     return opened;
 
   int ret = lib->grab_desc(ctx, &first.desc, &first.info);
-  if (ret < 0)
+  // Without a scanout the display is off, which says all there is to say.
+  if (ret < 0 && ret != -ENODEV)
     log_drmtap_error(lib, ctx, "drmtap grab failed");
   const KmsOpenFailure grabbed = check_first_grab(ret, first.info);
   if (ret >= 0 && grabbed != KMS_OPENED)
@@ -485,13 +488,13 @@ extern "C" int kms_list_displays(const char *device, drmtap_display *out,
                                  int count) {
   const Drmtap *lib = drmtap();
   if (!lib)
-    return -1;
+    return -KMS_LIBRARY_UNAVAILABLE;
   drmtap_config config = {};
   config.device_path = device;
   drmtap_ctx *ctx = open_card(lib, config);
   if (!ctx)
-    return -1;
+    return -KMS_DEVICE_UNAVAILABLE;
   const int result = lib->list_displays(ctx, out, count);
   lib->close(ctx);
-  return result;
+  return result < 0 ? -KMS_DEVICE_UNAVAILABLE : result;
 }

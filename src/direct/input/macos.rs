@@ -225,18 +225,16 @@ impl Device for Quartz {
         Ok(())
     }
 
-    fn whole(&self) -> Bounds {
-        // The main display is the one that the viewer is about to see.
-        bounds(CGDisplay::main())
-    }
-
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
-        // A display that is gone has none.
-        let there = |&Bounds {
-                         x: (left, right),
-                         y: (top, bottom),
-                     }: &Bounds| { left <= right && top <= bottom };
-        Ok(self.display.map(bounds).filter(there))
+        // In points, which events count in, and not in the pixels of the
+        // picture. A display that is gone has none.
+        let along = |start: f64, length: f64| (start as i32, (start + length) as i32 - 1);
+        let place = self.display.map(|display| display.bounds());
+        let place = place.filter(|place| place.size.width >= 1.0 && place.size.height >= 1.0);
+        Ok(place.map(|place| Bounds {
+            x: along(place.origin.x, place.size.width),
+            y: along(place.origin.y, place.size.height),
+        }))
     }
 
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
@@ -323,17 +321,6 @@ impl Device for Quartz {
             }
         }
         Ok(())
-    }
-}
-
-/// Where a display is, in points, which events count in, and not in the pixels
-/// of the picture.
-fn bounds(display: CGDisplay) -> Bounds {
-    let along = |start: f64, length: f64| (start as i32, (start + length) as i32 - 1);
-    let place = display.bounds();
-    Bounds {
-        x: along(place.origin.x, place.size.width),
-        y: along(place.origin.y, place.size.height),
     }
 }
 

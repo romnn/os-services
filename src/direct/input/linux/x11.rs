@@ -99,8 +99,8 @@ impl Device for XServer {
         Ok(())
     }
 
-    fn whole(&self) -> Bounds {
-        self.whole
+    fn whole(&self) -> Option<Bounds> {
+        Some(self.whole)
     }
 
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
@@ -318,7 +318,7 @@ mod tests {
             output: String::from_utf8(output.name.clone()).unwrap(),
         };
         let name = String::new();
-        desktop.show(Source { name, target }).unwrap();
+        desktop.show(Some(Source { name, target })).unwrap();
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         observer.expect("+b1");
         connection.grab_server().unwrap().check().unwrap();

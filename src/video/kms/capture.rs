@@ -177,7 +177,7 @@ pub enum KmsFailure {
 }
 
 impl KmsFailure {
-    pub(super) fn from_code(code: i32) -> Self {
+    pub fn from_code(code: i32) -> Self {
         match code {
             1 => Self::LibraryUnavailable,
             2 => Self::DeviceUnavailable,

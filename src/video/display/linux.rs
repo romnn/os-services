@@ -5,7 +5,7 @@
 
 use super::{drm, edid_monitor_name};
 use crate::video::x11;
-use std::io;
+use std::{error::Error, io};
 
 /// The length of the base block of an EDID, which holds the monitor's name
 /// and tells one monitor from another.
@@ -53,6 +53,19 @@ impl Display {
             connectors.into_iter().map(Self::from).collect(),
             x11::outputs().into_iter().map(Self::from).collect(),
         ))
+    }
+
+    /// The displays of both sources. An error when none shows a picture and a
+    /// source that would know of one cannot be listed.
+    pub fn probe() -> Result<Vec<Self>, Box<dyn Error>> {
+        let displays = Self::all()?;
+        if !displays.iter().any(Self::is_online) {
+            x11::list_outputs()?;
+            if displays.is_empty() {
+                drm::Display::all()?;
+            }
+        }
+        Ok(displays)
     }
 
     /// Every connector and every output, each display once. A connector

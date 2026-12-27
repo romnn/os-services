@@ -1,5 +1,6 @@
 //! DRM displays, enumerated through the native KMS capture bridge.
 
+use crate::video::kms::KmsFailure;
 use std::{
     ffi::{CStr, CString},
     io,
@@ -22,6 +23,7 @@ struct RawDisplay {
 }
 
 extern "C" {
+    /// How many displays the card has, or the negative code of a `KmsFailure`.
     fn kms_list_displays(device: *const c_char, out: *mut RawDisplay, count: i32) -> i32;
 }
 
@@ -32,8 +34,11 @@ pub struct Display {
 }
 
 impl Display {
+    /// An error when no card can be listed. One of several often cannot, such
+    /// as a GPU that runs no display.
     pub fn all() -> io::Result<Vec<Self>> {
         let mut displays = Vec::new();
+        let mut listed = Err(KmsFailure::DeviceUnavailable);
         for entry in std::fs::read_dir("/sys/class/drm")? {
             let name = entry?.file_name().to_string_lossy().into_owned();
             if !name
@@ -47,6 +52,11 @@ impl Display {
             let count = unsafe {
                 kms_list_displays(device.as_ptr(), outputs.as_mut_ptr(), outputs.len() as i32)
             };
+            if count >= 0 {
+                listed = Ok(());
+            } else if listed.is_err() {
+                listed = Err(KmsFailure::from_code(-count));
+            }
             for raw in outputs.into_iter().take(count.max(0) as usize) {
                 // The bridge terminates every name; skip one that is not.
                 let bytes = raw.name.map(|c| c as u8);
@@ -60,6 +70,7 @@ impl Display {
                 });
             }
         }
+        listed.map_err(|failure| io::Error::other(failure.to_string()))?;
         displays.sort_by_key(Self::name);
         Ok(displays)
     }

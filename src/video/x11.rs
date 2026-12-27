@@ -95,11 +95,6 @@ impl Shown {
 /// be asked; the log then says why, once for each reason.
 pub fn outputs() -> Vec<Output> {
     static LOGGED: Mutex<String> = Mutex::new(String::new());
-    // A connection to Xwayland can start it, so a Wayland session is not
-    // asked.
-    if !on_x11() {
-        return Vec::new();
-    }
     list_outputs().unwrap_or_else(|error| {
         let error = error.to_string();
         let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -111,7 +106,13 @@ pub fn outputs() -> Vec<Output> {
     })
 }
 
-fn list_outputs() -> Result<Vec<Output>, Box<dyn Error>> {
+/// The same, or why the server cannot be asked.
+pub fn list_outputs() -> Result<Vec<Output>, Box<dyn Error>> {
+    // A connection to Xwayland can start it, so a Wayland session is not
+    // asked.
+    if !on_x11() {
+        return Ok(Vec::new());
+    }
     let (connection, screen) = x11rb::connect(None)?;
     let root = connection.setup().roots[screen].root;
     let nvidia = nvidia_outputs(&connection, root)?;
