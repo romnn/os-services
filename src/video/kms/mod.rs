@@ -418,6 +418,7 @@ impl Pipeline for KmsPipeline {
         Ok(Configured {
             encoder,
             bitrate: quality.effective_kbps(self.default_kbps),
+            native_fps: quality.native_fps,
         })
     }
 

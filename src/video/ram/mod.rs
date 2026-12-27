@@ -395,6 +395,7 @@ impl Pipeline for RamPipeline {
         let configured = Configured {
             encoder: name,
             bitrate: encoder.bitrate,
+            native_fps,
             layout: encoder.nv12_layout(),
             takes_idle: encoder.takes_idle(),
         };
@@ -483,8 +484,7 @@ impl Pipeline for RamPipeline {
             _ => {}
         }
         if self.due.is_some_and(|due| due <= Instant::now()) {
-            // It is late, so the next interval starts with it.
-            (self.due, self.next_emit) = (None, None);
+            self.due = None;
             self.encode_newest(wire);
         }
         wire.ping_if_due();
@@ -600,8 +600,8 @@ mod tests {
             if let Ok(last) = on_the_wire.try_recv() {
                 assert_eq!(last, 4);
                 assert!(stopped.elapsed() >= interval);
-                // The next interval starts with that frame.
-                assert!(pipeline.next_emit.unwrap() >= stopped + 2 * interval);
+                // That it was late does not make the ones after it wait.
+                assert!(pipeline.next_emit.unwrap() < stopped + 2 * interval);
                 return;
             }
         }

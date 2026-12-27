@@ -412,20 +412,19 @@ mod tests {
 
     #[test]
     fn what_is_on_its_way_gets_through_at_the_new_bitrate() {
-        let mut encoder = OpenH264::new(SIZE, 60, 1_000).unwrap();
-        let (screen, now) = (page(SIZE, 0), Instant::now());
-        let first = encoder.encode(&screen.to_fixed(), false, false, now);
+        let mut encoder = OpenH264::new(SIZE, 60, 400).unwrap();
+        let (screen, start) = (page(SIZE, 0), Instant::now());
+        let first = encoder.encode(&screen.to_fixed(), false, false, start);
         let bits = first.unwrap().unwrap().data.len() as u64 * 8;
-        encoder.set_kbps(8_000, now);
-        // Until then, a still screen has to wait.
-        let through = now + Duration::from_millis(bits / 8_000);
-        for (at, sent) in [(through - PASS, false), (through + PASS, true)] {
+        // Half of it is through when the rate doubles, so the rest takes half
+        // of the time that is left.
+        let half = Duration::from_millis(bits / 400) / 2;
+        encoder.set_kbps(800, start + half);
+        let through = start + half + half / 2;
+        assert!(through + PASS < start + REPEAT, "{bits} bits take too long");
+        for (at, sent) in [(through - half / 4, false), (through + PASS, true)] {
             let encoded = encoder.encode(&screen.to_fixed(), true, false, at);
             assert_eq!(encoded.unwrap().is_some(), sent);
         }
-        assert!(
-            through + PASS < now + REPEAT,
-            "it would be sent in any case"
-        );
     }
 }

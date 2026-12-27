@@ -59,7 +59,7 @@ pub fn stream_video(
     log_startup(startup, "capturer_ready");
     eprintln!(
         "usb={device} display={width}x{height} encoder={} bitrate={}kbit/s native_fps={}",
-        configured.encoder, configured.bitrate, shown.fps
+        configured.encoder, configured.bitrate, configured.native_fps
     );
     VideoStream {
         worker,
@@ -233,14 +233,12 @@ impl VideoStream<'_, '_> {
         self.shown = Shown::by(&display);
         (self.width, self.height) = capture_size(self.shown.size);
         self.source.close();
-        let Configured {
-            encoder, bitrate, ..
-        } = self.configure_encoder()?;
+        let configured = self.configure_encoder()?;
         self.source.reopen(display)?;
         self.link.capture_stop.failed = false;
         eprintln!(
-            "capture display reconfigured: {}x{} encoder={encoder} bitrate={bitrate}kbit/s native_fps={}",
-            self.width, self.height, self.shown.fps
+            "capture display reconfigured: {}x{} encoder={} bitrate={}kbit/s native_fps={}",
+            self.width, self.height, configured.encoder, configured.bitrate, configured.native_fps
         );
         Ok(true)
     }

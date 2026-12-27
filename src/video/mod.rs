@@ -150,6 +150,7 @@ pub struct Configured {
     /// The name of the encoder, for the log.
     pub encoder: String,
     pub bitrate: u32,
+    pub native_fps: u64,
     /// The NV12 layout the encoder reads, which the capture writes.
     #[cfg(not(target_os = "linux"))]
     pub layout: nv12::Nv12Layout,
