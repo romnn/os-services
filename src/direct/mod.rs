@@ -15,6 +15,8 @@ mod access;
 mod clipboard;
 mod files;
 mod input;
+#[cfg(target_os = "linux")]
+mod logind;
 mod newcomer;
 #[cfg(target_os = "macos")]
 pub mod permissions;
