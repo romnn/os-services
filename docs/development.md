@@ -90,4 +90,5 @@ The test also writes the time of each stage of a frame every 5 seconds, in a lin
 | Tool | Use it to |
 |---|---|
 | [e2e](../tools/e2e/README.md) | Test a build end to end on real computers through a real KVM. |
+| [standin](../tools/standin) | Test a whole KVM session in a virtual machine, without a KVM. |
 | [perf](../tools/perf/README.md) | Measure the frame rate, the stage times and the key-to-video latency of a build, with the same lab file as e2e. |
