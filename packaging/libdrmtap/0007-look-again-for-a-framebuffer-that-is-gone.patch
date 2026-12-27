@@ -1,0 +1,67 @@
+From: IP-KVM OS Services
+Subject: [PATCH] grab: look again for a framebuffer that is gone
+
+A desktop removes a framebuffer once it shows the next one. When that
+happened between the read of its ID and the use of it, the grab failed with
+"No such file or directory". The library looks the framebuffer up after the
+helper has answered, which takes longest for the first grab, so a capture
+often failed to open while the desktop changed fast. Now the library and the
+helper read the ID again, up to three times for each grab.
+
+diff --git a/helper/drmtap-helper.c b/helper/drmtap-helper.c
+index 4328b3b..640aad4 100644
+--- a/helper/drmtap-helper.c
++++ b/helper/drmtap-helper.c
+@@ -639,7 +639,9 @@ static int plane_is_primary(int drm_fd, uint32_t plane_id) {
+ static int grab_and_send(int sock, int drm_fd, uint32_t target_crtc, int is_virtio) {
+     void *mapped = MAP_FAILED;
+     size_t mapped_size = 0;
++    int looks = 0;
+ 
++look_again:;
+     /* Refresh plane state on persistent fd */
+     drmModePlaneRes *planes = drmModeGetPlaneResources(drm_fd);
+     if (!planes) {
+@@ -695,6 +697,11 @@ static int grab_and_send(int sock, int drm_fd, uint32_t target_crtc, int is_virt
+     /* GetFB2 on persistent fd */
+     drmModeFB2 *fb2 = drmModeGetFB2(drm_fd, fb_id);
+     if (!fb2) {
++        /* The desktop removed it after the read of its ID, so it shows a newer
++         * one. */
++        if (errno == ENOENT && ++looks < 3) {
++            goto look_again;
++        }
+         return send_error_errno(sock, "drmModeGetFB2 failed");
+     }
+ 
+diff --git a/src/drm_grab.c b/src/drm_grab.c
+index 5367c17..b5e735a 100644
+--- a/src/drm_grab.c
++++ b/src/drm_grab.c
+@@ -823,7 +823,7 @@ static void cache_plane_layout(drmtap_ctx *ctx, const drmModeFB2 *fb2) {
+ 
+ // Internal capture that populates frame_info
+ // If do_mmap is true, also maps the pixel data to frame->data
+-static int do_grab(drmtap_ctx *ctx, drmtap_frame_info *frame, int do_mmap) {
++static int grab_once(drmtap_ctx *ctx, drmtap_frame_info *frame, int do_mmap) {
+     int ret;
+     frame_priv_t *priv = NULL;
+     drmModeFB2 *fb2 = NULL;
+@@ -1667,6 +1667,17 @@ static int gpu_auto_process(drmtap_ctx *ctx, void *data,
+     return -ENOTSUP;
+ }
+ 
++/* A desktop removes a framebuffer once it shows the next one. When that happens
++ * between the read of the ID and the use of it, the framebuffer is gone (ENOENT),
++ * and there is a newer one to grab. */
++static int do_grab(drmtap_ctx *ctx, drmtap_frame_info *frame, int do_mmap) {
++    int ret = -ENOENT;
++    for (int look = 0; look < 3 && ret == -ENOENT; look++) {
++        ret = grab_once(ctx, frame, do_mmap);
++    }
++    return ret;
++}
++
+ /* ========================================================================= */
+ /* Public API                                                                */
+ /* ========================================================================= */
