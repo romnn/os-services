@@ -103,7 +103,7 @@ The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then sh
 
 ## With Homebrew
 
-[Homebrew](https://docs.brew.sh/Homebrew-on-Linux) installs and updates the service on an x86-64 Linux computer. It needs a desktop and systemd.
+[Homebrew](https://docs.brew.sh/Homebrew-on-Linux) installs and updates the service on a Linux computer with an x86-64 or an [ARM processor](install.md#computers-with-an-arm-processor). It needs a desktop and systemd.
 
 1. Install [Tailscale](https://tailscale.com/download/linux), and connect the computer to your tailnet:
 

@@ -1,11 +1,11 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
-# Releases the Linux program for Homebrew. It packs the files of the AppImage
-# in dist/, so both have the same program, libraries and notices. To try it:
-#   rm -rf dist && cargo xtask docker
+# Releases the Linux program for Homebrew. It packs the files of the AppImages
+# in dist/, so both have the same program, libraries and notices. To try it, put
+# the AppImage for each processor in dist/, from the artifacts of build.yml:
 #   goreleaser release --snapshot --clean
 version: 2
 project_name: os-services
-# dist/ holds the AppImage.
+# dist/ holds the AppImages.
 dist: target/goreleaser
 
 before:
@@ -16,17 +16,17 @@ builds:
   - builder: rust
     # The program finds its other files in ../lib.
     binary: bin/ipkvm-os-services
-    targets: [x86_64-unknown-linux-gnu]
-    # The program is built already, and the hook put it where Cargo would.
+    targets: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+    # The programs are built already, and the hook put them where Cargo would.
     tool: "true"
     flags: [--package=ipkvm-os-services]
 
 archives:
   - files:
       - LICENSE
-      - src: target/x86_64-unknown-linux-gnu/release/squashfs-root/usr/lib
+      - src: target/{{ .Target }}/release/squashfs-root/usr/lib
         dst: lib
-      - src: target/x86_64-unknown-linux-gnu/release/squashfs-root/usr/share/doc
+      - src: target/{{ .Target }}/release/squashfs-root/usr/share/doc
         dst: share/doc
 
 release:
@@ -34,7 +34,7 @@ release:
   replace_existing_artifacts: true
   extra_files:
     # Its licence asks for the source. The patches are in vendor/vcpkg/ports/ffmpeg.
-    - glob: target/x86_64-unknown-linux-gnu/release/ffmpeg-source.tar.gz
+    - glob: target/ffmpeg-source.tar.gz
 
 homebrew_casks:
   - description: Shows and controls the screen of this computer from another one
