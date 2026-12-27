@@ -58,12 +58,14 @@ struct Service {
     packets: SocketAddr,
     /// The captures that its viewers asked for.
     streams: mpsc::Receiver<Stream>,
+    /// The input of its viewers.
+    inputs: mpsc::Receiver<input::Session>,
 }
 
 fn with_service(test: impl FnOnce(&Service)) {
     with_door(|door, mut poll, waker, arrivals, end| {
         let (streams, wanted) = mpsc::channel();
-        let (inputs, _inputs) = mpsc::channel();
+        let (inputs, entered) = mpsc::channel();
         let (clipboards, _clipboards) = mpsc::channel();
         let (files, _files) = mpsc::channel();
         let threads = Threads {
@@ -84,6 +86,7 @@ fn with_service(test: impl FnOnce(&Service)) {
             address: door.listener.local_addr().unwrap(),
             packets: door.udp.local_addr().unwrap(),
             streams: wanted,
+            inputs: entered,
         };
         let shutdown = end.0;
         thread::scope(|scope| {
@@ -411,6 +414,62 @@ fn a_viewer_of_another_version_is_understood() {
         // Nothing but the state came by itself.
         let itself = |message: &Value| message["method"] == "videoInputState";
         assert!(client.told.iter().all(itself), "{:?}", client.told);
+    });
+}
+
+/// A key wakes a display that sleeps, but does nothing for a locked computer. A
+/// viewer that also reaches a KVM uses that then.
+#[test]
+fn a_viewer_learns_whether_its_input_can_bring_the_picture_back() {
+    with_service(|service| {
+        let mut client = Client::connect(service.address);
+        let capture = service.streams.try_recv().unwrap();
+        let input = service.inputs.try_recv().unwrap();
+        let controls = |keyboard, mouse| input.report(Ok(input::Control { keyboard, mouse }));
+        controls(true, true);
+        let all = json!({"keyboard": true, "mouse": true});
+        client.hear(|message| message["params"]["guestInput"] == all);
+        client.told.clear();
+
+        // The next state that it is told.
+        let mut hears = |error: Value, keyboard: bool, mouse: bool| {
+            let state = client.hear(|message| message["method"] == "videoInputState");
+            assert_eq!(state["params"]["error"], error);
+            let expected = json!({"keyboard": keyboard, "mouse": mouse});
+            assert_eq!(state["params"]["guestInput"], expected, "{state}");
+        };
+        let is_dark = |reason, takes_input| {
+            let dark = video::Dark {
+                reason,
+                takes_input,
+            };
+            capture.output.send(Ok(video::Output::Dark(dark))).unwrap();
+        };
+        let has_a_picture = || {
+            let began = video::Output::Began {
+                codec: crate::protocol::VideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                source: video::Source::numbered(1),
+            };
+            capture.output.send(Ok(began)).unwrap();
+        };
+
+        is_dark("asleep", true);
+        hears(json!("asleep"), true, true);
+        is_dark("locked", false);
+        hears(json!("locked"), false, false);
+        // The input has nothing new to say when the picture is back.
+        has_a_picture();
+        hears(Value::Null, true, true);
+
+        // What it says meanwhile counts from then on.
+        is_dark("locked", false);
+        hears(json!("locked"), false, false);
+        controls(true, false);
+        hears(json!("locked"), false, false);
+        has_a_picture();
+        hears(Value::Null, true, false);
     });
 }
 

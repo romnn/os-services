@@ -24,7 +24,7 @@ The service listens at port 8080 of the computer's Tailscale address, for exampl
 
 When the screen sleeps on Linux, as after a time without input or when you lock it, the viewer stays connected and says that there is no picture. A key or a mouse move wakes the screen, as at the computer itself.
 
-On Linux, a viewer sees and controls only your own desktop. While another user has the screen, as after **Switch User**, the viewer stays connected and says so, and the picture comes back with your desktop. It still sees the sign-in screen, because some desktops lock the screen with that. Your clipboard, your sound and a shell go on meanwhile. This needs systemd-logind: without it, a viewer sees and controls whatever the screen shows. On a computer that several people use at the same time, each at a seat of their own, the service looks only at who has the first seat.
+On Linux, a viewer sees and controls only your own desktop. While another user has the screen, as after **Switch User**, the viewer has no picture and says so, and the picture comes back with your desktop. The service then tells the viewer that neither the keyboard nor the mouse works, and one that also reaches a KVM can switch to it. If the viewer keeps the direct connection, your clipboard, files, your sound and a shell go on. It still sees the sign-in screen, because some desktops lock the screen with that. This needs systemd-logind: without it, a viewer sees and controls whatever the screen shows. On a computer that several people use at the same time, each at a seat of their own, the service looks only at who has the first seat.
 
 ## Start with the desktop
 
@@ -65,7 +65,7 @@ These do not work, because Windows allows them only to programs that Microsoft o
 - **Typing and clicking in a program that runs as an administrator**, such as Task Manager or an installer. You see its window, but it takes nothing. While it is in front, the other windows take nothing from the viewer either, not even a click, the pointer stays where it is, and a display that is off does not turn on. Someone at the computer has to bring another window to the front or close it, or a KVM.
 - **Ctrl+Alt+Delete.**
 
-While there is no picture for one of these reasons, the viewer stays connected: clipboard, files, sound and, with `--terminal`, shells go on.
+While Windows is locked, asks for permission on its secure desktop, or shows the desktop of another user, the service tells the viewer that neither the keyboard nor the mouse works. A viewer that also reaches a KVM can switch to it. If the viewer keeps the direct connection, clipboard, files and, with `--terminal`, shells go on. The sound stops only while another user has the screen.
 
 Nobody can connect before you sign in either, and a computer that sleeps cannot be reached.
 
