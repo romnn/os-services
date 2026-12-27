@@ -25,6 +25,7 @@ use macos as platform;
 use super::video::Source;
 use keycode::KeyMap;
 use mio::Waker;
+use serde::Serialize;
 use std::{
     collections::BTreeSet,
     error::Error,
@@ -84,7 +85,7 @@ pub struct Session {
 }
 
 /// What the viewer can control.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Control {
     pub keyboard: bool,
     pub mouse: bool,
