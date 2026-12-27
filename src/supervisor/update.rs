@@ -32,6 +32,10 @@ pub struct Staged {
 
 impl Installation {
     /// This process's installation, or None when it cannot replace itself.
+    #[expect(
+        dead_code,
+        reason = "this fork takes no update from a KVM (main.rs), and upstream still changes this code"
+    )]
     pub fn current() -> Option<Self> {
         let (package, target) = platform::current()?;
         Some(Self {

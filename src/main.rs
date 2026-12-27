@@ -28,7 +28,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use supervisor::{update::Installation, Action};
+use supervisor::Action;
 
 /// How long the sender waits before it looks for the KVM again after a
 /// session ends with an error.
@@ -100,25 +100,23 @@ fn main() {
     serve(&shutdown);
 }
 
-/// Serves one KVM session after another until the process is asked to stop,
-/// or until an update from the KVM replaces it.
+/// Serves one KVM session after another until the process is asked to stop.
 fn serve(shutdown: &AtomicBool) {
     // The log names the build that runs. The session.info JSON alone does
     // not keep a short version such as 0.4.2 in the executable: the
     // compiler writes those few bytes with immediate stores, and the e2e
     // suite finds the running build by the version in its executable.
     eprintln!("ipkvm-os-services {} running", protocol::SENDER_VERSION);
-    let installation = Installation::current();
-    if installation.is_none() {
-        eprintln!("ipkvm-os-services: this installation cannot update itself from the KVM");
-    }
+    // A KVM offers the packages of JetKVM, whose program has no direct
+    // connection, so it is not told that it can replace this one.
+    let installation = None;
     #[cfg(target_os = "linux")]
     let mut usb_access = usb_access::UsbAccess::default();
     // A native stop can outlive the USB session that requested it.
     let mut capture_stop = Default::default();
     let mut log = ErrorLog::default();
     while !shutdown.load(Ordering::Relaxed) {
-        let mut error = match session::run(shutdown, installation.as_ref(), &mut capture_stop) {
+        let mut error = match session::run(shutdown, installation, &mut capture_stop) {
             Ok(None) => continue,
             Ok(Some(update)) => match update.install() {
                 Ok(()) => std::process::exit(supervisor::update::restart_status()),
