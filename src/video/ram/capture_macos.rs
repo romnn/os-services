@@ -28,6 +28,8 @@ pub struct Source {
     /// None between one display and the next.
     capture: Option<ScreenCapture>,
     layout: Nv12Layout,
+    /// `Configured::takes_idle`.
+    takes_idle: bool,
     clock: FrameClock,
     /// The newest frame. ScreenCaptureKit delivers nothing while the screen
     /// does not change, so an idle desktop sends this frame again: for an
@@ -46,6 +48,7 @@ impl Source {
         let mut source = Self {
             capture: None,
             layout: configured.layout,
+            takes_idle: configured.takes_idle,
             clock: FrameClock::new(),
             last: None,
             owed: false,
@@ -86,6 +89,7 @@ impl Source {
     /// The encoder changed: copy into its layout from the next frame on.
     pub fn set_configured(&mut self, configured: &Configured) {
         self.layout = configured.layout;
+        self.takes_idle = configured.takes_idle;
         self.restart();
     }
 
@@ -122,6 +126,9 @@ impl Source {
                         self.last = last;
                         self.clock.check_first_frame(self.sent)?;
                         worker.note_idle();
+                        if self.takes_idle {
+                            worker.submit(FrameJob::idle(capture_us, capture_wait));
+                        }
                     }
                 }
                 Ok(Captured::Idle)
@@ -149,9 +156,7 @@ impl Source {
         self.owed = false;
         self.clock.sent();
         worker.submit(FrameJob {
-            nv12,
-            width: self.layout.width,
-            height: self.layout.height,
+            nv12: Some(nv12),
             capture_us,
             capture_wait,
             convert: started.elapsed(),

@@ -20,7 +20,7 @@ This document tells you how to build and test the service.
    | OS | Tools |
    |---|---|
    | All | [rustup](https://rustup.rs), Git, and [Go 1.24](https://go.dev/dl/) for the test tools |
-   | Windows | Visual Studio 2022 Build Tools with the C++ workload |
+   | Windows | Visual Studio 2022 Build Tools with the C++ workload, and in the `PATH` [nasm](https://www.nasm.us) for x64 or [LLVM](https://releases.llvm.org) for ARM |
    | macOS | Xcode Command Line Tools, and `brew install pkg-config nasm` |
    | Linux | Docker, or the packages in the `toolchain` stage of the [Dockerfile](../Dockerfile) |
 

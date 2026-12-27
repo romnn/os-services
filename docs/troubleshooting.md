@@ -131,11 +131,11 @@ When the service sends no video, the KVM shows its HDMI capture. The clipboard, 
 </details>
 
 <details>
-<summary><code>video not available: no hardware H.264 encoder is available</code></summary>
+<summary><code>video not available: the hardware H.264 encoder does not open now</code></summary>
 
-**Cause:** Windows or macOS: no hardware encoder opens.
+**Cause:** Windows or macOS: the hardware encoder worked before, but now it does not open, for example while its driver is updated. The service tries again at least every 30 seconds.
 
-**Fix:** Update the graphics driver.
+**Fix:** If video does not come back, restart the computer. If the encoder still does not open then, the CPU encodes the video.
 
 </details>
 

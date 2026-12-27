@@ -4,7 +4,7 @@ use std::fmt;
 /// probes again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CaptureFailure {
-    /// No hardware H.264 encoder is available.
+    /// The hardware H.264 encoder that this computer has does not open now.
     #[cfg(not(target_os = "linux"))]
     EncoderUnavailable,
     /// The KMS capture pipeline would not open.
@@ -32,7 +32,7 @@ impl fmt::Display for CaptureFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             #[cfg(not(target_os = "linux"))]
-            Self::EncoderUnavailable => f.write_str("no hardware H.264 encoder is available"),
+            Self::EncoderUnavailable => f.write_str("the hardware H.264 encoder does not open now"),
             #[cfg(target_os = "linux")]
             Self::Kms(failure) => failure.fmt(f),
             #[cfg(target_os = "macos")]

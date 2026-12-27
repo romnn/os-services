@@ -47,8 +47,6 @@ pub struct Codec {
     raw: *mut RawEncoder,
     /// The NV12 layout that `encode` reads.
     pub layout: Nv12Layout,
-    #[cfg(windows)]
-    _timer: FineTimer,
 }
 
 impl Codec {
@@ -77,8 +75,6 @@ impl Codec {
                 uv_offset: uv_offset as usize,
                 uv_stride: uv_stride as usize,
             },
-            #[cfg(windows)]
-            _timer: FineTimer::start(),
         })
     }
 
@@ -124,17 +120,17 @@ impl Drop for Codec {
     }
 }
 
-/// A 1 ms system timer while an encoder is open. AMF waits for its output
-/// in sleeps that end on a timer tick, so at the default tick of 15.6 ms each
-/// frame waits about 15 ms. Windows 11 ignores the timer requests of a
-/// process that shows no window, as this service does, unless the process
-/// opts out of that power saving.
+/// A 1 ms system timer while an encoder is open. A wait ends on a timer tick,
+/// so at the default tick of 15.6 ms it can take most of a frame too long: that
+/// of the worker for the turn of a picture, and that of AMF for its output.
+/// Windows 11 ignores the timer requests of a process that shows no window, as
+/// this service does, unless the process opts out of that power saving.
 #[cfg(windows)]
-struct FineTimer;
+pub struct FineTimer;
 
 #[cfg(windows)]
 impl FineTimer {
-    fn start() -> Self {
+    pub fn start() -> Self {
         use winapi::um::{processthreadsapi, timeapi};
         /// PROCESS_POWER_THROTTLING_STATE.
         #[repr(C)]

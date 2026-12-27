@@ -153,31 +153,32 @@ impl Capture for Screen {
         let began = !self.nv12.is_empty();
         let wait = if began {
             // A viewer that needs a keyframe sees nothing until it comes.
-            let pause = if keyframe { FRAME } else { REPEAT };
+            let often = keyframe || self.encoder.takes_idle();
+            let pause = if often { FRAME } else { REPEAT };
             let since = now_us().saturating_sub(self.submitted_us);
             pause.saturating_sub(Duration::from_micros(since))
         } else {
             REPEAT
         };
-        match self.screen.next(wait) {
-            Next::Frame(frame) => frame
-                .copy_into(&mut self.nv12, &self.encoder.nv12_layout())
-                .map_err(failed)?,
-            // The screen is still.
-            Next::Idle if began => {}
+        let still = match self.screen.next(wait) {
+            Next::Frame(frame) => {
+                let layout = self.encoder.nv12_layout();
+                frame.copy_into(&mut self.nv12, &layout).map_err(failed)?;
+                false
+            }
+            Next::Idle if began => true,
             Next::Idle => return Ok(()),
             Next::Stopped(reason) => return Err(Failure::Fatal(reason)),
-        }
+        };
         if keyframe {
             self.encoder.request_keyframe();
         }
         // VideoToolbox takes no two pictures with the same time, which is in
         // milliseconds.
         self.submitted_us = now_us().max(self.submitted_us + 1_000);
-        let encoded = self
-            .encoder
-            .encode(&self.nv12, self.submitted_us as i64 / 1_000);
-        // There is no packet when VideoToolbox drops the picture, as it may.
+        let nv12 = Some(&self.nv12[..]).filter(|_| !(still && self.encoder.takes_idle()));
+        let encoded = self.encoder.encode(nv12, self.submitted_us as i64 / 1_000);
+        // There is no packet when the encoder drops the picture, as it may.
         for packet in encoded.map_err(failed)? {
             pictures.push(Picture {
                 data: packet.data,

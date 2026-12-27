@@ -35,6 +35,9 @@
   "objc2-io-surface": [
     "objc2-MIT.txt"
   ],
+  "openh264-sys2": [
+    "openh264-sys2-BSD-2-Clause.txt"
+  ],
   "openssl-sys": [
     "openssl-Apache-2.0.txt"
   ]

@@ -1,8 +1,8 @@
 //! The Windows and macOS pipeline. The streaming thread captures and
 //! converts frames into NV12; the worker encodes them with a hardware
-//! encoder. A one-frame mailbox between them replaces a stale raw frame when
-//! encoding falls behind, which bounds latency without dropping encoded
-//! frames that later frames depend on.
+//! encoder, or on the CPU without one. A one-frame mailbox between them
+//! replaces a stale raw frame when encoding falls behind, which bounds latency
+//! without dropping encoded frames that later frames depend on.
 
 #[cfg(target_os = "macos")]
 #[path = "capture_macos.rs"]
@@ -16,6 +16,7 @@ mod cursor;
 mod dxgi;
 mod encoder;
 mod ffmpeg;
+mod software;
 
 pub use capture::Source;
 pub use encoder::{probe, EncoderCodecs, VideoEncoder};
@@ -44,11 +45,11 @@ const FRAME_WAIT: Duration = Duration::from_millis(250);
 /// asks for a keyframe after 3 s without a frame.
 const IDLE_REPEAT: Duration = Duration::from_millis(250);
 
-/// One captured frame, converted and ready to encode.
+/// What one pass of the capture has for the encoder.
 pub struct FrameJob {
-    pub nv12: Vec<u8>,
-    pub width: usize,
-    pub height: usize,
+    /// The captured frame, converted and ready to encode. None when nothing
+    /// changed since the last one.
+    pub nv12: Option<Vec<u8>>,
     pub capture_us: u64,
     pub capture_wait: Duration,
     pub convert: Duration,
@@ -58,6 +59,20 @@ pub struct FrameJob {
     /// The frame answers a keyframe request on an idle desktop: the worker
     /// keys it.
     pub keyframe_resend: bool,
+}
+
+impl FrameJob {
+    /// A pass without a change, for an encoder that takes it.
+    pub fn idle(capture_us: u64, capture_wait: Duration) -> Self {
+        Self {
+            nv12: None,
+            capture_us,
+            capture_wait,
+            convert: Duration::ZERO,
+            fresh: false,
+            keyframe_resend: false,
+        }
+    }
 }
 
 /// Capture timestamps and the first-frame deadline of a capture.
@@ -130,12 +145,19 @@ pub struct FrameMailbox {
 }
 
 impl FrameMailbox {
+    /// Hands `job` over in place of the one that still waits. A pass without a
+    /// change never takes the place of a frame.
     pub fn push(&self, job: FrameJob) {
-        let displaced = self.slot.lock().unwrap().replace(job);
+        let mut slot = self.slot.lock().unwrap();
+        if job.nv12.is_none() && slot.is_some() {
+            return;
+        }
+        let displaced = slot.replace(job);
         self.available.notify_one();
-        if let Some(displaced) = displaced {
+        drop(slot);
+        if let Some(nv12) = displaced.and_then(|job| job.nv12) {
             self.late.fetch_add(1, Ordering::Relaxed);
-            self.recycle(displaced.nv12);
+            self.recycle(Some(nv12));
         }
     }
 
@@ -169,8 +191,8 @@ impl FrameMailbox {
         self.buffers.lock().unwrap().pop().unwrap_or_default()
     }
 
-    fn recycle(&self, buffer: Vec<u8>) {
-        self.buffers.lock().unwrap().push(buffer);
+    fn recycle(&self, buffer: Option<Vec<u8>>) {
+        self.buffers.lock().unwrap().extend(buffer);
     }
 
     pub fn note_idle(&self) {
@@ -188,7 +210,7 @@ impl FrameMailbox {
 pub struct RamPipeline {
     frames: Arc<FrameMailbox>,
     fault: FailureSlot,
-    /// The encoders the capture probe found; None until attached.
+    /// The encoders of the stream; None before the first one.
     codecs: Option<EncoderCodecs>,
     encoder: Option<VideoEncoder>,
     dims: (usize, usize),
@@ -200,6 +222,8 @@ pub struct RamPipeline {
     stages: StageWindow,
     /// The newest frame of the stream, kept for a snapshot.
     newest: Option<FrameJob>,
+    /// When the newest frame goes, if it came too early for the frame rate.
+    due: Option<Instant>,
     snapshots: Snapshots,
 }
 
@@ -217,63 +241,53 @@ impl RamPipeline {
             last_idr: None,
             stages: StageWindow::new(),
             newest: None,
+            due: None,
             snapshots: Snapshots::new(),
         }
     }
 
-    pub fn attach(&mut self, codecs: EncoderCodecs) {
-        self.codecs = Some(codecs);
-    }
-
     /// A new encoder for the current stream, with `quality`.
     fn open_encoder(&self, quality: QualityTarget) -> Result<VideoEncoder, String> {
-        let codecs = self.codecs.as_ref().ok_or("no capture backend attached")?;
+        let codecs = self.codecs.as_ref().ok_or("no stream is configured")?;
         codecs
             .open(self.codec, self.dims, quality)
             .map_err(|err| err.to_string())
     }
 
-    /// Replaces the encoder; the next frame is its first and passes the
-    /// frame-rate cap.
-    fn replace_encoder(&mut self, encoder: VideoEncoder) {
+    /// Starts a stream with `encoder`. Its first frame is still to be
+    /// captured, since one from before can have another layout.
+    fn start(&mut self, encoder: VideoEncoder) {
         self.encoder = Some(encoder);
         self.next_emit = None;
+        self.drop_frames();
     }
 
-    /// Frames the cap drops return false.
-    fn frame_rate_allows(&mut self, job: &FrameJob) -> bool {
+    /// The time between two frames of the stream.
+    fn interval(&self) -> Duration {
+        Duration::from_nanos(1_000_000_000 / self.quality.effective_fps())
+    }
+
+    /// Whether the frame rate lets a frame go now.
+    fn frame_rate_allows(&self) -> bool {
         // A display can give more frames than it shows pictures: on Windows, each
-        // move of the pointer is one.
-        let cap = self.quality.effective_fps();
-        let now = Instant::now();
-        let interval = Duration::from_nanos(1_000_000_000 / cap);
-        // Frames that come at the cap's own rate are now and then a little
-        // early.
-        if self.next_emit.is_some_and(|next| now + interval / 4 < next) {
-            self.stages.record_capped(job.capture_wait);
-            return false;
-        }
-        let scheduled = self.next_emit.unwrap_or(now) + interval;
-        self.next_emit = Some(scheduled.max(now));
-        true
+        // move of the pointer is one. Those that come at the very rate are now
+        // and then a little early.
+        let now = Instant::now() + self.interval() / 4;
+        self.next_emit.is_none_or(|next| now >= next)
     }
 
     fn encode(&mut self, job: &FrameJob, wire: &mut Wire) {
-        // A frame with other dimensions predates a reconfigure.
-        if wire.failed() || self.encoder.is_none() || (job.width, job.height) != self.dims {
+        let interval = self.interval();
+        let Some(active) = self.encoder.as_mut().filter(|_| !wire.failed()) else {
             return;
-        }
+        };
         // The request a re-sent frame answers travels on the command channel
         // and can still be queued behind the frame, so it is applied here.
         if job.keyframe_resend && !within_idr_holdoff(self.last_idr) {
-            let active = self.encoder.as_mut().expect("checked above");
             active.request_keyframe();
         }
-        if !self.frame_rate_allows(job) {
-            return;
-        }
-        let active = self.encoder.as_mut().expect("checked above");
-        let packets = match active.encode(&job.nv12, (job.capture_us / 1_000) as i64) {
+        let started = Instant::now();
+        let packets = match active.encode(job.nv12.as_deref(), (job.capture_us / 1_000) as i64) {
             Ok(packets) => packets,
             Err(err) => {
                 // The encoder failed, not the wire: video ends, the session
@@ -290,6 +304,8 @@ impl RamPipeline {
         if bytes == 0 {
             return;
         }
+        let scheduled = self.next_emit.unwrap_or(started) + interval;
+        self.next_emit = Some(scheduled.max(started));
         if keyframe {
             self.last_idr = Some(Instant::now());
         }
@@ -307,19 +323,29 @@ impl RamPipeline {
 
 impl RamPipeline {
     /// Keeps the frame as the newest picture of the stream, in place of
-    /// the one before. A frame with other dimensions predates a
-    /// reconfigure and is not kept.
+    /// the one before.
     fn keep(&mut self, job: FrameJob) {
         if job.fresh {
             self.snapshots.picture_changed();
         }
-        let replaced = if (job.width, job.height) == self.dims {
-            self.newest.replace(job)
-        } else {
-            Some(job)
-        };
-        if let Some(job) = replaced {
-            self.frames.recycle(job.nv12);
+        // One that is too early for the frame rate waits for as long as the next
+        // one takes to come, which goes instead. So no frame waits while the
+        // screen moves, and the last one is not lost.
+        let early = !self.frame_rate_allows();
+        let due = early.then(|| Instant::now() + self.interval());
+        let capped = std::mem::replace(&mut self.due, due).is_some();
+        if let Some(replaced) = self.newest.replace(job) {
+            if capped {
+                self.stages.record_capped(replaced.capture_wait);
+            }
+            self.frames.recycle(replaced.nv12);
+        }
+    }
+
+    fn encode_newest(&mut self, wire: &mut Wire) {
+        if let Some(job) = self.newest.take() {
+            self.encode(&job, wire);
+            self.newest = Some(job);
         }
     }
 
@@ -329,12 +355,14 @@ impl RamPipeline {
         let layout = self.encoder.as_ref().map(VideoEncoder::nv12_layout);
         let newest = self.newest.as_ref();
         self.snapshots
-            .serve(|| Picture::nv12(newest?.nv12.clone(), layout?));
+            .serve(|| Picture::nv12(newest?.nv12.clone()?, layout?));
     }
 
-    /// Forgets the picture of a stream that ended.
-    fn drop_newest(&mut self) {
-        if let Some(job) = self.newest.take() {
+    /// Forgets the frames of a stream that ended.
+    fn drop_frames(&mut self) {
+        self.due = None;
+        let waiting = self.frames.slot.lock().unwrap().take();
+        for job in [self.newest.take(), waiting].into_iter().flatten() {
             self.frames.recycle(job.nv12);
         }
     }
@@ -346,13 +374,13 @@ impl Pipeline for RamPipeline {
         request: EncoderRequest,
         wire: &mut Wire,
     ) -> Result<Configured, WorkerFailure> {
-        let Some(codecs) = self.codecs.as_ref() else {
-            return Err("no capture backend attached".into());
-        };
+        let codecs = probe().map_err(|err| self.fault.record(err.to_string()))?;
         self.codec = codecs.resolve(request.config.codec);
         self.dims = (request.width, request.height);
-        self.drop_newest();
-        self.quality = QualityTarget::from_config(request.config, request.native_fps);
+        let name = codecs.name(self.codec).to_owned();
+        let native_fps = codecs.native_fps(request.native_fps);
+        self.quality = QualityTarget::from_config(request.config, native_fps);
+        self.codecs = Some(codecs);
         let encoder = self
             .open_encoder(self.quality)
             .map_err(|err| self.fault.record(err))?;
@@ -365,10 +393,13 @@ impl Pipeline for RamPipeline {
             true,
         )?;
         let configured = Configured {
+            encoder: name,
             bitrate: encoder.bitrate,
+            native_fps,
             layout: encoder.nv12_layout(),
+            takes_idle: encoder.takes_idle(),
         };
-        self.replace_encoder(encoder);
+        self.start(encoder);
         Ok(configured)
     }
 
@@ -400,7 +431,7 @@ impl Pipeline for RamPipeline {
         wire.announce_stream(config, self.codec, self.dims, default_kbps, quality, reset)?;
         self.quality = quality;
         if let Some(encoder) = replacement {
-            self.replace_encoder(encoder);
+            self.start(encoder);
         }
         Ok(reset)
     }
@@ -408,8 +439,7 @@ impl Pipeline for RamPipeline {
     fn stop(&mut self) {
         self.encoder = None;
         self.dims = (0, 0);
-        self.next_emit = None;
-        self.drop_newest();
+        self.drop_frames();
         self.snapshots.stream_stopped();
     }
 
@@ -436,17 +466,28 @@ impl Pipeline for RamPipeline {
         let wait = if commands_left {
             Duration::ZERO
         } else {
-            self.snapshots
-                .due_in()
-                .map_or(FRAME_WAIT, |due| due.min(FRAME_WAIT))
+            let now = Instant::now();
+            let due = self.due.map(|due| due.saturating_duration_since(now));
+            let ends = [due, self.snapshots.due_in()].into_iter().flatten();
+            ends.fold(FRAME_WAIT, Duration::min)
         };
         match self.frames.pop_timeout(wait) {
-            None => wire.ping_if_due(),
-            Some(job) => {
-                self.encode(&job, wire);
+            Some(job) if job.nv12.is_some() => {
                 self.keep(job);
+                if self.due.is_none() {
+                    self.encode_newest(wire);
+                }
             }
+            Some(idle) if self.due.is_none() && self.frame_rate_allows() => {
+                self.encode(&idle, wire)
+            }
+            _ => {}
         }
+        if self.due.is_some_and(|due| due <= Instant::now()) {
+            self.due = None;
+            self.encode_newest(wire);
+        }
+        wire.ping_if_due();
         self.serve_snapshot();
         let (idle, late) = self.frames.take_counts();
         self.stages.add_idle(idle);
@@ -458,6 +499,9 @@ impl Pipeline for RamPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{codec::Message, Transmit};
+    use crate::video::openh264;
+    use std::{error::Error, sync::mpsc, thread};
 
     /// A command queued while the worker serves the ones before it wakes
     /// the worker before it starts to wait for a frame; the wait must not
@@ -474,5 +518,93 @@ mod tests {
         let started = Instant::now();
         assert!(frames.pop_timeout(Duration::from_millis(20)).is_none());
         assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    fn frame(capture_us: u64) -> FrameJob {
+        FrameJob {
+            // Each is another picture.
+            nv12: Some(vec![capture_us as u8; 320 * 240 * 3 / 2]),
+            fresh: true,
+            ..FrameJob::idle(capture_us, Duration::ZERO)
+        }
+    }
+
+    #[test]
+    fn a_pass_without_a_change_leaves_the_frame_that_waits() {
+        let frames = FrameMailbox::default();
+        frames.push(frame(1));
+        frames.push(FrameJob::idle(2, Duration::ZERO));
+        assert_eq!(frames.pop_timeout(FRAME_WAIT).unwrap().capture_us, 1);
+        frames.push(FrameJob::idle(3, Duration::ZERO));
+        frames.push(frame(4));
+        assert_eq!(frames.pop_timeout(FRAME_WAIT).unwrap().capture_us, 4);
+        assert!(frames.pop_timeout(Duration::ZERO).is_none());
+    }
+
+    /// Hears the capture time of each picture on the wire.
+    struct Listener(mpsc::Sender<u64>, Arc<AtomicBool>);
+
+    impl Transmit for Listener {
+        fn cancellation(&self) -> &Arc<AtomicBool> {
+            &self.1
+        }
+
+        fn send(&mut self, _: &Message) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+
+        fn send_frame(
+            &mut self,
+            _: &[u8],
+            capture_us: u64,
+            _: bool,
+            _: bool,
+        ) -> Result<(), Box<dyn Error>> {
+            Ok(self.0.send(capture_us)?)
+        }
+    }
+
+    /// The pointer moves, a frame for each of its moves comes much faster than
+    /// the frame rate, and it stops.
+    #[test]
+    fn the_last_frame_of_a_motion_is_sent_once_its_turn_comes() {
+        let (sent, on_the_wire) = mpsc::channel();
+        let (mut wire, _replier) = Wire::with_replier(Listener(sent, Arc::default()));
+        let mut pipeline = RamPipeline::new(Arc::default(), FailureSlot::default());
+        pipeline.codecs = Some(EncoderCodecs {
+            h264: openh264::NAME.into(),
+            h265: None,
+        });
+        pipeline.dims = (320, 240);
+        pipeline.quality.max_fps = Some(2);
+        let interval = pipeline.interval();
+        let encoder = pipeline.open_encoder(pipeline.quality).unwrap();
+        pipeline.start(encoder);
+        let mut take = |job| {
+            pipeline.frames.push(job);
+            pipeline.step(&mut wire, true);
+            on_the_wire.try_recv().ok()
+        };
+
+        // The capture takes its time until the first frame. A pass that the
+        // encoder declines uses up no turn.
+        thread::sleep(interval / 2);
+        assert_eq!(take(FrameJob::idle(1, Duration::ZERO)), None);
+        assert_eq!(take(frame(2)), Some(2));
+        assert_eq!(take(frame(3)), None);
+        let stopped = Instant::now();
+        assert_eq!(take(frame(4)), None);
+        assert_eq!(take(FrameJob::idle(5, Duration::ZERO)), None);
+        while stopped.elapsed() < 2 * interval {
+            pipeline.step(&mut wire, false);
+            if let Ok(last) = on_the_wire.try_recv() {
+                assert_eq!(last, 4);
+                assert!(stopped.elapsed() >= interval);
+                // That it was late does not make the ones after it wait.
+                assert!(pipeline.next_emit.unwrap() < stopped + 2 * interval);
+                return;
+            }
+        }
+        panic!("the last frame was lost");
     }
 }

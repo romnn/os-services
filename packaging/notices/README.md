@@ -8,6 +8,7 @@
 | `crc-catalog-MIT.txt` | `LICENSES/MIT.txt` of <https://github.com/akhilles/crc-catalog> |
 | `neteq-MIT.txt` | `LICENSE-MIT` of <https://github.com/security-union/videocall-rs>, which holds `neteq` |
 | `objc2-MIT.txt` | `LICENSE-MIT.txt` of <https://github.com/madsmtm/objc2>, which holds `objc2`, `block2`, `dispatch2` and the framework crates |
+| `openh264-sys2-BSD-2-Clause.txt` | <https://opensource.org/licenses/BSD-2-Clause>, which the README of <https://github.com/ralfbiedert/openh264-rs> names for the wrapper around OpenH264, with its author |
 | `openssl-Apache-2.0.txt` | `LICENSE.txt` of <https://github.com/openssl/openssl>, which `openssl-sys` builds from source and links into the service on Linux and macOS |
 
 The AppImage notices also list the AppImage runtime with these texts:
