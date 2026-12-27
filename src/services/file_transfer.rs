@@ -1,16 +1,17 @@
 //! File reception. The browser drops files on the KVM, which relays them
 //! over USB; they are written one at a time into the user's Downloads
 //! folder, or the home folder when there is none. A credit window paces
-//! the transfer, and a partial file is deleted.
+//! the transfer. A file gets its name once it is complete, and one that is
+//! cut off is deleted.
 
 use super::credit::{Credit, WINDOW};
 use crate::protocol::{DroppedFile, FileCapabilities, FileRecord, FileReply, FileStatus};
 use std::{
     collections::VecDeque,
-    fs::{self, File, OpenOptions},
-    io::Write,
+    io::{self, Write},
     path::{Component, Path, PathBuf},
 };
+use tempfile::NamedTempFile;
 
 pub fn capabilities(allowed: bool) -> FileCapabilities {
     FileCapabilities {
@@ -23,8 +24,8 @@ struct Active {
     id: u32,
     name: String,
     size: u64,
-    file: File,
-    path: PathBuf,
+    file: NamedTempFile,
+    dir: PathBuf,
     received: u64,
     credit: Credit,
 }
@@ -61,7 +62,7 @@ impl Files {
         if !allowed {
             // Drain queued transfers first: finish must not open the next file.
             while let Some(file) = self.pending.pop_front() {
-                self.done(file.transfer_id, FileStatus::Cancelled, Path::new(""));
+                self.done(file.transfer_id, Err(FileStatus::Cancelled));
             }
             self.finish(FileStatus::Cancelled);
         }
@@ -72,7 +73,7 @@ impl Files {
             FileRecord::Drop { files } => {
                 if !self.allowed {
                     for file in files {
-                        self.done(file.transfer_id, FileStatus::Failed, Path::new(""));
+                        self.done(file.transfer_id, Err(FileStatus::Failed));
                     }
                     return;
                 }
@@ -88,10 +89,11 @@ impl Files {
         }
     }
 
-    fn done(&self, transfer_id: u32, status: FileStatus, path: &Path) {
-        let path = match status {
-            FileStatus::Ok => path.to_string_lossy().into_owned(),
-            _ => String::new(),
+    /// Reports where the file is, or how a transfer ended without one.
+    fn done(&self, transfer_id: u32, saved: Result<PathBuf, FileStatus>) {
+        let (status, path) = match saved {
+            Ok(path) => (FileStatus::Ok, path.to_string_lossy().into_owned()),
+            Err(status) => (status, String::new()),
         };
         (self.reply)(FileReply::Done {
             transfer_id,
@@ -100,7 +102,7 @@ impl Files {
         });
     }
 
-    /// Creates the next queued file once no file is being written.
+    /// Starts the next queued file once no file is being written.
     fn open_next(&mut self) {
         while self.active.is_none() {
             let Some(next) = self.pending.pop_front() else {
@@ -110,34 +112,41 @@ impl Files {
                 .destination
                 .as_deref()
                 .ok_or_else(|| "no Downloads or home folder is available".to_owned())
-                .and_then(|dir| create_unique(dir, &next.name));
-            let (file, path) = match created {
+                .and_then(|dir| {
+                    if !storable(&next.name) {
+                        return Err("this computer cannot store a file with that name".into());
+                    }
+                    let file = create(dir, &next.name).map_err(|err| err.to_string())?;
+                    Ok((file, dir.to_owned()))
+                });
+            let (file, dir) = match created {
                 Ok(created) => created,
                 Err(err) => {
                     eprintln!("ipkvm-os-services: could not create {}: {err}", next.name);
-                    self.done(next.transfer_id, FileStatus::Failed, Path::new(""));
+                    self.done(next.transfer_id, Err(FileStatus::Failed));
                     continue;
                 }
             };
-            mark_as_received(&path);
+            mark_as_received(file.path());
             (self.reply)(FileReply::Ready {
                 transfer_id: next.transfer_id,
                 credit: WINDOW,
             });
-            if next.size == 0 {
-                // Nothing will arrive; the file is complete as created.
-                self.done(next.transfer_id, FileStatus::Ok, &path);
-                continue;
-            }
-            self.active = Some(Active {
+            let active = Active {
                 id: next.transfer_id,
                 name: next.name,
                 size: next.size,
                 file,
-                path,
+                dir,
                 received: 0,
                 credit: Credit::new(),
-            });
+            };
+            if active.size == 0 {
+                // Nothing will arrive; the file is complete as created.
+                self.end(active, FileStatus::Ok);
+            } else {
+                self.active = Some(active);
+            }
         }
     }
 
@@ -175,33 +184,35 @@ impl Files {
             .position(|f| f.transfer_id == transfer_id)
         {
             self.pending.remove(at);
-            self.done(transfer_id, FileStatus::Cancelled, Path::new(""));
+            self.done(transfer_id, Err(FileStatus::Cancelled));
         }
     }
 
-    /// Ends the active transfer: keeps a complete file, deletes a partial
-    /// one, reports it, and starts the next file in the queue.
+    /// Ends the active transfer and starts the next file in the queue.
     fn finish(&mut self, status: FileStatus) {
-        let Some(active) = self.active.take() else {
-            return;
-        };
-        drop(active.file);
-        if status != FileStatus::Ok {
-            let _ = fs::remove_file(&active.path);
-        }
-        self.done(active.id, status, &active.path);
-        self.open_next();
-    }
-}
-
-impl Drop for Files {
-    /// The session ended: nothing more arrives, and nothing partial stays
-    /// behind.
-    fn drop(&mut self) {
         if let Some(active) = self.active.take() {
-            drop(active.file);
-            let _ = fs::remove_file(active.path);
+            self.end(active, status);
+            self.open_next();
         }
+    }
+
+    /// Saves a complete file, deletes one that is not, and reports it.
+    fn end(&self, active: Active, status: FileStatus) {
+        let Active {
+            id,
+            name,
+            file,
+            dir,
+            ..
+        } = active;
+        let saved = match status {
+            FileStatus::Ok => save(file, &dir, &name).map_err(|err| {
+                eprintln!("ipkvm-os-services: could not save {name}: {err}");
+                FileStatus::Failed
+            }),
+            status => Err(status),
+        };
+        self.done(id, saved);
     }
 }
 
@@ -225,7 +236,7 @@ fn mark_as_received(path: &Path) {
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
     // Zone 3 is the Internet zone.
-    let _ = fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
 }
 
 #[cfg(target_os = "macos")]
@@ -273,9 +284,9 @@ fn storable(name: &str) -> bool {
         && (!cfg!(windows) || storable_on_windows(name))
 }
 
-/// Windows reads a colon as a drive or as a stream of another file, drops
-/// trailing dots and spaces, and opens a device for a reserved name, with
-/// or without an extension.
+/// Windows reads a colon as a drive or as a stream of another file, stores
+/// some characters in no name, drops trailing dots and spaces, and opens a
+/// device for a reserved name, with or without an extension.
 fn storable_on_windows(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let stem = stem.to_ascii_uppercase();
@@ -288,39 +299,62 @@ fn storable_on_windows(name: &str) -> bool {
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) || port("COM")
         || port("LPT");
-    !name.contains(':') && !name.ends_with(['.', ' ']) && !device
+    let refused = |c| c < ' ' || r#"<>:"|?*"#.contains(c);
+    !name.contains(refused) && !name.ends_with(['.', ' ']) && !device
 }
 
-/// Creates `name` in `dir`, or the first "name (n)" that does not exist yet.
-fn create_unique(dir: &Path, name: &str) -> Result<(File, PathBuf), String> {
-    if !storable(name) {
-        return Err("this computer cannot store a file with that name".into());
-    }
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
-        _ => (name, None),
-    };
-    for attempt in 0..1000u32 {
-        let candidate = match (attempt, extension) {
-            (0, _) => name.to_owned(),
-            (n, Some(ext)) => format!("{stem} ({}).{ext}", n + 1),
-            (n, None) => format!("{stem} ({})", n + 1),
-        };
-        let path = dir.join(candidate);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((file, path)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(format!("{}: {err}", path.display())),
+/// Creates a file in `dir` for what arrives. It is deleted unless it is saved.
+/// An error when the folder takes no file of that name, such as one that is too
+/// long: only the folder knows how it counts, and asking creates nothing.
+fn create(dir: &Path, name: &str) -> io::Result<NamedTempFile> {
+    for name in names(name) {
+        if !dir.join(name).try_exists()? {
+            break;
         }
     }
-    Err(format!("too many files named {name}"))
+    let mut builder = tempfile::Builder::new();
+    // It stays when the service is killed, and then tells who left it there.
+    builder.prefix("IP-KVM OS Services ").suffix(".part");
+    // As for any new file, the user's umask says who may read it.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    // Windows takes a path of more than 260 characters only in the form that
+    // this gives. A folder on a share can refuse to tell it.
+    builder.tempfile_in(dir.canonicalize().unwrap_or_else(|_| dir.to_owned()))
+}
+
+/// Gives a complete file its name in `dir`, or the first other one that does
+/// not exist yet.
+fn save(mut file: NamedTempFile, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    for name in names(name) {
+        let path = file.path().with_file_name(&name);
+        match file.persist_noclobber(path) {
+            Ok(_) => return Ok(dir.join(name)),
+            Err(taken) if taken.error.kind() == io::ErrorKind::AlreadyExists => file = taken.file,
+            Err(err) => return Err(err.error.to_string()),
+        }
+    }
+    Err("too many files have that name".into())
+}
+
+/// The names for a file: its own, and then "name (2)" and so on.
+fn names(name: &str) -> impl Iterator<Item = String> + '_ {
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    let numbered = (2..=1000).map(move |n| format!("{stem} ({n}){extension}"));
+    std::iter::once(name.to_owned()).chain(numbered)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::services::credit::STEP as CREDIT_STEP;
-    use std::sync::{Arc, Mutex};
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
 
     type Replies = Arc<Mutex<Vec<FileReply>>>;
 
@@ -334,6 +368,23 @@ mod tests {
             sink.lock().unwrap().push(reply)
         });
         (files, replies, dir)
+    }
+
+    /// The names of the files in the folder, sorted, and "partial" for one
+    /// that is not complete.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let name = |entry: io::Result<fs::DirEntry>| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let partial = name.starts_with("IP-KVM OS Services ") && name.ends_with(".part");
+            if partial {
+                "partial".into()
+            } else {
+                name
+            }
+        };
+        let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(name).collect();
+        names.sort();
+        names
     }
 
     fn take(replies: &Replies) -> Vec<FileReply> {
@@ -415,8 +466,7 @@ mod tests {
         files.handle(chunk(1, 0, b"data"));
         take(&replies);
         files.set_allowed(false);
-        assert!(!dir.join("active.bin").exists());
-        assert!(!dir.join("queued.bin").exists());
+        assert!(names_in(&dir).is_empty());
         let cancelled = take(&replies);
         assert_eq!(cancelled.len(), 2);
         assert!(cancelled.iter().all(|r| matches!(
@@ -450,16 +500,16 @@ mod tests {
     #[test]
     fn unique_names_step_past_existing_files() {
         let (_, _, dir) = files_in_temp_dir("unique");
-        let (_, first) = create_unique(&dir, "report.pdf").unwrap();
-        let (_, second) = create_unique(&dir, "report.pdf").unwrap();
-        let (_, third) = create_unique(&dir, "report.pdf").unwrap();
-        assert_eq!(first.file_name().unwrap(), "report.pdf");
-        assert_eq!(second.file_name().unwrap(), "report (2).pdf");
-        assert_eq!(third.file_name().unwrap(), "report (3).pdf");
-        let (_, dotfile) = create_unique(&dir, ".env").unwrap();
-        let (_, dotfile2) = create_unique(&dir, ".env").unwrap();
-        assert_eq!(dotfile.file_name().unwrap(), ".env");
-        assert_eq!(dotfile2.file_name().unwrap(), ".env (2)");
+        for (name, stored) in [
+            ("report.pdf", "report.pdf"),
+            ("report.pdf", "report (2).pdf"),
+            ("report.pdf", "report (3).pdf"),
+            (".env", ".env"),
+            (".env", ".env (2)"),
+        ] {
+            let path = save(create(&dir, name).unwrap(), &dir, name).unwrap();
+            assert_eq!(path, dir.join(stored));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -542,6 +592,13 @@ mod tests {
             "C:escape.txt",
             "victim.txt:hidden",
             "victim.txt::$DATA",
+            "report?.pdf",
+            "*.txt",
+            "a<b",
+            "a>b",
+            "a|b",
+            "a\"b",
+            "a\tb",
             "NUL",
             "nul.txt",
             "Con",
@@ -697,8 +754,7 @@ mod tests {
         // Cancelling the active transfer deletes its partial file and opens
         // the next; cancelling a queued transfer only reports it.
         files.handle(FileRecord::Cancel { transfer_id: 1 });
-        assert!(!dir.join("a.bin").exists());
-        assert!(dir.join("b.bin").exists());
+        assert_eq!(names_in(&dir), ["partial"]);
         files.handle(FileRecord::Cancel { transfer_id: 3 });
         let ended = take(&replies);
         assert!(matches!(
@@ -728,7 +784,72 @@ mod tests {
                 ..
             }
         ));
-        assert!(!dir.join("b.bin").exists());
+        assert!(names_in(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_complete_file_gets_its_name_and_replaces_no_other() {
+        let (mut files, replies, dir) = files_in_temp_dir("complete");
+        files.handle(FileRecord::Drop {
+            files: vec![dropped(1, 8, "a.bin")],
+        });
+        files.handle(chunk(1, 0, b"some"));
+        assert_eq!(names_in(&dir), ["partial"]);
+        // Somebody else takes the name meanwhile.
+        fs::write(dir.join("a.bin"), b"another").unwrap();
+        take(&replies);
+        files.handle(chunk(1, 4, b"data"));
+        assert_eq!(names_in(&dir), ["a (2).bin", "a.bin"]);
+        assert_eq!(fs::read(dir.join("a (2).bin")).unwrap(), b"somedata");
+        assert_eq!(fs::read(dir.join("a.bin")).unwrap(), b"another");
+        let path = dir.join("a (2).bin").to_string_lossy().into_owned();
+        let status = FileStatus::Ok;
+        let done = FileReply::Done {
+            transfer_id: 1,
+            status,
+            path,
+        };
+        assert_eq!(take(&replies), [done]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_that_is_too_long_is_refused_before_the_file_comes() {
+        let (mut files, replies, dir) = files_in_temp_dir("long");
+        // With the folder, this is also more than Windows takes in most paths.
+        let longest = "x".repeat(255);
+        assert!(drop_stores(&mut files, &replies, &longest));
+        // Its number makes the second one longer.
+        for name in [&longest, &"x".repeat(256)] {
+            files.handle(FileRecord::Drop {
+                files: vec![dropped(1, 4, name)],
+            });
+            let refused = take(&replies);
+            assert!(
+                matches!(
+                    refused[..],
+                    [FileReply::Done {
+                        status: FileStatus::Failed,
+                        ..
+                    }]
+                ),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(names_in(&dir), [longest]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn others_may_read_a_received_file_as_any_new_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut files, replies, dir) = files_in_temp_dir("mode");
+        assert!(drop_stores(&mut files, &replies, "received.txt"));
+        fs::write(dir.join("own.txt"), b"").unwrap();
+        let mode = |name| fs::metadata(dir.join(name)).unwrap().permissions().mode();
+        assert_eq!(mode("received.txt"), mode("own.txt"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -738,9 +859,9 @@ mod tests {
         files.handle(FileRecord::Drop {
             files: vec![dropped(1, 8, "a.bin")],
         });
-        assert!(dir.join("a.bin").exists());
+        assert_eq!(names_in(&dir), ["partial"]);
         drop(files);
-        assert!(!dir.join("a.bin").exists());
+        assert!(names_in(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

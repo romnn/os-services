@@ -198,11 +198,11 @@ fn serve_viewers(
         eprintln!("direct: {peer} connected");
         poll.registry()
             .register(connection.socket.get_mut(), SIGNALS, Interest::READABLE)?;
-        let served = viewer::Viewer::new(connection, udp, threads)
-            .and_then(|viewer| viewer.run(poll, arrivals, &mut next, shutdown));
-        if let Err(error) = served {
-            eprintln!("direct: {peer} disconnected: {error}");
-        }
+        let reason = match viewer::Viewer::new(connection, udp, threads) {
+            Ok(viewer) => viewer.run(poll, arrivals, &mut next, shutdown),
+            Err(error) => error.to_string(),
+        };
+        eprintln!("direct: {peer} disconnected: {reason}");
     }
     Ok(())
 }

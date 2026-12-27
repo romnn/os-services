@@ -14,22 +14,29 @@ extern "C" {
 /// Asks for both, and says what is missing. The user is at the Mac when the
 /// service starts for the first time, and maybe not when a viewer connects.
 pub fn ask() {
-    for missing in [screen(), input()].into_iter().filter_map(Result::err) {
+    let missing = [screen(), input()].into_iter().filter_map(Result::err);
+    let missing: Vec<_> = missing.collect();
+    if missing.is_empty() {
+        return;
+    }
+    for missing in missing {
         eprintln!("direct: {missing}");
     }
+    eprintln!(
+        "direct: in System Settings, turn on the app that macOS names: IP-KVM OS Services, or the \
+         terminal that you started it in. Then start it again. Up to macOS 13, the list for the \
+         screen is called Screen Recording"
+    );
 }
 
 /// An error while this program may not capture the screen. The first one makes
-/// macOS ask the user.
+/// macOS ask the user. It is short enough for a viewer to get all of it.
 pub fn screen() -> Result<(), String> {
     if screen_recording::granted() {
         return Ok(());
     }
     screen_recording::request_once();
-    Err(missing(
-        "see the screen",
-        "Screen & System Audio Recording (up to macOS 13 Screen Recording)",
-    ))
+    Err(missing("see the screen", "Screen & System Audio Recording"))
 }
 
 /// An error while this program may not post events of the keyboard and the
@@ -54,9 +61,5 @@ pub fn input() -> Result<(), String> {
 /// What to say while this program cannot do `what`, which a pane of the
 /// settings allows.
 fn missing(what: &str, pane: &str) -> String {
-    format!(
-        "macOS does not let this program {what} yet. In System Settings > Privacy & Security > \
-         {pane}, turn on the app that macOS names: IP-KVM OS Services, or the terminal that you \
-         started it in. Then start it again"
-    )
+    format!("macOS does not let this program {what} yet. Allow it in Privacy & Security > {pane}")
 }

@@ -5,6 +5,10 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::error::Error;
+use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+/// The most that the reason in a close frame can have, in bytes.
+const LONGEST_REASON: usize = 123;
 
 /// A message from the viewer.
 #[derive(Debug, PartialEq, Eq)]
@@ -51,6 +55,20 @@ pub fn answer(sdp: &str) -> String {
     json!({"type": "answer", "data": STANDARD.encode(description)}).to_string()
 }
 
+/// The end of the connection for this reason, which the viewer shows. Advice
+/// after a semicolon is left out where it does not fit, since half a command
+/// helps nobody. The log has it.
+pub fn end(reason: &str) -> CloseFrame {
+    let mut shown = &reason[..reason.floor_char_boundary(LONGEST_REASON)];
+    if shown.len() < reason.len() {
+        shown = shown.rsplit_once("; ").map_or(shown, |(why, _)| why);
+    }
+    CloseFrame {
+        code: CloseCode::Error,
+        reason: shown.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +79,17 @@ mod tests {
         assert_eq!(message["type"], "device-metadata");
         assert_eq!(message["data"]["source"], "guest");
         assert!(message["data"]["deviceVersion"].is_string());
+    }
+
+    #[test]
+    fn the_end_says_as_much_as_a_close_frame_holds() {
+        let reason = "no display shows a picture";
+        assert_eq!(end(reason).reason.as_str(), reason);
+        // A character of two bytes would be cut in half.
+        let long = format!("{}ü and more", "x".repeat(LONGEST_REASON - 1));
+        assert_eq!(end(&long).reason.as_str(), "x".repeat(LONGEST_REASON - 1));
+        let advice = format!("{reason}; run this: {long}");
+        assert_eq!(end(&advice).reason.as_str(), reason);
     }
 
     #[test]
