@@ -292,8 +292,13 @@ struct KmsMemory {
       const int ret = lib->grab_desc(capture.ctx, &desc, &frame);
       if (ret == 0) {
         rows = mappings.find(desc);
-        if (rows.data)
+        if (rows.data) {
+          frame.data = const_cast<uint8_t *>(rows.data);
+          frame.stride = uint32_t(rows.stride);
+          capture.cut(frame);
+          rows.data = static_cast<const uint8_t *>(frame.data);
           return 0;
+        }
         lib->frame_release(capture.ctx, &frame);
       } else if (ret != -ENOTSUP) {
         log_drmtap_error(lib, capture.ctx, "drmtap grab failed");
@@ -307,6 +312,7 @@ struct KmsMemory {
       log_drmtap_error(lib, capture.ctx, "drmtap mapped grab failed");
       return ret;
     }
+    capture.cut(frame);
     rows = {static_cast<const uint8_t *>(frame.data), frame.stride};
     if (is_xrgb(frame.format))
       return 0;
@@ -346,7 +352,7 @@ struct KmsMemory {
     Rows rows = {};
     const int ret = grab(frame, rows);
     const uint32_t width = frame.width, height = frame.height;
-    const KmsOpenFailure grabbed = check_first_grab(ret, frame);
+    const KmsOpenFailure grabbed = check_first_grab(ret, width, height);
     if (ret == 0)
       capture.lib->frame_release(capture.ctx, &frame);
     if (grabbed != KMS_OPENED)

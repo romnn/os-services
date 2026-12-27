@@ -513,7 +513,8 @@ impl Place {
         target: &CaptureTarget,
     ) -> Result<Option<Self>, Box<dyn Error>> {
         connection.randr_query_version(1, 5)?.reply()?;
-        let changes = NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE;
+        let changes =
+            NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE | NotifyMask::SCREEN_CHANGE;
         connection.randr_select_input(root, changes)?;
         let output = match target {
             CaptureTarget::X11 { output } => Some(output.clone()),
@@ -544,6 +545,73 @@ impl Place {
         }
         let shown = self.shown.filter(|shown| !(self.scanout && shown.turned));
         Ok(shown.map(|shown| shown.area))
+    }
+}
+
+/// Which positions of the KVM's mouse reach a scanout of the X server.
+pub struct ScanoutReach {
+    connection: RustConnection,
+    root: u32,
+    place: Place,
+    /// None while the display is off or turned.
+    reach: Option<Reach>,
+}
+
+impl ScanoutReach {
+    /// None when the X screen has no such output.
+    pub fn follow(target: &CaptureTarget) -> Result<Option<Self>, Box<dyn Error>> {
+        let (connection, screen) = x11rb::connect(None)?;
+        let root = connection.setup().roots[screen].root;
+        let Some(place) = Place::follow(&connection, root, target)? else {
+            return Ok(None);
+        };
+        let mut scanout = Self {
+            connection,
+            root,
+            place,
+            reach: None,
+        };
+        scanout.read()?;
+        Ok(Some(scanout))
+    }
+
+    /// The positions, as of the events that arrived.
+    pub fn reach(&mut self) -> Option<Reach> {
+        if let Err(error) = self.take_events() {
+            if self.reach.take().is_some() {
+                eprintln!("the X server no longer tells of its displays: {error}");
+            }
+        }
+        self.reach
+    }
+
+    fn take_events(&mut self) -> Result<(), Box<dyn Error>> {
+        let mut changed = false;
+        while let Some(event) = self.connection.poll_for_event()? {
+            match event {
+                Event::RandrNotify(event) => self.place.take(&event),
+                Event::RandrScreenChangeNotify(_) => {}
+                _ => continue,
+            }
+            changed = true;
+        }
+        if changed {
+            self.read()?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<(), Box<dyn Error>> {
+        let area = self.place.area(&self.connection)?;
+        let screen = self.connection.get_geometry(self.root)?.reply()?;
+        let desktop = Area {
+            x: 0,
+            y: 0,
+            width: screen.width.into(),
+            height: screen.height.into(),
+        };
+        self.reach = area.and_then(|area| Reach::new(area, desktop));
+        Ok(())
     }
 }
 

@@ -49,8 +49,9 @@ class CursorVpp {
     return 0;
   }
 
+  // Draws the part `part` of a scanout over `output`, with the cursor.
   int compose(AVFrame *input, AVFrame *prime, AVFrame *output,
-              const drmtap_cursor_info &cursor) {
+              const KmsPart &part, const drmtap_cursor_info &cursor) {
     av_frame_unref(output);
     int ret = av_hwframe_get_buffer(frames, output, 0);
     if (ret < 0)
@@ -59,6 +60,8 @@ class CursorVpp {
       return ret;
 
     VASurfaceID desktop_surface = surface(input);
+    VARectangle desktop = {int16_t(part.x), int16_t(part.y),
+                           uint16_t(part.width), uint16_t(part.height)};
     av_frame_unref(rgb);
     auto scanout = reinterpret_cast<AVDRMFrameDescriptor *>(prime->data[0]);
     const bool shown = cursor.visible && cursor.pixels && cursor.width && cursor.height;
@@ -67,13 +70,13 @@ class CursorVpp {
     if (shown || has_auxiliary_planes(scanout)) {
       if ((ret = av_hwframe_get_buffer(rgb_frames, rgb, 0)) < 0)
         return ret;
-      if (!gl.compose(display, scanout, surface(rgb), input->width, input->height, cursor)) {
+      if (!gl.compose(display, scanout, input->width, input->height, part, surface(rgb), cursor)) {
         LOG_ERROR("scanout EGL composition failed");
         return AVERROR(EIO);
       }
       desktop_surface = surface(rgb);
+      desktop.x = desktop.y = 0;
     }
-    VARectangle desktop = {0, 0, uint16_t(input->width), uint16_t(input->height)};
     VAProcPipelineParameterBuffer params = {};
     params.surface = desktop_surface;
     params.surface_region = &desktop;

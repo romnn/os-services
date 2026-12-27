@@ -14,7 +14,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <array>
 #include <chrono>
+#include <optional>
 #include <vector>
 
 #include "drmtap.h"
@@ -107,14 +109,42 @@ void draw_cursor(uint8_t *out, int width, int height,
 // desktop's framebuffer follows it.
 constexpr uint32_t MIN_SCANOUT_SIDE = 128;
 
-// What the first grab of a display, with the result `ret`, says about it:
-// KMS_OPENED for the frame of a desktop, and otherwise why there is none.
-KmsOpenFailure check_first_grab(int ret, const drmtap_frame_info &frame);
+// The properties of a plane that are read, by the kernel's names.
+enum PlaneProperty { TYPE, CRTC_ID, FB_ID, CRTC_X, CRTC_Y, SRC_X, SRC_Y, SRC_W, SRC_H,
+                     PROPERTY_COUNT };
+using PlaneState = std::array<uint64_t, PROPERTY_COUNT>;
+
+// The planes of a device, and their properties.
+class PlaneStates {
+ public:
+  void open(int device);
+  // None on a driver without atomic modesetting, which does not have all of
+  // the properties.
+  std::optional<PlaneState> read(uint32_t plane) const;
+
+  std::vector<uint32_t> all;
+
+ private:
+  int fd = -1;
+  std::array<uint32_t, PROPERTY_COUNT> ids = {};
+};
+
+// The part of a framebuffer that a display shows. An X server has all its
+// displays in one framebuffer.
+struct KmsPart {
+  uint32_t x, y, width, height;
+};
+
+// What the first grab of a display, with the result `ret` and a picture of
+// this size, says about it: KMS_OPENED for a desktop, and otherwise why there
+// is none.
+KmsOpenFailure check_first_grab(int ret, uint32_t width, uint32_t height);
 
 // One grabbed scanout, held from the grab until KmsCapture::release.
 struct KmsFrame {
   drmtap_dmabuf_desc desc = {};
   drmtap_frame_info info = {};
+  KmsPart shown = {};
 };
 
 // A capture of one display. Its geometry, format and modifier are those of
@@ -123,11 +153,13 @@ struct KmsFrame {
 struct KmsCapture {
   const Drmtap *lib = nullptr;
   drmtap_ctx *ctx = nullptr;
-  // The CRTC behind the connector the capture was opened for; 0 when
-  // libdrmtap chose the display.
+  // The CRTC behind the connector the capture was opened for.
   uint32_t crtc_id = 0;
+  // The size of the picture, and of the framebuffer that has it.
   int width = 0;
   int height = 0;
+  int buffer_width = 0;
+  int buffer_height = 0;
   uint32_t fourcc = 0;
   uint64_t modifier = 0;
   // The modifier the pipeline was built with. While frames carry another, a
@@ -135,14 +167,17 @@ struct KmsCapture {
   uint64_t opened_modifier = 0;
   std::chrono::steady_clock::time_point next_frame;
   std::chrono::microseconds period{0};
+  PlaneStates planes;
+  // The plane with the desktop; 0 when its properties cannot be read.
+  uint32_t plane = 0;
 
   KmsCapture() = default;
   KmsCapture(const KmsCapture &) = delete;
   KmsCapture &operator=(const KmsCapture &) = delete;
   ~KmsCapture() { close(); }
 
-  // Opens a capture on `device`, of the CRTC behind `connector_id` when it
-  // is not 0, without a grab.
+  // Opens a capture on `device`, of the CRTC behind `connector_id`, or of the
+  // first that is active when it is 0, without a grab.
   KmsOpenFailure open_display(const char *device, uint32_t connector_id);
   // Opens a capture as open_display does, and grabs the first frame into
   // `first`. The first grab must succeed, with a frame of MIN_SCANOUT_SIDE or
@@ -153,8 +188,13 @@ struct KmsCapture {
   KmsOpenFailure open(const char *device, uint32_t connector_id,
                       KmsFrame &first);
   void close();
-  // Takes the geometry, format and modifier of `desc` as the pipeline's.
-  void adopt(const drmtap_dmabuf_desc &desc);
+  // Takes the geometry, format and modifier of `frame` as the pipeline's.
+  void adopt(const KmsFrame &frame);
+  // The part of a framebuffer of this size that the display shows now. Empty
+  // when it lies outside: the displays have changed since the grab.
+  KmsPart shown_part(uint32_t fb_width, uint32_t fb_height) const;
+  // Cuts a mapped frame to that part.
+  void cut(drmtap_frame_info &frame) const;
   // Grabs are paced at `fps`, starting now.
   void start_pacing(int fps);
   // A new rate takes effect at once: a frame due after one period of the
@@ -199,9 +239,9 @@ class KmsCursor {
   KmsCursor(const KmsCursor &) = delete;
   KmsCursor &operator=(const KmsCursor &) = delete;
 
-  // Finds the cursor planes of an open `capture`, for the cursor of its CRTC
-  // (0: the first CRTC with a cursor). On a driver without atomic plane
-  // properties, every read goes through libdrmtap.
+  // Finds the cursor planes of an open `capture`, for the cursor of its CRTC.
+  // On a driver without atomic plane properties, every read goes through
+  // libdrmtap.
   void open(const KmsCapture &capture);
   // The cursor as the scanout shows it now. `out.pixels` points into this
   // object and stays valid until the next read; `out` is not for
@@ -209,19 +249,11 @@ class KmsCursor {
   int read(const KmsCapture &capture, drmtap_cursor_info &out);
 
  private:
-  bool bound(uint64_t plane_crtc) const;
-  bool load_planes();
-  // The framebuffer, CRTC and position of `plane`.
-  bool plane_state(uint32_t plane, uint64_t &fb, uint64_t &plane_crtc,
-                   int32_t &x, int32_t &y);
   int fetch_image(const KmsCapture &capture);
 
-  // Borrowed from the capture. Without the plane queries it is -1.
-  int fd = -1;
-  uint32_t crtc = 0;
   // Every cursor plane of the device; the one last bound to the CRTC first.
+  // None when their properties cannot be read.
   std::vector<uint32_t> planes;
-  uint32_t prop_fb = 0, prop_crtc = 0, prop_x = 0, prop_y = 0;
   // The framebuffer the kept image came from, and when; 0 when none is kept.
   uint64_t image_fb = 0;
   std::chrono::steady_clock::time_point image_at;

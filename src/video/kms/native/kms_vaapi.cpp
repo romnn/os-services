@@ -140,7 +140,8 @@ void free_prime_descriptor(void *, uint8_t *data) {
 
 // A PRIME frames context and the filter graph and encoder behind it are
 // built off the first captured frame, whose format and modifier they carry.
-KmsOpenFailure build_frames(KmsEncoder *self, const drmtap_dmabuf_desc &desc) {
+KmsOpenFailure build_frames(KmsEncoder *self, const KmsFrame &frame) {
+  const drmtap_dmabuf_desc &desc = frame.desc;
   AVPixelFormat sw_format = drm_pixel_format(desc.format);
   if (sw_format == AV_PIX_FMT_NONE) {
     LOG_ERROR("scanout format " + std::to_string(desc.format) +
@@ -173,7 +174,7 @@ KmsOpenFailure build_frames(KmsEncoder *self, const drmtap_dmabuf_desc &desc) {
     log_av_error("PRIME frames init", ret);
     return KMS_PIPELINE_FAILED;
   }
-  self->capture.adopt(desc);
+  self->capture.adopt(frame);
   return KMS_OPENED;
 }
 
@@ -203,8 +204,8 @@ KmsOpenFailure build_graph(KmsEncoder *self) {
     return KMS_PIPELINE_FAILED;
   }
   params->format = AV_PIX_FMT_DRM_PRIME;
-  params->width = self->capture.width;
-  params->height = self->capture.height;
+  params->width = self->capture.buffer_width;
+  params->height = self->capture.buffer_height;
   params->time_base = av_make_q(1, 1000000);
   params->hw_frames_ctx = self->frames_ref;
   ret = av_buffersrc_parameters_set(self->source, params);
@@ -468,8 +469,8 @@ bool wrap_prime_frame(KmsEncoder *self, const drmtap_dmabuf_desc &desc,
   }
   frame->data[0] = reinterpret_cast<uint8_t *>(prime);
   frame->format = AV_PIX_FMT_DRM_PRIME;
-  frame->width = self->capture.width;
-  frame->height = self->capture.height;
+  frame->width = self->capture.buffer_width;
+  frame->height = self->capture.buffer_height;
   frame->hw_frames_ctx = av_buffer_ref(self->frames_ref);
   frame->pts = std::chrono::duration_cast<std::chrono::microseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
@@ -546,7 +547,7 @@ void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, const cha
   // everything is built here rather than off the first streamed frame: an
   // import or encoder this machine cannot do should fail the open, not frame
   // one.
-  *failure = build_frames(self, first.desc);
+  *failure = build_frames(self, first);
   if (*failure == KMS_OPENED) {
     self->output_width = self->capture.width;
     self->output_height = self->capture.height;
@@ -650,7 +651,7 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
   drmtap_cursor_info cursor = {};
   ret = self->capture.lib->get_cursor(self->capture.ctx, &cursor);
   if (ret >= 0)
-    ret = self->cursor.compose(self->vaapi_frame, self->prime_frame, self->composited_frame, cursor);
+    ret = self->cursor.compose(self->vaapi_frame, self->prime_frame, self->composited_frame, grabbed.shown, cursor);
   self->capture.lib->cursor_release(self->capture.ctx, &cursor);
   av_frame_unref(self->prime_frame);
   av_frame_unref(self->vaapi_frame);

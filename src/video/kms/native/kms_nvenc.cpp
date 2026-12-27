@@ -436,7 +436,7 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
   // import or encoder this machine cannot do should fail the open, not frame
   // one. Drawing the first frame proves that EGL imports the scanout.
   const char *node = self->capture.lib->render_node(self->capture.ctx);
-  self->capture.adopt(first.desc);
+  self->capture.adopt(first);
   self->width = self->capture.width;
   self->height = self->capture.height;
   if (!self->gl.init(node, 3) || !make_target(self)) {
@@ -444,7 +444,7 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
               " failed");
     *failure = KMS_PIPELINE_FAILED;
   } else {
-    switch (self->gl.draw_scanout(first.desc, self->target,
+    switch (self->gl.draw_scanout(first.desc, first.shown, self->target,
                                   self->capture.width, self->capture.height,
                                   drmtap_cursor_info{})) {
     case CursorGL::Drawn::Ok:
@@ -527,7 +527,7 @@ int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
   }
   self->cursor_missing = !drawable;
   CursorGL::Drawn drawn = self->gl.draw_scanout(
-      grabbed.desc, self->target, self->capture.width, self->capture.height,
+      grabbed.desc, grabbed.shown, self->target, self->capture.width, self->capture.height,
       drawable ? cursor : drmtap_cursor_info{});
   self->capture.release(grabbed);
   self->stages.mark(StageTimer::DRAW);
