@@ -1032,7 +1032,7 @@ mod tests {
     use str0m::{change::SdpAnswer, media::Direction};
     #[cfg(target_os = "linux")]
     use {
-        crate::{direct::video::FPS, video::kms::openh264::OpenH264},
+        crate::{direct::video::FPS, video::openh264::OpenH264},
         yuv::{YuvChromaSubsampling, YuvPlanarImageMut},
     };
 
@@ -1082,7 +1082,8 @@ mod tests {
         let mut encoder = OpenH264::new((width, height), FPS, MOST_KBPS as i32).unwrap();
         let sampling = YuvChromaSubsampling::Yuv420;
         let picture = YuvPlanarImageMut::alloc(width as u32, height as u32, sampling);
-        let picture = encoder.encode(&picture, true).unwrap().data;
+        let picture = encoder.encode(&picture.to_fixed(), false, true, Instant::now());
+        let picture = picture.unwrap().unwrap().data;
         // The parameters of the sequence start with the profile and the level.
         let start = [0, 0, 1, 0x67];
         let at = picture.windows(4).position(|bytes| bytes == start).unwrap();

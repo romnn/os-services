@@ -51,6 +51,10 @@ jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 # A dropped file until it is complete, and whether its folder is the home folder.
 tempfile = "3"
 same-file = "1"
+# Video without a GPU's encoder: the conversion of the picture, and Cisco's
+# OpenH264, which is built from source with nasm and linked into the program.
+yuv = "0.8"
+openh264-sys2 = "0.9"
 
 # The direct connection to a viewer (`--serve`): the WebSocket that sets it
 # up, the WebRTC peer, and the wait for both. str0m comes from a fork that
@@ -108,10 +112,6 @@ object = { version = "0.41", default-features = false, features = ["read_core", 
 # connection on zbus's own small runtime, without tokio; `zbus::block_on`
 # waits for each call.
 zbus = { version = "6", default-features = false, features = ["default-rt"] }
-# Video without a GPU's encoder: the conversion of the picture, and Cisco's
-# OpenH264, which is built from source with nasm and linked into the program.
-yuv = "0.8"
-openh264-sys2 = "0.9"
 # The keyboard and mouse that a viewer uses, as input devices of the kernel.
 evdev = "0.13"
 # The sound that the computer plays, and the viewer's microphone: the protocol
@@ -150,6 +150,9 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 nusb = { path = "vendor/nusb" }
 # The fork of str0m needs the matching one of its DTLS crate.
 dimpl = { git = "https://github.com/romnn/dimpl", rev = "8527a98032b76c3ccc6f455bc5256162b44d32a0" }
+# OpenH264 with its NEON assembly on Windows too, which takes clang-cl
+# (.cargo/config.toml).
+openh264-sys2 = { git = "https://github.com/romnn/openh264-rs", rev = "670b38154c2292654f224cf18a5d6ab9ef3c5b6a" }
 
 [profile.release]
 lto = true

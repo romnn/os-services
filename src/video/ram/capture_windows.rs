@@ -51,6 +51,8 @@ pub struct Source {
     origin: (i32, i32),
     /// The NV12 layout the encoder reads.
     encoder_layout: Nv12Layout,
+    /// `Configured::takes_idle`.
+    takes_idle: bool,
     clock: FrameClock,
     /// The last fresh frame: the pointer overlay draws on it, and a
     /// keyframe request on an idle desktop re-sends it.
@@ -79,6 +81,7 @@ impl Source {
             height: 0,
             origin: (0, 0),
             encoder_layout: configured.layout,
+            takes_idle: configured.takes_idle,
             clock: FrameClock::new(),
             last_frame: Vec::new(),
             cursor: CursorCompositor::new()?,
@@ -111,6 +114,7 @@ impl Source {
     /// The encoder changed: convert into its layout from the next frame on.
     pub fn set_configured(&mut self, configured: &Configured) {
         self.encoder_layout = configured.layout;
+        self.takes_idle = configured.takes_idle;
         self.restart();
     }
 
@@ -196,7 +200,7 @@ impl Source {
             capturer.frame_due();
         }
         let started = Instant::now();
-        let layout = self.layout();
+        let layout = self.encoder_layout;
         let grabbed = capturer
             .frame(
                 window.unwrap_or(FRAME_INTERVAL),
@@ -206,36 +210,33 @@ impl Source {
             .map_err(|err| format!("capture failed: {err}"))?;
         self.pointer_in_frame = capturer.pointer_in_frame();
         let (capture_us, capture_wait) = self.clock.pass(started);
-        let job = |nv12, capture_wait, convert, fresh, keyframe_resend| FrameJob {
-            nv12,
-            width: layout.width,
-            height: layout.height,
-            capture_us,
-            capture_wait,
-            convert,
-            fresh,
-            keyframe_resend,
-        };
+        let idle = FrameJob::idle(capture_us, capture_wait);
         match grabbed {
             Grab::Frame { convert } => {
-                let nv12 = self.fresh_frame(worker)?;
-                worker.submit(job(
-                    nv12,
-                    capture_wait.saturating_sub(convert),
+                worker.submit(FrameJob {
+                    nv12: Some(self.fresh_frame(worker)?),
+                    capture_wait: capture_wait.saturating_sub(convert),
                     convert,
-                    true,
-                    false,
-                ));
+                    fresh: true,
+                    ..idle
+                });
                 Ok(Captured::Frame)
             }
             Grab::Resized => Ok(Captured::DisplayChanged),
             Grab::Unchanged => {
                 self.clock.check_first_frame(!self.last_frame.is_empty())?;
                 match self.idle_frame(worker)? {
-                    Some(IdleFrame { nv12, resend }) => {
-                        worker.submit(job(nv12, capture_wait, Duration::ZERO, false, resend))
+                    Some(IdleFrame { nv12, resend }) => worker.submit(FrameJob {
+                        nv12: Some(nv12),
+                        keyframe_resend: resend,
+                        ..idle
+                    }),
+                    None => {
+                        worker.note_idle();
+                        if self.takes_idle {
+                            worker.submit(idle);
+                        }
                     }
-                    None => worker.note_idle(),
                 }
                 Ok(Captured::Idle)
             }
@@ -274,14 +275,6 @@ impl Source {
         self.cursor.reset();
     }
 
-    fn layout(&self) -> Nv12Layout {
-        Nv12Layout {
-            width: self.width,
-            height: self.height,
-            ..self.encoder_layout
-        }
-    }
-
     /// The fresh frame that the capturer wrote into the cached NV12 frame,
     /// with the pointer drawn, in a recycled buffer.
     fn fresh_frame(&mut self, worker: &Worker) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -291,7 +284,7 @@ impl Source {
             self.cursor.invalidate();
             nv12.extend_from_slice(&self.last_frame);
         } else {
-            let (layout, origin) = (self.layout(), self.origin);
+            let (layout, origin) = (self.encoder_layout, self.origin);
             self.cursor
                 .draw(true, layout, origin, &mut self.last_frame, |frame| {
                     nv12.extend_from_slice(frame)
@@ -332,7 +325,7 @@ impl Source {
             nv12.extend_from_slice(frame);
             nv12
         };
-        let (layout, origin) = (self.layout(), self.origin);
+        let (layout, origin) = (self.encoder_layout, self.origin);
         let redrawn = if self.pointer_in_frame {
             None
         } else {

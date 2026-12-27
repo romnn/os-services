@@ -13,7 +13,7 @@ use crate::protocol::{
     Transmit, VideoCodec, VideoConfig, VideoStatus, VIDEO_DISPLAY_UNAVAILABLE,
 };
 #[cfg(not(target_os = "linux"))]
-use crate::video::ram::{EncoderCodecs, FrameJob, FrameMailbox};
+use crate::video::ram::{FrameJob, FrameMailbox};
 use crate::video::{Configured, EncoderRequest, Pipeline, PlatformPipeline, QualityTarget};
 use std::{
     collections::VecDeque,
@@ -106,8 +106,6 @@ type Reply<T> = mpsc::Sender<Result<T, WorkerFailure>>;
 
 /// What the streaming thread asks the video pipeline to do.
 enum VideoCommand {
-    #[cfg(not(target_os = "linux"))]
-    AttachCodecs(EncoderCodecs),
     /// Creates the encoder for a display and announces the stream.
     Configure {
         request: EncoderRequest,
@@ -369,8 +367,6 @@ impl Wire {
 
     fn handle_video(&mut self, command: VideoCommand, video: &mut PlatformPipeline) {
         match command {
-            #[cfg(not(target_os = "linux"))]
-            VideoCommand::AttachCodecs(codecs) => video.attach(codecs),
             VideoCommand::Configure { request, reply } => {
                 let _ = reply.send(video.configure(request, self));
             }
@@ -515,11 +511,6 @@ impl Worker {
 
     pub fn register(&self, registration: Registration) {
         self.replier.send(Command::Register(registration));
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub fn attach_codecs(&self, codecs: EncoderCodecs) {
-        self.video(VideoCommand::AttachCodecs(codecs));
     }
 
     pub fn request_keyframe(&self) {
@@ -686,7 +677,7 @@ impl Drop for Worker {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 impl Wire {
     /// A wire on `tx` with no worker thread, and the replier that feeds it.
     /// The tests and the KMS capture test drive a pipeline on it.
@@ -705,6 +696,8 @@ impl Wire {
         };
         let replier = ServiceReplier {
             commands,
+            #[cfg(not(target_os = "linux"))]
+            frames: Arc::default(),
             queued_output,
         };
         (wire, replier)
