@@ -239,7 +239,7 @@ for i in "${!displays[@]}"; do
   # The name is in JSON there, where a backslash is two.
   [[ $offered == *"\"${name//\\/\\\\}\""* ]] || fail "the service does not name $name"
   ask show "$name"
-  hear '^video on=true size (.*)'
+  hear '^video on=true size ([0-9x]+)'
   [[ ${BASH_REMATCH[1]} == "${width}x$height" ]] ||
     fail "the service says ${BASH_REMATCH[1]} of $name, which has ${width}x$height"
   hear '^stream begins, flags 3$'

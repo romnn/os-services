@@ -182,7 +182,7 @@ func (k *kvm) handle(id messageID, payload []byte) {
 	case videoStatus:
 		k.begins = payload[3] == 1
 		on, failure := payload[0] == 1, number(28)
-		report("video on=%t size %dx%d", on, number(4), number(8))
+		report("video on=%t size %dx%d at %d fps", on, number(4), number(8), number(12))
 		if failure != 0 || k.playing && !on {
 			report("error: the video ended, or did not begin: %d", failure)
 		}
