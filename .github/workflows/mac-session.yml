@@ -1,14 +1,25 @@
 # Runs whole sessions of `--serve` on GitHub's Mac with the viewer's client, and
-# says of each thing that a viewer does whether it works. It blocks nothing.
+# says of each thing that a viewer does whether it works. GitHub has few Macs, so
+# it runs only for what is about the Mac.
 name: Mac session
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '23 2 * * *'
+  pull_request:
+    paths:
+      - src/macos/**
+      - src/**/macos.rs
+      - src/**/*_macos.rs
+      - src/direct/**
+      - tools/mac-session/**
+      - .github/workflows/mac-session.yml
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   # Named as in build.yml, whose cache of the crates this one restores: the name

@@ -111,6 +111,96 @@ jobs:
           name: windows-${{ matrix.arch }}
           path: dist/*
 
+  # A whole session of the KVM mode, with tools/standin as the KVM. A release
+  # would only repeat what main showed.
+  linux-session:
+    needs: linux
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-x86_64
+          path: dist
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+          sudo chown "$USER" /dev/kvm
+      - name: Run the session
+        run: |
+          (cd tools && CGO_ENABLED=0 go build -o "$RUNNER_TEMP/standin" ./standin)
+          tools/standin/machine.sh dist/*.AppImage "$RUNNER_TEMP/standin" "$RUNNER_TEMP/session"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: session-linux
+          path: ${{ runner.temp }}/session
+
+  windows-session:
+    needs: windows
+    if: github.ref_type != 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            arch: x86_64
+            usbip: USBip-0.9.8.1-x64.exe
+            checksum: 38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a
+          - runner: windows-11-arm
+            arch: arm64
+            usbip: USBip-0.9.8.1-arm64.exe
+            checksum: cab7ff97f79275eeb5c5b8bb2eb3111ff6b6c4eead07d9bec9be5bd1e3a35800
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      MSYS_NO_PATHCONV: 1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist
+      - name: Unpack the service, and install FFmpeg and usbip
+        run: |
+          mkdir programs && cd programs
+          7z e ../dist/*-setup.exe ipkvm-os-services.exe
+          download() {
+            curl -fsSL --retry 5 -o "$1" "https://github.com/$2"
+            echo "$3  $1" | sha256sum --check
+          }
+          download ffmpeg.7z GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z \
+            835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
+          7z e -r ffmpeg.7z ffmpeg.exe ffprobe.exe
+          download usbip-setup.exe 'vadimgrn/usbip-win2/releases/download/v.0.9.8.1/${{ matrix.usbip }}' \
+            '${{ matrix.checksum }}'
+          ./usbip-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          cygpath -w "$PWD" '/c/Program Files/USBip' >> "$GITHUB_PATH"
+      - name: Keep the display on, and ask no new user about privacy
+        run: |
+          powercfg /change monitor-timeout-ac 0
+          reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE' /v DisablePrivacyExperience /t REG_DWORD /d 1 /f
+      - name: Run the session
+        timeout-minutes: 15
+        run: |
+          (cd tools && go build -o ../programs/standin.exe ./standin)
+          tools/standin/check.sh programs/ipkvm-os-services.exe programs/standin.exe "$RUNNER_TEMP/session"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: session-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/session
+
   macos:
     # A pull request does not wait for one of GitHub's Macs with an Intel
     # processor, which can take hours to start.

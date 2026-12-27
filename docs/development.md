@@ -129,6 +129,6 @@ Then put `certificate.p12` and its password into your password manager, and dele
 | Tool | Use it to |
 |---|---|
 | [e2e](../tools/e2e/README.md) | Test a build end to end on real computers through a real KVM. |
-| [standin](../tools/standin) | Test a whole KVM session without a KVM, each night on Windows and Linux and when the workflow **Stand-in session** is started by hand. On a Linux computer, `machine.sh` runs it in a virtual machine. |
-| [mac-session](../tools/mac-session/session.py) | Run whole sessions of `--serve` on GitHub's Mac with the viewer's client, each night and when the workflow **Mac session** is started by hand. |
+| [standin](../tools/standin) | Test a whole KVM session without a KVM. CI does it after each build, on Windows and Linux. On a Linux computer, `machine.sh` runs it in a virtual machine. |
+| [mac-session](../tools/mac-session/session.py) | Run whole sessions of `--serve` on GitHub's Mac with the viewer's client, for each pull request that changes the code for the Mac and when the workflow **Mac session** is started by hand. |
 | [perf](../tools/perf/README.md) | Measure the frame rate, the stage times and the key-to-video latency of a build, with the same lab file as e2e. |
