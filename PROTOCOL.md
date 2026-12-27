@@ -623,7 +623,7 @@ The file service sends files from the browser to the target. The sender writes t
 - Capabilities without the receive bit withdraw the service, and the KVM fails every open transfer.
 - The KVM gives each transfer an ID that is non-zero and unique in the session.
 - The sender writes the files of a drop one at a time, in order. If a file with the name already exists, it selects a name that is not in use.
-- The sender ends a transfer with Failed, and writes nothing, if the target would not store the name as a file with exactly that name in the folder. Examples are a name with a bidirectional embedding, override or isolate character, and on Windows a name with `:`, a name that ends with `.` or a space, and a device name such as `NUL`.
+- The sender ends a transfer with Failed, and writes nothing, if the target would not store the name as a file with exactly that name in the folder. Examples are a name that is too long for the folder, a name with a bidirectional embedding, override or isolate character, and on Windows a name with one of `< > : " | ? *`, a name that ends with `.` or a space, and a device name such as `NUL`.
 - The sender sends `file.ready` one time for each transfer, after it creates the file. For a file of size 0, `file.done` follows immediately.
 - Credit is cumulative. It starts at the value in `file.ready`, and each `file.credit` adds to it. The sender offers 512 KiB, and returns credit as it writes.
 - A chunk has at most 65,524 data bytes and a non-zero `transfer_id`. A chunk that breaks either rule is invalid, and the sender ends the session.

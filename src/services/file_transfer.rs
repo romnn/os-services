@@ -25,6 +25,7 @@ struct Active {
     name: String,
     size: u64,
     file: NamedTempFile,
+    dir: PathBuf,
     received: u64,
     credit: Credit,
 }
@@ -115,10 +116,11 @@ impl Files {
                     if !storable(&next.name) {
                         return Err("this computer cannot store a file with that name".into());
                     }
-                    create(dir).map_err(|err| err.to_string())
+                    let file = create(dir, &next.name).map_err(|err| err.to_string())?;
+                    Ok((file, dir.to_owned()))
                 });
-            let file = match created {
-                Ok(file) => file,
+            let (file, dir) = match created {
+                Ok(created) => created,
                 Err(err) => {
                     eprintln!("ipkvm-os-services: could not create {}: {err}", next.name);
                     self.done(next.transfer_id, Err(FileStatus::Failed));
@@ -135,6 +137,7 @@ impl Files {
                 name: next.name,
                 size: next.size,
                 file,
+                dir,
                 received: 0,
                 credit: Credit::new(),
             };
@@ -195,9 +198,15 @@ impl Files {
 
     /// Saves a complete file, deletes one that is not, and reports it.
     fn end(&self, active: Active, status: FileStatus) {
-        let Active { id, name, file, .. } = active;
+        let Active {
+            id,
+            name,
+            file,
+            dir,
+            ..
+        } = active;
         let saved = match status {
-            FileStatus::Ok => save(file, &name).map_err(|err| {
+            FileStatus::Ok => save(file, &dir, &name).map_err(|err| {
                 eprintln!("ipkvm-os-services: could not save {name}: {err}");
                 FileStatus::Failed
             }),
@@ -294,38 +303,48 @@ fn storable_on_windows(name: &str) -> bool {
     !name.contains(refused) && !name.ends_with(['.', ' ']) && !device
 }
 
-/// Creates a file for what arrives. It is deleted unless it is saved.
-fn create(dir: &Path) -> io::Result<NamedTempFile> {
+/// Creates a file in `dir` for what arrives. It is deleted unless it is saved.
+/// An error when the folder takes no file of that name, such as one that is too
+/// long: only the folder knows how it counts, and asking creates nothing.
+fn create(dir: &Path, name: &str) -> io::Result<NamedTempFile> {
+    for name in names(name) {
+        if !dir.join(name).try_exists()? {
+            break;
+        }
+    }
     let mut builder = tempfile::Builder::new();
     // It stays when the service is killed, and then tells who left it there.
     builder.prefix("IP-KVM OS Services ").suffix(".part");
     // As for any new file, the user's umask says who may read it.
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-    builder.tempfile_in(dir)
+    // Windows takes a path of more than 260 characters only in the form that
+    // this gives.
+    builder.tempfile_in(dir.canonicalize()?)
 }
 
-/// Gives a complete file its name in the same folder, or the first
-/// "name (n)" that does not exist yet.
-fn save(mut file: NamedTempFile, name: &str) -> Result<PathBuf, String> {
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
-        _ => (name, None),
-    };
-    for attempt in 0..1000u32 {
-        let candidate = match (attempt, extension) {
-            (0, _) => name.to_owned(),
-            (n, Some(ext)) => format!("{stem} ({}).{ext}", n + 1),
-            (n, None) => format!("{stem} ({})", n + 1),
-        };
-        let path = file.path().with_file_name(candidate);
-        match file.persist_noclobber(&path) {
-            Ok(_) => return Ok(path),
+/// Gives a complete file its name in `dir`, or the first other one that does
+/// not exist yet.
+fn save(mut file: NamedTempFile, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    for name in names(name) {
+        let path = file.path().with_file_name(&name);
+        match file.persist_noclobber(path) {
+            Ok(_) => return Ok(dir.join(name)),
             Err(taken) if taken.error.kind() == io::ErrorKind::AlreadyExists => file = taken.file,
-            Err(err) => return Err(format!("{}: {}", path.display(), err.error)),
+            Err(err) => return Err(err.error.to_string()),
         }
     }
-    Err(format!("too many files named {name}"))
+    Err("too many files have that name".into())
+}
+
+/// The names for a file: its own, and then "name (2)" and so on.
+fn names(name: &str) -> impl Iterator<Item = String> + '_ {
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    let numbered = (2..=1000).map(move |n| format!("{stem} ({n}){extension}"));
+    std::iter::once(name.to_owned()).chain(numbered)
 }
 
 #[cfg(test)]
@@ -488,7 +507,7 @@ mod tests {
             (".env", ".env"),
             (".env", ".env (2)"),
         ] {
-            let path = save(create(&dir).unwrap(), name).unwrap();
+            let path = save(create(&dir, name).unwrap(), &dir, name).unwrap();
             assert_eq!(path, dir.join(stored));
         }
         let _ = fs::remove_dir_all(&dir);
@@ -792,6 +811,33 @@ mod tests {
             path,
         };
         assert_eq!(take(&replies), [done]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_that_is_too_long_is_refused_before_the_file_comes() {
+        let (mut files, replies, dir) = files_in_temp_dir("long");
+        // With the folder, this is also more than Windows takes in most paths.
+        let longest = "x".repeat(255);
+        assert!(drop_stores(&mut files, &replies, &longest));
+        // Its number makes the second one longer.
+        for name in [&longest, &"x".repeat(256)] {
+            files.handle(FileRecord::Drop {
+                files: vec![dropped(1, 4, name)],
+            });
+            let refused = take(&replies);
+            assert!(
+                matches!(
+                    refused[..],
+                    [FileReply::Done {
+                        status: FileStatus::Failed,
+                        ..
+                    }]
+                ),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(names_in(&dir), [longest]);
         let _ = fs::remove_dir_all(&dir);
     }
 
