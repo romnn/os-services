@@ -55,9 +55,14 @@ pub fn answer(sdp: &str) -> String {
     json!({"type": "answer", "data": STANDARD.encode(description)}).to_string()
 }
 
-/// The end of the connection for this reason, which the viewer shows.
+/// The end of the connection for this reason, which the viewer shows. Advice
+/// after a semicolon is left out where it does not fit, since half a command
+/// helps nobody. The log has it.
 pub fn end(reason: &str) -> CloseFrame {
-    let shown = &reason[..reason.floor_char_boundary(LONGEST_REASON)];
+    let mut shown = &reason[..reason.floor_char_boundary(LONGEST_REASON)];
+    if shown.len() < reason.len() {
+        shown = shown.rsplit_once("; ").map_or(shown, |(why, _)| why);
+    }
     CloseFrame {
         code: CloseCode::Error,
         reason: shown.into(),
@@ -83,6 +88,8 @@ mod tests {
         // A character of two bytes would be cut in half.
         let long = format!("{}ü and more", "x".repeat(LONGEST_REASON - 1));
         assert_eq!(end(&long).reason.as_str(), "x".repeat(LONGEST_REASON - 1));
+        let advice = format!("{reason}; run this: {long}");
+        assert_eq!(end(&advice).reason.as_str(), reason);
     }
 
     #[test]
