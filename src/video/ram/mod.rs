@@ -11,7 +11,7 @@ mod capture;
 #[path = "capture_windows.rs"]
 mod capture;
 #[cfg(windows)]
-mod cursor;
+pub mod cursor;
 #[cfg(windows)]
 mod dxgi;
 mod encoder;

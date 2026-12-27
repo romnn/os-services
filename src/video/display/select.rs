@@ -2,7 +2,7 @@
 //! UI, or else the display whose EDID the KVM presents. A temporary display
 //! the desktop creates during a hotplug is never picked automatically.
 
-use super::{describe, find_online, Display};
+use super::{describe, Display};
 use std::{collections::HashSet, error::Error};
 
 pub struct DisplaySelector {
@@ -89,12 +89,19 @@ impl DisplaySelector {
         ))
     }
 
-    /// The selected display as it is now, or None while it is offline.
-    pub fn selected_display(&self) -> Result<Option<Display>, Box<dyn Error>> {
+    /// The selected display as it is now, or None while it is offline. Windows can
+    /// give its name to another display, so there it is selected again.
+    #[cfg(windows)]
+    pub fn selected_display(&mut self) -> Result<Option<Display>, Box<dyn Error>> {
+        self.select(Display::all()?)
+    }
+
+    #[cfg(not(windows))]
+    pub fn selected_display(&mut self) -> Result<Option<Display>, Box<dyn Error>> {
         let Some(name) = &self.selected else {
             return Ok(None);
         };
-        Ok(find_online(name)?)
+        Ok(super::find_online(name)?)
     }
 }
 

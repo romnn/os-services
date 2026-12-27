@@ -4,9 +4,11 @@
 //! GPU without the video processor reads BGRA back and converts on the CPU.
 //! GDI capture (BitBlt) is the fallback when duplication is unavailable or
 //! invalidated, and always converts on the CPU.
+//! `video::desktop` decides which of the two reads a display.
 
 use super::cursor::Surface;
 use crate::video::{
+    desktop::{self, Grab, Grabber, Monitor, Target},
     display::{Com, Display, Output},
     nv12::{
         pixels::{bgra_to_nv12, Rect, BGRA_BYTES},
@@ -21,7 +23,7 @@ use std::{
 use winapi::{
     shared::{
         dxgi::{IDXGIDevice, IDXGIResource},
-        dxgi1_2::{IDXGIOutputDuplication, DXGI_OUTDUPL_FRAME_INFO},
+        dxgi1_2::{IDXGIOutputDuplication, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO},
         dxgiformat::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12},
         dxgitype::{
             DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
@@ -29,9 +31,7 @@ use winapi::{
         },
         minwindef::{FALSE, TRUE},
         windef::{HDC, RECT},
-        winerror::{
-            DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT, HRESULT, S_OK,
-        },
+        winerror::{DXGI_ERROR_WAIT_TIMEOUT, HRESULT, S_OK},
     },
     um::{
         d3d11::{
@@ -70,115 +70,32 @@ const FRAME_STEP: Duration = Duration::from_micros(FRAME_INTERVAL.as_micros() as
 /// How long an early image waits past its time for a newer one.
 const EARLY_GRACE: Duration = Duration::from_micros(FRAME_INTERVAL.as_micros() as u64 / 4);
 
-/// What a capture pass got.
-pub enum Grab {
-    /// A new frame is in the NV12 buffer; converting it took `convert`.
-    Frame { convert: Duration },
-    /// The desktop did not change.
-    Unchanged,
-    /// The desktop no longer has the size of the display.
-    Resized,
-    /// The duplication can deliver no more frames: Windows invalidated it,
-    /// for example for the secure desktop or a mode change, or a rotated
-    /// display lost its GPU conversion. GDI captures from here on.
-    Invalidated,
-}
+/// The capture of one display of this computer.
+pub type Desktop = desktop::Desktop<Display>;
 
-/// The display a capturer reads, as GDI names it.
-#[derive(Clone)]
-pub struct Target {
-    name: Vec<u16>,
-    width: usize,
-    height: usize,
-}
+impl Monitor for Display {
+    type Gdi = Gdi;
+    type Dxgi = Duplication;
 
-pub enum Capturer {
-    Dxgi(Duplication, Target),
-    Gdi(Gdi),
-}
-
-impl Capturer {
-    /// Duplicates the display, or captures it through GDI when DXGI cannot.
-    pub fn dxgi(display: Display) -> io::Result<Self> {
-        let target = Target::of(&display);
-        match display.dxgi.as_ref() {
-            Some(output) => match Duplication::new(output, target.width, target.height) {
-                Ok(duplication) => return Ok(Self::Dxgi(duplication, target)),
-                Err(err) => eprintln!("DXGI duplication failed ({err}); capturing through GDI"),
-            },
-            None => eprintln!(
-                "DXGI does not list {}; capturing through GDI",
-                display.name()
-            ),
-        }
-        Gdi::new(target).map(Self::Gdi)
-    }
-
-    /// Duplicates the display, or None when DXGI cannot, without a log
-    /// line: a retry during a lock screen fails once a second.
-    pub fn try_dxgi(display: &Display) -> Option<Self> {
-        let target = Target::of(display);
-        let duplication =
-            Duplication::new(display.dxgi.as_ref()?, target.width, target.height).ok()?;
-        Some(Self::Dxgi(duplication, target))
-    }
-
-    pub fn is_dxgi(&self) -> bool {
-        matches!(self, Self::Dxgi(..))
-    }
-
-    /// Captures the display through GDI. The first frame is always
-    /// delivered, even when the desktop has not changed.
-    pub fn gdi(display: &Display) -> io::Result<Self> {
-        Gdi::new(Target::of(display)).map(Self::Gdi)
-    }
-
-    /// Captures the same display through GDI from the next pass on.
-    pub fn switch_to_gdi(&mut self) -> io::Result<()> {
-        let target = match self {
-            Self::Dxgi(_, target) => target.clone(),
-            Self::Gdi(gdi) => gdi.target.clone(),
-        };
-        *self = Self::Gdi(Gdi::new(target)?);
-        Ok(())
-    }
-
-    /// Windows drew the pointer into the frame itself, as it does when it
-    /// renders the pointer in software. Never true on GDI, whose frames
-    /// have no pointer.
-    pub fn pointer_in_frame(&self) -> bool {
-        matches!(self, Self::Dxgi(duplication, _) if duplication.pointer_in_frame)
-    }
-
-    /// The next image is not early: the caller waited for its time.
-    pub fn frame_due(&mut self) {
-        if let Self::Dxgi(duplication, _) = self {
-            duplication.due = Instant::now();
+    fn target(&self) -> Target {
+        Target {
+            name: self.name(),
+            origin: self.origin(),
+            size: (self.width(), self.height()),
         }
     }
 
-    /// Waits up to `timeout` for a new frame and writes it into `nv12` in
-    /// `layout`; `nv12` is touched only for a new frame.
-    pub fn frame(
-        &mut self,
-        timeout: Duration,
-        layout: &Nv12Layout,
-        nv12: &mut Vec<u8>,
-    ) -> io::Result<Grab> {
-        match self {
-            Self::Dxgi(duplication, _) => duplication.frame(timeout, layout, nv12),
-            Self::Gdi(gdi) => gdi.frame(timeout, layout, nv12),
-        }
+    fn gdi(target: &Target) -> io::Result<Gdi> {
+        Gdi::new(target)
     }
-}
 
-impl Target {
-    fn of(display: &Display) -> Self {
-        Self {
-            name: display.wide_name(),
-            width: display.width(),
-            height: display.height(),
-        }
+    fn duplicate(&self) -> io::Result<Duplication> {
+        let output = self
+            .dxgi
+            .as_ref()
+            .ok_or_else(|| io::Error::other(format!("DXGI does not list {}", self.name())))?;
+        Duplication::new(output, self.width(), self.height())
+            .map_err(|err| io::Error::other(format!("DXGI duplication failed ({err})")))
     }
 }
 
@@ -224,8 +141,13 @@ impl Duplication {
                 .output
                 .DuplicateOutput(device.as_ptr() as *mut IUnknown, out)
         })?;
+        // The rotation of the images that this duplication gives, which the
+        // display can have changed since it was listed.
+        let mut desc: DXGI_OUTDUPL_DESC = unsafe { mem::zeroed() };
+        unsafe { duplication.GetDesc(&mut desc) };
+        let rotation = desc.Rotation;
         let rotated = matches!(
-            output.rotation,
+            rotation,
             DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270
         );
         let source = if rotated {
@@ -233,26 +155,25 @@ impl Duplication {
         } else {
             (width as u32, height as u32)
         };
-        let converter =
-            match Converter::new(&device, &context, source, (width, height), output.rotation) {
-                Ok(converter) => Some(converter),
-                // The CPU conversion does not rotate; GDI captures a rotated
-                // display upright.
-                Err(err) if output.rotation >= DXGI_MODE_ROTATION_ROTATE90 => {
-                    return Err(io::Error::other(format!(
-                        "a rotated display needs the GPU NV12 conversion: {err}"
-                    )))
-                }
-                Err(err) => {
-                    eprintln!("no GPU NV12 conversion ({err}); converting on the CPU");
-                    None
-                }
-            };
+        let converter = match Converter::new(&device, &context, source, (width, height), rotation) {
+            Ok(converter) => Some(converter),
+            // The CPU conversion does not rotate; GDI captures a rotated
+            // display upright.
+            Err(err) if rotation >= DXGI_MODE_ROTATION_ROTATE90 => {
+                return Err(io::Error::other(format!(
+                    "a rotated display needs the GPU NV12 conversion: {err}"
+                )))
+            }
+            Err(err) => {
+                eprintln!("no GPU NV12 conversion ({err}); converting on the CPU");
+                None
+            }
+        };
         Ok(Self {
             device,
             context,
             duplication,
-            rotation: output.rotation,
+            rotation,
             source,
             converter,
             nv12_readback: None,
@@ -296,11 +217,10 @@ impl Duplication {
                     return self.deliver(&early, layout, nv12);
                 }
                 DXGI_ERROR_WAIT_TIMEOUT => return Ok(Grab::Unchanged),
-                DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_INVALID_CALL => return Ok(Grab::Invalidated),
                 result => check(result)?,
             }
             let resource = Com::new(resource);
-            let grab = self.grab(&info, resource, layout, nv12);
+            let grab = self.take_image(&info, resource, layout, nv12);
             unsafe { self.duplication.ReleaseFrame() };
             if let Some(grab) = grab? {
                 return Ok(grab);
@@ -309,7 +229,7 @@ impl Duplication {
     }
 
     /// The acquired image as a frame, or None when it came too soon.
-    fn grab(
+    fn take_image(
         &mut self,
         info: &DXGI_OUTDUPL_FRAME_INFO,
         resource: Option<Com<IDXGIResource>>,
@@ -386,7 +306,9 @@ impl Duplication {
                 .is_ok();
         if !on_gpu {
             if self.rotation >= DXGI_MODE_ROTATION_ROTATE90 {
-                return Ok(Grab::Invalidated);
+                return Err(io::Error::other(
+                    "a rotated display needs the GPU NV12 conversion",
+                ));
             }
             self.convert_on_cpu(texture, &desc, layout, nv12)?;
         }
@@ -454,6 +376,25 @@ impl Duplication {
         let bgra = mapped.bytes(pitch * layout.height);
         bgra_to_nv12(bgra, pitch, nv12, layout, Rect::whole(layout));
         Ok(())
+    }
+}
+
+impl Grabber for Duplication {
+    fn grab(
+        &mut self,
+        wait: Duration,
+        layout: &Nv12Layout,
+        nv12: &mut Vec<u8>,
+    ) -> io::Result<Grab> {
+        self.frame(wait, layout, nv12)
+    }
+
+    fn frame_due(&mut self) {
+        self.due = Instant::now();
+    }
+
+    fn pointer_in_frame(&self) -> bool {
+        self.pointer_in_frame
     }
 }
 
@@ -793,8 +734,10 @@ fn processor_rotation(rotation: DXGI_MODE_ROTATION) -> Option<D3D11_VIDEO_PROCES
 }
 
 /// GDI capture of one display into a top-down BGRA bitmap.
+/// It has no damage and no pointer, and its first picture always comes, also of
+/// a desktop that does not change.
 pub struct Gdi {
-    target: Target,
+    size: (usize, usize),
     screen: HDC,
     /// The bitmap that BitBlt copies the screen into.
     surface: Surface,
@@ -804,39 +747,42 @@ pub struct Gdi {
 }
 
 impl Gdi {
-    fn new(target: Target) -> io::Result<Self> {
+    fn new(target: &Target) -> io::Result<Self> {
+        let (width, height) = target.size;
         let mut surface = Surface::new()?;
-        surface.resize(target.width, target.height)?;
-        let screen =
-            unsafe { CreateDCW(target.name.as_ptr(), ptr::null(), ptr::null(), ptr::null()) };
+        surface.resize(width, height)?;
+        let name: Vec<u16> = target.name.encode_utf16().chain([0]).collect();
+        let screen = unsafe { CreateDCW(name.as_ptr(), ptr::null(), ptr::null(), ptr::null()) };
         if screen.is_null() {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
-            target,
+            size: target.size,
             screen,
             surface,
             last: Vec::new(),
         })
     }
+}
 
+impl Grabber for Gdi {
     /// GDI reports no damage, so an unchanged frame waits out `timeout`
     /// before the next pass compares again.
-    fn frame(
+    fn grab(
         &mut self,
         timeout: Duration,
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
     ) -> io::Result<Grab> {
         let started = Instant::now();
-        let (width, height) = (self.target.width as i32, self.target.height as i32);
+        let (width, height) = self.size;
         let copied = unsafe {
             BitBlt(
                 self.surface.dc(),
                 0,
                 0,
-                width,
-                height,
+                width as i32,
+                height as i32,
                 self.screen,
                 0,
                 0,
@@ -847,7 +793,7 @@ impl Gdi {
             return Err(io::Error::last_os_error());
         }
         unsafe { GdiFlush() };
-        let stride = self.target.width * BGRA_BYTES;
+        let stride = width * BGRA_BYTES;
         let bgra = self.surface.pixels();
         if self.last == *bgra {
             std::thread::sleep(timeout.saturating_sub(started.elapsed()));
