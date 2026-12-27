@@ -39,7 +39,7 @@ set -eux
 export DEBIAN_FRONTEND=noninteractive
 echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/retries
 apt-get -qq update
-apt-get -qq install --no-install-recommends dbus-user-session ffmpeg \
+apt-get -qq install --no-install-recommends dbus-user-session ffmpeg grim \
   libegl1 libgles2 libva-drm2 libva2 sway usbip wl-clipboard x11-xserver-utils xdotool xterm xwayland
 useradd --create-home --shell /bin/bash test
 echo 'test ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/test
