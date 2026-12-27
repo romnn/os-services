@@ -92,4 +92,5 @@ The test also writes the time of each stage of a frame every 5 seconds, in a lin
 |---|---|
 | [e2e](../tools/e2e/README.md) | Test a build end to end on real computers through a real KVM. |
 | [standin](../tools/standin) | Test a whole KVM session in a virtual machine, without a KVM. |
+| [mac-session](../tools/mac-session/session.py) | Run whole sessions of `--serve` on GitHub's Mac with the viewer's client, each night and when the workflow **Mac session** is started by hand. |
 | [perf](../tools/perf/README.md) | Measure the frame rate, the stage times and the key-to-video latency of a build, with the same lab file as e2e. |

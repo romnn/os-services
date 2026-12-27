@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Runs whole sessions of `--serve` on this Mac with the viewer's client, and
+says of each thing that a viewer does whether it works:
+
+    session.py SERVICE EXAMPLES MAC FOLDER
+
+SERVICE is the program, EXAMPLES the folder with the built examples of the
+viewer's client, and MAC the program from mac.swift. FOLDER gets the results,
+the logs, the recordings and the pictures.
+
+It uses the screen, the keyboard, the mouse and the clipboard, and locks the
+Mac at the end. So it is for a Mac that nobody uses, like GitHub's.
+
+Each check waits for a fact and never for a time, with a limit that is far more
+than it needs. What this Mac cannot do is not tested, and the line says why.
+"""
+
+import json
+import re
+import string
+import subprocess
+import sys
+import threading
+import time
+import wave
+from contextlib import contextmanager
+from pathlib import Path
+
+SERVICE, EXAMPLES, MAC, FOLDER = (Path(argument).resolve() for argument in sys.argv[1:])
+ADDRESS = "127.0.0.1:8080"
+LIMIT = 120
+# What macOS calls the reason that the display stays on for a viewer.
+ACTIVITY = "IP-KVM OS Services shows the screen"
+
+# USB usages of the keys on an American keyboard.
+CONTROL, SHIFT, OPTION, COMMAND = 224, 225, 226, 227
+KEYS = dict(zip(string.ascii_lowercase + "1234567890", range(4, 40), strict=True)) | {" ": 44}
+
+
+class Failed(Exception):
+    pass
+
+
+class NotTested(Exception):
+    pass
+
+
+def until(what, look, right):
+    """Looks until it is right, and returns what it saw then."""
+    deadline = time.monotonic() + LIMIT
+    while not right(seen := look()):
+        if time.monotonic() > deadline:
+            raise Failed(f"{what}, but after {LIMIT} s it is {str(seen)[-300:]}")
+        time.sleep(0.1)
+    return seen
+
+
+def run(*command, text=""):
+    """Runs a program to its end, and returns what it says."""
+    done = subprocess.run(command, input=text, capture_output=True, text=True, timeout=LIMIT)
+    with open(FOLDER / "commands.log", "a") as log:
+        print("$", *command, f"\n{done.stdout}{done.stderr}", file=log)
+    if done.returncode != 0:
+        raise Failed(f"{Path(command[0]).name} fails: {(done.stdout + done.stderr)[-300:]}")
+    return done.stdout
+
+
+class Program:
+    """A program that runs beside the checks, and the lines that it says."""
+
+    def __init__(self, name, *command):
+        self.name, self.lines = name, []
+        self.process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        )
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        with open(FOLDER / f"{self.name}.log", "a", buffering=1) as log:
+            for line in self.process.stdout:
+                log.write(line)
+                self.lines.append(line.rstrip("\n"))
+
+    def says(self, pattern, since=0):
+        """Waits for a line with this pattern, from number `since` on."""
+        until(
+            f"{self.name} should say {pattern!r}",
+            lambda: self.lines[since:],
+            lambda lines: any(re.search(pattern, line) for line in lines),
+        )
+
+    def tell(self, line):
+        self.process.stdin.write(line + "\n")
+
+    def end(self):
+        self.process.terminate()
+        self.process.wait(LIMIT)
+
+
+@contextmanager
+def controls():
+    """A viewer that uses the keyboard and the mouse."""
+    viewer = Program("input", EXAMPLES / "input", ADDRESS)
+    try:
+        viewer.says("^ready$")
+        yield viewer
+    finally:
+        # It leaves once it has nothing more to read.
+        viewer.process.stdin.close()
+        viewer.process.wait(LIMIT)
+
+
+def record(name):
+    """Records what a viewer sees, and returns the size of each picture and its
+    color where the window is."""
+    recording = FOLDER / f"{name}.h265"
+    run(EXAMPLES / "probe", ADDRESS, "5", recording)
+    return re.findall(r"^\d+x\d+ \w+$", run(MAC, "pictures", recording, FOLDER / f"{name}.png"), re.MULTILINE)
+
+
+def see_the_screen():
+    colors = {f"{here['size']} red", f"{here['size']} blue"}
+    until(f"the window should be {colors} in turn", lambda: set(record("screen")), lambda seen: seen >= colors)
+
+
+def point(viewer, x, y):
+    viewer.tell(f"move {x} {y}")
+    until(
+        f"the pointer should be at {x} {y}",
+        lambda: [float(number) for number in run(MAC, "pointer").split()],
+        # Half a point of rounding, on a screen of 768 lines.
+        lambda at: abs(at[0] - x) < 0.001 and abs(at[1] - y) < 0.001,
+    )
+
+
+def move_the_pointer():
+    with controls() as viewer:
+        point(viewer, 0.1, 0.2)
+        point(viewer, 0.9, 0.8)
+
+
+def click(viewer):
+    """Clicks into the window, which has the keyboard from then on."""
+    point(viewer, 0.5, 0.5)
+    since = len(window.lines)
+    viewer.tell("click")
+    window.says("^clicked$", since)
+    until(
+        "the window should be focused",
+        lambda: [line for line in window.lines if line.endswith("focused")][-1:],
+        lambda last: last == ["focused"],
+    )
+
+
+def type_a_text():
+    with controls() as viewer:
+        click(viewer)
+        # One key after the other, as a person does.
+        for character in "Typed by the Viewer 1234567890":
+            since = len(window.lines)
+            shift = f"{SHIFT} " if character.isupper() else ""
+            viewer.tell(f"press {shift}{KEYS[character.lower()]}")
+            window.says(rf"^key \[{'shift' if shift else ''}\] {character}$", since)
+
+
+def hold_modifiers():
+    with controls() as viewer:
+        click(viewer)
+        for name, usage, key, types in (
+            ("command", COMMAND, "k", "k"),
+            ("option", OPTION, "8", "•"),
+            ("control", CONTROL, "k", ""),
+        ):
+            since = len(window.lines)
+            viewer.tell(f"press {usage} {KEYS[key]}")
+            window.says(rf"^key \[{name}\] {types}", since)
+            window.says(r"^holds \[\]$", since)
+
+
+def get_the_clipboard():
+    text = f"From the Mac: Grüße ✓ {time.time_ns()}"
+    run("pbcopy", text=text)
+    answer = run(EXAMPLES / "rpc", ADDRESS, "guestClipboardGet")
+    if f'"text": "{text}"' not in answer:
+        raise Failed(f"the viewer should get {text!r}, but gets {answer}")
+
+
+def set_the_clipboard():
+    text = f"From the viewer: Grüße ✓ {time.time_ns()}"
+    run(EXAMPLES / "rpc", ADDRESS, "guestClipboardSet", json.dumps({"text": text}))
+    until(f"the clipboard should be {text!r}", lambda: run("pbpaste"), lambda pasted: pasted == text)
+
+
+def open_a_shell_and_drop_a_file():
+    said = run(EXAMPLES / "guest", ADDRESS)
+    dropped = re.search(r'^file drop: ok -> Some\("(.*)"\)', said, re.MULTILINE)
+    if "terminal answered: true" not in said or not dropped:
+        raise Failed(f"the shell should answer and the file be there, but {said}")
+    # The example writes this line so many times.
+    if Path(dropped[1]).read_bytes() != b"dropped by jetkvm-desktop-rs\n" * 300_000:
+        raise Failed(f"{dropped[1]} is not the file that was sent")
+
+
+def hear_the_mac():
+    if "Default Output Device: Yes" not in run("system_profiler", "SPAudioDataType"):
+        raise NotTested("this Mac has no sound device")
+    tone = FOLDER / "tone.wav"
+    with wave.open(str(tone), "wb") as file:
+        file.setparams((1, 2, 8000, 0, "NONE", ""))
+        # 500 Hz for longer than the limit.
+        file.writeframes((b"\0\x10" * 8 + b"\0\xf0" * 8) * 500 * 2 * LIMIT)
+
+    def packets():
+        heard = re.search(r"audio: Opus, (\d+) packets", run(EXAMPLES / "probe", ADDRESS, "5"))
+        return int(heard[1]) if heard else 0
+
+    player = Program("afplay", "afplay", tone)
+    try:
+        until("a tone should be hundreds of packets, and silence is ten at most", packets, lambda count: count > 50)
+    finally:
+        player.end()
+
+
+def let_the_display_sleep():
+    def reasons():
+        return [line for line in run("pmset", "-g", "assertions").splitlines() if ACTIVITY in line]
+
+    with controls():
+        until("the display should stay on for a viewer", reasons, bool)
+    for _ in range(10):
+        run(EXAMPLES / "probe", ADDRESS, "1")
+    until("the display should be free to sleep after ten viewers", reasons, lambda left: not left)
+
+
+def see_the_lock_screen():
+    try:
+        run(MAC, "lock")
+    except Failed as failure:
+        raise NotTested(failure) from failure
+    until(
+        "the lock screen should be over the window",
+        lambda: record("locked")[-1:],
+        lambda last: last == [f"{here['size']} neither"],
+    )
+
+
+# GitHub takes no comma in these names.
+CHECKS = {
+    "a viewer sees the screen": see_the_screen,
+    "it moves the pointer": move_the_pointer,
+    "it clicks and types a text": type_a_text,
+    "it uses Command and Option and Control": hold_modifiers,
+    "it gets the clipboard": get_the_clipboard,
+    "it sets the clipboard": set_the_clipboard,
+    "it opens a shell and drops a file": open_a_shell_and_drop_a_file,
+    "it hears the Mac": hear_the_mac,
+    "the display stays on for it and only for it": let_the_display_sleep,
+    "it sees the lock screen": see_the_lock_screen,
+}
+
+
+def start_service():
+    program = Program("service", SERVICE, "--serve", ADDRESS, "--terminal")
+    program.says("waiting for a viewer at")
+    return program
+
+
+def check(name, test):
+    """Runs a test, and returns the line that says how it went."""
+    global service
+    try:
+        if service.process.poll() is not None:
+            service = start_service()
+        for right, granted in here.items():
+            if not granted:
+                raise NotTested(f"programs on this Mac may not {right}")
+        test()
+        if service.process.poll() is not None:
+            raise Failed(f"the service ended: {service.lines[-5:]}")
+    except NotTested as reason:
+        return f"NOT TESTED  {name}: {' '.join(str(reason).split())}"
+    except Exception as failure:
+        # What the Mac itself shows then.
+        subprocess.run(["screencapture", "-x", FOLDER / f"failed-{test.__name__}.png"], timeout=LIMIT)
+        why = " ".join(str(failure).split())
+        # GitHub shows this at the top of the run.
+        print(f"::error title={name}::{why}")
+        return f"FAIL        {name}: {why}"
+    return f"PASS        {name}"
+
+
+FOLDER.mkdir(parents=True, exist_ok=True)
+here = json.loads(run(MAC, "facts"))
+service = start_service()
+window = Program("window", MAC, "window")
+results = []
+for name, test in CHECKS.items():
+    results.append(check(name, test))
+    print(results[-1], flush=True)
+# The failures first, then what was not tested.
+(FOLDER / "results.txt").write_text("\n".join(sorted(results, key=lambda line: line[0])) + "\n")
+window.end()
+service.end()
+# A Mac on which nothing could be tested is no success either.
+passed, failed = (any(line.startswith(word) for line in results) for word in ("PASS", "FAIL"))
+sys.exit(failed or not passed)

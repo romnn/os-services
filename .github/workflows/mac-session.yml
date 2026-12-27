@@ -1,0 +1,74 @@
+# Runs whole sessions of `--serve` on GitHub's Mac with the viewer's client, and
+# says of each thing that a viewer does whether it works. It blocks nothing.
+name: Mac session
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 2 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  # Named as in build.yml, whose cache of the crates this one restores: the name
+  # is a part of its key.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      # The same steps as in build.yml, up to the setup.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - id: vcpkg-paths
+        run: |
+          mkdir -p "$RUNNER_TEMP/vcpkg-cache"
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+          echo "VCPKG_BINARY_SOURCES=clear;files,$RUNNER_TEMP/vcpkg-cache,readwrite" >> "$GITHUB_ENV"
+          echo "image=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-macos-${{ hashFiles('vendor/vcpkg/**') }}-${{ steps.vcpkg-paths.outputs.image }}
+          restore-keys: |
+            vcpkg-macos-${{ hashFiles('vendor/vcpkg/**') }}-
+            vcpkg-macos-
+      - name: Install build tools
+        run: brew install pkg-config nasm
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
+      - name: Set up
+        run: cargo xtask setup
+      - name: Build the service
+        run: cargo build --release --locked --package ipkvm-os-services --bins
+
+      # Only now, because the key of the cache above counts every manifest.
+      - name: Check out the viewer
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: romnn/jetkvm-desktop-rs
+          ref: fc297039be8c679e64c268e5369cafd2028446dc
+          path: viewer
+      - name: Build the examples of the viewer's client
+        working-directory: viewer
+        run: cargo +stable build --locked --package jetkvm-desktop-client --examples
+
+      - name: Run the sessions
+        env:
+          # The clipboard programs of macOS take a text for this encoding.
+          LC_ALL: en_US.UTF-8
+        run: |
+          swiftc -O tools/mac-session/mac.swift -o "$RUNNER_TEMP/mac"
+          python3 tools/mac-session/session.py target/release/ipkvm-os-services \
+            viewer/target/debug/examples "$RUNNER_TEMP/mac" "$RUNNER_TEMP/session"
+      # The failures come first.
+      - name: Show the results
+        if: always()
+        run: sed 's/^/    /' "$RUNNER_TEMP/session/results.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: mac-session
+          path: ${{ runner.temp }}/session
