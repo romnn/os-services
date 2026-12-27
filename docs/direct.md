@@ -1,10 +1,10 @@
 # Connect without a KVM
 
-On Linux, and on a Mac, a viewer can show and control the screen straight over [Tailscale](https://tailscale.com), without a KVM in between. The computer and the viewer then need no hardware, and the video is not limited by what a KVM can carry.
+On Linux, on Windows 11, and on a Mac, a viewer can show and control the screen straight over [Tailscale](https://tailscale.com), without a KVM in between. The computer and the viewer then need no hardware, and the video is not limited by what a KVM can carry.
 
 This is experimental. Use [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) as the viewer.
 
-1. On Linux, let your user capture the screen: run the last two commands of [Install on Linux](install.md#linux), then sign out and in again. Every program that you run can then read the screen too. Under NVIDIA's X server this is not needed. A Mac needs [other steps](#on-a-mac).
+1. On Linux, let your user capture the screen: run the last two commands of [Install on Linux](install.md#linux), then sign out and in again. Every program that you run can then read the screen too. Under NVIDIA's X server this is not needed. [Windows](#on-windows) and [a Mac](#on-a-mac) need other steps.
 
 2. On the computer to show, start the service:
 
@@ -41,6 +41,44 @@ journalctl --user -u ipkvm-os-services-direct
 ```
 
 `--uninstall-service --serve` removes it. The service for a KVM is another one, so a computer can have both, and neither ends with the other. Nobody can connect before you sign in.
+
+## On Windows
+
+1. Run the setup, `windows-x86_64-setup.exe`, or `windows-arm64-setup.exe` on a computer with an ARM processor. It needs no administrator, and also sets up the service for a KVM.
+
+2. Open **Terminal** and register the service, so that it starts each time you sign in:
+
+   ```powershell
+   & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --install-service --serve
+   ```
+
+Windows asks for no permission. Do not run this as an administrator: the restrictions below hold only for a service without those rights. The log is `%LOCALAPPDATA%\IP-KVM OS Services\logs\direct.log`.
+
+To try it without registering it, use only `--serve`, also without the rights of an administrator. The service then runs in a window of its own, which says what happens, until you press Ctrl+C there.
+
+The viewer sees the primary display. When another one becomes that, the picture and the mouse follow. The display turns on when a viewer comes, and while the viewer gets a picture, it and the computer do not turn off by themselves. A screen saver still starts.
+
+These do not work, because Windows allows them only to programs that Microsoft or an administrator trusts. Someone at the computer can do them, and so can a KVM:
+
+- **The lock screen and the sign-in screen.** The viewer says that the computer is locked, and has no picture until someone unlocks it. So do not lock it from the viewer. Windows also locks it on its own, unless **Settings > Accounts > Sign-in options > If you've been away, when should Windows require you to sign in again?** is **Never**. **Anyone who can touch the computer can then use it as you,** so choose that only where nobody else gets to it.
+- **The question whether an app may make changes**, for which the screen turns dark while Windows shows it on its secure desktop, as it does by default. The viewer says so, and the picture returns once someone has answered. Where Windows is set to ask on the normal desktop instead, the viewer sees the question, but cannot answer it.
+- **Typing and clicking in a program that runs as an administrator**, such as Task Manager or an installer. You see its window, but it takes nothing. While it is in front, the other windows take nothing from the viewer either, not even a click, the pointer stays where it is, and a display that is off does not turn on. Someone at the computer has to bring another window to the front or close it, or a KVM.
+- **Ctrl+Alt+Delete.**
+
+While there is no picture for one of these reasons, the viewer stays connected: clipboard, files, sound and, with `--terminal`, shells go on.
+
+Nobody can connect before you sign in either, and a computer that sleeps cannot be reached.
+
+Tailscale lets viewers through Windows' firewall. If a viewer cannot connect although the log says that the service waits for one, a rule of the firewall may block the program: Windows makes one when it asks whether the app may communicate and the answer is no, or comes from a user who is no administrator. An administrator can delete the rules named `ipkvm-os-services` under **Windows Defender Firewall with Advanced Security > Inbound Rules**.
+
+To update, run the new setup. The service and its `--terminal` stay registered. To remove only this service, or the one for a KVM:
+
+```powershell
+& "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --uninstall-service --serve
+& "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --uninstall-service
+```
+
+**Settings > Apps > IP-KVM OS Services > Uninstall** removes both, and the program.
 
 ## On a Mac
 
@@ -209,12 +247,13 @@ The capture helper stays, since a service for a KVM uses it too. [Remove](instal
 | X11 | Yes | Yes |
 | Wayland | [After one step](#allow-input-on-wayland) | After the same step |
 | macOS | [With a permission](#on-a-mac) | With the same permission |
+| Windows | Yes, but [not everywhere](#on-windows) | The same |
 
 On Linux, the mouse does nothing while the display is rotated, except under NVIDIA's X server.
 
 A key does what the same key on the computer's own keyboard does, in the layout of the whole desktop. A layout that is set for one keyboard only does not apply. On a Mac, the Windows key is Command and Alt is Option, and Caps Lock counts only for what the viewer types. The viewer sends no Fn key. A viewer that runs on a Mac swaps Command and Control for every computer it shows, also for another Mac.
 
-When the viewer or its connection is gone, the service releases every key and button that it holds: at once when the viewer leaves, and after about 4 seconds when nothing comes from it any more. If the service itself is killed, a Wayland desktop releases them, but an X server keeps them held.
+When the viewer or its connection is gone, the service releases every key and button that it holds: at once when the viewer leaves, and after about 4 seconds when nothing comes from it any more. While the window of a program that runs as an administrator is in front, Windows does not let it, so it does that once another window is in front, as long as it still runs. If the service itself is killed, a Wayland desktop releases them, but an X server and Windows keep them held until someone presses the same key.
 
 Typing a text, as the viewer does to paste, does not work yet.
 
@@ -238,6 +277,8 @@ On Linux, this is what goes to the default output. When another output becomes t
 
 On a Mac, this is what all its programs play. This needs macOS 13 or later.
 
+On Windows, this is what goes to the default output, and the sound follows when another one becomes that. It includes the programs of other users who are signed in too. Once one of them uses the screen, the sound ends about a second later.
+
 Without these, or with a version of the viewer that does not take Opus sound, you see the screen without sound.
 
 ## Microphone
@@ -250,7 +291,7 @@ It is there only while you have it turned on. It goes when you turn it off, when
 
 This needs PipeWire 1.0 with its PulseAudio server, or PulseAudio 16. Older ones have not been tried. A program hears you about 70 ms late with PipeWire and 50 ms late with PulseAudio, besides the time that your microphone and the network take. If the network varies a lot, it is later than that, and once the network is even again, the voice catches up within seconds.
 
-On a Mac, programs cannot hear you, because macOS lets only an installed driver add a microphone.
+On Windows and on a Mac, programs cannot hear you, because only an installed driver can add a microphone there.
 
 ## Clipboard
 
@@ -303,6 +344,8 @@ The service refuses:
 - connections from other users of the same computer
 - connections from web pages
 - on Linux, everything that does not come in through Tailscale's network interface, `tailscale0`
+
+On Windows, the service knows Tailscale's network interface by the ID that Tailscale gives it. With its default network settings, Windows drops packets for its address that come in elsewhere. If you turned on that Windows forwards packets for other computers, it takes them, and the service refuses every viewer that it would not answer through Tailscale. As a subnet router or an exit node, Tailscale does not turn that on. The service decides this when a viewer comes. If on such a computer only the way to that viewer changes later, for example because you remove its computer from the tailnet, the packets of the open connection can go to the local network until the service notices the loss, which took 13 seconds when we tried it. Nobody there can read the picture, the sound or the input, which are encrypted, or take control. The packets that only check the connection are signed, but not encrypted. No other program can listen at the same address and port while the service has them open.
 
 A Mac has no such name to go by. There the service listens at the address of the first `utun` interface that has one in Tailscale's range `fd7a:115c:a1e0::/48`. With its default network settings, macOS drops packets for that address that come in elsewhere, unless the Mac forwards packets for other computers.
 

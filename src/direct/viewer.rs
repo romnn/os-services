@@ -71,8 +71,9 @@ const LONGEST_BURST: Duration = Duration::from_millis(5);
 /// How many packets are read before the thread looks after the rest of its
 /// work: whoever sends without a pause must not keep a released key down.
 const PACKETS_AT_ONCE: usize = 256;
-/// The largest datagram str0m sends or takes.
-const DATAGRAM: usize = 2_000;
+/// The largest datagram there is. str0m takes none this large, but Windows fails
+/// a read that has too little room, and anyone in the tailnet can send one.
+const DATAGRAM: usize = 65_535;
 /// The most a message can have, and all that wait in the connection together. A
 /// viewer takes no more.
 pub const LARGEST_MESSAGE: usize = 256 * 1024;
@@ -118,6 +119,7 @@ pub enum Outgoing {
 pub struct Viewer<'a> {
     connection: Connection,
     udp: &'a UdpSocket,
+    datagram: Box<[u8]>,
     address: SocketAddr,
     threads: &'a Threads,
     rtc: Rtc,
@@ -240,6 +242,7 @@ impl<'a> Viewer<'a> {
         Self {
             connection,
             udp,
+            datagram: vec![0; DATAGRAM].into(),
             address,
             threads,
             rtc: peer(threads.sounds.is_some(), now),
@@ -471,7 +474,7 @@ impl<'a> Viewer<'a> {
         if !matches!(self.phase, Phase::Setup { .. }) {
             return Ok(());
         }
-        let (input, session) = Input::new();
+        let (input, session) = Input::new(self.threads.waker.clone());
         self.threads.inputs.send(session)?;
         let (clipboard, session) = Clipboard::new();
         self.threads.clipboards.send(session)?;
@@ -789,14 +792,13 @@ impl<'a> Viewer<'a> {
 
     /// Reads the packets that arrived. Returns whether there can be more.
     fn read_packets(&mut self) -> Result<bool, Box<dyn Error>> {
-        let mut buffer = [0; DATAGRAM];
         for _ in 0..PACKETS_AT_ONCE {
-            let (length, source) = match self.udp.recv_from(&mut buffer) {
+            let (length, source) = match self.udp.recv_from(&mut self.datagram) {
                 Ok(received) => received,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(error) => return Err(error.into()),
             };
-            let Ok(contents) = buffer[..length].try_into() else {
+            let Ok(contents) = self.datagram[..length].try_into() else {
                 continue;
             };
             let packet = Receive {

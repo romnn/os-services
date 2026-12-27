@@ -4,7 +4,7 @@
 //! The messages are the HID messages that a viewer sends to a JetKVM. Keys
 //! go by their position, as over USB, so the layout of the desktop applies.
 //! The thread knows what a viewer holds, and releases it when the viewer is
-//! gone.
+//! gone. What Windows refuses to release then, it releases later.
 //!
 //! The mouse needs the place that the shown display has in the desktop. The
 //! thread takes the changes that have arrived before each report of the
@@ -16,11 +16,15 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
+#[cfg(windows)]
+pub use windows::{run, turn_display_on};
 
 use super::video::Source;
 use keycode::KeyMap;
@@ -82,6 +86,8 @@ pub struct Session {
     orders: mpsc::Receiver<Order>,
     reports: mpsc::Sender<Report>,
     viewer: Weak<()>,
+    /// Wakes the network thread that the viewer talks to.
+    waker: Arc<Waker>,
 }
 
 /// What the viewer can control.
@@ -103,7 +109,7 @@ enum Order {
 }
 
 impl Input {
-    pub fn new() -> (Self, Session) {
+    pub fn new(waker: Arc<Waker>) -> (Self, Session) {
         let (sender, orders) = mpsc::sync_channel(MOST_WAITING);
         let (reporter, reports) = mpsc::channel();
         let viewer = Arc::new(());
@@ -111,6 +117,7 @@ impl Input {
             orders,
             reports: reporter,
             viewer: Arc::downgrade(&viewer),
+            waker,
         };
         let input = Self {
             _viewer: viewer,
@@ -148,39 +155,38 @@ impl Input {
     }
 }
 
-/// Serves the sessions one after the other. `waker` tells the network of each
-/// report.
-pub fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
+/// Serves the sessions one after the other, each with a device of its own.
+#[cfg(not(windows))]
+pub fn run(sessions: mpsc::Receiver<Session>) {
     for session in sessions {
-        session.serve(waker);
+        if session.abandoned() {
+            continue;
+        }
+        match platform::open() {
+            Ok(mut device) => session.serve(&mut *device),
+            Err(error) => session.refuse(&*error),
+        }
     }
 }
 
 impl Session {
-    fn serve(&self, waker: &Waker) {
-        if self.abandoned() {
-            return;
-        }
-        match platform::open() {
-            Ok(device) => {
-                if let Err(error) = self.control(Desktop::new(device), waker) {
-                    let reason = format!("the desktop takes no more input: {error}");
-                    self.report(Err(reason), waker);
-                }
-            }
-            // The viewer still sees the screen.
-            Err(error) => {
-                eprintln!("direct: the viewer cannot control the desktop: {error}");
-                let (keyboard, mouse) = (false, false);
-                self.report(Ok(Control { keyboard, mouse }), waker);
-            }
+    fn serve(&self, device: &mut dyn Device) {
+        if let Err(error) = self.control(Desktop::new(device)) {
+            self.report(Err(format!("the desktop takes no more input: {error}")));
         }
     }
 
+    /// The viewer cannot control the desktop, but still sees it.
+    fn refuse(&self, error: &dyn Error) {
+        eprintln!("direct: the viewer cannot control the desktop: {error}");
+        let (keyboard, mouse) = (false, false);
+        self.report(Ok(Control { keyboard, mouse }));
+    }
+
     /// Tells the network, unless the viewer is gone.
-    fn report(&self, report: Report, waker: &Waker) {
+    fn report(&self, report: Report) {
         if self.reports.send(report).is_ok() {
-            let _ = waker.wake();
+            let _ = self.waker.wake();
         }
     }
 
@@ -190,7 +196,7 @@ impl Session {
 
     /// Enters the viewer's input until the viewer is gone, and reports what it
     /// can control: once the place of a display is known, and each change.
-    fn control(&self, mut desktop: Desktop, waker: &Waker) -> Result<(), Box<dyn Error>> {
+    fn control(&self, mut desktop: Desktop<'_>) -> Result<(), Box<dyn Error>> {
         let mut wait = Duration::ZERO;
         loop {
             let order = self.orders.recv_timeout(wait);
@@ -207,7 +213,7 @@ impl Session {
             wait = desktop.do_what_is_due()?;
             if let Some(mouse) = desktop.mouse.filter(|_| desktop.mouse != before) {
                 let keyboard = true;
-                self.report(Ok(Control { keyboard, mouse }), waker);
+                self.report(Ok(Control { keyboard, mouse }));
             }
         }
     }
@@ -233,7 +239,7 @@ trait Device {
         true
     }
     /// The whole desktop, for a pointer that has no display to move on and is
-    /// to wake one. None on a Mac, whose capture wakes the display.
+    /// to wake one. None where the capture wakes the display, or keeps it on.
     fn whole(&self) -> Option<Bounds> {
         None
     }
@@ -255,8 +261,8 @@ trait Device {
 
 /// The desktop and what the viewer holds on it, which is released when this
 /// is dropped.
-struct Desktop {
-    device: Box<dyn Device>,
+struct Desktop<'a> {
+    device: &'a mut dyn Device,
     /// Whether the pointer reached the display at the last look; None until
     /// that is known of the first one.
     mouse: Option<bool>,
@@ -278,15 +284,15 @@ struct Desktop {
     keyboard_heard: Instant,
 }
 
-impl Drop for Desktop {
+impl Drop for Desktop<'_> {
     fn drop(&mut self) {
         // A desktop that is gone holds nothing.
         let _ = self.release_all();
     }
 }
 
-impl Desktop {
-    fn new(device: Box<dyn Device>) -> Self {
+impl<'a> Desktop<'a> {
+    fn new(device: &'a mut dyn Device) -> Self {
         Self {
             device,
             mouse: None,
@@ -452,6 +458,25 @@ impl Desktop {
     }
 }
 
+/// A key that repeats while it is held, on a system that leaves the repeats to
+/// the keyboard.
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy)]
+struct Repeat<Key> {
+    key: Key,
+    due: Instant,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl<Key> Repeat<Key> {
+    /// None when that is never: a user of a Mac can turn the repeats off.
+    fn after(seconds: f64, key: Key) -> Option<Self> {
+        let wait = Duration::try_from_secs_f64(seconds).ok()?;
+        let due = Instant::now().checked_add(wait)?;
+        Some(Self { key, due })
+    }
+}
+
 /// What the systems call the key with this USB usage.
 fn key_map(usage: u8) -> Option<KeyMap> {
     KeyMap::from_usb_code(KEYBOARD_PAGE, usage.into()).ok()
@@ -536,33 +561,33 @@ mod tests {
         }
     }
 
-    fn desktop() -> (Desktop, mpsc::Receiver<String>) {
+    fn desktop() -> (Desktop<'static>, mpsc::Receiver<String>) {
         desktop_that_answers(true)
     }
 
-    fn desktop_that_answers(answered: bool) -> (Desktop, mpsc::Receiver<String>) {
+    fn desktop_that_answers(answered: bool) -> (Desktop<'static>, mpsc::Receiver<String>) {
         let (sender, lines) = mpsc::channel();
         (desktop_on(sender, answered), lines)
     }
 
     /// A desktop is not sent to another thread, so a test that needs one there
     /// makes it there.
-    fn desktop_on(lines: mpsc::Sender<String>, answered: bool) -> Desktop {
+    fn desktop_on(lines: mpsc::Sender<String>, answered: bool) -> Desktop<'static> {
         Desktop::new(paper(lines, answered))
     }
 
-    fn paper(lines: mpsc::Sender<String>, answered: bool) -> Box<dyn Device> {
+    fn paper(lines: mpsc::Sender<String>, answered: bool) -> &'static mut dyn Device {
         let shows = false;
-        Box::new(Paper {
+        Box::leak(Box::new(Paper {
             lines,
             shows,
             answered,
-        })
+        }))
     }
 
-    pub fn waker() -> (mio::Poll, Waker) {
+    pub fn waker() -> (mio::Poll, Arc<Waker>) {
         let poll = mio::Poll::new().unwrap();
-        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let waker = Arc::new(Waker::new(poll.registry(), mio::Token(0)).unwrap());
         (poll, waker)
     }
 
@@ -701,9 +726,9 @@ mod tests {
     fn nothing_stays_held_without_the_viewer() {
         let (sender, lines) = mpsc::channel();
         let (_poll, waker) = waker();
-        let (input, session) = Input::new();
+        let (input, session) = Input::new(waker);
         thread::scope(|scope| {
-            scope.spawn(move || session.control(desktop_on(sender, true), &waker).unwrap());
+            scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
             input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
             input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
             // It goes silent: the key goes up by itself, Shift does not.
@@ -719,19 +744,19 @@ mod tests {
     #[test]
     fn what_waits_when_the_viewer_leaves_is_not_entered() {
         let (desktop, lines) = desktop();
-        let (input, session) = Input::new();
+        let (_poll, waker) = waker();
+        let (input, session) = Input::new(waker);
         input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
         drop(input);
-        let (_poll, waker) = waker();
-        session.control(desktop, &waker).unwrap();
+        session.control(desktop).unwrap();
         assert_eq!(read(&lines), "");
     }
 
     #[test]
     fn the_network_learns_what_the_viewer_can_control() {
         let (sender, _lines) = mpsc::channel();
-        let (input, session) = Input::new();
         let (mut poll, waker) = waker();
+        let (input, session) = Input::new(waker);
         let mut events = mio::Events::with_capacity(1);
         let mut next = |input: &Input| loop {
             if let Some(control) = input.next().unwrap() {
@@ -742,7 +767,7 @@ mod tests {
             assert!(!events.is_empty(), "nothing is reported");
         };
         thread::scope(|scope| {
-            scope.spawn(move || session.control(desktop_on(sender, true), &waker).unwrap());
+            scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
             // Nothing is said about the mouse before a display is shown.
             input.enter(pointer_report(0, 0, 0)).unwrap();
             input.show(Some(Source::numbered(1))).unwrap();

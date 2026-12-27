@@ -115,7 +115,7 @@ impl Shown {
 
 /// The size of the stream. The encoders take even ones only, so the last row or
 /// column of an odd display, as a virtual machine can have, is left out.
-fn capture_size(size: (usize, usize)) -> (usize, usize) {
+pub(crate) fn capture_size(size: (usize, usize)) -> (usize, usize) {
     #[cfg(target_os = "macos")]
     let size = super::fit_advertised(size);
     let (width, height) = size;
@@ -180,7 +180,11 @@ impl VideoStream<'_, '_> {
                 return Err(fault.into());
             }
             self.reconfigure |= self.selector.update_requested(self.link.capture_display());
-            if (self.reconfigure || Instant::now() >= self.next_mode_check)
+            #[cfg(windows)]
+            let dxgi_due = self.source.dxgi_due();
+            #[cfg(not(windows))]
+            let dxgi_due = false;
+            if (self.reconfigure || dxgi_due || Instant::now() >= self.next_mode_check)
                 && !self.follow_display()?
             {
                 return Ok(());
@@ -190,14 +194,10 @@ impl VideoStream<'_, '_> {
                     self.reconfigure = true;
                     continue;
                 }
-                Captured::Recovered => continue,
                 Captured::Frame | Captured::Idle => {}
             }
             let record = self.link.next(self.worker, Duration::ZERO)?;
             if !self.handle(record)? {
-                return Ok(());
-            }
-            if !self.reconfigure && self.source.needs_new_capturer() && !self.renew_capturer()? {
                 return Ok(());
             }
         }
@@ -205,18 +205,25 @@ impl VideoStream<'_, '_> {
 
     /// Once a second, and at once when asked: the display changes its size or
     /// refresh rate when the KVM swaps its EDID or the user picks a mode, and
-    /// capture follows.
+    /// capture follows. On Windows, also when DXGI is due for a try, which it
+    /// gets only for the display that is captured.
     /// The layout is applied again to a display that comes back after an
     /// EDID swap. False when the session is stopping.
     fn follow_display(&mut self) -> Result<bool, Box<dyn Error>> {
-        self.next_mode_check = Instant::now() + MODE_CHECK_INTERVAL;
-        // A mode set here changes the display's size, which the check below
-        // sees.
-        set_due_mode(&mut self.mode_due, self.config);
+        let now = Instant::now();
+        if self.reconfigure || now >= self.next_mode_check {
+            self.next_mode_check = now + MODE_CHECK_INTERVAL;
+            // A mode set here changes the display's size, which the check below
+            // sees.
+            set_due_mode(&mut self.mode_due, self.config);
+        }
         let display = self.selector.selected_display()?;
-        let changed = self.reconfigure || display.as_ref().map(Shown::by) != Some(self.shown);
-        self.reconfigure = false;
-        if !changed {
+        let reconfigure = std::mem::take(&mut self.reconfigure);
+        let same = !reconfigure && display.as_ref().map(Shown::by) == Some(self.shown);
+        // A display that moved looks the same to the encoder.
+        #[cfg(windows)]
+        let same = same && display.is_some_and(|display| self.source.try_dxgi(&display));
+        if same {
             return Ok(true);
         }
         let Some(display) = place_display(
@@ -234,7 +241,7 @@ impl VideoStream<'_, '_> {
         (self.width, self.height) = capture_size(self.shown.size);
         self.source.close();
         let configured = self.configure_encoder()?;
-        self.source.reopen(display)?;
+        self.source.reopen(display, &configured)?;
         self.link.capture_stop.failed = false;
         eprintln!(
             "capture display reconfigured: {}x{} encoder={} bitrate={}kbit/s native_fps={}",
@@ -248,9 +255,7 @@ impl VideoStream<'_, '_> {
     fn configure_encoder(&mut self) -> Result<Configured, Box<dyn Error>> {
         let size = (self.width, self.height);
         let request = request(self.selector, size, self.shown.fps, self.config);
-        let configured = self.worker.configure(request, self.link)?;
-        self.source.set_configured(&configured);
-        Ok(configured)
+        self.worker.configure(request, self.link)
     }
 
     /// Acts on a record for the video service. False when the session is
@@ -303,7 +308,8 @@ impl VideoStream<'_, '_> {
             self.mode_due = mode_window(self.sets_mode);
             self.presented = true;
         } else if config.codec != current.codec {
-            self.configure_encoder()?;
+            let configured = self.configure_encoder()?;
+            self.source.set_configured(&configured);
             self.source.stream_reset()?;
         } else if (config.target_kbps, config.maximum_fps)
             != (current.target_kbps, current.maximum_fps)
@@ -312,22 +318,6 @@ impl VideoStream<'_, '_> {
             self.source.stream_reset()?;
         }
         Ok(())
-    }
-
-    /// Binds a new capturer to the display as it is now, when the source
-    /// asks for one. False when the session is stopping.
-    fn renew_capturer(&mut self) -> Result<bool, Box<dyn Error>> {
-        self.source.close();
-        let Some(display) = wait_for_display(self.selector, self.worker, self.link)? else {
-            return Ok(false);
-        };
-        let before = std::mem::replace(&mut self.shown, Shown::by(&display));
-        if before != self.shown {
-            (self.width, self.height) = capture_size(self.shown.size);
-            self.configure_encoder()?;
-        }
-        self.source.renew(display)?;
-        Ok(true)
     }
 }
 

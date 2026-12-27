@@ -7,7 +7,6 @@
 )]
 
 mod approval;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod direct;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -48,6 +47,8 @@ fn main() {
             .collect();
         std::process::exit(video::kms::capture_test::run(&args));
     }
+    #[cfg(windows)]
+    supervisor::console::join();
     let action = match Action::from_args(&args) {
         Ok(action) => action,
         Err(usage) => {
@@ -63,15 +64,15 @@ fn main() {
     // process.
     #[cfg(windows)]
     if supervisor::windows::keeper_needed() {
-        return supervisor::windows::keep();
+        return supervisor::windows::keep(supervisor::Service::Kvm);
     }
     #[cfg(windows)]
-    if let Err(error) = supervisor::open_log() {
+    if let Err(error) = supervisor::open_log(supervisor::Service::Kvm) {
         eprintln!("ipkvm-os-services: {error}");
         std::process::exit(1);
     }
     #[cfg(any(windows, target_os = "macos"))]
-    supervisor::limit_log();
+    supervisor::limit_log(supervisor::Service::Kvm);
     #[cfg(target_os = "linux")]
     {
         // Without systemd, this process keeps the service running, and the
@@ -80,7 +81,7 @@ fn main() {
             std::process::exit(supervisor::keeper::run());
         }
         if supervisor::keeper::kept() {
-            supervisor::limit_log();
+            supervisor::limit_log(supervisor::Service::Kvm);
         }
         supervisor::leave_appimage();
         supervisor::linux::announce_bundled_paths();
@@ -91,7 +92,7 @@ fn main() {
     ctrlc::set_handler(move || handler_flag.store(true, Ordering::Relaxed))
         .expect("install the shutdown handler");
     #[cfg(windows)]
-    supervisor::windows::watch_stop_requests(&shutdown);
+    supervisor::windows::watch_stop_requests(supervisor::Service::Kvm, &shutdown);
     #[cfg(target_os = "linux")]
     usb_access::offer_helper_update(shutdown.clone());
     #[cfg(target_os = "macos")]

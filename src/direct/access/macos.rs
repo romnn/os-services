@@ -2,25 +2,19 @@
 //! and `tailscaled` each have a `utun` interface, with a number that macOS gives
 //! it. With userspace networking there is none, and the service waits for one.
 
-use super::{address, in_tailnet, Interface};
-use nix::ifaddrs::getifaddrs;
+use super::{in_tailnet, Interface};
 use socket2::Socket;
 use std::{io, net::IpAddr, num::NonZeroU32};
 
-/// The name of the interface, if Tailscale runs.
-pub fn interface() -> io::Result<Option<String>> {
-    let tailscale = getifaddrs()?.find(|interface| {
-        let name = &interface.interface_name;
-        address(interface).is_some_and(|own| is_tailscale(name, own))
-    });
-    Ok(tailscale.map(|interface| interface.interface_name))
+/// Whether this address is one that tells Tailscale's interface.
+pub fn is_tailscale(own: &if_addrs::Interface) -> bool {
+    tells_tailscale(&own.name, own.ip())
 }
 
-/// Whether an interface with this name and this address is taken for
-/// Tailscale's. The address has to be in the IPv6 range that Tailscale chose for
+/// The same for an address of the interface with this name. The address has to be in the IPv6 range that Tailscale chose for
 /// itself: another VPN can have IPv4 addresses like Tailscale's. This proves
 /// neither who made the interface nor which tailnet it leads to.
-fn is_tailscale(name: &str, own: IpAddr) -> bool {
+fn tells_tailscale(name: &str, own: IpAddr) -> bool {
     name.starts_with("utun") && own.is_ipv6() && in_tailnet(own)
 }
 
@@ -40,13 +34,13 @@ pub fn keep_to(socket: &Socket, interface: &Interface, ip: IpAddr) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nix::net::if_::if_nametoindex;
+    use if_addrs::get_if_addrs;
     use socket2::{Domain, Type};
     use std::net::SocketAddr;
 
     #[test]
     fn only_the_interface_of_tailscale_counts() {
-        let tailscales = |name, own: &str| is_tailscale(name, own.parse().unwrap());
+        let tailscales = |name, own: &str| tells_tailscale(name, own.parse().unwrap());
         assert!(tailscales("utun4", "fd7a:115c:a1e0::7"));
         assert!(!tailscales("en0", "fd7a:115c:a1e0::7"));
         // Another VPN, and one of the interfaces macOS has for itself.
@@ -58,7 +52,9 @@ mod tests {
     #[test]
     fn a_socket_that_keeps_to_its_interface_still_gets_its_packets() {
         let name = "lo0".to_owned();
-        let number = if_nametoindex(name.as_str()).unwrap();
+        let mut addresses = get_if_addrs().unwrap().into_iter();
+        let number = addresses.find(|own| own.name == name).unwrap().index;
+        let number = number.unwrap();
         let interface = Interface { name, number };
         for ip in ["127.0.0.1", "::1"] {
             let address = SocketAddr::new(ip.parse().unwrap(), 0);

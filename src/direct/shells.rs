@@ -184,7 +184,8 @@ impl Text {
     }
 }
 
-#[cfg(test)]
+// They type into a Unix shell. `services::terminal` tests that of Windows.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::protocol::TERMINAL_OUTPUT_WINDOW;

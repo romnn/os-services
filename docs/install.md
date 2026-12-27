@@ -16,7 +16,7 @@ After you install the service, allow the KVM. See [Allow the KVM](#allow-the-kvm
 
 ## Windows
 
-Run the installer. It installs the service for the current user, in `%LOCALAPPDATA%\IP-KVM OS Services`, and starts it. The service then starts each time you sign in.
+Run the installer. It installs the service for the current user, in `%LOCALAPPDATA%\IP-KVM OS Services`, and starts it. The service then starts each time you sign in. To connect [without a KVM](direct.md#on-windows), register one more service.
 
 The graphics card encodes the video, with Quick Sync (Intel), NVENC (NVIDIA) or AMF (AMD). If none of them opens, as in most virtual machines, the CPU encodes the video, up to 3840x2160. While the screen moves, that takes about one core at 1920x1080.
 

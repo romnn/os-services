@@ -61,7 +61,7 @@ If two copies of the service run, they take the USB session of the KVM from each
    | macOS | `launchctl bootout gui/$(id -u)/com.jetkvm.os-services` |
    | Windows (PowerShell) | `& "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --stop` |
 
-2. Run `target/release/ipkvm-os-services --run`. On Linux and macOS, the service writes its log to the terminal. On Windows, it writes its log to the log file.
+2. Run `target/release/ipkvm-os-services --run`. On Linux and macOS, the service writes its log to the terminal. On Windows, it writes its log to the log file. `--serve` writes it to a console on every system.
 3. To stop the build on Linux or macOS, press Ctrl+C. On Windows, run the command in step 1 again.
 4. To start the installed service again, open the app, or sign out and sign in again.
 

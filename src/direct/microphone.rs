@@ -3,15 +3,15 @@
 //! own serves it: the sound server can be slow or gone, and the network does
 //! not wait.
 
+#[cfg(not(target_os = "linux"))]
+mod absent;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
 
+#[cfg(not(target_os = "linux"))]
+use absent as platform;
 #[cfg(target_os = "linux")]
 use linux as platform;
-#[cfg(target_os = "macos")]
-use macos as platform;
 
 /// Starts the thread. None on a system where the service cannot add a
 /// microphone, and then no viewer is offered it.
@@ -55,8 +55,8 @@ pub struct Answer {
 
 /// The thread's end.
 #[cfg_attr(
-    target_os = "macos",
-    expect(dead_code, reason = "no thread serves a microphone on a Mac")
+    not(target_os = "linux"),
+    expect(dead_code, reason = "no thread serves a microphone here")
 )]
 pub struct Session {
     requests: mpsc::Receiver<Request>,
@@ -66,8 +66,8 @@ pub struct Session {
 /// To turn the microphone on, with this voice, or off. The thread carries one
 /// out after the other, so the voice of the one before has ended by then.
 #[cfg_attr(
-    target_os = "macos",
-    expect(dead_code, reason = "no thread serves a microphone on a Mac")
+    not(target_os = "linux"),
+    expect(dead_code, reason = "no thread serves a microphone here")
 )]
 struct Request {
     call: Value,
@@ -79,8 +79,8 @@ struct Voice(Weak<Mutex<VecDeque<Packet>>>);
 /// One packet of Opus. They come as the network has them: out of order, some
 /// twice and some never.
 #[cfg_attr(
-    target_os = "macos",
-    expect(dead_code, reason = "no thread serves a microphone on a Mac")
+    not(target_os = "linux"),
+    expect(dead_code, reason = "no thread serves a microphone here")
 )]
 pub struct Packet {
     /// How many the viewer sent before it.
@@ -146,8 +146,8 @@ impl Microphone {
 }
 
 #[cfg_attr(
-    target_os = "macos",
-    expect(dead_code, reason = "no thread serves a microphone on a Mac")
+    not(target_os = "linux"),
+    expect(dead_code, reason = "no thread serves a microphone here")
 )]
 impl Voice {
     fn is_on(&self) -> bool {

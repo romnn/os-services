@@ -6,11 +6,12 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 The first release of the fork. It is based on version 0.4.8 of upstream.
 
-- **Shows and controls a computer without a KVM**, over Tailscale: `--serve` lets [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) connect straight to it, on Linux and on a Mac. [How to set it up](docs/direct.md)
+- **Shows and controls a computer without a KVM**, over Tailscale: `--serve` lets [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) connect straight to it, on Linux, on Windows 11 and on a Mac. [How to set it up](docs/direct.md)
 - **Picture, keyboard, mouse, sound, clipboard and files** go over that connection, and with `--terminal` a shell does too.
 - **On Linux, programs hear you** while you have the microphone on in the viewer: they find one named **jetkvm-desktop**. This needs PipeWire 1.0 or PulseAudio 16.
 - **Starts with the desktop** after `--install-service --serve`.
 - **On Linux, the viewer stays connected while the screen sleeps,** and a key or a mouse move wakes it.
+- **On Windows, some things need someone at the computer:** the lock screen, questions for permission, and programs that run as an administrator. [What does not work there](docs/direct.md#on-windows)
 - **Works under NVIDIA's X server,** and, on Windows too, in a virtual machine or on a computer whose graphics card cannot encode.
 - **Builds for 64-bit ARM** on [Linux](docs/install.md#computers-with-an-arm-processor), and on [Windows](docs/install.md#windows).
 - **Installs with Homebrew** on Linux and on a Mac, with Apple silicon or an Intel processor: `brew install romnn/tap/os-services`.
