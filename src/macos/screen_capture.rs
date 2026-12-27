@@ -19,7 +19,6 @@ extern "C" {
         error: *mut c_char,
         error_length: usize,
     ) -> *mut c_void;
-    fn guest_sound_available() -> bool;
     fn guest_sound_start(error: *mut c_char, error_length: usize) -> *mut c_void;
     fn guest_capture_next(
         handle: *mut c_void,
@@ -203,7 +202,9 @@ pub struct SoundCapture(Stream);
 impl SoundCapture {
     /// Whether this macOS has the sound for a stream.
     pub fn is_available() -> bool {
-        unsafe { guest_sound_available() }
+        // `@available` in Objective-C needs a library of clang that Rust does
+        // not link.
+        objc2::available!(macos = 13.0)
     }
 
     /// Only where the sound is available.
