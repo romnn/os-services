@@ -86,8 +86,6 @@ RUN packaging/libdrmtap/build.sh --stage packaging/linux/drmtap \
     && rm -rf src xtask/src
 
 FROM deps AS build
-# The version a dev release builds; see src/protocol/mod.rs.
-ARG IPKVM_OS_SERVICES_VERSION
 COPY . .
 RUN cargo xtask lint
 RUN cargo xtask test

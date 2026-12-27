@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerates the fixtures of the publisher tests (../mod.rs) with GnuPG,
-# throwaway keys and scripts/sign-appimage, the script that signs a release.
+# throwaway keys and sign-appimage, which signs as a release of JetKVM is signed.
 # Each fixture is a small ELF file with the two signature sections of an
 # AppImage and a payload behind it. Needs gcc, objcopy, gpg and gpgsplit.
 #
@@ -29,7 +29,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-sign_appimage="$here/../../../../scripts/sign-appimage"
+sign_appimage="$here/sign-appimage"
 export GNUPGHOME="$(mktemp -d)"
 work="$(mktemp -d)"
 trap 'gpgconf --kill all; rm -rf "$GNUPGHOME" "$work"' EXIT

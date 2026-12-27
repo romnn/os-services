@@ -341,7 +341,7 @@ mod tests {
     };
 
     /// Small ELF files with the two sections of an AppImage, signed by
-    /// `scripts/sign-appimage` with throwaway keys (see fixtures/make.sh).
+    /// `fixtures/sign-appimage` with throwaway keys (see fixtures/make.sh).
     /// `own` is signed by signing key 1 of the test release key.
     macro_rules! fixture {
         ($name:literal) => {

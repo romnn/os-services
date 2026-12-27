@@ -29,7 +29,12 @@ archives:
       - src: target/x86_64-unknown-linux-gnu/release/squashfs-root/usr/share/doc
         dst: share/doc
 
+changelog:
+  # CHANGELOG.md has it: most commits since the tag before are upstream's.
+  disable: true
+
 release:
+  footer: "[What changed](https://github.com/romnn/os-services/blob/{{ .Tag }}/CHANGELOG.md)"
   # A run that uploaded these and then failed to write the cask can run again.
   replace_existing_artifacts: true
   extra_files:

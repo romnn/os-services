@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
   pull_request:
   workflow_dispatch:
 
@@ -17,16 +15,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The tests of the release scripts. They need git, jq and Python, which
-  # the runner has.
-  scripts:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Test scripts/release-notify
-        run: python3 scripts/tests/test_release_notify.py
-
   # Lint, unit tests and the AppImage, in the Linux build container.
   linux:
     runs-on: ubuntu-24.04
@@ -34,11 +22,6 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      # A dev release builds the version its tag names, as the firmware's
-      # dev release does (scripts/release --dev).
-      - name: Take the dev version from the tag
-        if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-dev')
-        run: echo "IPKVM_OS_SERVICES_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
       # Only the dependency stage is cached: FFmpeg, the compiled crates and
       # libdrmtap. It changes with the files that the Dockerfile copies into
       # it (vendor/vcpkg, the Cargo manifests, the toolchain file, the native
@@ -60,7 +43,6 @@ jobs:
           target: dist
           outputs: type=local,dest=dist
           cache-from: type=gha,scope=linux-deps
-          build-args: IPKVM_OS_SERVICES_VERSION=${{ env.IPKVM_OS_SERVICES_VERSION }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-x86_64
@@ -97,12 +79,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # A dev release builds the version its tag names, as the firmware's
-      # dev release does (scripts/release --dev).
-      - name: Take the dev version from the tag
-        if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-dev')
-        run: |
-          "IPKVM_OS_SERVICES_VERSION=$($env:GITHUB_REF_NAME.Substring(1))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Set up
         run: cargo xtask setup
       # Saved right after setup, so a later failure does not lose the build.
@@ -121,22 +97,8 @@ jobs:
   macos:
     runs-on: macos-15
     timeout-minutes: 120
-    # The Apple secrets are in the apple-signing environment, which GitHub
-    # opens only to main and to v* tags. Every other run has no environment
-    # and no Apple secret.
-    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && 'apple-signing' || '' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      # A release is built from reviewed code, so a tag whose commit is not
-      # on main fails here, before a step runs the code of that commit.
-      - name: Check that the release commit is on main
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          git fetch --quiet origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
-            echo "::error::A release tag must point to a commit on main."
-            exit 1
-          fi
       # vcpkg lives outside target/, which rust-cache cleans and saves.
       - id: vcpkg-paths
         run: |
@@ -173,49 +135,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/vcpkg-cache
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
-      # A dev release builds the version its tag names, as the firmware's
-      # dev release does (scripts/release --dev).
-      - name: Take the dev version from the tag
-        if: startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-dev')
-        run: echo "IPKVM_OS_SERVICES_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-      # A build of main and a release are signed with the Developer ID
-      # certificate, so macOS keeps the privacy permissions of the test
-      # computer from one such build to the next; it identifies an ad hoc
-      # build by its code hash, which each build changes. Tauri imports
-      # APPLE_CERTIFICATE into a keychain of its own and signs. Only a
-      # release is notarized, by xtask. Without the secrets Tauri would sign
-      # ad hoc, so a tag without them fails here.
-      - name: Check the Apple signing secrets
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-            if [[ -z "${!name}" ]]; then
-              echo "::error::A release needs the $name secret."
-              exit 1
-            fi
-          done
-      # Only a build of main and a release get the certificate. A pull
-      # request build and a manual run of another branch do not, because
-      # their build scripts and tests are code that is not reviewed yet; they
-      # are signed ad hoc. A signed build that is not a release is not
-      # notarized: Gatekeeper blocks it on a computer that downloads it with
-      # a browser, and scripts/release takes only the build of a tag.
+      # The app is signed ad hoc: this fork has no certificate from Apple.
       - name: Set up, lint, test and package
-        env:
-          APPLE_CERTIFICATE: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_SIGNING_IDENTITY: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.APPLE_SIGNING_IDENTITY || '' }}
-          APPLE_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_ID || '' }}
-          APPLE_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_TEAM_ID || '' }}
-        run: cargo xtask ci --skip-go ${{ github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v') && '--skip-notarization' || '' }}
+        run: cargo xtask ci --skip-go
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-arm64

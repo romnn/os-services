@@ -2,7 +2,7 @@
 //! dist/. Windows gets an NSIS installer, macOS an app bundle and a DMG, and
 //! Linux an AppImage.
 
-use crate::{native, notices, process, root, Options, Result};
+use crate::{native, notices, process, root, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -13,7 +13,7 @@ use std::{
 const PRODUCT: &str = "IP-KVM OS Services";
 const EXECUTABLE: &str = "ipkvm-os-services";
 
-pub fn package(options: Options) -> Result {
+pub fn package() -> Result {
     crate::build::build()?;
     let dist = root().join("dist");
     if dist.exists() {
@@ -23,7 +23,7 @@ pub fn package(options: Options) -> Result {
     if cfg!(windows) {
         windows(&dist)?;
     } else if cfg!(target_os = "macos") {
-        macos(&dist, options.skip_notarization)?;
+        macos(&dist)?;
     } else {
         linux(&dist)?;
     }
@@ -81,7 +81,6 @@ fn tauri_bundle(formats: &[&str]) -> Result {
     if cfg!(windows) {
         command.arg("--no-sign");
     }
-    // CI passes the signing secrets empty to a build that is not signed, and
     // Tauri reads an empty variable as set, so an empty one is removed.
     let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     for name in [
@@ -94,14 +93,20 @@ fn tauri_bundle(formats: &[&str]) -> Result {
         }
     }
     if cfg!(target_os = "macos") && !set("APPLE_SIGNING_IDENTITY") {
-        // An ad-hoc signature; CI passes the Developer ID certificate and
-        // identity to a build of main and to a release, and Tauri imports
-        // the certificate itself.
+        // An ad-hoc signature. With a certificate in the environment, Tauri
+        // imports and uses that one.
         command.env("APPLE_SIGNING_IDENTITY", "-");
     }
-    // Tauri notarizes whenever these are set, even to empty values;
-    // notarize() handles notarization for the DMG and the app.
-    for name in ["APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID"] {
+    // Tauri sends the app to Apple whenever these are set, even to empty
+    // values.
+    for name in [
+        "APPLE_ID",
+        "APPLE_PASSWORD",
+        "APPLE_TEAM_ID",
+        "APPLE_API_KEY",
+        "APPLE_API_ISSUER",
+        "APPLE_API_KEY_PATH",
+    ] {
         command.env_remove(name);
     }
     process::run(&mut command)
@@ -118,7 +123,7 @@ fn windows(dist: &Path) -> Result {
     copy_into(dist, &only_file(&bundle_dir().join("nsis"), "exe")?)
 }
 
-fn macos(dist: &Path, skip_notarization: bool) -> Result {
+fn macos(dist: &Path) -> Result {
     vcpkg_notices()?;
     tauri_bundle(&["app", "dmg"])?;
     let app = bundle_dir().join("macos").join(format!("{PRODUCT}.app"));
@@ -129,10 +134,6 @@ fn macos(dist: &Path, skip_notarization: bool) -> Result {
             .args(["--verify", "--deep", "--strict"])
             .arg(&app),
     )?;
-    // Once the app has run, macOS stops processes without the App Management
-    // permission, such as the CI runner, from writing into its bundle, so
-    // stapler cannot add the ticket. The smoke test runs after notarization.
-    notarize(&app, &dmg, skip_notarization)?;
     smoke_test(&mut Command::new(
         app.join("Contents/MacOS").join(EXECUTABLE),
     ))?;
@@ -179,90 +180,6 @@ fn check_app(app: &Path) -> Result {
         return Err("the app bundle identifier differs from tauri.conf.json".into());
     }
     Ok(())
-}
-
-/// Whether a build is notarized, from the number of the notarization
-/// credentials APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID that are set, the
-/// kind of its signature, `--skip-notarization` and the Git ref CI builds.
-///
-/// Gatekeeper blocks a downloaded Developer ID app that is not notarized, so
-/// a Developer ID signature without the credentials is an error unless
-/// `--skip-notarization` says that the build is a test build. A test build
-/// is signed with the Developer ID certificate because macOS then keeps its
-/// privacy permissions from one build to the next. The build of a version
-/// tag is a release, which `--skip-notarization` does not apply to. Ad-hoc
-/// and self-signed builds are for development and are not notarized.
-fn notarized(
-    credentials: usize,
-    developer_id: bool,
-    skip_notarization: bool,
-    git_ref: Option<&str>,
-) -> Result<bool> {
-    if skip_notarization {
-        if git_ref.is_some_and(|git_ref| git_ref.starts_with("refs/tags/v")) {
-            return Err(
-                "--skip-notarization is for test builds; the build of a version tag \
-                 is a release and is notarized"
-                    .into(),
-            );
-        }
-        return Ok(false);
-    }
-    match credentials {
-        3 => Ok(true),
-        0 if developer_id => Err("a Developer ID certificate signs the app, so APPLE_ID, \
-             APPLE_PASSWORD and APPLE_TEAM_ID must be set to notarize it; \
-             --skip-notarization leaves a test build without notarization"
-            .into()),
-        0 => Ok(false),
-        _ => Err("APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID must be set together".into()),
-    }
-}
-
-/// Notarizes and staples the DMG and the app when notarized() says so.
-fn notarize(app: &Path, dmg: &Path, skip_notarization: bool) -> Result {
-    let credentials: Vec<String> = ["APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-        .collect();
-    // The signature decides, because APPLE_SIGNING_IDENTITY can name the
-    // certificate by its hash. codesign prints the chain to stderr.
-    let details = Command::new("codesign")
-        .arg("-dvv")
-        .arg(app)
-        .output()
-        .map_err(|error| format!("could not run codesign: {error}"))?;
-    let developer_id =
-        String::from_utf8_lossy(&details.stderr).contains("Authority=Developer ID Application");
-    let git_ref = std::env::var("GITHUB_REF").ok();
-    if !notarized(
-        credentials.len(),
-        developer_id,
-        skip_notarization,
-        git_ref.as_deref(),
-    )? {
-        println!("The build is not notarized");
-        return Ok(());
-    }
-    let [id, password, team] = credentials.as_slice() else {
-        unreachable!("notarized() accepts only all three credentials");
-    };
-    process::run(
-        Command::new("xcrun")
-            .args(["notarytool", "submit"])
-            .arg(dmg)
-            .args([
-                "--apple-id",
-                id,
-                "--password",
-                password,
-                "--team-id",
-                team,
-                "--wait",
-            ]),
-    )?;
-    process::run(Command::new("xcrun").args(["stapler", "staple"]).arg(dmg))?;
-    process::run(Command::new("xcrun").args(["stapler", "staple"]).arg(app))
 }
 
 fn linux(dist: &Path) -> Result {
@@ -378,38 +295,6 @@ pub fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const TAG: Option<&str> = Some("refs/tags/v0.4.5");
-    const BRANCH: Option<&str> = Some("refs/heads/main");
-
-    #[test]
-    fn a_developer_id_build_is_notarized_unless_it_is_a_test_build() {
-        assert_eq!(notarized(3, true, false, TAG), Ok(true));
-        assert!(notarized(0, true, false, TAG).is_err());
-        assert!(notarized(0, true, false, BRANCH).is_err());
-        assert!(notarized(0, true, false, None).is_err());
-        assert_eq!(notarized(0, true, true, BRANCH), Ok(false));
-        assert_eq!(notarized(0, true, true, None), Ok(false));
-    }
-
-    #[test]
-    fn a_version_tag_does_not_skip_notarization() {
-        assert!(notarized(0, true, true, TAG).is_err());
-        assert!(notarized(3, true, true, TAG).is_err());
-        assert!(notarized(0, true, true, Some("refs/tags/v0.4.5-dev202610121200")).is_err());
-    }
-
-    #[test]
-    fn an_ad_hoc_build_is_not_notarized_without_credentials() {
-        assert_eq!(notarized(0, false, false, BRANCH), Ok(false));
-        assert_eq!(notarized(0, false, true, BRANCH), Ok(false));
-    }
-
-    #[test]
-    fn some_but_not_all_credentials_are_an_error() {
-        assert!(notarized(1, false, false, BRANCH).is_err());
-        assert!(notarized(2, true, false, TAG).is_err());
-    }
 
     #[test]
     fn checksums_use_the_sha256sum_format() {

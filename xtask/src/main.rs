@@ -32,17 +32,13 @@ commands:
 
 options:
   --skip-go      leave out the Go tools (test, lint, ci)
-  --hardware     also run tests that need an encoder (test, ci)
-  --skip-notarization
-                 leave out the Apple notarization of a test build, also when a
-                 Developer ID certificate signs it (package, ci)";
+  --hardware     also run tests that need an encoder (test, ci)";
 
 /// Options that apply to several commands.
 #[derive(Clone, Copy, Default)]
 pub struct Options {
     pub skip_go: bool,
     pub hardware: bool,
-    pub skip_notarization: bool,
 }
 
 pub type Result<T = ()> = std::result::Result<T, String>;
@@ -69,7 +65,7 @@ fn run(args: &[String]) -> Result {
         "build" => build::build().map(drop),
         "test" => build::test(options),
         "lint" => lint::lint(options),
-        "package" => package::package(options),
+        "package" => package::package(),
         "ci" => ci(options),
         "docker" => package::docker(),
         _ => Err(USAGE.into()),
@@ -101,7 +97,6 @@ fn parse_options(args: &[String]) -> Result<Options> {
         match arg.as_str() {
             "--skip-go" => options.skip_go = true,
             "--hardware" => options.hardware = true,
-            "--skip-notarization" => options.skip_notarization = true,
             _ => return Err(format!("unknown option {arg}\n\n{USAGE}")),
         }
     }
@@ -112,7 +107,7 @@ fn ci(options: Options) -> Result {
     native::setup()?;
     lint::lint(options)?;
     build::test(options)?;
-    package::package(options)
+    package::package()
 }
 
 /// The repository root.
