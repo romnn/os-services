@@ -13,7 +13,7 @@ mod capture;
 #[cfg(windows)]
 pub mod cursor;
 #[cfg(windows)]
-mod dxgi;
+pub mod dxgi;
 mod encoder;
 mod ffmpeg;
 mod software;

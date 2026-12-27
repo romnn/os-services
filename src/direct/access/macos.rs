@@ -3,7 +3,7 @@
 //! it. With userspace networking there is none, and the service waits for one.
 
 use super::{in_tailnet, Interface};
-use socket2::{Socket, Type};
+use socket2::Socket;
 use std::{io, net::IpAddr, num::NonZeroU32};
 
 /// Whether this address is one that tells Tailscale's interface.
@@ -31,16 +31,11 @@ pub fn keep_to(socket: &Socket, interface: &Interface, ip: IpAddr) -> io::Result
     }
 }
 
-/// Lets a service that starts again have its port back at once.
-pub fn claim_port(socket: &Socket, kind: Type) -> io::Result<()> {
-    socket.set_reuse_address(kind == Type::STREAM)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use if_addrs::get_if_addrs;
-    use socket2::Domain;
+    use socket2::{Domain, Type};
     use std::net::SocketAddr;
 
     #[test]

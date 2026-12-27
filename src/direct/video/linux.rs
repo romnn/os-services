@@ -17,7 +17,7 @@ const ASLEEP: &str = "the screen is off; a key or a mouse move may wake it";
 const NONE: &str = "no display is connected, or it sleeps; a key or a mouse move may wake it";
 
 /// The display that the pictures show.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Source {
     pub name: String,
     pub target: CaptureTarget,
@@ -44,6 +44,7 @@ impl Source {
 
 /// An open capture of a display, and its encoder.
 struct Screen {
+    source: Source,
     capture: Box<dyn kms::Capture>,
     fps: i32,
     shared: bool,
@@ -74,6 +75,7 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
     match display.target().open(codec, fps, kbps, GOP_FRAMES) {
         Ok(capture) => {
             let screen = Screen {
+                source: Source::new(&display),
                 capture,
                 fps,
                 shared,
@@ -91,6 +93,10 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
 impl Capture for Screen {
     fn size(&self) -> (usize, usize) {
         self.capture.size()
+    }
+
+    fn source(&self) -> Source {
+        self.source.clone()
     }
 
     fn encoder_name(&self) -> String {

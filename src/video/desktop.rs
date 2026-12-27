@@ -123,6 +123,10 @@ impl Frame<'_> {
 
 #[cfg(windows)]
 impl Frame<'_> {
+    pub fn target(&self) -> &Target {
+        self.target
+    }
+
     /// Hands `use_pixels` the picture with the pointer in it, as
     /// `CursorCompositor::draw` does.
     /// A picture that Windows drew the pointer into is handed on as it is.
@@ -179,6 +183,11 @@ impl<M: Monitor> Desktop<M> {
             last: None,
             scratch: Vec::new(),
         })
+    }
+
+    #[cfg(windows)]
+    pub fn target(&self) -> &Target {
+        &self.target
     }
 
     /// The encoder changed, and the last picture can have another layout.

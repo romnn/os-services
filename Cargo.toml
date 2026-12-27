@@ -18,15 +18,6 @@ build = "build.rs"
 [lints]
 workspace = true
 
-[features]
-default = ["openssl"]
-# What encrypts the direct connection to a viewer: one of these two. OpenSSL is
-# built from source and linked into the program, which on Linux has it already
-# for the update check. The other is Rust alone:
-# --no-default-features --features rust-crypto.
-openssl = ["str0m/openssl", "str0m/vendored"]
-rust-crypto = ["str0m/rust-crypto"]
-
 [build-dependencies]
 cc = "1.4"
 
@@ -60,10 +51,9 @@ openh264-sys2 = "0.9"
 # up, the WebRTC peer, and the wait for both. str0m comes from a fork that
 # keeps its bandwidth estimate and its resends prompt at the bitrates of a 4K
 # desktop.
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 str0m = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351", default-features = false }
 mio = { version = "1", features = ["net", "os-poll"] }
-socket2 = { version = "0.6", features = ["all"] }
+socket2 = { version = "0.6.7", features = ["all"] }
 if-addrs = "0.15"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 base64 = "0.22"
@@ -74,30 +64,47 @@ keycode = "1.0"
 opus-rs = "0.1"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["accctrl", "aclapi", "d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgiformat", "dxgitype", "handleapi", "jobapi2", "libloaderapi", "processenv", "processthreadsapi", "sddl", "securitybaseapi", "softpub", "synchapi", "timeapi", "unknwnbase", "winbase", "wincrypt", "winerror", "wingdi", "wintrust", "winuser"] }
+# Windows itself encrypts the direct connection.
+str0m = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351", default-features = false, features = ["wincrypto"] }
+# The sound that the computer plays.
+wasapi = "0.28"
+winapi = { version = "0.3", features = ["accctrl", "aclapi", "consoleapi", "d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgiformat", "dxgitype", "handleapi", "jobapi2", "libloaderapi", "processenv", "processthreadsapi", "sddl", "securitybaseapi", "softpub", "synchapi", "timeapi", "unknwnbase", "winbase", "wincon", "wincrypt", "winerror", "wingdi", "wintrust", "winuser"] }
 
 # The clipboard, held open from the check for a secret until the text is read.
 # arboard uses the same crate, and closes the clipboard after each call.
 clipboard-win = "5"
 
 # The UI service reads the controls of the windows through UI Automation,
-# whose COM interfaces winapi does not declare.
+# whose COM interfaces winapi does not declare. The direct connection uses the
+# sockets and the input.
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# OpenSSL encrypts the direct connection. It is built from source and linked into
+# the program, which on Linux has it already for the update check.
+str0m = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351", default-features = false, features = ["openssl", "vendored"] }
 
 # The update check on Linux reads the release signature inside an AppImage:
 # an OpenPGP signature in two ELF sections. Sequoia applies the OpenPGP

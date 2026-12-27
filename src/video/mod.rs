@@ -7,7 +7,6 @@
 pub mod annex_b;
 pub mod bitrate;
 mod capture_failure;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod clock;
 #[cfg(any(windows, test))]
 pub mod desktop;

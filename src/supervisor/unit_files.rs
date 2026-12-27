@@ -1,9 +1,8 @@
 //! The service definitions the installers write.
 
-/// A service that the program registers on Linux and macOS. Each has a unit, or
-/// an agent, of its own, so that neither of them ends with the other.
-#[cfg(any(not(windows), test))]
-#[derive(Clone, Copy, Debug)]
+/// A service that the program registers. Each has a unit, an agent or a task of
+/// its own, so that neither of them ends with the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
     /// Serves the KVM.
     Kvm,
@@ -15,7 +14,6 @@ pub enum Service {
 }
 
 /// Lets the viewers of the direct service open a shell.
-#[cfg(any(not(windows), test))]
 pub const TERMINAL_FLAG: &str = "--terminal";
 
 #[cfg(target_os = "linux")]
@@ -42,6 +40,27 @@ impl Service {
         match self {
             Self::Kvm => LAUNCHD_LABEL,
             Self::Direct { .. } => "com.jetkvm.os-services.direct",
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Service {
+    /// The start of the task's name, which ends in the user's ID.
+    pub fn task(self) -> &'static str {
+        match self {
+            Self::Kvm => "IP-KVM OS Services",
+            Self::Direct { .. } => "IP-KVM OS Services Direct",
+        }
+    }
+
+    /// What the task starts the program with. `--serve` alone is for a user, who
+    /// wants to see what it says.
+    pub fn task_arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Kvm => &["--run"],
+            Self::Direct { terminal: false } => &["--run", "--serve"],
+            Self::Direct { terminal: true } => &["--run", "--serve", TERMINAL_FLAG],
         }
     }
 }

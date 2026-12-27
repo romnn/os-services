@@ -115,7 +115,7 @@ impl Shown {
 
 /// The size of the stream. The encoders take even ones only, so the last row or
 /// column of an odd display, as a virtual machine can have, is left out.
-fn capture_size(size: (usize, usize)) -> (usize, usize) {
+pub(crate) fn capture_size(size: (usize, usize)) -> (usize, usize) {
     #[cfg(target_os = "macos")]
     let size = super::fit_advertised(size);
     let (width, height) = size;

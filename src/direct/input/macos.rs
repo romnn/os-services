@@ -4,7 +4,7 @@
 //! and a mouse: the modifiers that are down, how many clicks came in a row, and
 //! that a key repeats.
 
-use super::{key_map, Bounds, Device, Source, FIRST_MODIFIER};
+use super::{key_map, Bounds, Device, Repeat, Source, FIRST_MODIFIER};
 use crate::direct::permissions;
 use core_graphics::{
     display::CGDisplay,
@@ -119,19 +119,13 @@ struct Quartz {
     /// Whether the viewer turned it on. It counts for what the viewer types
     /// alone: macOS has no event that turns on that of the Mac.
     caps_lock: bool,
-    repeat: Option<Repeat>,
+    /// The key that was pressed last of those that repeat, while it is down.
+    repeat: Option<Repeat<Key>>,
     /// Where the pointer is.
     at: CGPoint,
     /// The buttons that are down, as a pointer report has them.
     buttons: u8,
     click: Option<Click>,
-}
-
-/// The key that was pressed last of those that repeat, while it is down.
-#[derive(Clone, Copy)]
-struct Repeat {
-    key: Key,
-    due: Instant,
 }
 
 /// The last press of a button.
@@ -333,15 +327,6 @@ fn hold(held: u8, bit: u8, down: bool) -> u8 {
     }
 }
 
-impl Repeat {
-    /// None when that is never: the user can turn the repeats off.
-    fn after(seconds: f64, key: Key) -> Option<Self> {
-        let wait = Duration::try_from_secs_f64(seconds).ok()?;
-        let due = Instant::now().checked_add(wait)?;
-        Some(Self { key, due })
-    }
-}
-
 impl Click {
     /// A press of `button`, which is one more of a row when it comes within
     /// `interval` seconds of the `last` one, at the same place.
@@ -509,8 +494,8 @@ mod tests {
 
     #[test]
     fn events_of_keys_name_the_modifiers() {
-        let (quartz, lines) = quartz();
-        let mut desktop = Desktop::new(Box::new(quartz));
+        let (mut quartz, lines) = quartz();
+        let mut desktop = Desktop::new(&mut quartz);
         let mut sends = |usage, down, seen: &[&str]| {
             let message = [KEYPRESS_REPORT, usage, u8::from(down)];
             desktop.enter(&message).unwrap();

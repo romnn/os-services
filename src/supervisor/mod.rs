@@ -19,6 +19,8 @@
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod authenticode;
+#[cfg(windows)]
+pub mod console;
 #[cfg(target_os = "linux")]
 mod installed;
 #[cfg(target_os = "linux")]
@@ -34,6 +36,7 @@ pub mod windows;
 
 use crate::{approval::PinStore, protocol::Fingerprint};
 use std::{error::Error, ffi::OsString};
+pub use unit_files::Service;
 
 #[cfg(not(windows))]
 const USAGE: &str = "usage: ipkvm-os-services [--run | \
@@ -42,9 +45,11 @@ const USAGE: &str = "usage: ipkvm-os-services [--run | \
                      --uninstall-service [--serve] | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 #[cfg(windows)]
-const USAGE: &str = "usage: ipkvm-os-services [--run | --stop | --install-service | \
-                     --uninstall-service | --approve-kvm <fingerprint> | \
-                     --forget-kvm <fingerprint> | --version]";
+const USAGE: &str = "usage: ipkvm-os-services [--run | --stop [--serve] | \
+                     --serve [<address:port>] [--terminal] | \
+                     --install-service [--serve [--terminal]] | \
+                     --uninstall-service [--serve] | \
+                     --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 
 /// Prints the version. An update on Linux and on macOS runs the new program
 /// with this flag to see that it starts (see `update::start`).
@@ -61,29 +66,31 @@ pub enum Action {
     /// Serve the KVM until stopped. The registered service runs this.
     Run,
     /// Serve a viewer over the network, without a KVM, until stopped.
-    #[cfg(not(windows))]
     Serve {
         /// None for this computer's address in its tailnet.
         address: Option<std::net::SocketAddr>,
         /// Whether a viewer can open a shell.
         terminal: bool,
     },
-    /// Ask this user's running sender to end its session and exit, and wait
+    /// Do the same as the registered service, which writes to its log.
+    #[cfg(windows)]
+    RunDirect {
+        terminal: bool,
+    },
+    /// Ask this user's running service to end its session and exit, and wait
     /// until it has. The registration stays, so the service starts again at
     /// the next sign-in.
     #[cfg(windows)]
-    Stop,
+    Stop(Service),
     /// Register and start the service without a message; for installers.
     InstallService,
     UninstallService,
     /// Register and start the service that serves viewers over the network,
     /// beside or without the one that serves the KVM.
-    #[cfg(not(windows))]
     InstallDirectService {
         /// Whether a viewer can open a shell.
         terminal: bool,
     },
-    #[cfg(not(windows))]
     UninstallDirectService,
     /// Start this unit for the desktop that the user signed in to. The
     /// autostart entry runs this.
@@ -126,7 +133,12 @@ impl Action {
         match args[..] {
             [] => Ok(Self::Open),
             ["--run"] => Ok(Self::Run),
-            #[cfg(not(windows))]
+            #[cfg(windows)]
+            ["--run", "--serve"] => Ok(Self::RunDirect { terminal: false }),
+            #[cfg(windows)]
+            ["--run", "--serve", unit_files::TERMINAL_FLAG] => {
+                Ok(Self::RunDirect { terminal: true })
+            }
             ["--serve", ref rest @ ..] => {
                 let (rest, terminal) = match rest {
                     [rest @ .., unit_files::TERMINAL_FLAG] => (rest, true),
@@ -145,20 +157,19 @@ impl Action {
             }
             [VERSION_FLAG] => Ok(Self::Version),
             #[cfg(windows)]
-            ["--stop"] => Ok(Self::Stop),
+            ["--stop"] => Ok(Self::Stop(Service::Kvm)),
+            #[cfg(windows)]
+            ["--stop", "--serve"] => Ok(Self::Stop(Service::Direct { terminal: false })),
             ["--approve-kvm", kvm] => Ok(Self::ApproveKvm(Fingerprint::parse(kvm)?)),
             ["--forget-kvm", kvm] => Ok(Self::ForgetKvm(Fingerprint::parse(kvm)?)),
             #[cfg(windows)]
             ["--approval-dialog", text] => Ok(Self::ApprovalDialog(text.into())),
             ["--install-service"] => Ok(Self::InstallService),
             ["--uninstall-service"] => Ok(Self::UninstallService),
-            #[cfg(not(windows))]
             ["--install-service", "--serve"] => Ok(Self::InstallDirectService { terminal: false }),
-            #[cfg(not(windows))]
             ["--install-service", "--serve", unit_files::TERMINAL_FLAG] => {
                 Ok(Self::InstallDirectService { terminal: true })
             }
-            #[cfg(not(windows))]
             ["--uninstall-service", "--serve"] => Ok(Self::UninstallDirectService),
             #[cfg(target_os = "linux")]
             [unit_files::START_FLAG, unit] => Ok(Self::StartService(unit.into())),
@@ -189,19 +200,18 @@ impl Action {
                 result
             }
             Self::Run => Ok(()),
-            #[cfg(not(windows))]
             Self::Serve { address, terminal } => platform::serve(address, terminal),
+            #[cfg(windows)]
+            Self::RunDirect { terminal } => platform::run_direct(terminal),
             Self::Version => {
                 println!("{}", crate::protocol::SENDER_VERSION);
                 Ok(())
             }
             #[cfg(windows)]
-            Self::Stop => windows::stop_sender(),
+            Self::Stop(service) => windows::stop_sender(service),
             Self::InstallService => install_service(true),
             Self::UninstallService => install_service(false),
-            #[cfg(not(windows))]
             Self::InstallDirectService { terminal } => install_direct_service(true, terminal),
-            #[cfg(not(windows))]
             Self::UninstallDirectService => install_direct_service(false, false),
             #[cfg(target_os = "linux")]
             Self::StartService(unit) => platform::start_at_sign_in(&unit),
@@ -266,7 +276,6 @@ fn install_service(enable: bool) -> Result<(), Box<dyn Error>> {
     platform::install(enable)
 }
 
-#[cfg(not(windows))]
 fn install_direct_service(enable: bool, terminal: bool) -> Result<(), Box<dyn Error>> {
     refuse_root("install the service")?;
     platform::install_direct(enable, terminal)
@@ -636,7 +645,6 @@ mod platform {
     };
     use std::{
         net::SocketAddr,
-        path::PathBuf,
         process::Command,
         thread,
         time::{Duration, Instant},
@@ -645,21 +653,12 @@ mod platform {
     /// Serves viewers over the network until the process is asked to stop.
     /// AppKit has the main thread meanwhile, as when the service has a KVM.
     pub fn serve(address: Option<SocketAddr>, terminal: bool) -> Result<(), Box<dyn Error>> {
-        super::limit_log_at(log_path(Service::Direct { terminal })?);
+        super::limit_log(Service::Direct { terminal });
         let served = crate::macos::run_with_event_loop(super::reopened, move || {
             crate::direct::permissions::ask();
             crate::direct::run(address, terminal).map_err(|error| error.to_string())
         });
         Ok(served?)
-    }
-
-    /// The file that launchd writes the output of a service to.
-    fn log_path(service: Service) -> Result<PathBuf, Box<dyn Error>> {
-        let log = super::log_path()?;
-        Ok(match service {
-            Service::Kvm => log,
-            Service::Direct { .. } => log.with_file_name("direct.log"),
-        })
     }
 
     pub fn install(enable: bool) -> Result<(), Box<dyn Error>> {
@@ -701,7 +700,7 @@ mod platform {
             }
             return Ok(());
         }
-        let log = log_path(service)?;
+        let log = super::log_of(service)?;
         std::fs::create_dir_all(log.parent().expect("the log is in a folder"))?;
         std::fs::create_dir_all(&agents)?;
         std::fs::write(
@@ -741,17 +740,60 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::Error;
-    use std::{os::windows::process::CommandExt, process::Command};
+    use super::{console, unit_files::Service, windows, Error};
+    use std::{net::SocketAddr, os::windows::process::CommandExt, process::Command};
 
     /// Keeps PowerShell from opening a console window when the app is
     /// opened from Explorer.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    /// Serves viewers over the network until the process is asked to stop. The user
+    /// started it, and reads in a console what it says.
+    pub fn serve(address: Option<SocketAddr>, terminal: bool) -> Result<(), Box<dyn Error>> {
+        let own_console = console::open_own()?;
+        println!("Press Ctrl+C to stop.");
+        crate::direct::run(address, terminal).inspect_err(|error| {
+            // The console closes with the program.
+            if own_console {
+                tell_user(&format!("IP-KVM OS Services ended: {error}."), true);
+            }
+        })
+    }
+
+    /// Does the same for the task, as the program that keeps the service running
+    /// or as the service.
+    pub fn run_direct(terminal: bool) -> Result<(), Box<dyn Error>> {
+        let service = Service::Direct { terminal };
+        if windows::keeper_needed() {
+            windows::keep(service);
+            return Ok(());
+        }
+        super::open_log(service)?;
+        super::limit_log(service);
+        crate::direct::run(None, terminal)
+    }
+
     pub fn install(enable: bool) -> Result<(), Box<dyn Error>> {
+        change_task(Service::Kvm, enable)
+    }
+
+    /// Does the same for the service that serves viewers over the network.
+    pub fn install_direct(enable: bool, terminal: bool) -> Result<(), Box<dyn Error>> {
+        change_task(Service::Direct { terminal }, enable)?;
+        if enable {
+            let log = super::log_of(Service::Direct { terminal })?;
+            println!("the service was started; its log is {}", log.display());
+        } else {
+            println!("the service was removed");
+        }
+        Ok(())
+    }
+
+    /// Installs or removes the task of a service, through `service.ps1`.
+    fn change_task(service: Service, install: bool) -> Result<(), Box<dyn Error>> {
         // The running sender ends its session with the KVM before the
         // script ends its task. The script ends a sender that does not stop.
-        if let Err(error) = super::windows::stop_sender() {
+        if let Err(error) = windows::stop_sender(service) {
             eprintln!("ipkvm-os-services: {error}");
         }
         let output = Command::new("powershell.exe")
@@ -762,8 +804,10 @@ mod platform {
                 "-Command",
                 include_str!("../../packaging/windows/service.ps1"),
             ])
-            .env("OS_SERVICES_INSTALL", if enable { "1" } else { "0" })
+            .env("OS_SERVICES_INSTALL", if install { "1" } else { "0" })
             .env("OS_SERVICES_EXECUTABLE", std::env::current_exe()?)
+            .env("OS_SERVICES_TASK", service.task())
+            .env("OS_SERVICES_ARGUMENTS", service.task_arguments().join(" "))
             .output()?;
         if !output.status.success() {
             // PowerShell's first error line names the command and the cause.
@@ -802,11 +846,11 @@ mod platform {
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 const LOG_LIMIT: u64 = 8 * 1024 * 1024;
 
-/// Points standard output and error at the service log. A scheduled task has
+/// Points standard output and error at the log of the service. A scheduled task has
 /// no console, and the Unix supervisors collect the same streams.
 #[cfg(windows)]
-pub fn open_log() -> Result<(), Box<dyn Error>> {
-    let path = log_path()?;
+pub fn open_log(service: Service) -> Result<(), Box<dyn Error>> {
+    let path = log_of(service)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -815,14 +859,14 @@ pub fn open_log() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Appends one line to the service log, and holds the log open only for
+/// Appends one line to the log of the service, and holds the log open only for
 /// that time. The keeper writes with this: a log that it held open would be
 /// in the way when the sender starts the log again (see
 /// `start_log_again_if_large`). A line that cannot be written is lost.
 #[cfg(windows)]
-pub fn append_to_log(line: &str) {
+pub fn append_to_log(service: Service, line: &str) {
     use std::io::Write;
-    let Ok(path) = log_path() else { return };
+    let Ok(path) = log_of(service) else { return };
     if let Ok(mut log) = std::fs::File::options()
         .create(true)
         .append(true)
@@ -852,12 +896,12 @@ fn lock_logs() -> std::sync::MutexGuard<'static, Logs> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Keeps the service log under `LOG_LIMIT` for the life of the process.
+/// Keeps the log of the service under `LOG_LIMIT` for the life of the process.
 /// Under systemd, Linux has no such log: the journal collects the streams
 /// and limits itself.
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-pub fn limit_log() {
-    match log_path() {
+pub fn limit_log(service: Service) {
+    match log_of(service) {
         Ok(path) => limit_log_at(path),
         Err(error) => eprintln!("ipkvm-os-services: the log has no limit: {error}"),
     }
@@ -991,6 +1035,16 @@ fn stream_is(stream: std::os::fd::RawFd, file: &std::path::Path) -> bool {
     }
 }
 
+/// The file that a service writes its log to.
+fn log_of(service: Service) -> Result<std::path::PathBuf, Box<dyn Error>> {
+    let log = log_path()?;
+    Ok(match service {
+        Service::Kvm => log,
+        Service::Direct { .. } => log.with_file_name("direct.log"),
+    })
+}
+
+/// The log of the service for a KVM.
 #[cfg(windows)]
 fn log_path() -> Result<std::path::PathBuf, Box<dyn Error>> {
     Ok(dirs::data_local_dir()
@@ -1089,7 +1143,7 @@ mod tests {
         assert_eq!(action(&[]), Ok(Action::Open));
         assert_eq!(action(&["--run"]), Ok(Action::Run));
         #[cfg(windows)]
-        assert_eq!(action(&["--stop"]), Ok(Action::Stop));
+        assert_eq!(action(&["--stop"]), Ok(Action::Stop(Service::Kvm)));
         #[cfg(not(windows))]
         assert_eq!(action(&["--stop"]), Err(USAGE.into()));
         assert_eq!(action(&["--install-service"]), Ok(Action::InstallService));
@@ -1101,7 +1155,6 @@ mod tests {
         assert_eq!(action(&["--invalid"]), Err(USAGE.into()));
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn viewers_get_a_terminal_only_where_the_user_says_so() {
         let serve = |address, terminal| Ok(Action::Serve { address, terminal });

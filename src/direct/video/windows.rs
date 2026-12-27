@@ -1,0 +1,241 @@
+//! The picture of a Windows computer, through the capture and the encoders for a
+//! KVM: the newest picture of the desktop with the pointer drawn into it.
+
+use super::{
+    encoder::{failed, Encoder, FRAME},
+    Capture, Failure, Picture, FPS,
+};
+use crate::direct::{input, screen};
+use crate::protocol::VideoCodec;
+use crate::video::{
+    desktop::{Monitor, Pass, Target},
+    display::Display,
+    ram::{cursor::CursorCompositor, dxgi::Desktop},
+    stream::capture_size,
+};
+use std::{
+    io, thread,
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::{POINT, RECT},
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY},
+    System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    },
+};
+
+/// What the viewer reads then.
+const NONE: &str = "no display is connected";
+
+/// The time to the next picture after one that came on time: a little less than
+/// `FRAME`, so that a display at this rate shows each of them.
+const SPACING: Duration = Duration::from_micros(FRAME.as_micros() as u64 * 19 / 20);
+
+/// The part of a display that the pictures show, and its place in the desktop.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    pub name: String,
+    pub origin: (i32, i32),
+    pub size: (usize, usize),
+}
+
+impl Source {
+    /// What the pictures of a capture of `target` show.
+    fn of(target: &Target) -> Self {
+        Self {
+            name: target.name.clone(),
+            origin: target.origin,
+            size: capture_size(target.size),
+        }
+    }
+
+    /// The tests only tell one display from another.
+    #[cfg(test)]
+    pub fn numbered(number: i32) -> Self {
+        Self {
+            name: number.to_string(),
+            origin: (0, 0),
+            size: (1920, 1080),
+        }
+    }
+}
+
+/// Opens the capture of the display to show, and its encoder.
+pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Failure> {
+    if let Some(reason) = screen::hides_the_desktop() {
+        return Err(Failure::Dark(reason.into()));
+    }
+    let awake = Awake::new();
+    let display = display()?;
+    let size = capture_size((display.width(), display.height()));
+    let fps = display.shown_fps(FPS as u64);
+    let encoder = Encoder::open(codec, size, fps, kbps)?;
+    let desktop = Desktop::open(&display, encoder.layout())
+        .map_err(|err| unreadable(err, &display.target()))?;
+    let screen = Screen {
+        desktop,
+        cursor: CursorCompositor::new().map_err(failed)?,
+        encoder,
+        due: Instant::now(),
+        _awake: awake,
+    };
+    Ok((display, screen))
+}
+
+/// The display to show now.
+fn display() -> Result<Display, Failure> {
+    let displays = Display::all().map_err(failed)?;
+    super::choose(displays).ok_or_else(|| Failure::Dark(NONE.into()))
+}
+
+/// Whether the display at the place of `target` still has its name and its
+/// rectangle.
+/// Windows has these at hand, while to list the displays takes longer than a
+/// picture may.
+fn is_there(target: &Target) -> bool {
+    let mut found = MONITORINFOEXW::default();
+    found.monitorInfo.cbSize = size_of_val(&found) as u32;
+    let (left, top) = target.origin;
+    // SAFETY: `found` has the size that it says, and lives until the call returns.
+    let asked = unsafe {
+        let monitor = MonitorFromPoint(POINT { x: left, y: top }, MONITOR_DEFAULTTOPRIMARY);
+        GetMonitorInfoW(monitor, (&raw mut found).cast())
+    };
+    let (width, height) = target.size;
+    let (right, bottom) = (left + width as i32, top + height as i32);
+    let place = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let name = found.szDevice.iter().copied().take_while(|&unit| unit != 0);
+    asked.as_bool() && found.monitorInfo.rcMonitor == place && name.eq(target.name.encode_utf16())
+}
+
+/// The end of a capture whose display is another one now.
+fn changed() -> Failure {
+    Failure::Changed("the display changed".into())
+}
+
+/// Why the display could not be opened or read.
+fn unreadable(err: io::Error, target: &Target) -> Failure {
+    match screen::hides_the_desktop() {
+        Some(reason) => Failure::Dark(reason.into()),
+        None if !is_there(target) => changed(),
+        None => failed(err),
+    }
+}
+
+/// An open capture of a display, and its encoder.
+struct Screen {
+    desktop: Desktop,
+    cursor: CursorCompositor,
+    encoder: Encoder,
+    /// When the next picture is taken at the earliest.
+    due: Instant,
+    _awake: Awake,
+}
+
+impl Capture for Screen {
+    fn size(&self) -> (usize, usize) {
+        self.source().size
+    }
+
+    fn source(&self) -> Source {
+        Source::of(self.desktop.target())
+    }
+
+    fn encoder_name(&self) -> String {
+        self.encoder.name()
+    }
+
+    fn set_rate(&mut self, kbps: i32) -> bool {
+        self.encoder.set_rate(kbps);
+        true
+    }
+
+    fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
+        // All waits of this order end here.
+        let deadline = Instant::now() + FRAME;
+        // The picture is taken after the wait, so it is the newest.
+        let due = self.due.min(deadline);
+        thread::sleep(due.saturating_duration_since(Instant::now()));
+        self.look()?;
+        self.desktop.frame_due();
+        // Longer, and the order for a keyframe would wait too.
+        let deadline = deadline.min(Instant::now() + self.encoder.due_in(keyframe));
+        let (fresh, frame) = match self.desktop.next(deadline) {
+            Ok(Pass::Fresh { frame, .. }) => (true, Some(frame)),
+            Ok(Pass::Unchanged(frame)) => (false, frame),
+            Ok(Pass::Changed) => return Err(changed()),
+            Err(err) => return Err(unreadable(err, self.desktop.target())),
+        };
+        // No picture yet.
+        let Some(mut frame) = frame else {
+            return Ok(());
+        };
+        // The display can have changed while it was read.
+        if !is_there(frame.target()) {
+            return Err(changed());
+        }
+        let taken = Instant::now();
+        let still_due = self.encoder.due_in(keyframe).is_zero();
+        let from_pixels = fresh || (still_due && !self.encoder.keeps_picture());
+        // With the pointer in it: when that is asked for, and when the pointer
+        // moved.
+        let encoder = &mut self.encoder;
+        let drawn = frame.draw(&mut self.cursor, from_pixels, |picture| {
+            encoder.encode(Some(picture), keyframe, pictures)
+        });
+        let mut encoded = drawn.map_err(failed)?.transpose()?.is_some();
+        if !encoded && still_due {
+            self.encoder.encode(None, keyframe, pictures)?;
+            encoded = true;
+        }
+        if encoded {
+            self.due = (self.due + FRAME).clamp(taken, taken + SPACING);
+        }
+        Ok(())
+    }
+}
+
+impl Screen {
+    /// Ends the capture when the display is no longer as it was, or the desktop
+    /// is hidden, and gives DXGI another try when that is due.
+    fn look(&mut self) -> Result<(), Failure> {
+        if let Some(reason) = screen::hides_the_desktop() {
+            return Err(Failure::Dark(reason.into()));
+        }
+        if !is_there(self.desktop.target()) {
+            return Err(changed());
+        }
+        if self.desktop.dxgi_due(Instant::now()) && !self.desktop.try_dxgi(&display()?) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+/// Turns the display on, and keeps it and the computer on while a viewer is there.
+/// It holds for the thread that made it.
+struct Awake;
+
+impl Awake {
+    fn new() -> Self {
+        // SAFETY: this only sets a flag of the thread.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        };
+        input::turn_display_on();
+        Self
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    }
+}
