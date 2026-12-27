@@ -10,7 +10,8 @@ use std::{error::Error, thread, time::Duration};
 /// The format that a password manager adds to what it copies.
 const MARK: &str = "ExcludeClipboardContentFromMonitorProcessing";
 
-pub fn concealed() -> Result<Checked, Box<dyn Error>> {
+/// arboard would open the clipboard anew, so it does not read here.
+pub fn checked(_: &mut arboard::Clipboard) -> Result<Checked, Box<dyn Error>> {
     let _open = open()?;
     let mark = register_format(MARK).ok_or("no format for the mark of a secret")?;
     if is_format_avail(mark.get()) {

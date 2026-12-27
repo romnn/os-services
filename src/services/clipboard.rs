@@ -296,23 +296,26 @@ fn serve(requests: mpsc::Receiver<Request>) {
     }
 }
 
-/// What the concealed-content check found.
-#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+/// What the concealed-content check found. Password managers flag secrets so
+/// clipboard tools leave them alone.
 enum Checked {
-    /// The clipboard holds nothing. Windows does not tell.
+    /// The clipboard holds nothing.
+    #[cfg_attr(windows, expect(dead_code, reason = "Windows does not tell"))]
     Nothing,
     /// A password manager marked the content as secret.
     Secret,
-    /// Not marked; arboard reads the text.
-    Clear,
-    /// Not marked, and the check read the text itself from the clipboard
-    /// that it checked, or found none (Windows, and Linux on Wayland).
+    /// Not marked. The text, if there is one, is from the content that was
+    /// checked: another program can copy a secret at any time.
     Read(Option<String>),
 }
 
+/// Why a text is not given that may not be the one that was checked.
+#[cfg(not(windows))]
+const CHANGED: &str = "another program changed the clipboard meanwhile";
+
 /// A clipboard whose mark cannot be checked is not read either.
 fn read(clipboard: &mut arboard::Clipboard) -> GetResult {
-    let read = match concealed() {
+    let text = match checked(clipboard) {
         Ok(Checked::Nothing) => {
             return GetResult {
                 nothing: true,
@@ -320,29 +323,30 @@ fn read(clipboard: &mut arboard::Clipboard) -> GetResult {
             }
         }
         Ok(Checked::Secret) => return without_text(ClipboardStatus::Denied),
-        Ok(Checked::Clear) => clipboard.get_text(),
-        Ok(Checked::Read(text)) => text.ok_or(arboard::Error::ContentNotAvailable),
+        Ok(Checked::Read(text)) => text.unwrap_or_default(),
         Err(err) => {
             eprintln!("ipkvm-os-services: clipboard read failed: {err}");
             return without_text(ClipboardStatus::Failed);
         }
     };
-    match read {
-        Ok(text) if text.is_empty() => without_text(ClipboardStatus::Empty),
-        Ok(text) => {
-            let (text, truncated) = truncate(text);
-            GetResult {
-                status: ClipboardStatus::Ok,
-                truncated,
-                text,
-                nothing: false,
-            }
-        }
-        Err(arboard::Error::ContentNotAvailable) => without_text(ClipboardStatus::Empty),
-        Err(err) => {
-            eprintln!("ipkvm-os-services: clipboard read failed: {err}");
-            without_text(status_for(&err))
-        }
+    if text.is_empty() {
+        return without_text(ClipboardStatus::Empty);
+    }
+    let (text, truncated) = truncate(text);
+    GetResult {
+        status: ClipboardStatus::Ok,
+        truncated,
+        text,
+        nothing: false,
+    }
+}
+
+/// The text that arboard reads, if there is one.
+#[cfg(not(windows))]
+fn text(clipboard: &mut arboard::Clipboard) -> Result<Option<String>, arboard::Error> {
+    match clipboard.get_text() {
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        text => text.map(Some),
     }
 }
 
@@ -372,28 +376,37 @@ fn truncate(mut text: String) -> (String, bool) {
     (text, truncated)
 }
 
-/// Password managers flag secrets so clipboard tools leave them alone.
+/// The pasteboard counts the changes of its owner, so it tells whether arboard
+/// read what was checked.
 #[cfg(target_os = "macos")]
-fn concealed() -> Result<Checked, Box<dyn std::error::Error>> {
+fn checked(clipboard: &mut arboard::Clipboard) -> Result<Checked, Box<dyn std::error::Error>> {
+    use std::os::raw::{c_int, c_long};
     extern "C" {
-        fn PasteboardCheck() -> std::os::raw::c_int;
+        fn PasteboardCheck() -> c_int;
+        fn PasteboardChanges() -> c_long;
     }
-    Ok(match unsafe { PasteboardCheck() } {
-        0 => Checked::Nothing,
-        1 => Checked::Secret,
-        _ => Checked::Clear,
-    })
+    let changes = unsafe { PasteboardChanges() };
+    let text = match unsafe { PasteboardCheck() } {
+        0 => return Ok(Checked::Nothing),
+        1 => return Ok(Checked::Secret),
+        2 => text(clipboard)?,
+        _ => return Err("the pasteboard does not list its types".into()),
+    };
+    if unsafe { PasteboardChanges() } != changes {
+        return Err(CHANGED.into());
+    }
+    Ok(Checked::Read(text))
 }
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::concealed;
+use windows::checked;
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod linux;
 #[cfg(not(any(target_os = "macos", windows)))]
-use linux::concealed;
+use linux::checked;
 
 #[cfg(test)]
 mod tests {
