@@ -4,7 +4,7 @@ On Linux, and on a Mac with Apple silicon, a viewer can show and control the scr
 
 This is experimental. Use [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) as the viewer.
 
-1. On Linux, let your user capture the screen: run the last two commands of [Install on Linux](install.md#linux), then sign out and in again. Under NVIDIA's X server this is not needed. A Mac needs [other steps](#on-a-mac).
+1. On Linux, let your user capture the screen: run the last two commands of [Install on Linux](install.md#linux), then sign out and in again. Every program that you run can then read the screen too. Under NVIDIA's X server this is not needed. A Mac needs [other steps](#on-a-mac).
 
 2. On the computer to show, start the service:
 
@@ -132,7 +132,7 @@ A computer that sleeps cannot be reached either. In GNOME, turn off **Settings >
 
    If `ipkvm-os-services --version` says that a library is missing, [install the graphics libraries](install.md#linux) of your system.
 
-3. Let your user capture the screen. The commands name the full path, because `sudo` does not look where Homebrew puts programs:
+3. Let your user capture the screen, and with it [every program that you run](install.md#linux). The commands name the full path, because `sudo` does not look where Homebrew puts programs:
 
    ```sh
    sudo "$(command -v ipkvm-os-services)" --install-linux-capture-access
@@ -215,11 +215,11 @@ Without these, or with a version of the viewer that does not take Opus sound, yo
 
 ## Clipboard
 
-Text that you copy on one computer can be pasted on the other. The viewer asks for the text and sends it, and the service only answers. When this computer restarts, it loses the text, and the viewer sends it again once it is connected, unless something else is on the clipboard by then. A clipboard that you empty yourself during a connection stays empty. What a password manager marks as secret never leaves the computer. Files and pictures on the clipboard are not shared.
+Text that you copy on one computer can be pasted on the other. The viewer asks for the text and sends it, and the service only answers. When this computer restarts, it loses the text, and the viewer sends it again once it is connected, unless something else is on the clipboard by then. A clipboard that you empty yourself during a connection stays empty. What you copy on this computer and a password manager marks as secret never leaves it. The viewer makes no such difference: when you click into its window, it sends the text that you copied on its computer, a password too. Files and pictures on the clipboard are not shared.
 
 ## Files
 
-A file that you drop on the viewer's window is saved in your Downloads folder on the computer, or in the home folder if there is none. A file with the same name stays, and the new one gets another name. Until it is complete, it has a name that starts with `IP-KVM OS Services` and ends with `.part`. If the service is killed before that, such a file stays, and you can delete it.
+A file that you drop on the viewer's window is saved in your Downloads folder on the computer, which is created if there is none. When that is not possible, as on a disk that is not connected, the file is refused. A file with the same name stays, and the new one gets another name. Until it is complete, it has a name that starts with `IP-KVM OS Services` and ends with `.part`. If the service is killed before that, such a file stays, and you can delete it.
 
 ## Terminal
 
@@ -238,7 +238,25 @@ The service serves one viewer at a time, so a terminal takes the place of a wind
 
 ## Who can connect
 
-**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it and hears its sound.** With `--terminal`, it can also open a shell as the user that the service runs as, also while the screen is locked. The service asks for no password. Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. If you share the tailnet or this computer with others, allow only your own devices. Nothing on the screen tells that a viewer is connected; the service names each one in its output.
+**Every computer of the tailnet that can reach the port sees and controls the desktop, reads and replaces its clipboard, sends files to it and hears its sound.** With `--terminal`, it can also open a shell as the user that the service runs as, also while the screen is locked. The service asks for no password. It cannot tell apart who uses an address of the tailnet, so all of these can connect:
+
+- every program and every user on such a computer
+- every container on it, which Docker by default lets out under the address of the computer
+- every device in a network whose router passes connections on under its own address in the tailnet
+
+Tailscale encrypts the connection and says which computer is at the other end, and its [access controls](https://tailscale.com/kb/1018/acls) decide who reaches the port. By default, every computer of the tailnet does. This rule allows only your own devices:
+
+```json
+{
+  "grants": [
+    { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["8080"] }
+  ]
+}
+```
+
+Rules only add to each other, so it has no effect until you remove the default one, which allows everything. Then add rules for the other connections that you use. A device with a [tag](https://tailscale.com/kb/1068/tags) belongs to no user, so this rule leaves it out: give a tag to a server whose programs or containers must not reach your desktop.
+
+Nothing on the screen tells that a viewer is connected; the service names each one in its output.
 
 The service refuses:
 
