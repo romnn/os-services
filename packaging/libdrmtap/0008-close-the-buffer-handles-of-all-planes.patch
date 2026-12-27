@@ -1,0 +1,55 @@
+From: IP-KVM OS Services
+Subject: [PATCH] helper: close the buffer handles of all planes
+
+The kernel gives a handle for each plane of a framebuffer, and the helper
+closed only the first one. A framebuffer whose planes are separate buffers
+left a handle open with each picture, and with it the buffer, until the
+helper ended. The helper reads only the first plane, so now it closes the
+others as soon as it has them. The library does the same on its side.
+
+diff --git a/helper/drmtap-helper.c b/helper/drmtap-helper.c
+index 640aad4..74f9409 100644
+--- a/helper/drmtap-helper.c
++++ b/helper/drmtap-helper.c
+@@ -300,6 +300,23 @@ static void helper_gem_close(int drm_fd, uint32_t handle) {
+     drmIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &gc);
+ }
+ 
++/* drmModeGetFB2 for the helper, which reads only the first plane. The kernel
++ * gives a handle for each plane, and the same one for planes in one buffer. This
++ * closes those of the other buffers, so handles[0] is left for the caller. */
++static drmModeFB2 *get_framebuffer(int drm_fd, uint32_t fb_id) {
++    drmModeFB2 *fb2 = drmModeGetFB2(drm_fd, fb_id);
++    for (int plane = 1; fb2 && plane < 4; plane++) {
++        int seen = 0;
++        for (int before = 0; before < plane; before++) {
++            seen |= fb2->handles[before] == fb2->handles[plane];
++        }
++        if (!seen) {
++            helper_gem_close(drm_fd, fb2->handles[plane]);
++        }
++    }
++    return fb2;
++}
++
+ // Send error: metadata with data_size=0. For logical/validation failures where
+ // errno carries no useful information about the cause.
+ static int send_error(int sock, const char *reason) {
+@@ -395,7 +412,7 @@ static int cursor_and_send(int sock, int drm_fd, uint32_t target_crtc) {
+     meta.hot_x = (int32_t)get_prop_val(drm_fd, cursor_plane, DRM_MODE_OBJECT_PLANE, "HOTSPOT_X");
+     meta.hot_y = (int32_t)get_prop_val(drm_fd, cursor_plane, DRM_MODE_OBJECT_PLANE, "HOTSPOT_Y");
+ 
+-    drmModeFB2 *fb2 = drmModeGetFB2(drm_fd, cursor_fb);
++    drmModeFB2 *fb2 = get_framebuffer(drm_fd, cursor_fb);
+     if (!fb2 || fb2->handles[0] == 0) {
+         if (fb2) drmModeFreeFB2(fb2);
+         send_all(sock, &meta, sizeof(meta));  /* visible=0 */
+@@ -695,7 +712,7 @@ look_again:;
+      * The persistent fd keeps the context alive — same as VNC direct path. */
+ 
+     /* GetFB2 on persistent fd */
+-    drmModeFB2 *fb2 = drmModeGetFB2(drm_fd, fb_id);
++    drmModeFB2 *fb2 = get_framebuffer(drm_fd, fb_id);
+     if (!fb2) {
+         /* The desktop removed it after the read of its ID, so it shows a newer
+          * one. */
