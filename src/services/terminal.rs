@@ -586,7 +586,8 @@ mod tests {
         terminals: &mut Terminals,
         done: impl Fn(&[TerminalReply]) -> bool,
     ) -> Vec<TerminalReply> {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // PowerShell can take this long the first time that it starts.
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut replies = Vec::new();
         let mut answered = 0;
         while !done(&replies) {
