@@ -42,7 +42,7 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
     let (displays, failure) = Display::probe();
     let dark = if displays.is_empty() { NONE } else { ASLEEP };
     let display = super::choose(displays).ok_or_else(|| match failure {
-        Some(failure) => Failure::Fatal(failure.to_string()),
+        Some(failure) => Failure::Fatal(failure),
         None => Failure::Dark(dark.into()),
     })?;
     match display.target().open(codec, FPS, kbps, GOP_FRAMES) {
