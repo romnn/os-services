@@ -438,7 +438,8 @@ int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
                        const void *obj, int32_t force_idr, uint32_t) {
   auto self = static_cast<KmsNvenc *>(handle);
   self->stages.begin_frame();
-  self->capture.wait_for_frame();
+  if (!self->capture.wait_for_frame())
+    return KMS_PULL_IDLE;
   self->stages.mark("pace");
   KmsFrame grabbed;
   int32_t pull = self->capture.grab(grabbed);

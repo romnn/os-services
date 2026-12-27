@@ -312,6 +312,10 @@ bool KmsCapture::wait_for_slot(KmsCursor *cursor) {
   using namespace std::chrono;
   const Slot wanted = *slot;
   slot.reset();
+  // The KVM can ask for more pictures than the encoder was opened for. It also
+  // moves its slots a little, so one may come early.
+  if (wanted.at + period / 4 < next_frame)
+    return false;
   std::this_thread::sleep_until(wanted.at);
   auto now = steady_clock::now();
   if (cursor && last_fb) {
@@ -330,7 +334,8 @@ bool KmsCapture::wait_for_slot(KmsCursor *cursor) {
     if (flipped || (changed && !cursor->same_desktop(last_fb)))
       last_flip = now;
   }
-  slot_grab = next_frame = now;
+  slot_grab = now;
+  next_frame = std::max(next_frame + period, wanted.at);
   return true;
 }
 

@@ -186,7 +186,7 @@ struct KmsCapture {
   // the display shows a new framebuffer or cursor, or until the picture is
   // due anyway. With a slot, waits for it instead. False when there is
   // nothing to grab: nothing changed for `longest`, or the slot has no new
-  // picture.
+  // picture, or it comes sooner than the frame rate allows.
   bool wait_for_frame(KmsCursor *cursor = nullptr,
                       std::chrono::microseconds longest = {});
   // Grabs the current scanout. Returns KMS_PULL_ENCODED with `frame` held,
