@@ -97,6 +97,11 @@ fn tauri_bundle(formats: &[&str]) -> Result {
         // imports and uses that one.
         command.env("APPLE_SIGNING_IDENTITY", "-");
     }
+    // Tauri sends the app to Apple whenever these are set, even to empty
+    // values.
+    for name in ["APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID"] {
+        command.env_remove(name);
+    }
     process::run(&mut command)
 }
 

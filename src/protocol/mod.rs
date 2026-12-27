@@ -13,12 +13,8 @@ pub use usb::{attached_interfaces, find_and_negotiate, Transmit, UsbRx};
 use std::{fmt, time::Duration};
 
 /// The version the sender reports in session.info and to a viewer that
-/// connects directly. A release sets `IPKVM_OS_SERVICES_VERSION` at build time
-/// to its version; other builds report the version in Cargo.toml.
-pub const SENDER_VERSION: &str = match option_env!("IPKVM_OS_SERVICES_VERSION") {
-    Some(version) if !version.is_empty() => version,
-    _ => env!("CARGO_PKG_VERSION"),
-};
+/// connects directly.
+pub const SENDER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The protocol version this sender speaks. The sender accepts a
 /// session.ready only when it carries this version.

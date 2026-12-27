@@ -1,4 +1,4 @@
-# Releases the Linux program for Homebrew when a tag such as 0.5.0 is pushed
+# Releases the Linux program for Homebrew when a tag such as 1.0.0 is pushed
 # (.bumpversion.toml).
 name: Homebrew
 
@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          # GoReleaser lists the changes since the tag before.
+          # GoReleaser looks for the tag before.
           fetch-depth: 0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       # As in build.yml, whose cache of the dependency stage this reads.
@@ -28,7 +28,6 @@ jobs:
           target: dist
           outputs: type=local,dest=dist
           cache-from: type=gha,scope=linux-deps
-          build-args: IPKVM_OS_SERVICES_VERSION=${{ github.ref_name }}
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           version: v2.20.6

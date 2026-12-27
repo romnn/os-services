@@ -12,7 +12,7 @@ This is a fork of [jetkvm/os-services](https://github.com/jetkvm/os-services). I
 - **Minor:** a change that breaks something for users: the command line, a configuration file, or a behaviour or default that they rely on. Its commit has a `!`, such as `feat(direct)!: listen at another port`.
 - **Patch:** every other change, new features included.
 
-The owner bumps the version and pushes the tag.
+A change that users notice adds a bullet under `## Unreleased` in `CHANGELOG.md`; a breaking one starts with `**Breaking:**`. The owner bumps the version and pushes the tag. Fetch upstream without its tags, `git fetch --no-tags upstream`, so that they are not pushed along.
 
 # Pull request reviews
 

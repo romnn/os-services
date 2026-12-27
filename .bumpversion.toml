@@ -1,13 +1,21 @@
-# The version of this fork's releases (homebrew.yml). Cargo.toml keeps the
-# version of upstream that the fork is based on.
-#
-# - Major: the same as jetkvm-desktop's. Both speak the same protocol of a
-#   direct connection (docs/direct.md) as long as it is.
-# - Minor: a change that breaks something for users.
-# - Patch: every other change.
+# adr/0001-versions-of-our-own.md says what each number means.
 [tool.bumpversion]
 current_version = "0.4.8"
 commit = true
 tag = true
 # Upstream's tags have a v.
 tag_name = "{new_version}"
+pre_commit_hooks = [
+  # Refresh the version in Cargo.lock without updating dependencies.
+  "cargo metadata --offline --format-version 1 >/dev/null"
+]
+additional_files = [
+  "CHANGELOG.md",
+  "Cargo.lock"
+]
+
+[[tool.bumpversion.files]]
+filename = "Cargo.toml"
+regex = true
+search = '^version = "{current_version}"'
+replace = 'version = "{new_version}"'
