@@ -73,8 +73,9 @@ type kvm struct {
 	video *os.File
 
 	token [16]byte
-	// Whether the handshake is done.
-	active bool
+	// Whether the handshake is done, whether the computer then opened the
+	// session, and whether the user wants it to end.
+	active, open, forgotten bool
 	// The bytes of the messages that are not complete.
 	received []byte
 	// The last ID of a request, a shell or a file.
@@ -128,6 +129,7 @@ func (k *kvm) control(s setup) ([]byte, bool) {
 		if k.active {
 			report("error: the session began again without an end")
 		}
+		k.open = false
 		_, _ = rand.Read(k.token[:])
 		k.active, k.received, k.host.data[services] = false, nil, nil
 	case s.Request == sessionState && k.active:
@@ -168,17 +170,23 @@ func (k *kvm) handle(id messageID, payload []byte) {
 		k.sendMessage(sessionReady, ready(k.key, payload))
 		k.sendSettings()
 	case sessionClose:
-		k.active = false
 		report("session closed, reason %d", payload[0])
+		if k.open && !k.forgotten {
+			report("error: the session ended, which nobody asked for")
+		}
+		k.active, k.open = false, false
 	case sessionInfo:
+		k.open = true
 		report("info %s", payload)
 
 	case videoCapabilities:
 		report("video offered, codecs %d", number(0))
-		// The computer begins the session again without an answer.
-		if number(0) != 0 {
-			k.turnVideo(k.playing)
+		if number(0) == 0 {
+			report("error: the computer took its video back")
+			return
 		}
+		// The computer ends the session without an answer.
+		k.turnVideo(k.playing)
 	case videoStatus:
 		k.begins = payload[3] == 1
 		on, failure := payload[0] == 1, number(28)

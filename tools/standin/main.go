@@ -15,6 +15,7 @@
 //	paste         get the clipboard
 //	run COMMAND   run it in a shell
 //	send FILE     send a file
+//	forget        let the session end, which is an error otherwise
 //
 // check.sh runs a whole session with it.
 package main
@@ -61,7 +62,7 @@ func run() error {
 		return err
 	}
 	k := &kvm{host: h, key: key, video: video, reach: everywhere}
-	go func() { report("unplugged: %v", h.serve(k)) }()
+	go func() { report("error: unplugged: %v", h.serve(k)) }()
 	commands := bufio.NewScanner(os.Stdin)
 	for commands.Scan() {
 		if err := k.execute(commands.Text()); err != nil {
@@ -116,6 +117,8 @@ func (k *kvm) execute(line string) error {
 		k.file = file
 		name := filepath.Base(argument)
 		k.sendMessage(fileDrop, uint32(1), k.id, uint64(len(file)), uint16(len(name)), name)
+	case "forget":
+		k.forgotten = true
 	default:
 		return fmt.Errorf("no command %q", command)
 	}

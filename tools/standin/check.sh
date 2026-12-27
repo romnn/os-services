@@ -38,18 +38,25 @@ await() {
   done
 }
 
-# Tells the stand-in a command. What it said before is no answer to it.
+# Each step begins with this. Only what the stand-in says from here on is an
+# answer.
 said_before=0
-ask() {
+step() {
   said_before=$(wc -l < "$work/standin.log")
+}
+
+# Tells the stand-in a command.
+ask() {
+  step
   echo "$*" >&"${kvm[1]}"
 }
 
 # Whether the stand-in answered with a line, whose groups are then in
-# BASH_REMATCH.
+# BASH_REMATCH. An error counts at any time, such as an end of the session or of
+# the video that nobody asked for.
 answered() {
   local line
-  if line=$(grep -m 1 '^error: ' "$work/standin.log"); then fail "$line"; fi
+  if line=$(grep -m 1 '^error: ' "$work/standin.log"); then fail "${line#error: }"; fi
   while read -r line; do
     if [[ $line =~ $1 ]]; then return; fi
   done < <(tail -n "+$((said_before + 1))" "$work/standin.log")
@@ -62,6 +69,28 @@ hear() {
 
 clipboard_is() {
   [[ $(read_clipboard) == "$1" ]]
+}
+
+# Whether the window of the test would get a "click", or what someone would
+# "type". The window logs each change of that.
+ready() {
+  ready_before=$(wc -l < "$file.window") && [[ $(tail -n 1 "$file.window") == *"$1"* ]]
+}
+
+# Clicks or types, as "input click" or "input type TEXT". Then "arrives" waits
+# until a command succeeds. In between, the desktop can still open something
+# over the window, which is no fault of the service.
+input() {
+  await ready "$1" || fail "the desktop is not ready for \"$1\" on $name: something is over the window"
+  given=$1
+  ask "$@"
+}
+arrives() {
+  await "$@" && return
+  if grep -qv "$given" < <(tail -n "+$((ready_before + 1))" "$file.window"); then
+    fail "the desktop opened something over the window at \"$given\" on $name"
+  fi
+  fail "\"$given\" did not arrive on $name"
 }
 
 # Whether the mouse, sent to this point of the picture in percent, is there on
@@ -104,9 +133,9 @@ shows() {
 # - attach: plugs the stand-in in
 # - pointer: sets X and Y to where the pointer is
 # - write_clipboard TEXT, read_clipboard: use the clipboard as a program does
-# - open_window COLOR NEXT FILE: fills the display with a window of this color.
-#   It takes a left click, for which FILE.clicked appears, and then a line, for
-#   FILE.typed, and changes its color to the next one.
+# - open_window COLOR NEXT: fills the display with a window of this color. It
+#   takes a left click, for which $file.clicked appears, and then a line, for
+#   $file.typed, and changes its color to the next one. $file.window is its log.
 if [[ ${OS:-} == Windows_NT ]]; then
   expected=1
   # Paths that the programs of Windows read too, and that Bash leaves as they are.
@@ -122,8 +151,8 @@ if [[ ${OS:-} == Windows_NT ]]; then
   write_clipboard() { powershell -NoProfile -Command "Set-Clipboard '$1'"; }
   read_clipboard() { powershell -NoProfile -Command Get-Clipboard | tr -d '\r'; }
   open_window() {
-    "$work/window.exe" "#$1" "#$2" "$left" "$top" "$width" "$height" "$3" &
-    await test -e "$3.window"
+    "$work/window.exe" "#$1" "#$2" "$left" "$top" "$width" "$height" "$file" &
+    await test -e "$file.window" && await ready click
   }
 else
   expected=2
@@ -146,11 +175,11 @@ else
     sudo usbip attach -r 127.0.0.1 -b 1-1
   }
   pointer() { eval "$(xdotool getmouselocation --shell)"; }
-  write_clipboard() { wl-copy "$1" 2> /dev/null; }
+  write_clipboard() { wl-copy --foreground "$1" 2> /dev/null & }
   read_clipboard() { wl-paste --no-newline 2> /dev/null; }
   cat > "$work/window" <<'WINDOW'
 printf '\e[?9h'
-echo "$WINDOWID" > "$2.window"
+echo "$WINDOWID click type" > "$2.window"
 read -rsn 6 click
 if [[ $click == $'\e[M '* ]]; then touch "$2.clicked"; fi
 read -r line
@@ -165,9 +194,9 @@ WINDOW
   }
   open_window() {
     swaymsg -q focus output "${name#*-}"
-    xterm -fullscreen -b 0 -bw 0 -bg "#$1" -e bash "$work/window" "#$2" "$3" 2> /dev/null &
-    await test -s "$3.window" || return
-    id=$(< "$3.window")
+    xterm -fullscreen -b 0 -bw 0 -bg "#$1" -e bash "$work/window" "#$2" "$file" 2> /dev/null &
+    await test -s "$file.window" || return
+    read -r id _ < "$file.window"
     # Sway can open a full-screen window on any display.
     xdotool windowmove "$id" "$left" "$top"
     await fills_display
@@ -204,9 +233,12 @@ fingerprint=${BASH_REMATCH[1]}
 attach
 "$service" --run > "$work/service.log" 2>&1 &
 hear '^session closed, reason 3$'
+step
 "$service" --approve-kvm "$fingerprint" > /dev/null
 hear '^info .*'
 offered=${BASH_REMATCH[0]}
+# The KVM turns the video on only after the computer turned it off.
+hear '^video on=false '
 echo "ok: the session opens once its KVM is approved"
 
 # The service offers to read and to write it once the desktop has one.
@@ -215,6 +247,7 @@ ask copy "text from the KVM"
 hear '^clipboard set, status 0$'
 await clipboard_is "text from the KVM" || fail "the clipboard has \"$(read_clipboard)\""
 write_clipboard "text from the desktop"
+await clipboard_is "text from the desktop" || fail "the clipboard of the desktop does not work"
 ask paste
 hear '^clipboard status 0 text "text from the desktop"$'
 # shellcheck disable=SC2016 # The shell of the service does the sum.
@@ -230,12 +263,14 @@ echo "ok: clipboard, shell and file"
 colors=(ff0000 0000ff) next=(00ff00 ffff00)
 for i in "${!displays[@]}"; do
   read -r name width height left top <<< "${displays[i]}"
-  open_window "${colors[i]}" "${next[i]}" "$work/display-$i" ||
+  file=$work/display-$i
+  open_window "${colors[i]}" "${next[i]}" ||
     fail "the desktop is not ready: the window of this test does not fill $name"
 done
 
 for i in "${!displays[@]}"; do
   read -r name width height left top <<< "${displays[i]}"
+  file=$work/display-$i
   # The name is in JSON there, where a backslash is two.
   [[ $offered == *"\"${name//\\/\\\\}\""* ]] || fail "the service does not name $name"
   ask show "$name"
@@ -249,30 +284,34 @@ for i in "${!displays[@]}"; do
     await lands_at $point ||
       fail "the mouse for $point percent of $name is at $X $Y, and the display begins at $left $top"
   done
-  ask click
-  await test -e "$work/display-$i.clicked" || fail "the left click did not arrive on $name"
+  input click
+  arrives test -e "$file.clicked"
 
   # What is typed changes the color, and the video has to follow.
   await shows "${colors[i]}" || fail "the video of $name shows \"$newest\" and not ${colors[i]}"
-  ask type "typed line $i"
-  await grep -qsx "typed line $i" "$work/display-$i.typed" || fail "the typed line did not arrive"
+  input type "typed line $i"
+  arrives grep -qsx "typed line $i" "$file.typed"
   await shows "${next[i]}" || fail "the video of $name still shows \"$newest\" and not ${next[i]}"
 
   ask pause
   hear '^video on=false '
-  size=$(ffprobe -v error -show_entries stream=width,height -of csv=p=0:s=x "$work/video.h264")
-  [[ $size == "${width}x$height" ]] ||
-    fail "the pictures of $name have $size, and the display ${width}x$height"
-  last=$(($(pictures | wc -l) - 1))
-  ffmpeg -v error -xerror -f h264 -i "$work/video.h264" -vf "select=eq(n\\,$last)" -update 1 \
-    "$work/display-$i.png" 2> "$work/ffmpeg.log" && [[ ! -s $work/ffmpeg.log ]] ||
+  mapfile -t sizes < <(ffprobe -v error -show_entries frame=width,height -of csv=p=0:s=x "$work/video.h264")
+  # ffprobe adds an x where a picture comes with more data.
+  different=$(printf '%s\n' "${sizes[@]%x}" | sort -u)
+  [[ $different == "${width}x$height" ]] ||
+    fail "the pictures of $name have ${different//$'\n'/ and }, and the display ${width}x$height"
+  ffmpeg -v error -xerror -f h264 -i "$work/video.h264" \
+    -vf "select=eq(n\\,$((${#sizes[@]} - 1)))" -update 1 "$file.png" \
+    2> "$work/ffmpeg.log" && [[ ! -s $work/ffmpeg.log ]] ||
     fail "the video of $name does not decode: $(< "$work/ffmpeg.log")"
   echo "ok: picture, mouse and keyboard on $name"
 done
 
+ask forget
 "$service" --forget-kvm "$fingerprint" > /dev/null
 hear '^session closed, reason 0$'
-echo "ok: the session ends once its KVM is no longer approved"
+hear '^session closed, reason 3$'
+echo "ok: the session ends once its KVM is no longer approved, and does not open again"
 
 end || fail "not everything ended when it was asked to"
 echo "PASSED"

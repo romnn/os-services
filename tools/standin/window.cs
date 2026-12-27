@@ -4,9 +4,11 @@
 //   window.exe pointer    says where the pointer is
 //   window.exe COLOR NEXT X Y WIDTH HEIGHT FILE
 //
-// The last fills a display with a window, and makes FILE.window once nothing
-// covers it. The window takes a left click, for which FILE.clicked appears, and
-// then a line, for FILE.typed, and changes its color to the next one.
+// The last fills a display with a window. The window takes a left click, for
+// which FILE.clicked appears, and then a line, for FILE.typed, and changes its
+// color to the next one. FILE.window gets a line whenever this changes: what the
+// window is ready for, "click" while nothing covers it and "click type" while it
+// also has the keyboard.
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -16,6 +18,7 @@ using System.Windows.Forms;
 
 static class Program {
   [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr window);
+  [DllImport("user32")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32")] static extern IntPtr WindowFromPoint(Point point);
 
   static void Main(string[] args) {
@@ -47,15 +50,21 @@ static class Program {
       File.WriteAllText(file + ".typed", line + "\n");
       window.BackColor = ColorTranslator.FromHtml(args[1]);
     };
-    Timer timer = new Timer { Interval = 500, Enabled = true };
+    string state = "";
+    Process cure = null;
+    Timer timer = new Timer { Interval = 50, Enabled = true };
     timer.Tick += (_, e) => {
-      if (Fills(window, display)) { File.WriteAllText(file + ".window", ""); return; }
+      bool clear = Fills(window, display), focused = GetForegroundWindow() == window.Handle;
+      string now = !clear ? "covered" : focused ? "click type" : "click";
+      if (now != state) File.AppendAllText(file + ".window", now + "\n");
+      state = now;
+      if (!focused) SetForegroundWindow(window.Handle);
       // Windows asks a new user about privacy and then opens the start menu,
       // over windows on top too.
-      Process.Start(new ProcessStartInfo("taskkill", "/F /IM WWAHost.exe /IM StartMenuExperienceHost.exe") {
-        CreateNoWindow = true, UseShellExecute = false,
-      });
-      SetForegroundWindow(window.Handle);
+      if (!clear && (cure == null || cure.HasExited))
+        cure = Process.Start(new ProcessStartInfo("taskkill", "/F /IM WWAHost.exe /IM StartMenuExperienceHost.exe") {
+          CreateNoWindow = true, UseShellExecute = false,
+        });
     };
     Application.Run(window);
   }
