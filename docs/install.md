@@ -52,6 +52,7 @@ If the AppImage does not start or shows an error, check that the computer has wh
   sudo apt install libva2 libva-drm2 libegl1 libgles2
   ```
 
+- For the video, Linux 5.7 or newer, or an older kernel to which its maker added `DRM_IOCTL_MODE_GETFB2`. An X11 session on the NVIDIA proprietary driver does not need this.
 - FUSE, only to open the AppImage. If the AppImage reports a FUSE error, run `./<file>.AppImage --appimage-extract-and-run`, or install the `fusermount3` program (the `fuse3` package on Debian and Ubuntu). The installed service does not use FUSE.
 - `zenity` for the dialogs. Without `zenity`, use the commands in [Allow the KVM](#allow-the-kvm) and in step 3.
 
@@ -71,9 +72,15 @@ The service starts at sign-in through the systemd user unit and the autostart en
 
 On Linux, the GPU encodes the video with VAAPI (Intel and AMD) or NVENC (NVIDIA). If the GPU has no H.264 encoder, the CPU encodes the video, which takes about one core while the screen moves. On Fedora, the `openh264` package lets the GPU do a part of the work, and with AMD graphics, `mesa-va-drivers-freeworld` from RPM Fusion all of it.
 
+### Computers with an ARM processor
+
+The service also runs on 64-bit ARM, such as servers and single-board computers. Its tests pass there on one of GitHub's computers, but nobody has tried it on a real board yet. The [releases](#get-the-installer) have no AppImage for it, so [build it](development.md) on such a computer with `cargo xtask docker`.
+
+An AMD card encodes with VAAPI, and an NVIDIA card with NVENC, as on x86-64. The service does not use the encoders of boards, such as that of a Jetson. There the CPU encodes, if it can read the picture of the display. Drivers such as those for Raspberry Pi, Rockchip and Apple computers may keep the picture in a layout that only the GPU can turn into pixels, and nobody knows yet where that works.
+
 ### NVIDIA
 
-On the NVIDIA proprietary driver, the service sends video in Wayland and X11 sessions. In an X11 session, it copies the picture from the X server and does not use the capture helper.
+On the NVIDIA proprietary driver, the service sends video in Wayland and X11 sessions. In an X11 session, it copies the picture from the X server and does not use the capture helper. Only NVENC can encode this copy, so without NVENC there is no video.
 
 The GPU that shows the display also encodes the video. If `CUDA_VISIBLE_DEVICES` is set and leaves out that GPU, start the service without the variable.
 

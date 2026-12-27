@@ -39,8 +39,14 @@ ENV VCPKG_ROOT=/opt/vcpkg
 # rust-toolchain.toml selects the Rust version when cargo first runs.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --default-toolchain none
-RUN curl --proto '=https' --tlsv1.2 -sSfL https://go.dev/dl/go1.24.4.linux-amd64.tar.gz -o /tmp/go.tar.gz \
-    && echo "77e5da33bb72aeaef1ba4418b6fe511bc4d041873cbf82e5aa6318740df98717  /tmp/go.tar.gz" | sha256sum --check --quiet \
+# amd64 or arm64, as the computer that builds.
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+        amd64) sha256=77e5da33bb72aeaef1ba4418b6fe511bc4d041873cbf82e5aa6318740df98717 ;; \
+        arm64) sha256=d5501ee5aca0f258d5fe9bfaed401958445014495dc115f202d43d5210b45241 ;; \
+    esac \
+    && curl --proto '=https' --tlsv1.2 -sSfL "https://go.dev/dl/go1.24.4.linux-$TARGETARCH.tar.gz" -o /tmp/go.tar.gz \
+    && echo "$sha256  /tmp/go.tar.gz" | sha256sum --check --quiet \
     && tar -C /usr/local -xzf /tmp/go.tar.gz \
     && rm /tmp/go.tar.gz
 
@@ -52,6 +58,7 @@ FROM toolchain AS deps
 
 # FFmpeg depends only on the vcpkg manifest and ports. These are the vcpkg
 # steps of `cargo xtask setup`, which later finds the libraries installed.
+# Without a triplet, vcpkg takes the one of this computer.
 COPY vendor/vcpkg ./vendor/vcpkg
 RUN baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vendor/vcpkg/vcpkg.json) \
     && test -n "$baseline" \
@@ -59,7 +66,6 @@ RUN baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vendor/v
     && git -C "$VCPKG_ROOT" checkout --quiet --detach "$baseline" \
     && "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics \
     && "$VCPKG_ROOT/vcpkg" install --clean-after-build \
-        --triplet x64-linux --host-triplet x64-linux \
         --x-manifest-root=/work/vendor/vcpkg --x-install-root="$VCPKG_ROOT/installed"
 
 # The crates build from the manifests alone, with placeholder sources and

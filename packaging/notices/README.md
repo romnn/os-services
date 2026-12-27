@@ -19,3 +19,4 @@ The AppImage notices also list the AppImage runtime with these texts:
 | `squashfuse-BSD-2-Clause.txt` | `LICENSE` of <https://github.com/vasi/squashfuse> |
 | `zstd-BSD-3-Clause.txt` | `LICENSE` of <https://github.com/facebook/zstd> |
 | `zlib.txt` | `LICENSE` of <https://github.com/madler/zlib> |
+| `mimalloc-MIT.txt` | `LICENSE` of <https://github.com/microsoft/mimalloc> |

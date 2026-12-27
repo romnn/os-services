@@ -27,7 +27,7 @@ pub fn vcpkg_root() -> PathBuf {
 }
 
 pub fn triplet() -> &'static str {
-    vcpkg_layout::triplet(std::env::consts::OS)
+    vcpkg_layout::triplet(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// The vcpkg commit the manifest pins.
