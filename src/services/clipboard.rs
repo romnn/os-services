@@ -35,10 +35,17 @@ enum Request {
     Set(String, mpsc::Sender<ClipboardStatus>),
 }
 
-struct GetResult {
-    status: ClipboardStatus,
-    truncated: bool,
-    text: String,
+pub struct GetResult {
+    pub status: ClipboardStatus,
+    pub truncated: bool,
+    pub text: String,
+    /// The clipboard holds nothing at all, as after a restart of the
+    /// computer. The status Empty also stands for a picture or files.
+    #[cfg_attr(
+        windows,
+        expect(dead_code, reason = "only a viewer without a KVM hears of it")
+    )]
+    pub nothing: bool,
 }
 
 static WORKER: OnceLock<Mutex<mpsc::Sender<Request>>> = OnceLock::new();
@@ -132,12 +139,7 @@ fn guest_os() -> GuestOs {
 pub fn answer(record: &ControlRecord, enabled: bool) -> Option<ClipboardReply> {
     match record {
         ControlRecord::ClipboardGet { request_id } => {
-            let result = if enabled {
-                call(Request::Get, without_text(ClipboardStatus::Failed))
-            } else {
-                without_text(ClipboardStatus::Unsupported)
-            };
-            log_answer("get", result.status, result.text.len());
+            let result = get(enabled);
             Some(ClipboardReply::Content {
                 request_id: *request_id,
                 status: result.status,
@@ -145,23 +147,35 @@ pub fn answer(record: &ControlRecord, enabled: bool) -> Option<ClipboardReply> {
                 text: result.text,
             })
         }
-        ControlRecord::ClipboardSet { request_id, text } => {
-            let status = if enabled {
-                call(
-                    |reply| Request::Set(text.clone(), reply),
-                    ClipboardStatus::Failed,
-                )
-            } else {
-                ClipboardStatus::Unsupported
-            };
-            log_answer("set", status, text.len());
-            Some(ClipboardReply::Status {
-                request_id: *request_id,
-                status,
-            })
-        }
+        ControlRecord::ClipboardSet { request_id, text } => Some(ClipboardReply::Status {
+            request_id: *request_id,
+            status: set(text.clone(), enabled),
+        }),
         _ => None,
     }
+}
+
+/// Reads the clipboard if sharing is `enabled`.
+pub fn get(enabled: bool) -> GetResult {
+    let result = if enabled {
+        call(Request::Get, without_text(ClipboardStatus::Failed))
+    } else {
+        without_text(ClipboardStatus::Unsupported)
+    };
+    log_answer("get", result.status, result.text.len());
+    result
+}
+
+/// Writes the clipboard if sharing is `enabled`.
+pub fn set(text: String, enabled: bool) -> ClipboardStatus {
+    let bytes = text.len();
+    let status = if enabled {
+        call(|reply| Request::Set(text, reply), ClipboardStatus::Failed)
+    } else {
+        ClipboardStatus::Unsupported
+    };
+    log_answer("set", status, bytes);
+    status
 }
 
 /// The log shows whether a copy or a paste reached the sender. The text
@@ -285,6 +299,8 @@ fn serve(requests: mpsc::Receiver<Request>) {
 /// What the concealed-content check found.
 #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 enum Checked {
+    /// The clipboard holds nothing. Windows does not tell.
+    Nothing,
     /// A password manager marked the content as secret.
     Secret,
     /// Not marked; arboard reads the text.
@@ -297,6 +313,12 @@ enum Checked {
 /// A clipboard whose mark cannot be checked is not read either.
 fn read(clipboard: &mut arboard::Clipboard) -> GetResult {
     let read = match concealed() {
+        Ok(Checked::Nothing) => {
+            return GetResult {
+                nothing: true,
+                ..without_text(ClipboardStatus::Empty)
+            }
+        }
         Ok(Checked::Secret) => return without_text(ClipboardStatus::Denied),
         Ok(Checked::Clear) => clipboard.get_text(),
         Ok(Checked::Read(text)) => text.ok_or(arboard::Error::ContentNotAvailable),
@@ -313,6 +335,7 @@ fn read(clipboard: &mut arboard::Clipboard) -> GetResult {
                 status: ClipboardStatus::Ok,
                 truncated,
                 text,
+                nothing: false,
             }
         }
         Err(arboard::Error::ContentNotAvailable) => without_text(ClipboardStatus::Empty),
@@ -323,11 +346,12 @@ fn read(clipboard: &mut arboard::Clipboard) -> GetResult {
     }
 }
 
-fn without_text(status: ClipboardStatus) -> GetResult {
+pub fn without_text(status: ClipboardStatus) -> GetResult {
     GetResult {
         status,
         truncated: false,
         text: String::new(),
+        nothing: false,
     }
 }
 
@@ -352,12 +376,12 @@ fn truncate(mut text: String) -> (String, bool) {
 #[cfg(target_os = "macos")]
 fn concealed() -> Result<Checked, Box<dyn std::error::Error>> {
     extern "C" {
-        fn PasteboardIsConcealed() -> std::os::raw::c_int;
+        fn PasteboardCheck() -> std::os::raw::c_int;
     }
-    Ok(if unsafe { PasteboardIsConcealed() != 0 } {
-        Checked::Secret
-    } else {
-        Checked::Clear
+    Ok(match unsafe { PasteboardCheck() } {
+        0 => Checked::Nothing,
+        1 => Checked::Secret,
+        _ => Checked::Clear,
     })
 }
 
