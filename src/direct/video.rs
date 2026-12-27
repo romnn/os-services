@@ -104,7 +104,7 @@ pub struct Stream {
     /// What the viewer can decode, the better codec first.
     codecs: Vec<VideoCodec>,
     orders: mpsc::Receiver<Order>,
-    /// The last one is why the capture ended, unless the viewer left.
+    /// An error is the last one, and says why the capture ended.
     output: mpsc::Sender<Result<Output, String>>,
 }
 
@@ -135,9 +135,13 @@ impl Video {
 
     /// The next output, if there is one; an error once the capture ended.
     pub fn next(&mut self) -> Result<Option<Output>, String> {
-        let output = self.output.try_recv().ok().transpose()?;
-        self.ordered &= !matches!(output, Some(Output::Pictures(_)));
-        Ok(output)
+        let output = match self.output.try_recv() {
+            Ok(output) => output?,
+            Err(mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => return Err("the capture ended".into()),
+        };
+        self.ordered &= !matches!(output, Output::Pictures(_));
+        Ok(Some(output))
     }
 }
 
@@ -146,7 +150,7 @@ impl Video {
 pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
     for stream in streams {
         if let Err(error) = stream.serve(waker) {
-            let _ = stream.output.send(Err(error.to_string()));
+            let _ = stream.output.send(Err(error));
             let _ = waker.wake();
         }
     }
