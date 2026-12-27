@@ -1,16 +1,17 @@
 //! The concealed-content check on Linux. Password managers such as
 //! KeePassXC offer the type `x-kde-passwordManagerHint` next to the text of
-//! a secret, on X11 and on Wayland. On X11 the check reads only the list of
-//! types, and arboard reads the text. On Wayland the check also reads the
-//! text, from the seat whose types it checked: wl-clipboard-rs picks an
-//! unspecified seat anew for each call, so with several seats a separate
-//! read could see another clipboard.
+//! a secret, on X11 and on Wayland. On Wayland one request asks for that type
+//! first and for text otherwise. On X11 the check reads the list of types,
+//! arboard reads the text, and the X server tells if another program took the
+//! clipboard over meanwhile.
 
-use super::Checked;
+use super::{text, Checked, CHANGED};
 use crate::protocol::CLIPBOARD_MAX_TEXT;
+use nix::poll::{PollFd, PollFlags};
 use std::{
     error::Error,
     io::Read,
+    os::fd::AsFd as _,
     thread,
     time::{Duration, Instant},
 };
@@ -25,6 +26,7 @@ use wl_clipboard_rs::{
 use x11rb::{
     connection::Connection,
     protocol::{
+        xfixes::{ConnectionExt as _, SelectionEventMask},
         xproto::{AtomEnum, ConnectionExt, CreateWindowAux, WindowClass},
         Event,
     },
@@ -37,22 +39,25 @@ const HINT: &str = "x-kde-passwordManagerHint";
 /// How long the X11 clipboard owner has to list its types.
 const TARGETS_TIMEOUT: Duration = Duration::from_millis(1000);
 
+/// How long the Wayland clipboard's owner has to write the hint.
+const HINT_TIMEOUT_MS: u8 = 100;
+
 /// The most bytes that the Wayland read takes from the clipboard's owner:
 /// the protocol's limit and one more character, so that the caller sees
 /// that it cut the text.
 const READ_LIMIT: usize = CLIPBOARD_MAX_TEXT + 4;
 
-/// Asks the backend that arboard reads from, chosen as arboard chooses it:
+/// Reads from the backend that arboard uses, chosen as arboard chooses it:
 /// Wayland data control when wl-clipboard-rs's check of the compositor
 /// succeeds, and X11 (Xwayland on GNOME) when it fails, also for a
 /// compositor without seats.
-pub fn concealed() -> Result<Checked, Box<dyn Error>> {
+pub fn checked(clipboard: &mut arboard::Clipboard) -> Result<Checked, Box<dyn Error>> {
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
         && utils::is_primary_selection_supported().is_ok()
     {
-        return wayland_check();
+        return wayland_read();
     }
-    x11_check()
+    x11_read(clipboard)
 }
 
 /// Whether the backend that arboard opens now has a primary selection.
@@ -75,23 +80,25 @@ pub fn primary_supported() -> bool {
     }
 }
 
-/// Checks the types of one seat's clipboard and, when it holds no secret,
-/// reads its text from the same seat.
-fn wayland_check() -> Result<Checked, Box<dyn Error>> {
+/// Reads the hint of one seat's clipboard, or its text when there is none.
+fn wayland_read() -> Result<Checked, Box<dyn Error>> {
     let seats = seats()?;
     let seat = match chosen_seat(&seats)? {
         Some(name) => Seat::Specific(name),
         None => Seat::Unspecified,
     };
-    match paste::get_mime_types(ClipboardType::Regular, seat) {
-        Ok(types) if types.contains(HINT) => return Ok(Checked::Secret),
-        Ok(_) => {}
-        Err(paste::Error::ClipboardEmpty) => return Ok(Checked::Nothing),
-        Err(err) => return Err(err.into()),
-    }
-    match paste::get_contents(ClipboardType::Regular, seat, paste::MimeType::Text) {
+    let hint_or_text = paste::MimeType::TextWithPriority(HINT);
+    match paste::get_contents(ClipboardType::Regular, seat, hint_or_text) {
+        Ok((pipe, kind)) if kind == HINT => {
+            // A write to a closed pipe can end the password manager, so it gets
+            // a moment to write first. The mark is enough, whatever comes.
+            let mut written = [PollFd::new(pipe.as_fd(), PollFlags::POLLIN)];
+            let _ = nix::poll::poll(&mut written, HINT_TIMEOUT_MS);
+            Ok(Checked::Secret)
+        }
         Ok((pipe, _)) => Ok(Checked::Read(Some(read_text(pipe)?))),
-        Err(paste::Error::ClipboardEmpty | paste::Error::NoMimeType) => Ok(Checked::Read(None)),
+        Err(paste::Error::ClipboardEmpty) => Ok(Checked::Nothing),
+        Err(paste::Error::NoMimeType) => Ok(Checked::Read(None)),
         Err(err) => Err(err.into()),
     }
 }
@@ -195,13 +202,11 @@ impl Dispatch<wl_seat::WlSeat, ()> for Seats {
 }
 
 /// Converts the CLIPBOARD selection to TARGETS, which yields the owner's
-/// list of types as atoms. A clipboard without an owner holds nothing.
-fn x11_check() -> Result<Checked, Box<dyn Error>> {
+/// list of types as atoms, and lets arboard read the text when the hint is not
+/// among them. A clipboard without an owner holds nothing.
+fn x11_read(clipboard: &mut arboard::Clipboard) -> Result<Checked, Box<dyn Error>> {
     let (conn, screen) = RustConnection::connect(None)?;
-    let clipboard = conn.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
-    if conn.get_selection_owner(clipboard)?.reply()?.owner == NONE {
-        return Ok(Checked::Nothing);
-    }
+    let selection = conn.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
     let targets = conn.intern_atom(false, b"TARGETS")?.reply()?.atom;
     let window = conn.generate_id()?;
     let root = conn.setup().roots[screen].root;
@@ -218,26 +223,40 @@ fn x11_check() -> Result<Checked, Box<dyn Error>> {
         COPY_FROM_PARENT,
         &CreateWindowAux::new(),
     )?;
-    conn.convert_selection(window, clipboard, targets, targets, CURRENT_TIME)?;
-    conn.flush()?;
-    if !owner_answered(&conn)? {
-        return Ok(Checked::Clear);
+    // Every program that copies something becomes the owner anew.
+    conn.xfixes_query_version(5, 0)?.reply()?;
+    let new_owner = SelectionEventMask::SET_SELECTION_OWNER;
+    conn.xfixes_select_selection_input(window, selection, new_owner)?
+        .check()?;
+    if conn.get_selection_owner(selection)?.reply()?.owner == NONE {
+        return Ok(Checked::Nothing);
     }
+    conn.convert_selection(window, selection, targets, targets, CURRENT_TIME)?;
+    conn.flush()?;
+    if owner_answered(&conn)? && lists_hint(&conn, window, targets)? {
+        return Ok(Checked::Secret);
+    }
+    let text = text(clipboard)?;
+    // The answer comes after each event that the server sent before it.
+    conn.get_input_focus()?.reply()?;
+    while let Some(event) = conn.poll_for_event()? {
+        if matches!(event, Event::XfixesSelectionNotify(_)) {
+            return Err(CHANGED.into());
+        }
+    }
+    Ok(Checked::Read(text))
+}
+
+/// Whether the hint is in the list of types that the owner put on `window`.
+fn lists_hint(conn: &RustConnection, window: u32, targets: u32) -> Result<bool, Box<dyn Error>> {
     // The owner interns each type it lists, so a hint atom that does not
     // exist after the answer is not in the list.
     let hint = conn.intern_atom(true, HINT.as_bytes())?.reply()?.atom;
-    if hint == NONE {
-        return Ok(Checked::Clear);
-    }
     let list = conn
         .get_property(true, window, targets, AtomEnum::ANY, 0, 4096)?
         .reply()?;
     let mut atoms = list.value32().into_iter().flatten();
-    Ok(if atoms.any(|atom| atom == hint) {
-        Checked::Secret
-    } else {
-        Checked::Clear
-    })
+    Ok(hint != NONE && atoms.any(|atom| atom == hint))
 }
 
 /// Waits for the owner's SelectionNotify. False when the owner refuses to
@@ -247,6 +266,7 @@ fn owner_answered(conn: &RustConnection) -> Result<bool, Box<dyn Error>> {
     loop {
         match conn.poll_for_event()? {
             Some(Event::SelectionNotify(event)) => return Ok(event.property != NONE),
+            Some(Event::XfixesSelectionNotify(_)) => return Err(CHANGED.into()),
             Some(_) => {}
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
             None => return Err("the clipboard owner did not list its types".into()),

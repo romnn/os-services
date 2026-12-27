@@ -14,5 +14,6 @@ The first release of the fork. It is based on version 0.4.8 of upstream.
 - **Works under NVIDIA's X server,** and in a virtual machine or on a computer whose graphics card cannot encode.
 - **Builds for 64-bit ARM** on [Linux](docs/install.md#computers-with-an-arm-processor), and on [Windows](docs/install.md#windows) without video of its own.
 - **Installs with Homebrew** on Linux and on a Mac, with Apple silicon or an Intel processor: `brew install romnn/tap/os-services`.
-- **On Windows, a password that you copy from a password manager stays on the computer,** also at the moment when the KVM asks for the clipboard.
+- **A text that a password manager marks as secret stays on the computer,** also when you copy it at the very moment when the clipboard is read.
+- **Dropped files always land in the Downloads folder,** which is created if it is missing, and never in the home folder.
 - **Through a KVM too:** the video of an NVIDIA card stays at its bitrate. On Linux with several monitors, the mouse lands where it points under NVIDIA's X server, and under Wayland unless the monitor is turned.

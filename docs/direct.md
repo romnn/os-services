@@ -254,7 +254,7 @@ On a Mac, programs cannot hear you, because macOS lets only an installed driver 
 
 ## Clipboard
 
-Text that you copy on one computer can be pasted on the other. The viewer asks for the text and sends it, and the service only answers. When this computer restarts, it loses the text, and the viewer sends it again once it is connected, unless something else is on the clipboard by then. A clipboard that you empty yourself during a connection stays empty. What you copy on this computer and a password manager marks as secret never leaves it. The viewer makes no such difference: when you click into its window, it sends the text that you copied on its computer, a password too. Files and pictures on the clipboard are not shared.
+Text that you copy on one computer can be pasted on the other. The viewer asks for the text and sends it, and the service only answers. When this computer restarts, it loses the text, and the viewer sends it again once it is connected, unless something else is on the clipboard by then. A clipboard that you empty yourself during a connection stays empty. What you copy on this computer and a password manager marks as secret never leaves it. Sway and other desktops that are built on wlroots lose the mark of a program that runs through Xwayland, so what it copies is shared. The viewer makes no such difference: when you click into its window, it sends the text that you copied on its computer, a password too. Files and pictures on the clipboard are not shared.
 
 ## Files
 
