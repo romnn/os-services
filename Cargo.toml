@@ -71,6 +71,10 @@ opus-rs = "0.1"
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["accctrl", "aclapi", "d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgiformat", "dxgitype", "handleapi", "jobapi2", "libloaderapi", "processenv", "processthreadsapi", "sddl", "securitybaseapi", "softpub", "synchapi", "timeapi", "unknwnbase", "winbase", "wincrypt", "winerror", "wingdi", "wintrust", "winuser"] }
 
+# The clipboard, held open from the check for a secret until the text is read.
+# arboard uses the same crate, and closes the clipboard after each call.
+clipboard-win = "5"
+
 # The UI service reads the controls of the windows through UI Automation,
 # whose COM interfaces winapi does not declare.
 [target.'cfg(windows)'.dependencies.windows]

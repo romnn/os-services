@@ -306,7 +306,7 @@ enum Checked {
     /// Not marked; arboard reads the text.
     Clear,
     /// Not marked, and the check read the text itself from the clipboard
-    /// that it checked, or found none (Linux on Wayland).
+    /// that it checked, or found none (Windows, and Linux on Wayland).
     Read(Option<String>),
 }
 
@@ -323,7 +323,7 @@ fn read(clipboard: &mut arboard::Clipboard) -> GetResult {
         Ok(Checked::Clear) => clipboard.get_text(),
         Ok(Checked::Read(text)) => text.ok_or(arboard::Error::ContentNotAvailable),
         Err(err) => {
-            eprintln!("ipkvm-os-services: clipboard types not listed: {err}");
+            eprintln!("ipkvm-os-services: clipboard read failed: {err}");
             return without_text(ClipboardStatus::Failed);
         }
     };
@@ -386,21 +386,9 @@ fn concealed() -> Result<Checked, Box<dyn std::error::Error>> {
 }
 
 #[cfg(windows)]
-fn concealed() -> Result<Checked, Box<dyn std::error::Error>> {
-    use winapi::um::winuser::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
-    let name: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing\0"
-        .encode_utf16()
-        .collect();
-    let marked = unsafe {
-        let format = RegisterClipboardFormatW(name.as_ptr());
-        format != 0 && IsClipboardFormatAvailable(format) != 0
-    };
-    Ok(if marked {
-        Checked::Secret
-    } else {
-        Checked::Clear
-    })
-}
+mod windows;
+#[cfg(windows)]
+use windows::concealed;
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod linux;
