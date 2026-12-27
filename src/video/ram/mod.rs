@@ -21,6 +21,7 @@ pub use capture::Source;
 pub use encoder::{probe, EncoderCodecs, VideoEncoder};
 
 use super::{
+    backpressure::Backpressure,
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
     within_idr_holdoff, Configured, EncoderRequest, Pipeline, QualityTarget, FIRST_FRAME_TIMEOUT,
@@ -193,6 +194,8 @@ pub struct RamPipeline {
     encoder: Option<VideoEncoder>,
     dims: (usize, usize),
     quality: QualityTarget,
+    /// The bitrate that the encoder gets, which `quality` limits.
+    backpressure: Backpressure,
     codec: VideoCodec,
     /// When the frame-rate cap next lets a frame through.
     next_emit: Option<Instant>,
@@ -212,6 +215,7 @@ impl RamPipeline {
             encoder: None,
             dims: (0, 0),
             quality: QualityTarget::default(),
+            backpressure: Backpressure::new(0),
             codec: VideoCodec::H264,
             next_emit: None,
             last_idr: None,
@@ -290,6 +294,10 @@ impl RamPipeline {
         if bytes == 0 {
             return;
         }
+        let write = write_started.elapsed();
+        if let Some(kbps) = self.backpressure.wrote(bytes, write, Instant::now()) {
+            active.set_bitrate(kbps);
+        }
         if keyframe {
             self.last_idr = Some(Instant::now());
         }
@@ -297,7 +305,7 @@ impl RamPipeline {
             capture_wait: job.capture_wait,
             convert: job.convert,
             encode: active.last_encode,
-            write: write_started.elapsed(),
+            write,
             bytes,
             keyframe,
             fresh: job.fresh,
@@ -368,6 +376,7 @@ impl Pipeline for RamPipeline {
             bitrate: encoder.bitrate,
             layout: encoder.nv12_layout(),
         };
+        self.backpressure = Backpressure::new(encoder.bitrate);
         self.encoder = Some(encoder);
         Ok(configured)
     }
@@ -399,6 +408,7 @@ impl Pipeline for RamPipeline {
         let reset = replacement.is_some();
         wire.announce_stream(config, self.codec, self.dims, default_kbps, quality, reset)?;
         self.quality = quality;
+        self.backpressure = Backpressure::new(quality.effective_kbps(default_kbps));
         if let Some(encoder) = replacement {
             self.replace_encoder(encoder);
         }

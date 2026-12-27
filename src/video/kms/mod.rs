@@ -19,6 +19,7 @@ pub use target::{AccessUnit, Capture};
 
 use super::{
     annex_b::unit_has_parameter_sets,
+    backpressure::Backpressure,
     display::{CaptureTarget, Display},
     schedule::Schedule,
     snapshot::{Picture, Snapshots},
@@ -82,6 +83,8 @@ pub struct KmsPipeline {
     default_kbps: u32,
     codec: VideoCodec,
     quality: QualityTarget,
+    /// The bitrate that the encoder gets, which `quality` limits.
+    backpressure: Backpressure,
     /// The next pull keys its frame.
     force_idr: bool,
     reopen_attempts: u8,
@@ -104,6 +107,7 @@ impl KmsPipeline {
             default_kbps: 0,
             codec: VideoCodec::H264,
             quality: QualityTarget::default(),
+            backpressure: Backpressure::new(0),
             force_idr: false,
             reopen_attempts: 0,
             frame_deadline: None,
@@ -128,13 +132,18 @@ impl KmsPipeline {
         quality: QualityTarget,
         wire: &mut Wire,
     ) -> Result<(), WorkerFailure> {
-        self.quality = quality;
+        self.set_quality(quality);
         self.announce(&*capture, config, wire)?;
         self.live = Some(Live { capture, config });
         self.force_idr = false;
         self.reopen_attempts = 0;
         self.expect_frame();
         Ok(())
+    }
+
+    fn set_quality(&mut self, quality: QualityTarget) {
+        self.quality = quality;
+        self.backpressure = Backpressure::new(quality.effective_kbps(self.default_kbps));
     }
 
     fn announce(
@@ -222,7 +231,7 @@ impl KmsPipeline {
             return Ok(false);
         }
         eprintln!("kms encoder changed its rate in place: {kbps} kbps at {fps} fps");
-        self.quality = quality;
+        self.set_quality(quality);
         wire.announce_stream(config, self.codec, dims, self.default_kbps, quality, false)?;
         Ok(true)
     }
@@ -277,6 +286,20 @@ impl KmsPipeline {
         });
     }
 
+    /// Gives the encoder the bitrate that the KVM passes on.
+    fn follow_kvm(&mut self, written: &Written, wire: &mut Wire) {
+        let changed = self
+            .backpressure
+            .wrote(written.bytes, written.elapsed, Instant::now());
+        let (Some(kbps), Some(live)) = (changed, &mut self.live) else {
+            return;
+        };
+        let fps = self.quality.effective_fps() as i32;
+        if !live.capture.set_rate(fps, kbps as i32) {
+            self.reopen(true, false, wire);
+        }
+    }
+
     /// Rebuilds the capture. A new display configuration needs a new capture;
     /// that is routine and spends none of the recovery budget. A failed grab,
     /// or a capture that stops producing frames, is reopened within one
@@ -290,7 +313,11 @@ impl KmsPipeline {
         };
         drop(capture);
         thread::sleep(Duration::from_millis(100));
-        let capture = match self.open_capture(self.quality, self.codec, wire) {
+        let quality = QualityTarget {
+            kbps: Some(self.backpressure.kbps()),
+            ..self.quality
+        };
+        let capture = match self.open_capture(quality, self.codec, wire) {
             Ok(capture) => capture,
             Err(err) => {
                 self.fault
@@ -492,7 +519,8 @@ impl Pipeline for KmsPipeline {
             Pull::GrabFailed => self.reopen(false, stalled, wire),
             _ if stalled => self.reopen(false, true, wire),
             Pull::Encoded if progress => {
-                self.record_frame(&written, started.elapsed() - written.elapsed)
+                self.record_frame(&written, started.elapsed() - written.elapsed);
+                self.follow_kvm(&written, wire);
             }
             Pull::Encoded => {}
             Pull::Idle => self.stages.add_idle(1),
@@ -769,6 +797,58 @@ mod tests {
         assert_eq!(kept.ok(), Some(false));
         assert_eq!(pipeline.quality, QualityTarget::default());
         assert!(wire_log.try_iter().next().is_none());
+    }
+
+    /// Tells the bitrates that it gets.
+    struct Encoder(mpsc::Sender<i32>);
+
+    impl Capture for Encoder {
+        fn size(&self) -> (usize, usize) {
+            (1920, 1080)
+        }
+
+        fn encoder_name(&self) -> String {
+            "test".into()
+        }
+
+        fn set_rate(&mut self, _: i32, kbps: i32) -> bool {
+            self.0.send(kbps).is_ok()
+        }
+
+        fn next(&mut self, _: bool, _: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
+            Pull::Idle
+        }
+
+        fn snapshot_size(&self) -> (usize, usize) {
+            self.size()
+        }
+
+        fn snapshot(&mut self, _: bool) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_full_kvm_lowers_the_bitrate_of_the_encoder() {
+        let (mut wire, _) = recording_wire();
+        let (rates, given) = mpsc::channel();
+        let config = quality_config(10_000, 60);
+        let mut pipeline = KmsPipeline::new(FailureSlot::default());
+        pipeline.default_kbps = 9_000;
+        pipeline.set_quality(QualityTarget::from_config(config));
+        pipeline.live = Some(Live {
+            capture: Box::new(Encoder(rates)),
+            config,
+        });
+        let written = Written {
+            bytes: 20_000,
+            elapsed: Duration::from_millis(40),
+            ..Written::default()
+        };
+        for _ in 0..16 {
+            pipeline.follow_kvm(&written, &mut wire);
+        }
+        assert_eq!(given.try_iter().collect::<Vec<_>>(), [5_000]);
     }
 
     /// A snapshot that waits for a still picture sees a change only through

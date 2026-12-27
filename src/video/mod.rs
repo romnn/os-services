@@ -4,6 +4,7 @@
 //! and encode with a hardware encoder (`ram`).
 
 pub mod annex_b;
+mod backpressure;
 pub mod bitrate;
 mod capture_failure;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
