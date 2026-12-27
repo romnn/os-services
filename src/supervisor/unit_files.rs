@@ -104,33 +104,23 @@ pub const SESSION_VARIABLES: [&str; 4] = [
     "XDG_SESSION_TYPE",
 ];
 
-/// The XDG autostart entry that starts the unit at login. GNOME and KDE also
-/// start the unit through graphical-session.target, but Xfce, MATE and
-/// Cinnamon do not start that target. Every desktop runs autostart entries.
-/// A window manager alone, such as sway or i3, runs neither.
+/// Has the program start the unit that is named after it.
 #[cfg(target_os = "linux")]
-pub fn autostart_entry(service: Service) -> String {
-    format!(
-        "[Desktop Entry]
-Type=Application
-Name=IP-KVM OS Services
-Exec=sh -c \"systemctl --user import-environment {variables}; systemctl --user start {unit}\"
-NoDisplay=true
-",
-        variables = SESSION_VARIABLES.join(" "),
-        unit = service.unit()
-    )
-}
+pub const START_FLAG: &str = "--start-service";
 
-/// The XDG autostart entry on a computer without systemd. It starts the
-/// program itself, which then keeps the service running (see `keeper`).
+/// The XDG autostart entry, which runs the program with these arguments at
+/// login: to start the unit, or without systemd to keep the service running
+/// itself (see `keeper`). GNOME and KDE also start the unit through
+/// graphical-session.target, but Xfce, MATE and Cinnamon do not start that
+/// target. Every desktop runs autostart entries. A window manager alone, such
+/// as sway or i3, runs neither.
 #[cfg(any(target_os = "linux", test))]
-pub fn autostart_entry_without_systemd(program: &str) -> Result<String, &'static str> {
+pub fn autostart_entry(program: &str, arguments: &str) -> Result<String, &'static str> {
     Ok(format!(
         "[Desktop Entry]
 Type=Application
 Name=IP-KVM OS Services
-Exec={program} --run
+Exec={program} {arguments}
 NoDisplay=true
 ",
         program = exec_argument(program)?
@@ -304,13 +294,13 @@ mod tests {
     }
 
     #[test]
-    fn the_autostart_entry_without_systemd_runs_the_program_itself() {
-        let entry = autostart_entry_without_systemd("/home/a b/50%/AppRun").unwrap();
+    fn the_autostart_entry_runs_the_program() {
+        let entry = autostart_entry("/home/a b/50%/AppRun", "--run").unwrap();
         assert!(
             entry.contains("\nExec=\"/home/a b/50%%/AppRun\" --run\n"),
             "{entry}"
         );
-        assert!(autostart_entry_without_systemd("/home/a\nb/AppRun").is_err());
+        assert!(autostart_entry("/home/a\nb/AppRun", "--run").is_err());
     }
 
     #[test]
