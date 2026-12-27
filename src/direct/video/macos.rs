@@ -109,8 +109,8 @@ fn open_encoder(
     };
     let name = name.ok_or("the Mac has no H.265 encoder")?;
     let quality = QualityTarget {
-        kbps: None,
         max_fps: Some(FPS as u64),
+        ..QualityTarget::default()
     };
     let opened = codecs.open(codec, size, quality);
     let mut encoder = opened.map_err(|error| error.to_string())?;

@@ -49,24 +49,25 @@ pub fn stream_video(
     let Some(display) = place_display(selector, config, &mut mode_due, true, worker, link)? else {
         return Ok(());
     };
-    let display_size = (display.width(), display.height());
-    let (width, height) = capture_size(display_size);
+    let shown = Shown::by(&display);
+    let (width, height) = capture_size(shown.size);
     log_startup(startup, "display_ready");
-    let configured = worker.configure(request(selector, width, height, config), link)?;
+    let request = request(selector, (width, height), shown.fps, config);
+    let configured = worker.configure(request, link)?;
     log_startup(startup, "encoder_ready");
     let source = Source::open(display, &configured)?;
     link.capture_stop.failed = false;
     log_startup(startup, "capturer_ready");
     eprintln!(
-        "usb={device} display={width}x{height} encoder={encoder_label} bitrate={}kbit/s native_fps={FPS}",
-        configured.bitrate
+        "usb={device} display={width}x{height} encoder={encoder_label} bitrate={}kbit/s native_fps={}",
+        configured.bitrate, shown.fps
     );
     VideoStream {
         worker,
         link,
         selector,
         config,
-        display_size,
+        shown,
         width,
         height,
         source,
@@ -81,15 +82,35 @@ pub fn stream_video(
 
 fn request(
     selector: &DisplaySelector,
-    width: usize,
-    height: usize,
+    (width, height): (usize, usize),
+    native_fps: u64,
     config: VideoConfig,
 ) -> EncoderRequest {
     EncoderRequest {
         display: selector.selected_name().to_owned(),
         width,
         height,
+        native_fps,
         config,
+    }
+}
+
+/// What a display shows. A stream that was set up for something else is set up
+/// again.
+#[derive(Clone, Copy, PartialEq)]
+struct Shown {
+    /// The size of the mode, which may be larger than the encoded picture.
+    size: (usize, usize),
+    /// The frame rate of the stream without a limit.
+    fps: u64,
+}
+
+impl Shown {
+    fn by(display: &Display) -> Self {
+        Self {
+            size: (display.width(), display.height()),
+            fps: display.shown_fps(FPS),
+        }
     }
 }
 
@@ -125,8 +146,7 @@ struct VideoStream<'a, 'c> {
     link: &'a mut ControlLink<'c>,
     selector: &'a mut DisplaySelector,
     config: VideoConfig,
-    /// The display mode, which may be larger than the encoded picture.
-    display_size: (usize, usize),
+    shown: Shown,
     width: usize,
     height: usize,
     source: Source,
@@ -181,8 +201,9 @@ impl VideoStream<'_, '_> {
         }
     }
 
-    /// Once a second, and at once when asked: the display changes size when
-    /// the KVM swaps its EDID or the user picks a mode, and capture follows.
+    /// Once a second, and at once when asked: the display changes its size or
+    /// refresh rate when the KVM swaps its EDID or the user picks a mode, and
+    /// capture follows.
     /// The layout is applied again to a display that comes back after an
     /// EDID swap. False when the session is stopping.
     fn follow_display(&mut self) -> Result<bool, Box<dyn Error>> {
@@ -190,7 +211,8 @@ impl VideoStream<'_, '_> {
         // A mode set here changes the display's size, which the check below
         // sees.
         set_due_mode(&mut self.mode_due, self.config);
-        let changed = self.reconfigure || self.selector.selected_mode()? != Some(self.display_size);
+        let display = self.selector.selected_display()?;
+        let changed = self.reconfigure || display.as_ref().map(Shown::by) != Some(self.shown);
         self.reconfigure = false;
         if !changed {
             return Ok(true);
@@ -206,15 +228,15 @@ impl VideoStream<'_, '_> {
         else {
             return Ok(false);
         };
-        self.display_size = (display.width(), display.height());
-        (self.width, self.height) = capture_size(self.display_size);
+        self.shown = Shown::by(&display);
+        (self.width, self.height) = capture_size(self.shown.size);
         self.source.close();
         let bitrate = self.configure_encoder()?;
         self.source.reopen(display)?;
         self.link.capture_stop.failed = false;
         eprintln!(
-            "capture display reconfigured: {}x{} bitrate={bitrate}kbit/s",
-            self.width, self.height
+            "capture display reconfigured: {}x{} bitrate={bitrate}kbit/s native_fps={}",
+            self.width, self.height, self.shown.fps
         );
         Ok(true)
     }
@@ -222,7 +244,8 @@ impl VideoStream<'_, '_> {
     /// Creates the encoder for the current size; the capture converts into
     /// the layout it reports. Returns the bitrate.
     fn configure_encoder(&mut self) -> Result<u32, Box<dyn Error>> {
-        let request = request(self.selector, self.width, self.height, self.config);
+        let size = (self.width, self.height);
+        let request = request(self.selector, size, self.shown.fps, self.config);
         let configured: Configured = self.worker.configure(request, self.link)?;
         self.source.set_configured(&configured);
         Ok(configured.bitrate)
@@ -296,10 +319,9 @@ impl VideoStream<'_, '_> {
         let Some(display) = wait_for_display(self.selector, self.worker, self.link)? else {
             return Ok(false);
         };
-        self.display_size = (display.width(), display.height());
-        let size = capture_size(self.display_size);
-        if size != (self.width, self.height) {
-            (self.width, self.height) = size;
+        let before = std::mem::replace(&mut self.shown, Shown::by(&display));
+        if before != self.shown {
+            (self.width, self.height) = capture_size(self.shown.size);
             self.configure_encoder()?;
         }
         self.source.renew(display)?;

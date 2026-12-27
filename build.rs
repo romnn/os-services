@@ -53,6 +53,7 @@ fn main() {
 /// vcpkg tree that `cargo xtask setup` installs: the KMS capture on Linux,
 /// the encoder wrapper on Windows and macOS.
 fn build_ffmpeg_users(target_os: &str) {
+    println!("cargo:rerun-if-changed=src/video/bit_rate.h");
     let installed = vcpkg_installed(target_os);
     println!(
         "cargo:rustc-link-search=native={}",

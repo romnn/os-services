@@ -1,47 +1,57 @@
 --- a/libavcodec/amfenc.c
 +++ b/libavcodec/amfenc.c
-@@ -389,6 +389,36 @@
+@@ -389,6 +389,46 @@
      return res;
  }
  
 +/*
-+ * Gives the running encoder the bit_rate of the codec context when the
-+ * caller changed it after init. AMF's rate control takes the new target
-+ * from the next frame on, with no reset and no IDR.
++ * Gives the running encoder a value of the codec context that the caller
++ * changed after init. AMF's rate control takes it from the next frame on, with
++ * no reset and no IDR.
 + */
-+static void amf_follow_bit_rate(AVCodecContext *avctx)
++static void amf_follow_rate(AVCodecContext *avctx, const wchar_t *name, int64_t value)
 +{
 +    AMFEncoderContext *ctx = avctx->priv_data;
-+    const wchar_t     *target;
 +    AMFVariantStruct   current;
 +    AMF_RESULT         res;
 +
-+    if (avctx->bit_rate <= 0)
++    if (value <= 0)
 +        return;
-+    switch (avctx->codec->id) {
-+    case AV_CODEC_ID_H264: target = AMF_VIDEO_ENCODER_TARGET_BITRATE;      break;
-+    case AV_CODEC_ID_HEVC: target = AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE; break;
-+    case AV_CODEC_ID_AV1:  target = AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE;  break;
-+    default:               return;
-+    }
 +    AMFVariantInit(&current);
-+    res = ctx->encoder->pVtbl->GetProperty(ctx->encoder, target, &current);
-+    if (res == AMF_OK && current.type == AMF_VARIANT_INT64 && current.int64Value == avctx->bit_rate)
++    res = ctx->encoder->pVtbl->GetProperty(ctx->encoder, name, &current);
++    if (res == AMF_OK && current.type == AMF_VARIANT_INT64 && current.int64Value == value)
 +        return;
-+    AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, target, avctx->bit_rate);
++    AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, name, value);
 +    if (res != AMF_OK)
-+        av_log(avctx, AV_LOG_WARNING, "Cannot change the target bit rate to %"PRId64": %d\n",
-+               avctx->bit_rate, res);
++        av_log(avctx, AV_LOG_WARNING, "Cannot change %ls to %"PRId64": %d\n", name, value, res);
++}
++
++/* The H.265 encoder takes its VBV buffer only at init. */
++static void amf_follow_rates(AVCodecContext *avctx)
++{
++    switch (avctx->codec->id) {
++    case AV_CODEC_ID_H264:
++        amf_follow_rate(avctx, AMF_VIDEO_ENCODER_TARGET_BITRATE, avctx->bit_rate);
++        amf_follow_rate(avctx, AMF_VIDEO_ENCODER_PEAK_BITRATE, avctx->rc_max_rate);
++        amf_follow_rate(avctx, AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, avctx->rc_buffer_size);
++        break;
++    case AV_CODEC_ID_HEVC:
++        amf_follow_rate(avctx, AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, avctx->bit_rate);
++        amf_follow_rate(avctx, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, avctx->rc_max_rate);
++        break;
++    default:
++        break;
++    }
 +}
 +
  static int amf_submit_frame(AVCodecContext *avctx, AVFrame    *frame, AMFSurface **surface_resubmit)
  {
      AMFEncoderContext      *ctx = avctx->priv_data;
-@@ -526,6 +556,7 @@
+@@ -526,6 +566,7 @@
      default:
          break;
      }
-+    amf_follow_bit_rate(avctx);
++    amf_follow_rates(avctx);
      // submit surface
      res = ctx->encoder->pVtbl->SubmitInput(ctx->encoder, (AMFData*)surface);
      if (res == AMF_INPUT_FULL) { // handle full queue

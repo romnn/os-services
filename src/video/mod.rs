@@ -38,7 +38,8 @@ use crate::protocol::{SnapshotRequest, VideoConfig};
 use crate::session::worker::{ServiceReplier, Wire, WorkerFailure};
 use std::time::{Duration, Instant};
 
-/// The native capture rate.
+/// The most frames a second that a capture takes, of a display that shows as
+/// many.
 pub const FPS: u64 = 120;
 pub const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / FPS);
 /// How long a new capture or encoder has to produce its first frame.
@@ -78,25 +79,37 @@ pub fn fit_advertised(size: (usize, usize)) -> (usize, usize) {
 }
 
 /// The quality fields of a video.config. `kbps` overrides the default
-/// bitrate; `max_fps` caps the frame rate below the native rate. None means
-/// the encoder default.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// bitrate; `max_fps` caps the frame rate below the native rate, which is that
+/// of the display. None means the encoder default.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QualityTarget {
     pub kbps: Option<u32>,
     pub max_fps: Option<u64>,
+    pub native_fps: u64,
+}
+
+impl Default for QualityTarget {
+    fn default() -> Self {
+        Self {
+            kbps: None,
+            max_fps: None,
+            native_fps: FPS,
+        }
+    }
 }
 
 impl QualityTarget {
-    pub fn from_config(config: VideoConfig) -> Self {
+    pub fn from_config(config: VideoConfig, native_fps: u64) -> Self {
         let max_fps = u64::from(config.maximum_fps);
         Self {
             kbps: (config.target_kbps != 0).then_some(config.target_kbps),
-            max_fps: (max_fps != 0 && max_fps < FPS).then_some(max_fps),
+            max_fps: (max_fps != 0 && max_fps < native_fps).then_some(max_fps),
+            native_fps,
         }
     }
 
     pub fn effective_fps(&self) -> u64 {
-        self.max_fps.unwrap_or(FPS)
+        self.max_fps.unwrap_or(self.native_fps)
     }
 
     /// The requested bitrate, capped at four times the default.
@@ -125,6 +138,8 @@ pub struct EncoderRequest {
     pub display: String,
     pub width: usize,
     pub height: usize,
+    /// The frame rate without a limit of the KVM: `Display::shown_fps`.
+    pub native_fps: u64,
     pub config: VideoConfig,
 }
 
@@ -236,7 +251,7 @@ mod tests {
 
     #[test]
     fn zero_fields_select_the_encoder_defaults() {
-        let quality = QualityTarget::from_config(config(0, 0));
+        let quality = QualityTarget::from_config(config(0, 0), FPS);
         assert_eq!(quality, QualityTarget::default());
         assert_eq!(quality.effective_fps(), FPS);
         assert_eq!(quality.effective_kbps(9_000), 9_000);
@@ -248,19 +263,20 @@ mod tests {
 
     #[test]
     fn a_frame_rate_cap_at_or_above_native_is_no_cap() {
-        assert_eq!(QualityTarget::from_config(config(0, 120)).max_fps, None);
-        assert_eq!(
-            QualityTarget::from_config(config(0, 60)).effective_fps(),
-            60
-        );
+        let quality = |maximum_fps| QualityTarget::from_config(config(0, maximum_fps), 60);
+        for maximum_fps in [0, 60, 120] {
+            assert_eq!(quality(maximum_fps).max_fps, None);
+            assert_eq!(quality(maximum_fps).effective_fps(), 60);
+        }
+        assert_eq!(quality(30).effective_fps(), 30);
     }
 
     #[test]
     fn requested_bitrate_is_capped_at_four_times_the_default() {
-        let quality = QualityTarget::from_config(config(50_000, 0));
+        let quality = QualityTarget::from_config(config(50_000, 0), FPS);
         assert_eq!(quality.effective_kbps(9_000), 36_000);
         assert_eq!(quality.applied_kbps(9_000), 36_000);
-        let modest = QualityTarget::from_config(config(4_000, 0));
+        let modest = QualityTarget::from_config(config(4_000, 0), FPS);
         assert_eq!(modest.effective_kbps(9_000), 4_000);
     }
 }

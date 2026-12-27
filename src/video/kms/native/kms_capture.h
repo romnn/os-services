@@ -70,10 +70,6 @@ typedef void (*KmsPacketCallback)(const uint8_t *data, int32_t len,
 
 void log_av_error(const char *operation, int error);
 
-// The peak rate of the VAAPI encoders: bursts may use up to 2.5 times the
-// average during scrolling and motion.
-inline int64_t peak_bit_rate(int kbs) { return int64_t(kbs) * 1000 * 5 / 2; }
-
 // libdrmtap entry points, resolved once from libdrmtap.so.0.
 struct Drmtap {
   void *handle = nullptr;

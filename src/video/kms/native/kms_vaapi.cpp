@@ -30,6 +30,8 @@ extern "C" {
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <va/va_backend.h>
+
+#include "../../bit_rate.h"
 }
 
 #include "kms_capture.h"
@@ -273,7 +275,7 @@ KmsOpenFailure build_graph(KmsEncoder *self) {
     self->encoder->pix_fmt = AV_PIX_FMT_VAAPI;
     self->encoder->time_base = av_make_q(1, 1000000);
     self->encoder->framerate = av_make_q(self->fps, 1);
-    self->encoder->bit_rate = int64_t(self->kbs) * 1000;
+    set_bit_rate(self->encoder, self->kbs, self->fps);
     self->encoder->gop_size = self->gop;
     self->encoder->keyint_min = self->gop;
     self->encoder->max_b_frames = 0;
@@ -286,12 +288,8 @@ KmsOpenFailure build_graph(KmsEncoder *self) {
         av_buffer_ref(self->cursor.frames);
     av_opt_set(self->encoder->priv_data, "async_depth", "1", 0);
     av_opt_set(self->encoder->priv_data, "low_power", low_power ? "1" : "0", 0);
-    // VBR with a generous peak: this path encodes every scanout frame, so a
-    // constant-rate budget starves motion (~6 KB/frame at 6 Mbit 120 fps) and
-    // wastes bits padding static frames. The average targets kbs; bursts may
-    // use up to 2.5x during scrolling/motion.
+    // A constant bitrate would pad the pictures of a screen at rest.
     av_opt_set(self->encoder->priv_data, "rc_mode", "VBR", 0);
-    self->encoder->rc_max_rate = peak_bit_rate(self->kbs);
     // Target usage runs from 1 (best) to 7 (fastest). For H.264, level 7 is
     // visibly soft at 1080p; level 2 adds 1-2 ms of GPU encode time on a
     // low-power GPU, well inside the 8.3 ms frame interval at 120 fps.
@@ -299,8 +297,12 @@ KmsOpenFailure build_graph(KmsEncoder *self) {
     // driver built without its non-free kernels, the distributions' default
     // package, encodes inter pictures that do not match the bitstream, and
     // the picture smears until the next IDR.
-    if (codec->id == AV_CODEC_ID_H264)
+    if (codec->id == AV_CODEC_ID_H264) {
       self->encoder->compression_level = 2;
+      // For a small buffer, FFmpeg writes a delay into the stream that is
+      // longer than H.264 allows. The time of each picture goes beside it.
+      av_opt_set(self->encoder->priv_data, "sei", "-timing", 0);
+    }
 
     ret = avcodec_open2(self->encoder, codec, nullptr);
     if (ret >= 0)
@@ -340,19 +342,22 @@ VADriverVTable *driver_table(VADisplay display) {
   return context->pDriverContext->vtable;
 }
 
-// The parameters FFmpeg's VBR mode derives at open from bit_rate and
-// rc_max_rate (vaapi_encode_init_rate_control), for the current rate.
+// The parameters FFmpeg's VBR mode derives at open from the bitrate, its
+// maximum and the buffer (vaapi_encode_init_rate_control), for the current
+// rate.
 void set_rate_params(KmsEncoder *self) {
-  const int64_t peak = peak_bit_rate(self->kbs);
+  AVCodecContext *encoder = self->encoder;
+  set_bit_rate(encoder, self->kbs, self->fps);
   self->rc_params = {};
-  self->rc_params.bits_per_second = uint32_t(peak);
-  self->rc_params.target_percentage =
-      uint32_t(int64_t(self->kbs) * 1000 * 100 / peak);
-  self->rc_params.window_size = 1000;
+  self->rc_params.bits_per_second = uint32_t(encoder->rc_max_rate);
+  self->rc_params.target_percentage = 100;
+  self->rc_params.window_size =
+      uint32_t(encoder->rc_buffer_size * int64_t(1000) / encoder->rc_max_rate);
   self->rc_params.ICQ_quality_factor = 1;
   self->hrd_params = {};
-  self->hrd_params.buffer_size = uint32_t(peak);
-  self->hrd_params.initial_buffer_fullness = uint32_t(peak * 3 / 4);
+  self->hrd_params.buffer_size = uint32_t(encoder->rc_buffer_size);
+  self->hrd_params.initial_buffer_fullness =
+      uint32_t(int64_t(encoder->rc_buffer_size) * 3 / 4);
   self->fr_params = {};
   self->fr_params.framerate = (1u << 16) | uint32_t(self->fps);
 }

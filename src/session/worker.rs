@@ -14,7 +14,7 @@ use crate::protocol::{
 };
 #[cfg(not(target_os = "linux"))]
 use crate::video::ram::{EncoderCodecs, FrameJob, FrameMailbox};
-use crate::video::{Configured, EncoderRequest, Pipeline, PlatformPipeline, QualityTarget, FPS};
+use crate::video::{Configured, EncoderRequest, Pipeline, PlatformPipeline, QualityTarget};
 use std::{
     collections::VecDeque,
     error::Error,
@@ -234,7 +234,7 @@ impl Wire {
             stream_reset,
             actual_width: u32::try_from(width).map_err(|err| self.fail(err.to_string()))?,
             actual_height: u32::try_from(height).map_err(|err| self.fail(err.to_string()))?,
-            native_fps: FPS as u32,
+            native_fps: quality.native_fps as u32,
             default_kbps,
             target_kbps: quality.applied_kbps(default_kbps),
             maximum_fps: quality.applied_maximum_fps(),

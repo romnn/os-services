@@ -73,6 +73,7 @@ RUN baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vendor/v
 # removed so cargo cannot take them for a build of the real sources.
 COPY rust-toolchain.toml Cargo.toml Cargo.lock build.rs ./
 COPY .cargo ./.cargo
+COPY src/video/bit_rate.h ./src/video/
 COPY src/video/kms/native ./src/video/kms/native
 COPY vendor/nusb ./vendor/nusb
 COPY xtask/Cargo.toml ./xtask/
