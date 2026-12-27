@@ -1,0 +1,123 @@
+# Runs a whole session of the service in its KVM mode, with tools/standin as the
+# KVM: on GitHub's Windows computers, and in a virtual machine for Linux. It
+# blocks nothing.
+name: Stand-in session
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '53 2 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build the AppImage
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: dist
+          outputs: type=local,dest=dist
+          cache-from: type=gha,scope=linux-deps-x86_64
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+          sudo chmod o+rw /dev/kvm
+      - name: Run the session
+        run: |
+          (cd tools && CGO_ENABLED=0 go build -o "$RUNNER_TEMP/standin" ./standin)
+          tools/standin/machine.sh dist/*.AppImage "$RUNNER_TEMP/standin" "$RUNNER_TEMP/session"
+      - name: Show the results
+        if: always()
+        run: sed 's/^/    /' "$RUNNER_TEMP/session/results.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: session-linux
+          path: ${{ runner.temp }}/session
+
+  # Named as in build.yml, whose cache of the crates this one restores: the name
+  # is a part of its key.
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            arch: x86_64
+            usbip: USBip-0.9.8.1-x64.exe
+            checksum: 38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a
+          - runner: windows-11-arm
+            arch: arm64
+            usbip: USBip-0.9.8.1-arm64.exe
+            checksum: cab7ff97f79275eeb5c5b8bb2eb3111ff6b6c4eead07d9bec9be5bd1e3a35800
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      VCPKG_BINARY_SOURCES: 'clear;files,C:\vcpkg-cache,readwrite'
+    steps:
+      # The same steps as in build.yml, up to the setup.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - id: image
+        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\vcpkg-cache
+          key: vcpkg-windows-${{ matrix.arch }}-${{ hashFiles('vendor/vcpkg/**') }}-${{ steps.image.outputs.version }}
+          restore-keys: |
+            vcpkg-windows-${{ matrix.arch }}-${{ hashFiles('vendor/vcpkg/**') }}-
+            vcpkg-windows-${{ matrix.arch }}-
+      - name: Create the vcpkg binary cache folder
+        run: mkdir -p /c/vcpkg-cache
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
+      - name: Set up
+        run: cargo xtask setup
+      - name: Build the service
+        run: cargo build --release --locked --package ipkvm-os-services --bins
+
+      - name: Install ffmpeg and usbip
+        env:
+          MSYS_NO_PATHCONV: 1
+        run: |
+          choco install ffmpeg --yes --no-progress
+          curl -fsSLo usbip-setup.exe "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/${{ matrix.usbip }}"
+          echo "${{ matrix.checksum }}  usbip-setup.exe" | sha256sum --check
+          ./usbip-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          echo 'C:\Program Files\USBip' >> "$GITHUB_PATH"
+      # Windows asks a new user about privacy, over all windows.
+      - name: Clear the desktop
+        env:
+          MSYS_NO_PATHCONV: 1
+        run: |
+          reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE' /v DisablePrivacyExperience /t REG_DWORD /d 1 /f
+          taskkill /F /IM WWAHost.exe || true
+      - name: Run the session
+        timeout-minutes: 15
+        run: |
+          (cd tools && go build -o "$RUNNER_TEMP/standin.exe" ./standin)
+          tools/standin/check.sh target/release/ipkvm-os-services.exe "$RUNNER_TEMP/standin.exe" \
+            "$RUNNER_TEMP/session" 2>&1 | tee "$RUNNER_TEMP/results.txt"
+      - name: Show the results
+        if: always()
+        run: |
+          sed 's/^/    /' "$RUNNER_TEMP/results.txt" >> "$GITHUB_STEP_SUMMARY"
+          cp -R "$LOCALAPPDATA/IP-KVM OS Services/logs" "$RUNNER_TEMP/session"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: session-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/session
