@@ -9,6 +9,11 @@ use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 
 /// The most that the reason in a close frame can have, in bytes.
 const LONGEST_REASON: usize = 123;
+/// The code in the close frame for a viewer whose place another one's offer
+/// takes. It connects again only when its user says so, or the two would replace
+/// each other for as long as they run. Every other end has the code 1011 and a
+/// reason for the user, and the viewer tries again.
+const TAKEN_OVER: u16 = 4409;
 
 /// A message from the viewer.
 #[derive(Debug, PartialEq, Eq)]
@@ -66,6 +71,14 @@ pub fn end(reason: &str) -> CloseFrame {
     CloseFrame {
         code: CloseCode::Error,
         reason: shown.into(),
+    }
+}
+
+/// The end of the connection for a viewer whose place another one takes.
+pub fn taken_over() -> CloseFrame {
+    CloseFrame {
+        code: TAKEN_OVER.into(),
+        reason: "".into(),
     }
 }
 

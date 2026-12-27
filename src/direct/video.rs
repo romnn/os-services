@@ -25,7 +25,7 @@ use std::{
 
 /// The pictures of a second. The capture takes no more than the display
 /// shows.
-const FPS: i32 = 60;
+pub const FPS: i32 = 60;
 /// How long to wait before the display is opened again, when it changed and
 /// while there is none with a picture.
 const REOPEN_DELAY: Duration = Duration::from_millis(100);

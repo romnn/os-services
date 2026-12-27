@@ -6,14 +6,16 @@ use super::{
     clipboard::{self, Clipboard},
     files::{self, Files},
     input::{self, Control, Input},
+    newcomer::{Arrival, Connection},
     shells::Shells,
     signaling::{self, Signal},
     sound::{Sound, Sounds},
     video::{Order, Output, Picture, Stream, Video},
-    Connection, SHUTDOWN_POLL,
+    SHUTDOWN_POLL, SIGNALS,
 };
 use crate::protocol::{ClipboardCapabilities, VideoCodec};
-use mio::{net::UdpSocket, Events, Poll, Waker};
+use mio::{net::UdpSocket, Events, Interest, Poll, Waker};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -54,9 +56,6 @@ const MOST_KBPS: f64 = 50_000.0;
 const MOST_QUEUED: Duration = Duration::from_millis(20);
 /// How long a viewer has to connect.
 const SETUP: Duration = Duration::from_secs(10);
-/// How long a viewer has to read that another one takes its place, and to
-/// leave. It is enough to send the message again once.
-const DISMISSAL: Duration = Duration::from_secs(2);
 /// What the viewer holds is released when nothing came from it for this long.
 /// It sends more often even while nothing happens, and the connection counts
 /// as lost much later.
@@ -73,13 +72,16 @@ const LONGEST_BURST: Duration = Duration::from_millis(5);
 const PACKETS_AT_ONCE: usize = 256;
 /// The largest datagram str0m sends or takes.
 const DATAGRAM: usize = 2_000;
-/// The most a message can have, and all that wait in the connection together.
-/// It is enough for the largest text of the clipboard with its escapes, and a
+/// The most a message can have, and all that wait in the connection together. A
 /// viewer takes no more.
-const LARGEST_MESSAGE: usize = 256 * 1024;
+pub const LARGEST_MESSAGE: usize = 256 * 1024;
 /// The most output of the viewer's shells that is on its way at once, as a
 /// picture waits for it to pass.
 const SHELL_OUTPUT: usize = 32 * 1024;
+/// The high profile of H.264 at level 5.2, as in SDP. The encoders here write
+/// this profile, or main, which is a part of it. The level is enough for
+/// 3840x2160 at 60 pictures a second.
+const H264_HIGH: u32 = 0x64_0034;
 /// The answer to the viewer's HID handshake: its type and version.
 const HID_HANDSHAKE: [u8; 2] = [1, 1];
 
@@ -115,6 +117,8 @@ pub struct Viewer<'a> {
     address: SocketAddr,
     threads: &'a Threads,
     rtc: Rtc,
+    /// The answer to its offer, which it gets as soon as it is served.
+    answer: String,
     phase: Phase,
     /// The track for the video, if the viewer wants any.
     track: Option<Mid>,
@@ -160,26 +164,78 @@ enum Phase {
         /// None while the viewer has no track for it that takes Opus.
         sound: Option<(Pt, Sound)>,
     },
-    /// Another viewer takes its place. This one gets to know that, until
-    /// this deadline: otherwise it connects again, and the two replace each
-    /// other for as long as they run.
-    Leaving { until: Instant, told: bool },
+}
+
+/// What the viewer knows of the screen, and of what it can do here. Each of
+/// these replaces the one before, and what is missing in it counts as not
+/// there, so it always has every part.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoInputState<'a> {
+    /// The viewer chooses this connection once it knows the picture size and
+    /// the available controls.
+    ready: bool,
+    width: usize,
+    height: usize,
+    source: &'static str,
+    /// Why there is no picture now.
+    error: Option<&'a str>,
+    guest_input: Option<Control>,
+    guest_clipboard: Option<GuestClipboard>,
+    guest_file: GuestFile,
+    /// Not the terminal of a KVM, which asks its viewer for no credit.
+    guest_credit_terminal: bool,
+}
+
+#[derive(Serialize)]
+struct GuestClipboard {
+    read: bool,
+    write: bool,
+}
+
+#[derive(Serialize)]
+struct GuestFile {
+    receive: bool,
 }
 
 impl<'a> Viewer<'a> {
-    pub fn new(
+    /// The viewer that arrived. None when its offer cannot be fulfilled: that
+    /// changes nothing for the one before.
+    pub fn admit(
+        arrival: Arrival,
+        udp: &'a UdpSocket,
+        address: SocketAddr,
+        threads: &'a Threads,
+    ) -> Option<Self> {
+        let Arrival {
+            connection,
+            offer,
+            admission: _until_the_offer_is_answered,
+        } = arrival;
+        let peer = connection.peer;
+        let mut viewer = Self::new(connection, udp, address, threads);
+        if let Err(error) = viewer.accept(offer) {
+            eprintln!("direct: refused {peer}: {error}");
+            viewer.connection.end(signaling::end(&error.to_string()));
+            return None;
+        }
+        Some(viewer)
+    }
+
+    fn new(
         connection: Connection,
         udp: &'a UdpSocket,
+        address: SocketAddr,
         threads: &'a Threads,
-    ) -> Result<Self, Box<dyn Error>> {
-        let address = udp.local_addr()?;
+    ) -> Self {
         let now = Instant::now();
-        let mut viewer = Self {
+        Self {
             connection,
             udp,
             address,
             threads,
             rtc: peer(threads.sounds.is_some(), now),
+            answer: String::new(),
             phase: Phase::Setup { until: now + SETUP },
             track: None,
             sound_track: None,
@@ -194,45 +250,75 @@ impl<'a> Viewer<'a> {
             payload: None,
             control: None,
             clipboard: None,
-        };
-        // str0m takes one change at a time, each followed by a drain.
-        let candidate = Candidate::host(address, "udp")?;
-        viewer.rtc.add_local_candidate(candidate);
-        viewer.drain()?;
-        viewer.rtc.bwe().set_bitrate(Bitrate::ZERO, MOST_BANDWIDTH);
-        Ok(viewer)
+        }
     }
 
-    /// Serves the viewer until it leaves, until it has made room for the one
-    /// from `arrivals`, or until `shutdown`. The other one ends up in `next`,
-    /// however this one ends.
-    ///
-    /// Returns why it ended, which the viewer reads too.
+    /// Makes the answer to its offer, which says all that the viewer wants.
+    fn accept(&mut self, offer: SdpOffer) -> Result<(), Box<dyn Error>> {
+        // str0m takes one change at a time, each followed by a drain.
+        let candidate = Candidate::host(self.address, "udp")?;
+        self.rtc.add_local_candidate(candidate);
+        self.drain()?;
+        self.rtc.bwe().set_bitrate(Bitrate::ZERO, MOST_BANDWIDTH);
+        let answer = self.rtc.sdp_api().accept_offer(offer)?;
+        self.answer = signaling::answer(&answer.to_sdp_string());
+        self.drain()?;
+        for line in &answer.media_lines {
+            let media = self.rtc.media(line.mid());
+            // The line for the channels is none.
+            let Some(media) = media.filter(|media| media.direction().is_sending()) else {
+                continue;
+            };
+            match media.kind() {
+                MediaKind::Video => self.track = Some(media.mid()),
+                MediaKind::Audio => self.sound_track = Some(media.mid()),
+            }
+        }
+        // There is a track also for a viewer that takes none of the codecs.
+        if self.track.is_some() && self.video_codecs().is_empty() {
+            return Err("the viewer takes neither H.265 nor H.264".into());
+        }
+        Ok(())
+    }
+
+    /// Serves the viewer until it leaves, until one from `arrivals` takes its
+    /// place, or until `shutdown`. Returns the one that took its place.
     pub fn run(
         mut self,
         poll: &mut Poll,
-        arrivals: &mpsc::Receiver<Connection>,
-        next: &mut Option<Connection>,
+        arrivals: &mpsc::Receiver<Arrival>,
         shutdown: &AtomicBool,
-    ) -> String {
-        let reason = match self.serve(poll, arrivals, next, shutdown) {
-            Ok(()) => "the service stops".to_owned(),
+    ) -> Option<Self> {
+        let peer = self.connection.peer;
+        eprintln!("direct: {peer} connected");
+        let served = self.serve(poll, arrivals, shutdown);
+        let reason = match &served {
+            Ok(Some(_)) => "another viewer takes its place".to_owned(),
+            Ok(None) => "the service stops".to_owned(),
             Err(error) => error.to_string(),
         };
-        // A viewer that left reads no more.
-        let _ = self.connection.socket.close(Some(signaling::end(&reason)));
-        reason
+        eprintln!("direct: {peer} disconnected: {reason}");
+        let next = served.ok().flatten();
+        self.connection.end(match next {
+            Some(_) => signaling::taken_over(),
+            None => signaling::end(&reason),
+        });
+        next
     }
 
-    /// Serves the viewer until `shutdown`, or until an error ends that.
+    /// Serves the viewer until another one takes its place, which it returns,
+    /// until `shutdown`, or until an error.
     fn serve(
         &mut self,
         poll: &mut Poll,
-        arrivals: &mpsc::Receiver<Connection>,
-        next: &mut Option<Connection>,
+        arrivals: &mpsc::Receiver<Arrival>,
         shutdown: &AtomicBool,
-    ) -> Result<(), Box<dyn Error>> {
-        self.signal(signaling::metadata())?;
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        let signals = self.connection.socket.get_mut().source();
+        poll.registry()
+            .register(signals, SIGNALS, Interest::READABLE)?;
+        let answer = std::mem::take(&mut self.answer);
+        self.signal(answer)?;
         let mut events = Events::with_capacity(16);
         let mut more_packets = false;
         while !shutdown.load(Ordering::Relaxed) {
@@ -240,27 +326,12 @@ impl<'a> Viewer<'a> {
             if !self.rtc.is_alive() {
                 return Err("the connection was lost".into());
             }
-            if next.is_none() {
-                match arrivals.try_recv() {
-                    Ok(connection) => {
-                        *next = Some(connection);
-                        let until = Instant::now() + DISMISSAL;
-                        self.phase = Phase::Leaving { until, told: false };
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        return Err("the service no longer listens here".into())
-                    }
-                }
+            let successor = self.successor(arrivals)?;
+            if successor.is_some() {
+                return Ok(successor);
             }
-            match self.phase {
-                Phase::Setup { until } if Instant::now() >= until => {
-                    return Err("it did not connect in time".into())
-                }
-                Phase::Leaving { until, .. } if Instant::now() >= until => {
-                    return Err("another viewer takes its place".into())
-                }
-                _ => {}
+            if matches!(self.phase, Phase::Setup { until } if Instant::now() >= until) {
+                return Err("it did not connect in time".into());
             }
             self.order_picture();
             let mut wait = due.saturating_duration_since(Instant::now());
@@ -284,16 +355,25 @@ impl<'a> Viewer<'a> {
             more_packets = self.read_packets()?;
             self.read_signals()?;
             self.pass_on()?;
-            if let Phase::Leaving { until, told: false } = self.phase {
-                let told = self.calls.is_some();
-                self.notify("otherSessionConnected", &Value::Null);
-                self.phase = Phase::Leaving { until, told };
-            }
             self.send_outgoing()?;
             self.rtc
                 .handle_input(str0m::Input::Timeout(Instant::now()))?;
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// The viewer that takes the place of this one, once there is one.
+    fn successor(
+        &self,
+        arrivals: &mpsc::Receiver<Arrival>,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        match arrivals.try_recv() {
+            Ok(arrival) => Ok(Self::admit(arrival, self.udp, self.address, self.threads)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("the service no longer listens here".into())
+            }
+        }
     }
 
     /// Passes on what the threads have for the viewer.
@@ -335,14 +415,6 @@ impl<'a> Viewer<'a> {
 
     fn on_event(&mut self, event: Event) -> Result<(), Box<dyn Error>> {
         match event {
-            Event::MediaAdded(media) if media.kind == MediaKind::Video => {
-                self.track = Some(media.mid);
-                self.start_video()?;
-            }
-            Event::MediaAdded(media) if media.direction.is_sending() => {
-                self.sound_track = Some(media.mid);
-                self.start_sound()?;
-            }
             Event::Connected => self.start()?,
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 return Err("the connection was lost".into())
@@ -390,52 +462,43 @@ impl<'a> Viewer<'a> {
         let (files, session) = Files::new();
         self.threads.files.send(session)?;
         self.phase = Phase::Showing {
-            video: None,
+            video: self.start_video()?,
             input,
             clipboard,
             files,
             shells: Shells::new(self.threads.terminal, self.threads.waker.clone()),
-            sound: None,
+            sound: self.start_sound()?,
         };
-        self.start_video()?;
-        self.start_sound()
+        Ok(())
     }
 
-    /// Starts the capture once the viewer is connected and its track is
-    /// known, which come in either order. The codecs are those the viewer can
-    /// decode, the better one first.
-    fn start_video(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.track.is_none() || !matches!(self.phase, Phase::Showing { .. }) {
-            return Ok(());
-        }
-        let codecs: Vec<_> = [VideoCodec::H265, VideoCodec::H264]
+    /// The codecs that the viewer can decode, the better one first. Empty when it
+    /// has no track for them.
+    fn video_codecs(&mut self) -> Vec<VideoCodec> {
+        [VideoCodec::H265, VideoCodec::H264]
             .into_iter()
             .filter(|&codec| self.video_payload(codec).is_some())
-            .collect();
+            .collect()
+    }
+
+    fn start_video(&mut self) -> Result<Option<Video>, Box<dyn Error>> {
+        let codecs = self.video_codecs();
         if codecs.is_empty() {
-            return Err("the viewer takes neither H.265 nor H.264".into());
+            return Ok(None);
         }
         let (pictures, stream) = Video::new(codecs);
         self.threads.streams.send(stream)?;
-        if let Phase::Showing { video, .. } = &mut self.phase {
-            *video = Some(pictures);
-        }
-        Ok(())
+        Ok(Some(pictures))
     }
 
-    /// Starts the sound once the viewer sees the screen and the track for the
-    /// sound is known, which come in either order.
-    fn start_sound(&mut self) -> Result<(), Box<dyn Error>> {
+    fn start_sound(&mut self) -> Result<Option<(Pt, Sound)>, Box<dyn Error>> {
         let payload = self.payload(self.sound_track, Codec::Opus);
-        let (Phase::Showing { sound, .. }, Some(payload), Some(sounds)) =
-            (&mut self.phase, payload, &self.threads.sounds)
-        else {
-            return Ok(());
+        let (Some(payload), Some(sounds)) = (payload, &self.threads.sounds) else {
+            return Ok(None);
         };
         let (packets, session) = Sound::new();
         sounds.sessions.send(session)?;
-        *sound = Some((payload, packets));
-        Ok(())
+        Ok(Some((payload, packets)))
     }
 
     /// How the viewer wants pictures of this codec marked, if it takes them.
@@ -540,7 +603,7 @@ impl<'a> Viewer<'a> {
         let call: Value = serde_json::from_slice(call).ok()?;
         let id = call.get("id")?;
         let result = match (call["method"].as_str()?, &mut self.phase) {
-            ("getVideoState", _) => Ok(self.video_state()),
+            ("getVideoState", _) => Ok(json!(self.video_state())),
             // A KVM is also a sound card of the computer it is plugged into,
             // which the viewer must not play on. This service is not.
             ("getUsbConfig", _) => Ok(Value::Null),
@@ -570,7 +633,7 @@ impl<'a> Viewer<'a> {
         Some(answer(id, result).to_string().into_bytes())
     }
 
-    fn video_state(&self) -> Value {
+    fn video_state(&self) -> VideoInputState<'_> {
         let (width, height) = self.size.unwrap_or_default();
         let shell = match &self.phase {
             Phase::Showing { shells, .. } => shells.are_allowed(),
@@ -578,29 +641,26 @@ impl<'a> Viewer<'a> {
         };
         let clipboard = self.clipboard.map(|allowed| {
             let ClipboardCapabilities { read, write, .. } = allowed;
-            json!({"read": read, "write": write})
+            GuestClipboard { read, write }
         });
-        let input = self
-            .control
-            .map(|Control { keyboard, mouse }| json!({"keyboard": keyboard, "mouse": mouse}));
-        json!({
-            // The viewer chooses this connection once it knows the picture size
-            // and available controls.
-            "ready": self.size.is_some() && self.control.is_some(),
-            "width": width,
-            "height": height,
-            "source": "guest",
-            "error": self.dark,
-            "guestInput": input,
-            "guestClipboard": clipboard,
-            "guestFile": {"receive": matches!(self.phase, Phase::Showing { .. })},
-            // Not the terminal of a KVM, which asks its viewer for no credit.
-            "guestCreditTerminal": shell,
-        })
+        VideoInputState {
+            ready: self.size.is_some() && self.control.is_some(),
+            width,
+            height,
+            source: "guest",
+            error: self.dark.as_deref(),
+            guest_input: self.control,
+            guest_clipboard: clipboard,
+            guest_file: GuestFile {
+                receive: matches!(self.phase, Phase::Showing { .. }),
+            },
+            guest_credit_terminal: shell,
+        }
     }
 
     fn report_state(&mut self) {
-        self.notify("videoInputState", &self.video_state());
+        let state = json!(self.video_state());
+        self.notify("videoInputState", &state);
     }
 
     /// Sends a JSON-RPC notification, once the viewer has a channel for it.
@@ -680,10 +740,6 @@ impl<'a> Viewer<'a> {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(error) => return Err(error.into()),
             };
-            // Only the computer that opened the WebSocket takes part.
-            if source.ip() != self.connection.peer {
-                continue;
-            }
             let Ok(contents) = buffer[..length].try_into() else {
                 continue;
             };
@@ -695,9 +751,12 @@ impl<'a> Viewer<'a> {
             };
             let now = Instant::now();
             let input = str0m::Input::Receive(now, packet);
-            if self.rtc.accepts(&input) {
-                self.heard = Some(now);
+            // The port is open to all, and a packet that is not part of this
+            // connection, as one of the viewer before, can end it.
+            if source.ip() != self.connection.peer || !self.rtc.accepts(&input) {
+                continue;
             }
+            self.heard = Some(now);
             self.rtc.handle_input(input)?;
             self.drain()?;
         }
@@ -708,12 +767,6 @@ impl<'a> Viewer<'a> {
         loop {
             match self.connection.socket.read() {
                 Ok(Message::Text(text)) => match signaling::decode(&text)? {
-                    Signal::Offer(sdp) => {
-                        let offer = SdpOffer::from_sdp_string(&sdp)?;
-                        let answer = self.rtc.sdp_api().accept_offer(offer)?;
-                        self.drain()?;
-                        self.signal(signaling::answer(&answer.to_sdp_string()))?;
-                    }
                     // A viewer offers every address it has. Only the one it
                     // came from counts, and the others may have another form.
                     Signal::Candidate(line) => match Candidate::from_sdp_string(&line) {
@@ -723,7 +776,8 @@ impl<'a> Viewer<'a> {
                         }
                         _ => {}
                     },
-                    Signal::Other => {}
+                    // One offer is all that a viewer makes.
+                    Signal::Offer(_) | Signal::Other => {}
                 },
                 Ok(Message::Close(_)) => return Err("the viewer left".into()),
                 Ok(_) => {}
@@ -840,14 +894,13 @@ impl<'a> Viewer<'a> {
 
 /// The service's end of the WebRTC connection, with `sound` or without.
 fn peer(sound: bool, now: Instant) -> Rtc {
-    Rtc::builder()
+    let mut config = Rtc::builder()
         .set_ice_lite(true)
         // The cheapest to encrypt on a computer; a viewer asks first for the
         // cheapest on a KVM.
         .set_srtp_profiles(&[SrtpProfile::AEAD_AES_128_GCM])
         .clear_codecs()
         .enable_h265(true)
-        .enable_h264(true)
         .set_rtcp_report_interval_video(REPORT_INTERVAL)
         // Each packet of sound repeats the one before, so that a loss is made
         // good 10 ms later instead of heard.
@@ -856,8 +909,13 @@ fn peer(sound: bool, now: Instant) -> Rtc {
         // The mean of three seconds is too old to follow a network that got
         // slower.
         .set_bwe_smoothing(false)
-        .set_sctp_max_buffered_amount(LARGEST_MESSAGE)
-        .build(now)
+        .set_sctp_max_buffered_amount(LARGEST_MESSAGE);
+    // The numbers are str0m's own for this format. The viewer's count.
+    let (format, resend) = (Pt::from(114), Some(Pt::from(115)));
+    config
+        .codec_config()
+        .add_h264(format, resend, true, H264_HIGH);
+    config.build(now)
 }
 
 /// The bytes on this channel that the viewer has not received yet.
@@ -895,12 +953,121 @@ fn encoder_kbps(bandwidth: Bitrate) -> i32 {
 mod tests {
     use super::*;
     use str0m::{change::SdpAnswer, media::Direction};
+    #[cfg(target_os = "linux")]
+    use {
+        crate::{direct::video::FPS, video::kms::openh264::OpenH264},
+        yuv::{YuvChromaSubsampling, YuvPlanarImageMut},
+    };
 
     #[test]
     fn the_encoder_gets_its_share_within_bounds() {
         assert_eq!(encoder_kbps(Bitrate::mbps(20)), 14_000);
         assert_eq!(encoder_kbps(Bitrate::kbps(100)), 1_000);
         assert_eq!(encoder_kbps(Bitrate::mbps(500)), 50_000);
+    }
+
+    /// str0m always sends in the packetization mode 1.
+    #[test]
+    fn h264_is_only_agreed_on_as_it_is_sent() {
+        // Which of these the viewer gets, and as what.
+        let agreed = |offered: &[(bool, u32)]| -> Vec<_> {
+            let now = Instant::now();
+            let mut takes = Rtc::builder().clear_codecs();
+            for (number, &(mode, format)) in (100..).zip(offered) {
+                let codecs = takes.codec_config();
+                codecs.add_h264(Pt::from(number), None, mode, format);
+            }
+            let mut viewer = takes.build(now);
+            let mut wanted = viewer.sdp_api();
+            let track = wanted.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            let (offer, _) = wanted.apply().unwrap();
+            let mut service = peer(false, now);
+            service.sdp_api().accept_offer(offer).unwrap();
+            let writer = service.writer(track).unwrap();
+            let formats = writer.payload_params();
+            formats
+                .map(|format| (*format.pt(), format.spec().format.profile_level_id))
+                .collect()
+        };
+        let (baseline, high_at_a_lower_level) = (0x42_e01f, 0x64_001f);
+        assert_eq!(agreed(&[(true, baseline), (false, H264_HIGH)]), []);
+        let mut offered = vec![(true, baseline), (true, high_at_a_lower_level)];
+        assert_eq!(agreed(&offered), [(101, Some(H264_HIGH))]);
+        offered.push((true, H264_HIGH));
+        assert_eq!(agreed(&offered), [(102, Some(H264_HIGH))]);
+    }
+
+    /// The largest pictures are those that ask for the highest level.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_largest_picture_is_within_what_is_agreed_on() {
+        let (width, height) = (3840, 2160);
+        let mut encoder = OpenH264::new((width, height), FPS, MOST_KBPS as i32).unwrap();
+        let sampling = YuvChromaSubsampling::Yuv420;
+        let picture = YuvPlanarImageMut::alloc(width as u32, height as u32, sampling);
+        let picture = encoder.encode(&picture, true).unwrap().data;
+        // The parameters of the sequence start with the profile and the level.
+        let start = [0, 0, 1, 0x67];
+        let at = picture.windows(4).position(|bytes| bytes == start).unwrap();
+        let [profile, _constraints, level] = *picture[at + 4..].first_chunk().unwrap();
+        let [_, high, _, most] = H264_HIGH.to_be_bytes();
+        let main = 77;
+        assert!([main, high].contains(&profile), "{profile}");
+        assert_eq!(level, most);
+    }
+
+    /// A viewer that also has a KVM goes over to it when it hears nothing for
+    /// two seconds.
+    #[test]
+    fn a_viewer_hears_of_a_screen_that_stands_still() {
+        let start = Instant::now();
+        let mut now = start;
+        let [here, there] = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let mut service = peer(false, now);
+        let mut viewer = Rtc::builder().build(now);
+        for (rtc, address) in [(&mut service, here), (&mut viewer, there)] {
+            rtc.add_local_candidate(Candidate::host(address, "udp").unwrap());
+        }
+        let mut wanted = viewer.sdp_api();
+        wanted.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (offer, pending) = wanted.apply().unwrap();
+        let answer = service.sdp_api().accept_offer(offer).unwrap();
+        viewer.sdp_api().accept_answer(pending, answer).unwrap();
+
+        // The clock of the test, which nobody waits for.
+        let (mut heard, mut longest) = (now, Duration::ZERO);
+        while now < start + Duration::from_secs(60) {
+            let mut due = now + Duration::from_secs(1);
+            for to_viewer in [true, false] {
+                let (from, to, source, destination) = if to_viewer {
+                    (&mut service, &mut viewer, here, there)
+                } else {
+                    (&mut viewer, &mut service, there, here)
+                };
+                loop {
+                    match from.poll_output().unwrap() {
+                        str0m::Output::Timeout(at) => break due = due.min(at),
+                        str0m::Output::Event(_) => {}
+                        str0m::Output::Transmit(packet) => {
+                            if to_viewer {
+                                longest = longest.max(now - heard);
+                                heard = now;
+                            }
+                            let proto = Protocol::Udp;
+                            let packet = Receive::new(proto, source, destination, &packet.contents);
+                            let input = str0m::Input::Receive(now, packet.unwrap());
+                            to.handle_input(input).unwrap();
+                        }
+                    }
+                }
+            }
+            now = due.max(now + Duration::from_millis(1));
+            for rtc in [&mut service, &mut viewer] {
+                rtc.handle_input(str0m::Input::Timeout(now)).unwrap();
+            }
+        }
+        assert!(service.is_connected() && viewer.is_connected());
+        assert!(longest < Duration::from_secs(1), "{longest:?}");
     }
 
     #[test]
