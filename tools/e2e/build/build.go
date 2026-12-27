@@ -129,7 +129,7 @@ func remote(ctx context.Context, root, out, system string, config Config, log io
 	if err := runWithInput(ctx, config.SSH, receiveScript(dir), bytes.NewReader(tree), log); err != nil {
 		return fmt.Errorf("send the tree: %w", err)
 	}
-	if err := runWithInput(ctx, config.SSH, "set -e; cd "+dir+"; "+environment(system, config)+"cargo xtask setup && cargo xtask package"+packageFlags(system), nil, log); err != nil {
+	if err := runWithInput(ctx, config.SSH, "set -e; cd "+dir+"; "+environment(system, config)+"cargo xtask setup && cargo xtask package", nil, log); err != nil {
 		return fmt.Errorf("build: %w", err)
 	}
 	var dist bytes.Buffer
@@ -204,13 +204,6 @@ func remotePath(path string) string {
 		return `"$HOME"/` + ssh.Quote(rest)
 	}
 	return ssh.Quote(path)
-}
-
-func packageFlags(system string) string {
-	if system == "macos" {
-		return " --skip-notarization"
-	}
-	return ""
 }
 
 // archive is the working tree as a tar stream: the tracked files and the
