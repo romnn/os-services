@@ -1,8 +1,8 @@
 //! The clipboard for a viewer, on a thread of its own: the program that holds
 //! it can take a while to hand it over, and the network does not wait.
 
-use crate::protocol::{ClipboardCapabilities, ClipboardReply, ClipboardStatus, ControlRecord};
-use crate::services::clipboard;
+use crate::protocol::{ClipboardCapabilities, ClipboardStatus};
+use crate::services::clipboard::{self, GetResult};
 use mio::Waker;
 use serde_json::{json, Value};
 use std::sync::mpsc;
@@ -22,7 +22,12 @@ pub struct Session {
 struct Call {
     /// The ID that the viewer gave its call.
     id: Value,
-    record: ControlRecord,
+    request: Request,
+}
+
+enum Request {
+    Get,
+    Set(String),
 }
 
 pub enum Output {
@@ -45,17 +50,15 @@ impl Clipboard {
     }
 
     pub fn get(&self, id: Value) {
-        self.call(id, ControlRecord::ClipboardGet { request_id: 0 });
+        self.call(id, Request::Get);
     }
 
     pub fn set(&self, id: Value, text: String) {
-        let request_id = 0;
-        self.call(id, ControlRecord::ClipboardSet { request_id, text });
+        self.call(id, Request::Set(text));
     }
 
-    /// The ID in the record is for a KVM. The viewer's own goes beside it.
-    fn call(&self, id: Value, record: ControlRecord) {
-        let _ = self.calls.send(Call { id, record });
+    fn call(&self, id: Value, request: Request) {
+        let _ = self.calls.send(Call { id, request });
     }
 
     /// The next output, if there is one.
@@ -71,11 +74,12 @@ pub fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
         // The primary selection is for a KVM, which types the shortcut that
         // pastes it.
         session.put(Output::Opened(clipboard::capabilities(false)), waker);
-        for Call { id, record } in &session.calls {
-            if let Some(reply) = clipboard::answer(&record, true) {
-                let result = result(reply);
-                session.put(Output::Result { id, result }, waker);
-            }
+        for Call { id, request } in &session.calls {
+            let result = match request {
+                Request::Get => content(clipboard::get(true)),
+                Request::Set(text) => json!({"status": name(clipboard::set(text, true))}),
+            };
+            session.put(Output::Result { id, result }, waker);
         }
     }
 }
@@ -89,17 +93,18 @@ impl Session {
     }
 }
 
-/// The result that a KVM gives the viewer for this reply.
-fn result(reply: ClipboardReply) -> Value {
-    match reply {
-        ClipboardReply::Content {
-            status,
-            truncated,
-            text,
-            ..
-        } => json!({"status": name(status), "truncated": truncated, "text": text}),
-        ClipboardReply::Status { status, .. } => json!({"status": name(status)}),
-    }
+/// The result that a KVM gives the viewer for this content, and `nothing`, for
+/// which the protocol with a KVM has no place. It lets the viewer send a text
+/// again that the computer lost in a restart, without replacing a picture or
+/// files.
+fn content(content: GetResult) -> Value {
+    let GetResult {
+        status,
+        truncated,
+        text,
+        nothing,
+    } = content;
+    json!({"status": name(status), "truncated": truncated, "text": text, "nothing": nothing})
 }
 
 fn name(status: ClipboardStatus) -> &'static str {
@@ -115,22 +120,29 @@ fn name(status: ClipboardStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::clipboard::without_text;
 
     #[test]
-    fn the_viewer_gets_the_results_of_a_kvm() {
-        let content = ClipboardReply::Content {
-            request_id: 0,
-            status: ClipboardStatus::Ok,
+    fn the_viewer_gets_the_result_of_a_kvm_and_whether_nothing_is_there() {
+        let text = GetResult {
             truncated: true,
             text: "text".into(),
+            ..without_text(ClipboardStatus::Ok)
         };
-        let expected = json!({"status": "ok", "truncated": true, "text": "text"});
-        assert_eq!(result(content), expected);
+        let expected = json!({"status": "ok", "truncated": true, "text": "text", "nothing": false});
+        assert_eq!(content(text), expected);
 
-        let refused = ClipboardReply::Status {
-            request_id: 0,
-            status: ClipboardStatus::Failed,
+        let empty = GetResult {
+            nothing: true,
+            ..without_text(ClipboardStatus::Empty)
         };
-        assert_eq!(result(refused), json!({"status": "failed"}));
+        let expected = json!({"status": "empty", "truncated": false, "text": "", "nothing": true});
+        assert_eq!(content(empty), expected);
+
+        // Empty alone is a picture or files.
+        use ClipboardStatus::{Denied, Empty, Failed};
+        for status in [Empty, Denied, Failed] {
+            assert_eq!(content(without_text(status))["nothing"], json!(false));
+        }
     }
 }
