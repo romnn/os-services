@@ -3,24 +3,54 @@
 
 use super::Checked;
 use clipboard_win::{
-    formats::CF_UNICODETEXT, is_format_avail, register_format, Clipboard, Unicode,
+    formats::CF_UNICODETEXT, is_format_avail, raw, register_format, Clipboard, Unicode,
 };
 use std::{error::Error, thread, time::Duration};
 
-/// The format that a password manager adds to what it copies.
-const MARK: &str = "ExcludeClipboardContentFromMonitorProcessing";
+/// The formats that mark a secret by being there: the one of Windows, and the
+/// older one of KeePass and others, which asks the programs that watch the
+/// clipboard to look away.
+const MARKS: [&str; 2] = [
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "Clipboard Viewer Ignore",
+];
+
+/// The formats of Windows that mark one unless their value is 1, which allows
+/// what they are about.
+const PERMISSIONS: [&str; 2] = ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"];
 
 /// arboard would open the clipboard anew, so it does not read here.
 pub fn checked(_: &mut arboard::Clipboard) -> Result<Checked, Box<dyn Error>> {
     let _open = open()?;
-    let mark = register_format(MARK).ok_or("no format for the mark of a secret")?;
-    if is_format_avail(mark.get()) {
+    if marked()? {
         return Ok(Checked::Secret);
     }
     if !is_format_avail(CF_UNICODETEXT) {
         return Ok(Checked::Read(None));
     }
     Ok(Checked::Read(Some(clipboard_win::get(Unicode)?)))
+}
+
+fn marked() -> Result<bool, Box<dyn Error>> {
+    let format = |name| register_format(name).ok_or("no format for the mark of a secret");
+    for name in MARKS {
+        if is_format_avail(format(name)?.get()) {
+            return Ok(true);
+        }
+    }
+    for name in PERMISSIONS {
+        let format = format(name)?.get();
+        if is_format_avail(format) && !allows(format) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the value of a permission is 1 for sure.
+fn allows(format: u32) -> bool {
+    let mut value = [0; 4];
+    matches!(raw::get(format, &mut value), Ok(4)) && u32::from_ne_bytes(value) == 1
 }
 
 /// Opens the clipboard, which only one program at a time can. Another one holds
