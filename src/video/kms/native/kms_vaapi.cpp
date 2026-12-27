@@ -656,7 +656,7 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
   bool wrapped = wrap_prime_frame(self, grabbed.desc, self->prime_frame);
   self->capture.release(grabbed);
   if (!wrapped)
-    return -2;
+    return !mapped || other_modifier ? KMS_PULL_SCANOUT_CHANGED : -2;
 
   uint64_t pts_us = uint64_t(self->prime_frame->pts);
   int ret = mapped ? import_scanout(self) : 0;
