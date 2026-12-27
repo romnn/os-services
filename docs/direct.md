@@ -200,7 +200,7 @@ Without these, or with a version of the viewer that does not take Opus sound, yo
 
 ## Clipboard
 
-Text that you copy on one computer can be pasted on the other. The viewer asks for the text and sends it, and the service only answers. What a password manager marks as secret never leaves the computer. Files and pictures on the clipboard are not shared.
+Text that you copy on one computer can be pasted on the other. The viewer asks for the text and sends it, and the service only answers. When this computer restarts, it loses the text, and the viewer sends it again once it is connected, unless something else is on the clipboard by then. A clipboard that you empty yourself during a connection stays empty. What a password manager marks as secret never leaves the computer. Files and pictures on the clipboard are not shared.
 
 ## Files
 
