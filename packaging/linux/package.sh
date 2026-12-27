@@ -14,23 +14,10 @@ output="$PWD/target/release/bundle"
 appdir="$PWD/target/release/appdir"
 bundled="$appdir/usr/lib/ipkvm-os-services"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/ipkvm-os-services-packaging"
+machine=$(uname -m)
+arch=$(dpkg --print-architecture)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-
-# Each tool is a fixed release with a fixed SHA-256.
-machine=$(uname -m)
-case "$machine" in
-  x86_64)
-    arch=amd64
-    linuxdeploy_sha256=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
-    plugin_sha256=992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3
-    ;;
-  aarch64)
-    arch=arm64
-    linuxdeploy_sha256=620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
-    plugin_sha256=83c292149274965a865dcd44c135cfca8ba28c6b7de3eb628d4b8b5f248af17c
-    ;;
-esac
 
 case "${1:-}" in
   deploy)
@@ -39,19 +26,24 @@ case "${1:-}" in
     install -m755 packaging/linux/drmtap/drmtap-helper "$bundled/"
     library=$(find packaging/linux/drmtap -name "libdrmtap.so.0.*" | head -1)
     install -m644 "$library" "$bundled/libdrmtap.so.0"
+    # What packs the AppImage, and the runtime at its start, whose version is in
+    # the notices too (xtask/src/notices/appimage.rs). Each is a fixed release,
+    # and a cached copy is checked as well.
+    sums=$(grep -e "-$machine" <<'EOF'
+c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  linuxdeploy-x86_64.AppImage
+620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff  linuxdeploy-aarch64.AppImage
+2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64
+00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444  runtime-aarch64
+EOF
+    )
     mkdir -p "$cache"
-    # A cached copy is checked too.
-    for tool in \
-      "linuxdeploy 1-alpha-20251107-1 $linuxdeploy_sha256" \
-      "linuxdeploy-plugin-appimage 1-alpha-20250213-1 $plugin_sha256"; do
-      read -r name release sha256 <<< "$tool"
-      file="$cache/$name-$machine.AppImage"
-      if ! echo "$sha256  $file" | sha256sum --check --status 2>/dev/null; then
-        curl -fL --retry 3 "https://github.com/linuxdeploy/$name/releases/download/$release/$name-$machine.AppImage" -o "$file"
-        echo "$sha256  $file" | sha256sum --check --quiet
-      fi
-      chmod +x "$file"
-    done
+    if ! (cd "$cache" && sha256sum --check --status <<< "$sums" 2> /dev/null); then
+      curl -fL --retry 3 --output-dir "$cache" --remote-name-all \
+        "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-$machine.AppImage" \
+        "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$machine"
+      (cd "$cache" && sha256sum --check --quiet <<< "$sums")
+    fi
+    chmod +x "$cache/linuxdeploy-$machine.AppImage"
     ;;
   appimage)
     mkdir -p "$output/appimage"
@@ -72,7 +64,7 @@ Categories=Utility;
 Terminal=false
 EOF
 export APPIMAGE_EXTRACT_AND_RUN=1
-export PATH="$cache:$PATH"
+export LDAI_RUNTIME_FILE="$cache/runtime-$machine"
 export OUTPUT="$output/appimage/IP-KVM-OS-Services_${version}_$arch.AppImage"
 arguments=(
   --appdir "$appdir" --executable target/release/ipkvm-os-services

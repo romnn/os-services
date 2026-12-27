@@ -74,9 +74,9 @@ fn package_entry(package: &str, libraries: &[String]) -> Result<Entry> {
     })
 }
 
-/// The AppImage runtime that linuxdeploy-plugin-appimage puts at the start of
-/// the AppImage. It links musl, libfuse, squashfuse, zstd and zlib
-/// statically, as its LICENSE file states.
+/// The AppImage runtime that `packaging/linux/package.sh` puts at the start of
+/// the AppImage. It links musl, libfuse, squashfuse, zstd, zlib and mimalloc
+/// statically, as its LICENSE file and its Makefile state.
 fn runtime() -> Result<Entry> {
     let directory = root().join("packaging").join("notices");
     let files = [
@@ -86,13 +86,14 @@ fn runtime() -> Result<Entry> {
         "squashfuse-BSD-2-Clause.txt",
         "zstd-BSD-3-Clause.txt",
         "zlib.txt",
+        "mimalloc-MIT.txt",
     ];
     Ok(Entry {
         name: "AppImage runtime".into(),
-        version: "continuous".into(),
+        version: "20251108".into(),
         url: "https://github.com/AppImage/type2-runtime".into(),
         license: "MIT, with musl (MIT), libfuse (LGPL-2.1), squashfuse (BSD-2-Clause), \
-                  zstd (BSD-3-Clause) and zlib (Zlib)"
+                  zstd (BSD-3-Clause), zlib (Zlib) and mimalloc (MIT)"
             .into(),
         texts: files
             .iter()
