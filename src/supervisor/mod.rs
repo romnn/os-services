@@ -85,6 +85,10 @@ pub enum Action {
     },
     #[cfg(not(windows))]
     UninstallDirectService,
+    /// Start this unit for the desktop that the user signed in to. The
+    /// autostart entry runs this.
+    #[cfg(target_os = "linux")]
+    StartService(String),
     /// Print the version.
     Version,
     /// Add a KVM to the user's approved list.
@@ -157,6 +161,8 @@ impl Action {
             #[cfg(not(windows))]
             ["--uninstall-service", "--serve"] => Ok(Self::UninstallDirectService),
             #[cfg(target_os = "linux")]
+            [unit_files::START_FLAG, unit] => Ok(Self::StartService(unit.into())),
+            #[cfg(target_os = "linux")]
             [linux::USB_ACCESS_FLAG] => Ok(Self::InstallUsbAccess),
             #[cfg(target_os = "linux")]
             [linux::CAPTURE_ACCESS_FLAG] => Ok(Self::InstallCaptureAccess),
@@ -197,6 +203,8 @@ impl Action {
             Self::InstallDirectService { terminal } => install_direct_service(true, terminal),
             #[cfg(not(windows))]
             Self::UninstallDirectService => install_direct_service(false, false),
+            #[cfg(target_os = "linux")]
+            Self::StartService(unit) => platform::start_at_sign_in(&unit),
             Self::ApproveKvm(kvm) => approve_kvm(&kvm),
             Self::ForgetKvm(kvm) => forget_kvm(&kvm),
             #[cfg(windows)]
@@ -394,13 +402,17 @@ mod platform {
             register(&registration)?;
             // Without the desktop's variables it would have no keyboard and
             // mouse, and the sign-in does not start it a second time.
-            if in_desktop() {
-                return start(registration.service);
+            let runs = |unit| run("systemctl", &["--user", "--quiet", "is-active", unit]).is_ok();
+            let desktop = in_desktop() || runs("graphical-session.target");
+            if desktop || runs(registration.service.unit()) {
+                start(registration.service)?;
+                println!("the service was started");
+            } else {
+                println!(
+                    "the service starts when you sign in to the desktop; a window manager alone, \
+                     such as sway or i3, may need this command in its configuration"
+                );
             }
-            // One that runs already goes on as it was registered now.
-            let unit = registration.service.unit();
-            run("systemctl", &["--user", "try-restart", unit])?;
-            println!("the service starts when you sign in to the desktop");
             return Ok(());
         }
         if registration.autostart.exists() {
@@ -477,23 +489,21 @@ mod platform {
 
     /// The parts of the registration around the unit: its start with the
     /// graphical session, the autostart entry, and the menu entry of a
-    /// program in the user's folder. Without systemd, the autostart entry
-    /// starts the program itself.
+    /// program in the user's folder.
     fn complete(
         registration: &Registration,
         folder: Option<&Path>,
         program: &Path,
     ) -> Result<(), Box<dyn Error>> {
         let program = program.to_str().ok_or("executable path is not UTF-8")?;
-        let autostart = if keeper::systemd() {
-            run(
-                "systemctl",
-                &["--user", "enable", registration.service.unit()],
-            )?;
-            unit_files::autostart_entry(registration.service)
+        let arguments = if keeper::systemd() {
+            let unit = registration.service.unit();
+            run("systemctl", &["--user", "enable", unit])?;
+            format!("{} {unit}", unit_files::START_FLAG)
         } else {
-            unit_files::autostart_entry_without_systemd(program)?
+            "--run".to_owned()
         };
+        let autostart = unit_files::autostart_entry(program, &arguments)?;
         write(&registration.autostart, &autostart)?;
         if let (Some(menu), Some(folder)) = (&registration.menu, folder) {
             let icon = installed::icon(folder);
@@ -564,21 +574,40 @@ mod platform {
         std::process::exit(i32::from(restart.is_err()));
     }
 
-    /// Whether this user is signed in to the desktop. A session that has no
-    /// such target, as under Xfce, tells it to its own programs only.
+    /// Whether this program runs in the desktop. SSH can give it a `DISPLAY`
+    /// too, which is the one at the other end.
     fn in_desktop() -> bool {
         let named = |name| std::env::var_os(name).is_some();
-        let target = "graphical-session.target";
-        ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(named)
-            || run("systemctl", &["--user", "--quiet", "is-active", target]).is_ok()
+        !named("SSH_CONNECTION") && (named("DISPLAY") || named("WAYLAND_DISPLAY"))
     }
 
-    /// Restarts the service with the session's display variables.
+    /// Restarts the service, for the desktop if this program runs in it.
     fn start(service: Service) -> Result<(), Box<dyn Error>> {
-        let mut args = vec!["--user", "import-environment"];
-        args.extend(unit_files::SESSION_VARIABLES);
-        run("systemctl", &args)?;
+        announce_desktop()?;
         run("systemctl", &["--user", "restart", service.unit()]).map_err(Into::into)
+    }
+
+    /// Starts the unit unless graphical-session.target has.
+    pub fn start_at_sign_in(unit: &str) -> Result<(), Box<dyn Error>> {
+        announce_desktop()?;
+        run("systemctl", &["--user", "start", unit]).map_err(Into::into)
+    }
+
+    /// Gives systemd the variables of the desktop that this program runs in,
+    /// if it does, and has it forget those of an earlier one.
+    fn announce_desktop() -> Result<(), Box<dyn Error>> {
+        if in_desktop() {
+            for name in unit_files::SESSION_VARIABLES {
+                let has = std::env::var_os(name).is_some();
+                let change = if has {
+                    "import-environment"
+                } else {
+                    "unset-environment"
+                };
+                run("systemctl", &["--user", change, name])?;
+            }
+        }
+        Ok(())
     }
 
     /// Prints the message, or shows it as a desktop notification when a file
@@ -1133,5 +1162,16 @@ mod tests {
             action(&[linux::INPUT_ACCESS_FLAG]),
             Ok(Action::InstallInputAccess)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_autostart_entry_names_the_unit_to_start() {
+        let unit = "ipkvm-os-services-direct.service";
+        assert_eq!(
+            action(&[unit_files::START_FLAG, unit]),
+            Ok(Action::StartService(unit.into()))
+        );
+        assert_eq!(action(&[unit_files::START_FLAG]), Err(USAGE.into()));
     }
 }

@@ -18,7 +18,6 @@ use crate::video::{display::Display, FIRST_FRAME_TIMEOUT};
 use mio::Waker;
 pub use platform::Source;
 use std::{
-    error::Error,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -95,7 +94,7 @@ enum Failure {
 /// dropped.
 pub struct Video {
     orders: mpsc::Sender<Order>,
-    output: mpsc::Receiver<Output>,
+    output: mpsc::Receiver<Result<Output, String>>,
     /// Whether the last order still waits for its picture.
     pub ordered: bool,
 }
@@ -105,7 +104,8 @@ pub struct Stream {
     /// What the viewer can decode, the better codec first.
     codecs: Vec<VideoCodec>,
     orders: mpsc::Receiver<Order>,
-    output: mpsc::Sender<Output>,
+    /// An error is the last one, and says why the capture ended.
+    output: mpsc::Sender<Result<Output, String>>,
 }
 
 impl Video {
@@ -134,15 +134,14 @@ impl Video {
     }
 
     /// The next output, if there is one; an error once the capture ended.
-    pub fn next(&mut self) -> Result<Option<Output>, Box<dyn Error>> {
-        match self.output.try_recv() {
-            Ok(output) => {
-                self.ordered &= !matches!(output, Output::Pictures(_));
-                Ok(Some(output))
-            }
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::TryRecvError::Disconnected) => Err("the capture ended".into()),
-        }
+    pub fn next(&mut self) -> Result<Option<Output>, String> {
+        let output = match self.output.try_recv() {
+            Ok(output) => output?,
+            Err(mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => return Err("the capture ended".into()),
+        };
+        self.ordered &= !matches!(output, Output::Pictures(_));
+        Ok(Some(output))
     }
 }
 
@@ -151,10 +150,9 @@ impl Video {
 pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
     for stream in streams {
         if let Err(error) = stream.serve(waker) {
-            eprintln!("direct: video ended: {error}");
+            let _ = stream.output.send(Err(error));
+            let _ = waker.wake();
         }
-        drop(stream);
-        let _ = waker.wake();
     }
 }
 
@@ -188,7 +186,7 @@ impl Stream {
                     deadline = None;
                     if told.as_ref() != Some(&reason) {
                         eprintln!("direct: {reason}");
-                        let _ = self.output.send(Output::Dark(reason.clone()));
+                        let _ = self.output.send(Ok(Output::Dark(reason.clone())));
                         let _ = waker.wake();
                         told = Some(reason);
                     }
@@ -264,11 +262,11 @@ impl Stream {
                 return Ok(Filled::ViewerLeft);
             }
             if let Some(began) = began.take() {
-                let _ = self.output.send(began);
+                let _ = self.output.send(Ok(began));
             }
             // The encoder can still hold a picture from before the keyframe.
             let keyframe = order.keyframe && !pictures.iter().any(|picture| picture.keyframe);
-            if self.output.send(Output::Pictures(pictures)).is_err() {
+            if self.output.send(Ok(Output::Pictures(pictures))).is_err() {
                 return Ok(Filled::ViewerLeft);
             }
             let _ = waker.wake();

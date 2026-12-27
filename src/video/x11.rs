@@ -91,23 +91,23 @@ impl Shown {
 }
 
 /// The outputs that NVIDIA's X server runs in this X11 session. None in
-/// another session, under another driver, and when the server cannot be asked;
-/// the log then says why, once for each reason.
-pub fn outputs() -> Option<Vec<Output>> {
+/// another session and under another driver. An error when the server cannot be
+/// asked, which the log has once for each reason.
+pub fn outputs() -> Result<Option<Vec<Output>>, String> {
     static LOGGED: Mutex<String> = Mutex::new(String::new());
     // A connection to Xwayland can start it, so a Wayland session is not
     // asked.
     if !on_x11() {
-        return None;
+        return Ok(None);
     }
-    list_outputs().unwrap_or_else(|error| {
-        let error = error.to_string();
+    list_outputs().map_err(|error| {
+        let error = format!("the X server lists no displays: {error}");
         let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
         if *logged != error {
-            eprintln!("the X server that DISPLAY names lists no displays: {error}");
-            *logged = error;
+            eprintln!("{error}");
+            logged.clone_from(&error);
         }
-        None
+        error
     })
 }
 
