@@ -16,7 +16,15 @@ use evdev::{
     uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AbsoluteAxisEvent, AttributeSet, BusType,
     InputEvent, InputId, KeyCode, KeyEvent, RelativeAxisCode, RelativeAxisEvent, UinputAbsSetup,
 };
-use std::{error::Error, io};
+use std::{
+    error::Error,
+    io, thread,
+    time::{Duration, Instant},
+};
+
+/// For 25 ms after a button's release, libinput takes a press for the bounce
+/// of a worn-out button, and drops the click.
+const BOUNCE: Duration = Duration::from_millis(26);
 
 /// The buttons for the bits of a pointer report.
 const BUTTONS: [KeyCode; input::BUTTONS] = [
@@ -31,6 +39,8 @@ const BUTTONS: [KeyCode; input::BUTTONS] = [
 /// so a click could overtake the Ctrl before it when both come at once.
 pub struct Uinput {
     device: VirtualDevice,
+    /// When each button was released last.
+    released: [Option<Instant>; input::BUTTONS],
     /// The place of the display that the viewer sees.
     place: Option<Place>,
 }
@@ -62,6 +72,7 @@ impl Uinput {
             .build()?;
         Ok(Self {
             device,
+            released: [None; input::BUTTONS],
             place: None,
         })
     }
@@ -135,7 +146,18 @@ impl Device for Uinput {
     }
 
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
-        Ok(self.press(BUTTONS[bit], down)?)
+        if down {
+            // The two clicks of a double click arrive together after the network
+            // held them back.
+            if let Some(released) = self.released[bit] {
+                thread::sleep(BOUNCE.saturating_sub(released.elapsed()));
+            }
+            self.press(BUTTONS[bit], true)?;
+        } else {
+            self.press(BUTTONS[bit], false)?;
+            self.released[bit] = Some(Instant::now());
+        }
+        Ok(())
     }
 
     fn turn_wheel(&mut self, up: i8, right: i8) -> Result<(), Box<dyn Error>> {
@@ -186,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "connects an input device to this computer; needs root"]
+    #[ignore = "connects an input device to this computer; needs root, signed in at its screen"]
     fn the_kernel_gets_what_the_viewer_does() {
         let mut input = Uinput::open().unwrap();
         let mut node = node(&mut input.device);
@@ -207,6 +229,16 @@ mod tests {
             arrived(&mut node),
             [(button, 1), (up, -1), (up, -1), (right, 1)]
         );
+
+        // The button is still down. Pressed again at once, it waits until that
+        // cannot be a bounce.
+        input.button(4, false).unwrap();
+        input.button(4, true).unwrap();
+        let events = node.fetch_events().unwrap();
+        let clicks = events.filter(|event| event.code() == button);
+        let times: Vec<_> = clicks.map(|event| event.timestamp()).collect();
+        let gap = times[1].duration_since(times[0]).unwrap();
+        assert!(gap >= Duration::from_millis(25), "{gap:?}");
 
         // The A key, one that the kernel does not have, and the last modifier.
         for usage in [0x04, 0xFF, 0xE7] {
