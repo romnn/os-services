@@ -211,8 +211,6 @@ KmsOpenFailure KmsCapture::open_display(const char *device,
   if (connector_id) {
     drmtap_display displays[64] = {};
     const int count = lib->list_displays(ctx, displays, 64);
-    if (count < 0)
-      return KMS_DEVICE_UNAVAILABLE;
     for (int i = 0; i < count && i < 64; ++i) {
       if (displays[i].connector_id == connector_id && displays[i].active) {
         config.crtc_id = displays[i].crtc_id;
@@ -294,6 +292,8 @@ int32_t KmsCapture::grab(KmsFrame &frame) {
     return KMS_PULL_SCANOUT_CHANGED;
 
   int ret = lib->grab_desc(ctx, &frame.desc, &frame.info);
+  if (ret == -ENODEV)
+    return KMS_PULL_SCANOUT_CHANGED;
   if (ret < 0) {
     log_drmtap_error(lib, ctx, "drmtap grab failed");
     return KMS_PULL_GRAB_FAILED;

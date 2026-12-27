@@ -367,17 +367,20 @@ impl Desktop {
                 Ok(())
             }
             [POINTER_REPORT, x0, x1, x2, x3, y0, y1, y2, y3, buttons] => {
-                let bounds = self.look()?;
+                let bounds = match self.look()? {
+                    // Any move wakes the display, wherever it goes. What is
+                    // held does not go there with it.
+                    None if !self.seen => {
+                        self.hold_buttons(0)?;
+                        self.device.whole()
+                    }
+                    bounds => bounds,
+                };
                 let mut held = buttons & self.buttons;
                 if self.seen && bounds.is_some() {
                     held |= buttons & !self.reported;
                 }
                 self.reported = buttons;
-                let bounds = match bounds {
-                    // Any move wakes the display, wherever it goes.
-                    None if !self.seen => self.device.whole(),
-                    bounds => bounds,
-                };
                 if let Some(Bounds { x, y }) = bounds {
                     let x = spread(u32::from_be_bytes([x0, x1, x2, x3]), x);
                     let y = spread(u32::from_be_bytes([y0, y1, y2, y3]), y);
@@ -678,6 +681,19 @@ mod tests {
         desktop.enter(&[WHEEL_REPORT, 1, 0]).unwrap();
         desktop.enter(&pointer_report(0, 0, 0b1)).unwrap();
         assert_eq!(read(&lines), "100,0 100,0 -b1");
+    }
+
+    #[test]
+    fn a_button_stays_behind_when_its_display_is_gone() {
+        let (sender, lines) = mpsc::channel();
+        let mut desktop = desktop_on(sender.clone(), true);
+        desktop.show(Some(Source::numbered(1))).unwrap();
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        assert_eq!(read(&lines), "display 100,0 +b0");
+        desktop.show(None).unwrap();
+        desktop.device = paper(sender, true);
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        assert_eq!(read(&lines), "-b0 0,0");
     }
 
     #[test]

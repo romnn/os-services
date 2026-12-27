@@ -4,8 +4,8 @@
 //! and asks no more where the picture is.
 
 use super::{drm, edid_monitor_name};
-use crate::video::x11;
-use std::{error::Error, io};
+use crate::video::{kms::KmsFailure, x11};
+use std::io;
 
 /// The length of the base block of an EDID, which holds the monitor's name
 /// and tells one monitor from another.
@@ -44,28 +44,23 @@ pub struct Display {
 }
 
 impl Display {
-    /// The displays of both sources. A source that cannot be listed has
-    /// none: the probe then finds no DRM device, and `x11::outputs` logs why
-    /// the X server gave none.
+    /// The displays of both sources. A source that cannot be listed has none.
     pub fn all() -> io::Result<Vec<Self>> {
-        let connectors = drm::Display::all().unwrap_or_default();
-        Ok(Self::listed(
-            connectors.into_iter().map(Self::from).collect(),
-            x11::outputs().into_iter().map(Self::from).collect(),
-        ))
+        Ok(Self::probe().0)
     }
 
-    /// The displays of both sources. An error when none shows a picture and a
-    /// source that would know of one cannot be listed.
-    pub fn probe() -> Result<Vec<Self>, Box<dyn Error>> {
-        let displays = Self::all()?;
-        if !displays.iter().any(Self::is_online) {
-            x11::list_outputs()?;
-            if displays.is_empty() {
-                drm::Display::all()?;
-            }
-        }
-        Ok(displays)
+    /// The displays of both sources, and why those of a card are missing. That
+    /// does not matter where NVIDIA's X server draws the desktop: it knows its
+    /// displays without a card.
+    pub fn probe() -> (Vec<Self>, Option<KmsFailure>) {
+        let (connectors, failure) = drm::Display::all();
+        let outputs = x11::outputs();
+        let failure = failure.filter(|_| outputs.is_none());
+        let displays = Self::listed(
+            connectors.into_iter().map(Self::from).collect(),
+            outputs.into_iter().flatten().map(Self::from).collect(),
+        );
+        (displays, failure)
     }
 
     /// Every connector and every output, each display once. A connector

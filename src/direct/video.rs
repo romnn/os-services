@@ -168,22 +168,30 @@ impl Stream {
         };
         // What the viewer reads in place of the picture.
         let mut told = None;
+        // When the first picture has to be there, however often the display
+        // changes before it.
+        let mut deadline = None;
         loop {
             let captured = match self.open(order.kbps) {
-                Ok(Some((mut capture, began))) => self.fill(&mut order, &mut capture, began, waker),
+                Ok(Some((mut capture, began))) => {
+                    let deadline = *deadline.get_or_insert_with(due);
+                    self.fill(&mut order, &mut capture, began, deadline, waker)
+                }
                 Ok(None) => return Ok(()),
                 Err(failure) => Err(failure),
             };
             match captured {
                 Ok(Filled::ViewerLeft) => return Ok(()),
-                Ok(Filled::UntilCaptureEnded) => told = None,
+                Ok(Filled::UntilCaptureEnded) => (told, deadline) = (None, None),
                 Err(Failure::Changed(reason)) => eprintln!("direct: the capture ended: {reason}"),
-                Err(Failure::Dark(reason)) if told.as_ref() == Some(&reason) => {}
                 Err(Failure::Dark(reason)) => {
-                    eprintln!("direct: {reason}");
-                    let _ = self.output.send(Output::Dark(reason.clone()));
-                    let _ = waker.wake();
-                    told = Some(reason);
+                    deadline = None;
+                    if told.as_ref() != Some(&reason) {
+                        eprintln!("direct: {reason}");
+                        let _ = self.output.send(Output::Dark(reason.clone()));
+                        let _ = waker.wake();
+                        told = Some(reason);
+                    }
                 }
                 Err(Failure::NoEncoder(reason) | Failure::Fatal(reason)) => return Err(reason),
             }
@@ -235,6 +243,7 @@ impl Stream {
         order: &mut Order,
         capture: &mut impl Capture,
         began: Output,
+        mut deadline: Instant,
         waker: &Waker,
     ) -> Result<Filled, Failure> {
         let mut kbps = order.kbps;
@@ -244,7 +253,7 @@ impl Stream {
                 return Ok(Filled::UntilCaptureEnded);
             }
             kbps = order.kbps;
-            let pictures = match self.take(capture, order.keyframe) {
+            let pictures = match self.take(capture, order.keyframe, deadline) {
                 Err(failure) if began.is_none() => {
                     eprintln!("direct: the capture ended: {failure:?}");
                     return Ok(Filled::UntilCaptureEnded);
@@ -268,12 +277,17 @@ impl Stream {
                 Err(_) => return Ok(Filled::ViewerLeft),
             }
             order.keyframe |= keyframe;
+            deadline = due();
         }
     }
 
     /// Captures until a picture is encoded. Empty when the viewer is gone.
-    fn take(&self, capture: &mut impl Capture, keyframe: bool) -> Result<Vec<Picture>, Failure> {
-        let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    fn take(
+        &self,
+        capture: &mut impl Capture,
+        keyframe: bool,
+        deadline: Instant,
+    ) -> Result<Vec<Picture>, Failure> {
         let mut pictures = Vec::new();
         while pictures.is_empty() && !self.abandoned() {
             if Instant::now() >= deadline {
@@ -283,6 +297,11 @@ impl Stream {
         }
         Ok(pictures)
     }
+}
+
+/// When a picture that is ordered now has to be there.
+fn due() -> Instant {
+    Instant::now() + FIRST_FRAME_TIMEOUT
 }
 
 /// How far a capture got with the orders.
@@ -410,11 +429,11 @@ mod tests {
             let (first, second) = (&mut first, &mut second);
             scope.spawn(move || {
                 let mut order = stream.orders.recv().unwrap();
-                let filled = stream.fill(&mut order, first, began(), &waker);
+                let filled = stream.fill(&mut order, first, began(), due(), &waker);
                 assert_eq!(filled, Ok(Filled::UntilCaptureEnded));
                 let (kbps, keyframe) = (20_000, false);
                 assert_eq!(order, Order { kbps, keyframe });
-                let filled = stream.fill(&mut order, second, began(), &waker);
+                let filled = stream.fill(&mut order, second, began(), due(), &waker);
                 assert_eq!(filled, Ok(Filled::ViewerLeft));
             });
             assert!(get_picture(&mut video, &mut poll, 7_000, false));
@@ -455,10 +474,15 @@ mod tests {
             (Answer::Failed, Failure::Fatal("no encoder left".into())),
         ] {
             let mut capture = Fake::new(vec![Answer::Idle, answer]);
-            let filled = stream.fill(&mut order, &mut capture, began(), &waker);
+            let filled = stream.fill(&mut order, &mut capture, began(), due(), &waker);
             assert_eq!(filled, Err(failure));
             assert!(video.next().unwrap().is_none());
         }
+
+        // The attempts before this one took all the time.
+        let mut capture = Fake::new(Vec::new());
+        let filled = stream.fill(&mut order, &mut capture, began(), Instant::now(), &waker);
+        assert!(matches!(filled, Err(Failure::Fatal(_))));
     }
 
     #[test]
@@ -474,7 +498,7 @@ mod tests {
         drop(video);
 
         let mut order = stream.orders.recv().unwrap();
-        let filled = stream.fill(&mut order, &mut capture, began(), &waker);
+        let filled = stream.fill(&mut order, &mut capture, began(), due(), &waker);
 
         assert_eq!(filled, Ok(Filled::ViewerLeft));
         assert!(capture.asked.is_empty());

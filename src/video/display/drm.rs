@@ -2,8 +2,8 @@
 
 use crate::video::kms::KmsFailure;
 use std::{
+    collections::BTreeSet,
     ffi::{CStr, CString},
-    io,
     os::raw::c_char,
 };
 
@@ -33,29 +33,30 @@ pub struct Display {
     raw: RawDisplay,
 }
 
+/// The cards that can have a display. One without a connector, such as a GPU
+/// whose driver only renders, cannot be asked for any.
+fn cards() -> Vec<String> {
+    let entries = std::fs::read_dir("/sys/class/drm").into_iter().flatten();
+    let names = entries.flatten().map(|entry| entry.file_name());
+    // A connector is called after its card, as in card0-HDMI-A-1.
+    let cards = names.filter_map(|name| Some(name.to_str()?.split_once('-')?.0.to_owned()));
+    cards.collect::<BTreeSet<_>>().into_iter().collect()
+}
+
 impl Display {
-    /// An error when no card can be listed. One of several often cannot, such
-    /// as a GPU that runs no display.
-    pub fn all() -> io::Result<Vec<Self>> {
+    /// The displays of all cards, and why those of a card are missing.
+    pub fn all() -> (Vec<Self>, Option<KmsFailure>) {
         let mut displays = Vec::new();
-        let mut listed = Err(KmsFailure::DeviceUnavailable);
-        for entry in std::fs::read_dir("/sys/class/drm")? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            if !name
-                .strip_prefix("card")
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-            {
-                continue;
-            }
+        let cards = cards();
+        let mut failure = cards.is_empty().then_some(KmsFailure::DeviceUnavailable);
+        for name in cards {
             let device = CString::new(format!("/dev/dri/{name}")).unwrap();
             let mut outputs = [RawDisplay::default(); 64];
             let count = unsafe {
                 kms_list_displays(device.as_ptr(), outputs.as_mut_ptr(), outputs.len() as i32)
             };
-            if count >= 0 {
-                listed = Ok(());
-            } else if listed.is_err() {
-                listed = Err(KmsFailure::from_code(-count));
+            if count < 0 {
+                failure = Some(KmsFailure::from_code(-count));
             }
             for raw in outputs.into_iter().take(count.max(0) as usize) {
                 // The bridge terminates every name; skip one that is not.
@@ -70,9 +71,8 @@ impl Display {
                 });
             }
         }
-        listed.map_err(|failure| io::Error::other(failure.to_string()))?;
         displays.sort_by_key(Self::name);
-        Ok(displays)
+        (displays, failure)
     }
 
     pub fn name(&self) -> String {

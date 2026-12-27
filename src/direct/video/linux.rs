@@ -39,9 +39,12 @@ impl Source {
 
 /// Opens the capture of the display to show, and its encoder.
 pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Failure> {
-    let displays = Display::probe().map_err(|error| Failure::Fatal(error.to_string()))?;
+    let (displays, failure) = Display::probe();
     let dark = if displays.is_empty() { NONE } else { ASLEEP };
-    let display = super::choose(displays).ok_or_else(|| Failure::Dark(dark.into()))?;
+    let display = super::choose(displays).ok_or_else(|| match failure {
+        Some(failure) => Failure::Fatal(failure.to_string()),
+        None => Failure::Dark(dark.into()),
+    })?;
     match display.target().open(codec, FPS, kbps, GOP_FRAMES) {
         Ok(capture) => Ok((display, capture)),
         Err(KmsFailure::NoScanout) => Err(Failure::Dark(ASLEEP.into())),
@@ -75,9 +78,10 @@ impl Capture for Box<dyn kms::Capture> {
         });
         match pull {
             Pull::Encoded | Pull::Idle => Ok(()),
-            // A display that falls asleep can also just have nothing to read.
-            Pull::ScanoutChanged | Pull::GrabFailed => Err(Failure::Changed(format!("{pull:?}"))),
-            ended => Err(Failure::Fatal(format!("the capture failed: {ended:?}"))),
+            Pull::ScanoutChanged => Err(Failure::Changed("the display changed".into())),
+            ended => Err(Failure::Fatal(format!(
+                "the capture failed ({ended:?}); the log has why"
+            ))),
         }
     }
 }
