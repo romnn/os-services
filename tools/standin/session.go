@@ -173,6 +173,9 @@ func (k *kvm) handle(id messageID, payload []byte) {
 		}
 	case videoStatus:
 		k.begins = payload[3] == 1
+		if k.begins {
+			k.line.reset()
+		}
 		report("video on=%d size %dx%d error %d", payload[0], number(4), number(8), number(28))
 	case videoFrame:
 		k.line.pass(binary.LittleEndian.Uint64(payload), len(payload))

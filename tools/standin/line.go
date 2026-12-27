@@ -46,6 +46,11 @@ func (l *line) pass(capturedMicros uint64, size int) {
 	l.ages = append(l.ages, age+l.free.Sub(now))
 }
 
+// reset forgets the pictures that wait, as the KVM does when a stream begins.
+func (l *line) reset() {
+	*l = line{rate: l.rate, ages: l.ages}
+}
+
 // report says how old the pictures were since the last time it was asked.
 func (l *line) report() {
 	slices.Sort(l.ages)
