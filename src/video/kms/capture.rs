@@ -12,7 +12,7 @@ use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) type PacketCallback = extern "C" fn(*const u8, i32, i32, u64, *const c_void);
 
@@ -36,6 +36,7 @@ extern "C" {
         callback: PacketCallback,
         obj: *const c_void,
         force_idr: i32,
+        longest_wait_us: u32,
     ) -> i32;
     fn kms_vaapi_snapshot(handle: *mut c_void, out: *mut u8, len: usize, pointer: i32) -> i32;
     fn kms_vaapi_encoder_name(handle: *mut c_void) -> *const c_char;
@@ -58,6 +59,7 @@ extern "C" {
         callback: PacketCallback,
         obj: *const c_void,
         force_idr: i32,
+        longest_wait_us: u32,
     ) -> i32;
     fn kms_nvenc_snapshot(handle: *mut c_void, out: *mut u8, len: usize, pointer: i32) -> i32;
     fn kms_nvenc_encoder_name(handle: *mut c_void) -> *const c_char;
@@ -74,7 +76,7 @@ struct Functions {
     snapshot_dimensions: unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> i32,
     set_rate: unsafe extern "C" fn(*mut c_void, i32, i32) -> i32,
     set_slot: unsafe extern "C" fn(*mut c_void, u32, u32),
-    next: unsafe extern "C" fn(*mut c_void, PacketCallback, *const c_void, i32) -> i32,
+    next: unsafe extern "C" fn(*mut c_void, PacketCallback, *const c_void, i32, u32) -> i32,
     snapshot: unsafe extern "C" fn(*mut c_void, *mut u8, usize, i32) -> i32,
     encoder_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     destroy: unsafe extern "C" fn(*mut c_void),
@@ -377,7 +379,12 @@ impl Capture for KmsEncoder {
         }
     }
 
-    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
+    fn next(
+        &mut self,
+        force_idr: bool,
+        longest_wait: Duration,
+        callback: &mut dyn FnMut(AccessUnit<'_>),
+    ) -> Pull {
         let mut state = CallbackState {
             callback,
             reach: None,
@@ -388,6 +395,7 @@ impl Capture for KmsEncoder {
                 trampoline,
                 &mut state as *mut CallbackState as *const c_void,
                 force_idr as i32,
+                longest_wait.as_micros() as u32,
             )
         };
         Pull::from_code(code)

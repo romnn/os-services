@@ -433,11 +433,13 @@ void kms_nvenc_set_slot(void *handle, uint32_t delay_us, uint32_t window_us) {
   static_cast<KmsNvenc *>(handle)->capture.set_slot(delay_us, window_us);
 }
 
+// NVENC never waits for a change: the capture keeps its own clock.
 int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
-                       const void *obj, int32_t force_idr) {
+                       const void *obj, int32_t force_idr, uint32_t) {
   auto self = static_cast<KmsNvenc *>(handle);
   self->stages.begin_frame();
-  self->capture.wait_for_frame();
+  if (!self->capture.wait_for_frame())
+    return KMS_PULL_IDLE;
   self->stages.mark("pace");
   KmsFrame grabbed;
   int32_t pull = self->capture.grab(grabbed);

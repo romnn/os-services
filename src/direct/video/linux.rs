@@ -6,7 +6,11 @@ use crate::direct::logind;
 use crate::protocol::VideoCodec;
 use crate::video::display::{CaptureTarget, Display};
 use crate::video::kms::{self, KmsFailure, Pull, GOP_FRAMES};
+use std::time::Duration;
 
+/// The longest that a pull waits for a still screen to change, and with it a
+/// keyframe that the viewer asks for meanwhile.
+const PULL_WAIT: Duration = Duration::from_micros(1_000_000 / FPS as u64);
 /// What the viewer reads while no display shows a picture. A monitor that
 /// sleeps can count as one that is not connected.
 const ASLEEP: &str = "the screen is off; a key or a mouse move may wake it";
@@ -89,7 +93,7 @@ impl Capture for Screen {
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
-        let pull = self.capture.next(keyframe, &mut |unit| {
+        let pull = self.capture.next(keyframe, PULL_WAIT, &mut |unit| {
             pictures.push(Picture {
                 data: unit.data.to_vec(),
                 keyframe: unit.keyframe,

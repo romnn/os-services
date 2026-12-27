@@ -442,6 +442,7 @@ The KVM asks for one frame in each refresh of the viewer's screen. The viewer me
 - Without a schedule, the sender captures at its own times. The schedule ends when `enabled` becomes 0 and when the sender withdraws video.
 - The first message with a period starts the schedule. Each later message replaces the period and applies its shift to the capture times that are in use. A shift of one full period leaves out one frame. The next capture is never more than two periods away, also when many shifts arrive together.
 - At each capture time, the sender takes the newest picture. If the picture did not change, the sender can wait a part of the period for a new one. A frame after that part belongs to the next capture time.
+- The sender leaves out the capture times that come sooner than its encoder allows.
 - The KVM keeps the period within `maximum_fps`. It sends the period again, with a shift of zero, after an enabled `video.status` that starts a new stream.
 - The schedule does not change the rule for the frames of a still picture.
 
