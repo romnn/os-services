@@ -1,98 +1,155 @@
-# IP-KVM OS Services
+<h1 align="center">IP-KVM OS Services</h1>
 
-> [!NOTE]
-> IP-KVM OS Services is experimental. Expect bugs and breaking changes. Report problems in [issues](https://github.com/jetkvm/os-services/issues).
+<p align="center">Lets another computer show and control this one.</p>
 
-IP-KVM OS Services is a small service for the computer that a KVM is connected to. It gives the KVM functions that the KVM hardware cannot supply:
+<p align="center">
+    <a href="#connect-directly">Connect directly</a> ·
+    <a href="#behind-a-kvm">Behind a KVM</a> ·
+    <a href="#documentation">Documentation</a>
+</p>
 
-- Video up to 3840x2160
-- A shared clipboard
-- A terminal
-- File transfer to the computer
-- The windows and the controls on the screen as text, for programs that operate the computer through the KVM
+<p align="center">
+    <a href="https://github.com/romnn/os-services/actions/workflows/build.yml"
+        ><img
+            alt="build status"
+            src="https://img.shields.io/github/actions/workflow/status/romnn/os-services/build.yml?branch=main&label=build"
+    /></a>
+</p>
 
-The service and the [IP-KVM OS Services protocol](PROTOCOL.md) are vendor-neutral, so any KVM can implement the protocol.
+IP-KVM OS Services is a small program for a computer with Linux, macOS or Windows 11. It sends the screen to another computer, and takes the keyboard and the mouse from there. It also shares the clipboard, receives files and can open a shell.
 
-## Supported KVMs
+There are two ways to use it, and you need only one:
 
-| KVM | Firmware | OS Services |
-|---|---|---|
-| JetKVM Mini | [jetkvm/mini](https://github.com/jetkvm/mini) | Supported |
-| JetKVM | [jetkvm/kvm](https://github.com/jetkvm/kvm) | Supported in firmware 0.5.11 and later |
+- **Directly, over [Tailscale](https://tailscale.com).** You need no KVM: [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) on your computer shows the other one, with its sound. This is what this fork adds to [the original](https://github.com/jetkvm/os-services).
+- **Behind a KVM,** such as a [JetKVM](https://jetkvm.com), which is plugged into the computer. The program gives the KVM what its hardware cannot: the picture in up to 3840x2160, a shared clipboard, files, a terminal, and the windows and controls on the screen as text.
 
-## Requirements
+<p align="center">
+    <br />
+    <picture>
+        <source
+            media="(prefers-color-scheme: light)"
+            srcset="https://raw.githubusercontent.com/romnn/jetkvm-desktop-rs/main/docs/screenshots/hero-light.png"
+        />
+        <img
+            width="90%"
+            alt="Another computer's desktop in the viewer jetkvm-desktop, and beside it a window with the latency"
+            src="https://raw.githubusercontent.com/romnn/jetkvm-desktop-rs/main/docs/screenshots/hero.png"
+        />
+    </picture>
+    <br />
+    A computer that runs OS Services, as jetkvm-desktop shows it.
+    <br /><br />
+</p>
 
-- A [supported KVM](#supported-kvms).
-- One of these computers:
+Good for:
 
-  | OS | Architecture | Video encoder |
-  |---|---|---|
-  | Windows 11 | x64, or ARM ([not tried on a real computer](docs/install.md#windows)) | Intel Quick Sync, NVIDIA NVENC or AMD AMF. If none of them opens, the CPU encodes with OpenH264. |
-  | macOS 12.3 or later | Apple silicon or [Intel](docs/install.md#macos) | VideoToolbox |
-  | Linux with KMS | x64, or ARM ([not tried on a real board](docs/install.md#computers-with-an-arm-processor)) | VAAPI (Intel or AMD graphics), or NVENC (NVIDIA proprietary driver). If the GPU has no H.264 encoder, the CPU encodes with OpenH264. |
-- For video, a display on the computer: the KVM's display over HDMI, or a display of the computer itself, such as a laptop panel or a monitor. The service sends the picture of a display, so a computer with no display gets no video.
+- **Working on another computer of your own,** with its picture, sound, keyboard, mouse and clipboard.
+- **A virtual machine,** also one without a graphics card. The processor then encodes the picture.
+- **Both ways at once:** the viewer shows the computer directly, and [changes to the JetKVM](https://github.com/romnn/jetkvm-desktop-rs#use-both) by itself when that fails.
 
-## Install
+Not for:
 
-Download the installer for your operating system from the [latest release](https://github.com/jetkvm/os-services/releases/latest), on the computer that the KVM is connected to. When the service asks **Allow this KVM?**, allow it only if the fingerprint is the same as the fingerprint in the KVM's OS Services settings.
+- **A computer that nobody has signed in to,** without a KVM. The program starts when you sign in, so it shows no BIOS, and nothing right after a restart.
+- **Administering Windows without a KVM.** Windows keeps [some things](docs/direct.md#what-to-know-on-windows) from it: the lock screen, questions whether an app may make changes, and programs that run as an administrator.
+- **Several viewers at once.** The last one to connect takes the place of the one before.
+- **A KVM that keeps OS Services up to date.** It does that for [the original](https://github.com/jetkvm/os-services), but not for this fork.
 
-### Windows
+## Connect directly
 
-1. Run `windows-x86_64-setup.exe`.
-2. At **Allow this KVM?**, compare the fingerprints and click **Yes**.
+1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network. On your computer, install the viewer too, with `brew install romnn/tap/jetkvm-desktop` or [without Homebrew](https://github.com/romnn/jetkvm-desktop-rs#install).
 
-To remove: **Settings > Apps > IP-KVM OS Services > Uninstall**.
+> [!WARNING]
+> After the next step, every computer in your Tailscale network can see and control the other computer, without a password. To allow only your own devices, see [Who can connect](docs/direct.md#who-can-connect).
 
-### macOS
+2. On the other computer, install OS Services and start it.
 
-On any Mac, [Homebrew](https://brew.sh) puts the app of this fork into **Applications**: `brew install romnn/tap/os-services`. Then go on with step 2. The disk image in step 1 is for Apple silicon only.
+   **On Linux,** with [Homebrew](https://brew.sh), or [without it](docs/direct.md#without-homebrew):
 
-1. Open `macos-aarch64.dmg` and drag **IP-KVM OS Services** to **Applications**.
-2. Open **IP-KVM OS Services**.
-3. At **Allow this KVM?**, compare the fingerprints and click **Allow**.
-4. Give the Screen Recording permission. If you miss the request, turn it on in **System Settings > Privacy & Security > Screen & System Audio Recording**.
-5. If the KVM reads the screen elements, give the Accessibility permission in **System Settings > Privacy & Security > Accessibility**.
+   ```sh
+   brew install romnn/tap/os-services
 
-To remove, run this command, then move the app to the Trash:
+   # Lets it see the screen, and every program that you run too
+   sudo "$(command -v ipkvm-os-services)" --install-linux-capture-access
+   sudo usermod -aG ipkvm-capture "$USER"
 
-```sh
-"/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services" --uninstall-service
-```
+   # Only for a Wayland desktop: lets them type and click too
+   sudo "$(command -v ipkvm-os-services)" --install-linux-input-access
+   ```
 
-### Linux
+   Restart the computer. Then start the service, now and each time you sign in:
 
-1. Extract `linux-x86_64.tar.gz` and open the AppImage. The service installs itself in `~/.local/share/ipkvm-os-services`.
-2. At **Allow this KVM?**, compare the fingerprints and click **Allow**.
-3. At **Allow USB access?**, click **Allow USB Access** and enter an administrator password.
-4. Sign out and sign in again, so that screen capture works.
+   ```sh
+   ipkvm-os-services --install-service --serve
+   ```
 
-To remove, run these commands:
+   **On a Mac:**
 
-```sh
-~/.local/share/ipkvm-os-services/app/AppRun --uninstall-service
-rm -r ~/.local/share/ipkvm-os-services
-```
+   ```sh
+   brew install romnn/tap/os-services
+   ipkvm-os-services --install-service --serve
+   ```
 
-For more detail, see [Install IP-KVM OS Services](docs/install.md) and [Troubleshooting](docs/troubleshooting.md).
+   macOS asks for [two permissions](docs/direct.md#on-a-mac). Allow both, and run the second command again.
+
+   **On Windows,** download the file that ends in `windows_amd64_setup.exe`, or in `windows_arm64_setup.exe` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest), and run it. Then open **Terminal**, but not as an administrator:
+
+   ```powershell
+   & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --install-service --serve
+   ```
+
+3. On your computer, start the viewer with the address that `tailscale ip -4` prints on the other one:
+
+   ```sh
+   jetkvm-desktop 100.64.0.7:8080
+   ```
+
+[Connect directly](docs/direct.md) has each step in detail, and [what to do if there is no picture](docs/troubleshooting.md#a-direct-connection-does-not-work).
+
+## Behind a KVM
+
+This works with a [JetKVM](https://github.com/jetkvm/kvm) from firmware 0.5.11 on, and with a [JetKVM Mini](https://github.com/jetkvm/mini). Install OS Services on the computer that the KVM is plugged into:
+
+- **On Windows,** run the setup from step 2 above.
+- **On a Mac,** run `brew install romnn/tap/os-services`, and open **IP-KVM OS Services** in **Applications**. Then allow it to record the screen, as macOS asks.
+- **On Linux,** download the file that ends in `linux_amd64.AppImage`, or in `linux_arm64.AppImage` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest), and open it:
+
+  ```sh
+  chmod +x os-services_*.AppImage
+  ./os-services_*.AppImage
+  ```
+
+  At **Allow USB access?**, click **Allow USB Access** and enter an administrator password. Restart the computer afterwards, so that the KVM can show the screen.
+
+It then asks **Allow this KVM?** Allow it only if the fingerprint is the same as the one in the KVM's OS Services settings.
+
+[Install](docs/install.md) has more on each system.
+
+## What it runs on
+
+| System | Processor | Video encoder |
+| --- | --- | --- |
+| Linux | x64 or ARM | Intel, AMD or NVIDIA graphics, or else the processor |
+| macOS 12.3 or later | Apple silicon or Intel | The Mac's own |
+| Windows 11 | x64 or ARM | Intel, AMD or NVIDIA graphics, or else the processor |
+
+Linux with NVIDIA's own driver and an X11 desktop always needs the encoder of the card.
+
+Nobody has tried these on the real thing yet:
+
+- **A real Windows computer, shown directly.** It works in virtual machines, where the processor encodes the picture.
+- **A Mac with an Intel processor.** The tests pass on GitHub's.
+- **An ARM computer with Linux or Windows.** The tests pass on GitHub's.
 
 ## Documentation
 
-### Use the service
-
-| Document | Contents |
-|---|---|
-| [Install](docs/install.md) | Per-OS install, update and removal |
-| [Connect without a KVM](docs/direct.md) | Show and control the desktop over Tailscale (Linux, macOS and Windows, experimental) |
-| [Troubleshooting](docs/troubleshooting.md) | Logs and common problems |
-| [Security](SECURITY.md) | Vulnerability reports |
-
-### Develop or implement
-
-| Document | Contents |
-|---|---|
-| [Development](docs/development.md) | Build and test |
-| [Protocol](PROTOCOL.md) | The service–KVM protocol |
+- **[Connect directly](docs/direct.md):** each system from nothing to the first picture, and who can connect
+- **[Details of a direct connection](docs/direct-details.md):** the picture, the keyboard, the sound, the microphone, the clipboard, files and the terminal
+- **[Install](docs/install.md):** behind a KVM, what each system needs, updating and removing
+- **[Troubleshooting](docs/troubleshooting.md):** the logs, and what their messages mean
+- **[Security](SECURITY.md):** what the program can do, and how to report a vulnerability
+- **[Protocol](PROTOCOL.md):** between the program and any KVM that wants to use it
+- **[Development](docs/development.md):** building, testing and releasing
 
 ## License
 
-The code is licensed under [MIT](LICENSE).
+MIT

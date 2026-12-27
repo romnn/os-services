@@ -7,20 +7,56 @@ To find the cause of a problem:
 
 ## Logs
 
-The service writes a line to its log when a session opens or closes, when video starts or stops, and when an error occurs. Every 5 seconds during video, it also writes a line with frame counts and timings.
+There are two services, the one for a [direct connection](direct.md) and the one for a KVM. Each has a log of its own:
 
-| OS | Where to read the log |
-|---|---|
-| Linux | Run `journalctl --user -u ipkvm-os-services -f` |
-| Linux without systemd | `~/.local/state/ipkvm-os-services/service.log` |
-| macOS | `~/Library/Logs/IP-KVM OS Services/service.log` |
-| Windows | `%LOCALAPPDATA%\IP-KVM OS Services\logs\service.log` |
+- **On Linux:**
 
-Some fixes run a command. In these commands, `ipkvm-os-services` is the full path of the program on the computer. For the path on each operating system, see [Where the program is](install.md#where-the-program-is).
+  ```sh
+  # For a direct connection
+  journalctl --user -u ipkvm-os-services-direct
+
+  # For a KVM
+  journalctl --user -u ipkvm-os-services
+  ```
+
+  Without systemd, the one for a KVM is the file `~/.local/state/ipkvm-os-services/service.log`.
+
+- **On macOS,** in the folder `~/Library/Logs/IP-KVM OS Services`: `direct.log` for a direct connection, and `service.log` for a KVM.
+- **On Windows,** in the folder `%LOCALAPPDATA%\IP-KVM OS Services\logs`, with the same names.
+
+A service that you started in a terminal writes there.
+
+The service writes a line to its log when a session opens or closes, when video starts or stops, and when an error occurs. Behind a KVM, it also writes a line with frame counts and timings every 5 seconds during video.
+
+### Restart a service
+
+- **On Linux:**
+
+  ```sh
+  # For a direct connection
+  systemctl --user restart ipkvm-os-services-direct
+
+  # For a KVM
+  systemctl --user restart ipkvm-os-services
+  ```
+
+- **On macOS and Windows:**
+
+  ```sh
+  # For a direct connection, with --terminal if you use that
+  ipkvm-os-services --install-service --serve
+
+  # For a KVM
+  ipkvm-os-services --install-service
+  ```
+
+- **On Linux without systemd,** the last command does it for a KVM. A service that you started in a terminal ends with Ctrl+C there.
+
+In this and other commands on this page, `ipkvm-os-services` is the full path of the program on the computer. For the path on each operating system, see [Where the program is](install.md#where-the-program-is).
 
 ### Collect diagnostics on Linux
 
-On Linux, the service is a systemd user unit with the name `ipkvm-os-services`. A computer without systemd has no unit, and the program writes the log to a file. To find the cause of a problem, run these commands and keep their output:
+On Linux, the service is a systemd user unit with the name `ipkvm-os-services`, or `ipkvm-os-services-direct` for a direct connection. A computer without systemd has no unit, and the program writes the log to a file. To find the cause of a problem, run these commands and keep their output:
 
 | Command | What it shows |
 |---|---|
@@ -32,7 +68,128 @@ On Linux, the service is a systemd user unit with the name `ipkvm-os-services`. 
 
 To install `vainfo`, install the package `vainfo` on Debian and Ubuntu, or `libva-utils` on Fedora and Arch Linux.
 
-To restart the service with systemd, run `systemctl --user restart ipkvm-os-services`. Without systemd, run `~/.local/share/ipkvm-os-services/app/AppRun --install-service`.
+## A direct connection does not work
+
+First look for these three lines in [the log](#logs) of the other computer. The last one names the display, its size and the encoder:
+
+```text
+direct: waiting for a viewer at 100.64.0.7:8080
+direct: 100.64.0.9 connected
+direct: capturing card0-DP-1 at 2560x1440 with h264_vaapi
+```
+
+- **If there is no log,** the service does not run. [Connect directly](direct.md) says how to start it. The service for a KVM does not take direct connections.
+- **If the first line is missing,** the log says what the service waits for.
+- **If only the first line is there,** [the viewer does not get through](#the-viewer-does-not-get-through).
+- **If the third line is missing,** the log has the reason. It is one of those below, or on Linux one of those [behind a KVM](#linux), without the words `video not available`.
+
+### The viewer does not get through
+
+- **The address:** use the one in the first line, with its port, and not one of the local network.
+- **The access controls of Tailscale** have to allow the port 8080, for TCP and for UDP. A computer that shows up under **Found** in the viewer proves only TCP. [Who can connect](direct.md#who-can-connect) has a rule that does.
+- **The firewall of the other computer** has to let the port through on Tailscale's interface, also for both. The one of macOS asks whether the app may accept connections, if you turned it on.
+- **On Windows,** Tailscale lets viewers through the firewall. A rule may still block the program: Windows makes one when it asks whether the app may communicate and the answer is no, or comes from a user who is no administrator. An administrator can delete the rules named `ipkvm-os-services` under **Windows Defender Firewall with Advanced Security > Inbound Rules**.
+
+### What the log says
+
+<details>
+<summary><code>direct: waiting for Tailscale</code></summary>
+
+**Cause:** Tailscale does not run or is not signed in, or it runs without a network interface, as in a container.
+
+**Fix:** Run `tailscale status`, and sign in. The service goes on by itself.
+
+</details>
+
+<details>
+<summary><code>direct: cannot listen at …: Address already in use</code></summary>
+
+**Cause:** Another program has the port, such as a second copy of the service that you started by hand.
+
+**Fix:** Stop the other one. The service then goes on by itself. To use [another port](direct-details.md#the-service), start the service by hand.
+
+</details>
+
+<details>
+<summary><code>… disconnected: it did not connect in time</code></summary>
+
+**Cause:** The viewer reached the service with TCP, but not with UDP, which carries the picture.
+
+**Fix:** Allow both, as [above](#the-viewer-does-not-get-through).
+
+</details>
+
+<details>
+<summary><code>direct: the viewer cannot control the desktop: cannot use /dev/uinput: Permission denied</code></summary>
+
+**Cause:** A Wayland desktop, whose keyboard and mouse the service may not use yet.
+
+**Fix:** Do steps 3 and 4 of [the guide](direct.md#on-linux). If you did, restart the computer: signing out for a moment is not enough.
+
+</details>
+
+<details>
+<summary><code>… drmtap-helper is not installed, or this account may not run it</code></summary>
+
+**Cause:** Linux: the service may not see the screen yet.
+
+**Fix:** Do steps 2 and 4 of [the guide](direct.md#on-linux). If you did, restart the computer: signing out for a moment is not enough. Do not use the commands in the line that starts with `[KMS] drmtap grab failed`.
+
+</details>
+
+<details>
+<summary><code>… the installed capture helper is older than this service; to update it, run: …</code></summary>
+
+**Cause:** Linux: you updated the service, and only an administrator can update this part of it.
+
+**Fix:** Run the command that the line names, and connect again.
+
+</details>
+
+<details>
+<summary><code>direct: no display is connected, or it sleeps; a key or a mouse move may wake it</code></summary>
+
+**Cause:** The display is off, or there is none.
+
+**Fix:** Press a key in the viewer. A computer [without a monitor](direct-details.md#without-a-monitor) needs something that stands in for one.
+
+</details>
+
+<details>
+<summary><code>… no DRM device to capture from</code></summary>
+
+**Cause:** Linux has no driver for the display, as in a virtual machine without a display.
+
+**Fix:** Give [the virtual machine](direct-details.md#virtual-machines) a display that the service can read.
+
+</details>
+
+<details>
+<summary><code>… the GPU's hardware encoder would not open</code></summary>
+
+**Cause:** Linux: NVIDIA's own driver runs an X11 desktop, and its encoder NVENC is missing or does not work.
+
+**Fix:** Restart the computer if the driver was updated. If that does not help, install the encoder library of the driver: `libnvidia-encode1` on Debian, and on Ubuntu `libnvidia-encode-` with the version of your driver, such as `libnvidia-encode-580`.
+
+</details>
+
+<details>
+<summary><code>Failed to initialise VAAPI connection</code></summary>
+
+**Cause:** Linux: the graphics card has no driver for its encoder. In most virtual machines, this is how it must be.
+
+**Fix:** Look for a line after it that starts with `direct: capturing` and ends with `openh264`. The processor then encodes the video, and nothing is wrong. To use the encoder of the card, install [its driver](#linux).
+
+</details>
+
+<details>
+<summary><code>direct: macOS does not let this program … yet</code></summary>
+
+**Cause:** One of the two permissions is missing.
+
+**Fix:** Do steps 3 and 4 of [the guide](direct.md#on-a-mac). If the app is already in the list, remove it and add it again.
+
+</details>
 
 ## The service does not connect to the KVM
 
@@ -155,7 +312,7 @@ When the service sends no video, the KVM shows its HDMI capture. The clipboard, 
 
 **Cause:** The capture helper is missing, or you are not a member of the `ipkvm-capture` group.
 
-**Fix:** Run `sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-access`. This command installs the helper and adds you to the group. Then sign out and sign in again.
+**Fix:** Run `sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-access`. This command installs the helper and adds you to the group. Then restart the computer: signing out for a moment is not enough.
 
 </details>
 
@@ -164,7 +321,7 @@ When the service sends no video, the KVM shows its HDMI capture. The clipboard, 
 
 **Cause:** You are not a member of the `render` group. Then only the user of the active desktop session can open `/dev/dri/renderD*`. A screen lock that changes to a login screen removes this access. Another session on the same seat also removes it.
 
-**Fix:** Run `sudo usermod -aG render <user>`, then sign out and sign in again. Video starts again automatically when the access returns.
+**Fix:** Run `sudo usermod -aG render "$USER"`, then restart the computer. Video starts again automatically when the access returns.
 
 </details>
 
@@ -193,7 +350,7 @@ The KVM's web UI shows no video from OS Services. The other functions work. Afte
 
 **Cause:** The Intel VAAPI driver has no video processing function. The service uses this function to draw the mouse pointer into the video. On some Intel GPUs, the free driver package `intel-media-va-driver` does not have this function. This problem occurred on Intel UHD Graphics 630, in a Lenovo M90q with Ubuntu 26.04. Then `vainfo` shows no line with `VAProfileNone` and `VAEntrypointVideoProc`. Newer Intel GPUs, for example the Intel N100, have the function with the free driver.
 
-**Fix:** Install the non-free driver package `intel-media-va-driver-non-free`. This package replaces the free package. On Ubuntu, the package is in the `multiverse` component. On Debian, the package is in the `non-free` component. Then run `systemctl --user restart ipkvm-os-services`.
+**Fix:** Install the non-free driver package `intel-media-va-driver-non-free`. This package replaces the free package. On Ubuntu, the package is in the `multiverse` component. On Debian, the package is in the `non-free` component. Then [restart the service](#restart-a-service).
 
 </details>
 
@@ -209,7 +366,7 @@ After this line, the log shows `Failed to created derived device context: -5` an
 1. Run `vainfo`. If it shows an error and no list of profiles, the driver did not load.
 2. Install the VAAPI driver for the GPU. For Intel, install `intel-media-va-driver` or `intel-media-va-driver-non-free` (`intel-media-driver` on Arch Linux, `libva-intel-media-driver` on Fedora). For Intel GPUs older than Broadwell, for example Haswell, install `i965-va-driver` (`libva-intel-driver` on Arch Linux, and on Fedora from RPM Fusion). For AMD, install the Mesa VA drivers package of your distribution.
 3. Make sure that `LIBVA_DRIVER_NAME` is not set to a wrong value.
-4. Run `systemctl --user restart ipkvm-os-services`.
+4. [Restart the service](#restart-a-service).
 
 </details>
 
@@ -326,7 +483,7 @@ On Linux, the service does not set the resolution. Each time that you turn on vi
 <details>
 <summary><code>move IP-KVM OS Services to the Applications folder, then open it from there</code></summary>
 
-**Cause:** macOS: you opened the app from the DMG or from a different folder.
+**Cause:** macOS: you opened the app from a folder other than **Applications**.
 
 **Fix:** Drag the app to **Applications**, then open it from there.
 
