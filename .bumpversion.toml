@@ -1,15 +1,21 @@
-# The version of the Homebrew releases (.goreleaser.yaml): the version in
-# Cargo.toml, and the number of this fork's release of it.
-# When Cargo.toml moves from 0.4.7 to 0.4.8, `bumpversion patch` makes 0.4.8-1.
-# `bumpversion release` then makes 0.4.8-2.
+# adr/0001-versions-of-our-own.md says what each number means.
 [tool.bumpversion]
-current_version = "0.4.7-1"
-parse = '(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)-(?P<release>\d+)'
-serialize = ["{major}.{minor}.{patch}-{release}"]
+current_version = "0.4.8"
 commit = true
 tag = true
-# A tag with a v would start the release build of every platform (build.yml).
+# Upstream's tags have a v.
 tag_name = "{new_version}"
+pre_commit_hooks = [
+  # Refresh the version in Cargo.lock without updating dependencies.
+  "cargo metadata --offline --format-version 1 >/dev/null"
+]
+additional_files = [
+  "CHANGELOG.md",
+  "Cargo.lock"
+]
 
-[tool.bumpversion.parts.release]
-first_value = "1"
+[[tool.bumpversion.files]]
+filename = "Cargo.toml"
+regex = true
+search = '^version = "{current_version}"'
+replace = 'version = "{new_version}"'

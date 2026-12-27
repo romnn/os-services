@@ -1,3 +1,19 @@
+# Agent instructions
+
+This is a fork of [jetkvm/os-services](https://github.com/jetkvm/os-services). It adds the direct connection for [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs). `main` is rebased onto upstream's, so keep changes to upstream's files small.
+
+[docs/development.md](docs/development.md) says how to build and test. Read the decision records in [adr/](adr/) before you change what they govern. A change that alters a decision comes with a new record that supersedes the old one.
+
+# Versions
+
+[ADR 1](adr/0001-versions-of-our-own.md) has the reasons.
+
+- **Major:** the protocol of the direct connection. It is the same as jetkvm-desktop's, and changes only in both.
+- **Minor:** a change that breaks something for users: the command line, a configuration file, or a behaviour or default that they rely on. Its commit has a `!`, such as `feat(direct)!: listen at another port`.
+- **Patch:** every other change, new features included.
+
+A change that users notice adds a bullet under `## Unreleased` in `CHANGELOG.md`; a breaking one starts with `**Breaking:**`. The owner bumps the version and pushes the tag. Fetch upstream without its tags, `git fetch --no-tags upstream`, so that they are not pushed along.
+
 # Pull request reviews
 
 - CodeRabbit and Cursor Bugbot review each pull request.
