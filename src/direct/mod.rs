@@ -8,27 +8,31 @@
 //! enters keyboard and mouse input (`input`), one reads and writes the
 //! clipboard (`clipboard`), one writes the files that the viewer drops
 //! (`files`), and one captures the sound (`sound`) on a system where the
-//! service can. Each shell of the viewer (`shells`) has threads of its own.
+//! service can. Each shell of the viewer (`shells`) has threads of its own, and
+//! each connection has one until it is a viewer's (`newcomer`).
 
 mod access;
 mod clipboard;
 mod files;
 mod input;
+mod newcomer;
 #[cfg(target_os = "macos")]
 pub mod permissions;
 mod shells;
 mod signaling;
 mod sound;
+#[cfg(test)]
+mod tests;
 mod video;
 mod viewer;
 
 use mio::{net::UdpSocket, Interest, Poll, Token, Waker};
+use newcomer::{Admission, Arrival, Line};
 use nix::poll::{PollFd, PollFlags};
-use serde_json::json;
 use socket2::Type;
 use std::{
     error::Error,
-    io::{self, BufRead as _, BufReader, Read as _, Write as _},
+    io,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     os::fd::AsFd as _,
     sync::{
@@ -38,7 +42,7 @@ use std::{
     thread,
     time::Duration,
 };
-use tungstenite::WebSocket;
+use viewer::{Threads, Viewer};
 
 /// The port without a port in the arguments. Viewers look for the service here.
 const PORT: u16 = 8080;
@@ -46,25 +50,15 @@ const PORT: u16 = 8080;
 const RETRY: Duration = Duration::from_secs(1);
 /// How many connections can wait to be taken.
 const BACKLOG: i32 = 16;
-/// How long the handshake waits for each part of a viewer's request.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-/// The start of the request that finds the computers a viewer can connect to.
-/// A JetKVM answers it too.
-const STATUS_REQUEST: &[u8] = b"GET /device/status ";
-/// The longest request for the status that is read.
-const MOST_STATUS_REQUEST: u64 = 8 * 1024;
+/// How many connections there can be that are not a viewer's yet, from `accept`
+/// until the network thread has answered the offer. One more is closed.
+const MOST_NEWCOMERS: usize = 8;
 /// The longest that a thread waits before it looks for a shutdown.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 
 const WAKE: Token = Token(0);
 const PACKETS: Token = Token(1);
 const SIGNALS: Token = Token(2);
-
-/// A viewer's open WebSocket.
-struct Connection {
-    socket: WebSocket<mio::net::TcpStream>,
-    peer: IpAddr,
-}
 
 /// Serves viewers until the process is asked to stop: at `address`, or else at
 /// this computer's address in its tailnet. While that is not there, it waits.
@@ -143,14 +137,14 @@ impl Door {
 }
 
 /// Serves one viewer after another until `shutdown`, or until the door is
-/// closed. A new viewer replaces the one before: that is mostly the same one,
-/// back from a connection it lost.
+/// closed. A new viewer replaces the one before once it has made an offer that
+/// can be fulfilled: that is mostly the same one, back from a connection it lost.
 fn serve(mut door: Door, terminal: bool, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
     let mut poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
     poll.registry()
         .register(&mut door.udp, PACKETS, Interest::READABLE)?;
-    let (sender, arrivals) = mpsc::channel();
+    let (sender, arrivals) = mpsc::sync_channel(MOST_NEWCOMERS);
     // The scope ends once the threads have: `threads` is gone by then, and
     // with it the last capture and every key that is held.
     let (streams, wanted) = mpsc::channel();
@@ -163,7 +157,7 @@ fn serve(mut door: Door, terminal: bool, shutdown: &AtomicBool) -> Result<(), Bo
         scope.spawn(|| input::run(controlled, &waker));
         scope.spawn(|| clipboard::run(shared, &waker));
         scope.spawn(|| files::run(received, &waker));
-        let threads = viewer::Threads {
+        let threads = Threads {
             streams,
             inputs,
             clipboards,
@@ -179,67 +173,72 @@ fn serve(mut door: Door, terminal: bool, shutdown: &AtomicBool) -> Result<(), Bo
 fn serve_viewers(
     udp: &UdpSocket,
     poll: &mut Poll,
-    arrivals: &mpsc::Receiver<Connection>,
-    threads: &viewer::Threads,
+    arrivals: &mpsc::Receiver<Arrival>,
+    threads: &Threads,
     shutdown: &AtomicBool,
 ) -> Result<(), Box<dyn Error>> {
-    let mut next = None;
+    let address = udp.local_addr()?;
+    let mut next: Option<Viewer> = None;
     while !shutdown.load(Ordering::Relaxed) {
-        let mut connection = match next.take() {
-            Some(connection) => connection,
+        next = match next {
+            Some(viewer) => viewer.run(poll, arrivals, shutdown),
             None => match arrivals.recv_timeout(SHUTDOWN_POLL) {
-                Ok(connection) => connection,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(arrival) => Viewer::admit(arrival, udp, address, threads),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
                 // `accept` ended.
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             },
         };
-        let peer = connection.peer;
-        eprintln!("direct: {peer} connected");
-        poll.registry()
-            .register(connection.socket.get_mut(), SIGNALS, Interest::READABLE)?;
-        let reason = match viewer::Viewer::new(connection, udp, threads) {
-            Ok(viewer) => viewer.run(poll, arrivals, &mut next, shutdown),
-            Err(error) => error.to_string(),
-        };
-        eprintln!("direct: {peer} disconnected: {reason}");
     }
     Ok(())
 }
 
-/// Takes connections and hands over those that are a viewer's, until
-/// `shutdown` or until the door is closed. A computer that may connect shakes
-/// hands on a thread of its own, or a connection that says nothing, as a
-/// browser opens ahead of time, would hold up the viewers after it.
+/// Takes connections and hands over those that become a viewer's, until
+/// `shutdown` or until the door is closed. Each has a thread of its own until
+/// then, or one that says nothing, as a browser opens ahead of time, would hold
+/// up the viewers after it.
 fn accept(
     door: &Door,
-    viewers: mpsc::Sender<Connection>,
+    viewers: mpsc::SyncSender<Arrival>,
     waker: &Arc<Waker>,
     shutdown: &AtomicBool,
 ) {
     use io::ErrorKind::{Interrupted, WouldBlock};
+    // Each connection gets a clone. This one counts for none.
+    let admission = Admission::default();
     while !shutdown.load(Ordering::Relaxed) && door.is_open() {
         let stream = match next_connection(&door.listener) {
+            Ok(stream) => stream,
             Err(error) if matches!(error.kind(), Interrupted | WouldBlock) => continue,
-            stream => stream,
-        };
-        let (stream, peer) = match stream.map_err(Into::into).and_then(admit) {
-            Ok(admitted) => admitted,
             Err(error) => {
-                eprintln!("direct: refused a connection: {error}");
+                // The connection still waits, as when no more files can be
+                // open, so the next try would fail at once.
+                eprintln!("direct: cannot take a connection: {error}");
+                thread::sleep(RETRY);
                 continue;
             }
         };
-        let (viewers, waker) = (viewers.clone(), waker.clone());
-        thread::spawn(move || match shake_hands(stream, peer) {
-            Ok(Some(connection)) => {
-                // The service ends when nobody receives any more.
-                let _ = viewers.send(connection);
-                let _ = waker.wake();
-            }
-            Ok(None) => {}
-            Err(error) => eprintln!("direct: refused a connection: {error}"),
+        if Arc::strong_count(&admission) > MOST_NEWCOMERS {
+            eprintln!("direct: refused a connection: {MOST_NEWCOMERS} others wait already");
+            continue;
+        }
+        let (admission, viewers, waker) = (admission.clone(), viewers.clone(), waker.clone());
+        let started = admit(stream).and_then(|(line, peer)| {
+            let greet = move || match newcomer::greet(line, peer, admission) {
+                Ok(Some(arrival)) => {
+                    // There is room for all that are admitted. The service ends
+                    // when nobody receives any more.
+                    let _ = viewers.send(arrival);
+                    let _ = waker.wake();
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("direct: refused {peer}: {error}"),
+            };
+            Ok(thread::Builder::new().spawn(greet)?)
         });
+        if let Err(error) = started {
+            eprintln!("direct: refused a connection: {error}");
+        }
     }
 }
 
@@ -248,101 +247,14 @@ fn accept(
 fn next_connection(listener: &TcpListener) -> io::Result<TcpStream> {
     let mut ready = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
     nix::poll::poll(&mut ready, SHUTDOWN_POLL.as_millis() as u16)?;
-    let (stream, _) = listener.accept()?;
-    // It can be nonblocking like the listener, and the handshake reads with a
-    // timeout.
-    stream.set_nonblocking(false)?;
-    Ok(stream)
+    Ok(listener.accept()?.0)
 }
 
 /// Passes on a connection from a computer that may connect, and its address.
-fn admit(stream: TcpStream) -> Result<(TcpStream, IpAddr), Box<dyn Error>> {
+fn admit(stream: TcpStream) -> Result<(Line, IpAddr), Box<dyn Error>> {
     let peer = stream.peer_addr()?.ip();
     if !access::may_connect(peer, stream.local_addr()?.ip()) {
         return Err(format!("{peer} is not another computer of the tailnet").into());
     }
-    Ok((stream, peer))
-}
-
-/// Returns None for a connection that only asked for the status.
-fn shake_hands(stream: TcpStream, peer: IpAddr) -> Result<Option<Connection>, Box<dyn Error>> {
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_nodelay(true)?;
-    let mut start = [0; STATUS_REQUEST.len()];
-    stream.peek(&mut start)?;
-    if start == STATUS_REQUEST {
-        return Ok(answer_status(&stream).map(|()| None)?);
-    }
-    let socket = tungstenite::accept_hdr(stream, access::check)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    // The handshake reads no further than its own end: a viewer waits for
-    // the first message before it sends one.
-    let stream = socket.into_inner();
-    stream.set_nonblocking(true)?;
-    let role = tungstenite::protocol::Role::Server;
-    Ok(Some(Connection {
-        socket: WebSocket::from_raw_socket(mio::net::TcpStream::from_std(stream), role, None),
-        peer,
-    }))
-}
-
-/// Tells a viewer that looks for computers that this is one, and no JetKVM.
-/// Whoever is connected notices nothing of it.
-fn answer_status(mut stream: &TcpStream) -> io::Result<()> {
-    // A connection that is closed with something unread in it takes the
-    // answer back, so the request is read to its end, an empty line.
-    let request = BufReader::new(stream.take(MOST_STATUS_REQUEST));
-    for line in request.lines() {
-        if line?.is_empty() {
-            break;
-        }
-    }
-    let status = json!({"isSetup": true, "source": "guest"}).to_string();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n{status}",
-        status.len()
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn connections_are_taken_until_the_shutdown() {
-        // The system picks a free port.
-        let door = Door::open(Some("127.0.0.1:0".parse().unwrap())).unwrap();
-        let address = door.listener.local_addr().unwrap();
-        let poll = Poll::new().unwrap();
-        let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let (viewers, _arrivals) = mpsc::channel();
-        let (sender, ended) = mpsc::channel();
-        thread::spawn({
-            let shutdown = shutdown.clone();
-            move || {
-                accept(&door, viewers, &waker, &shutdown);
-                sender.send(()).unwrap();
-            }
-        });
-
-        for _ in 0..2 {
-            let mut stream = TcpStream::connect(address).unwrap();
-            let patience = Some(Duration::from_secs(5));
-            stream.set_read_timeout(patience).unwrap();
-            // The answer waits for the end of the request.
-            stream.write_all(STATUS_REQUEST).unwrap();
-            thread::sleep(Duration::from_millis(20));
-            stream.write_all(b"HTTP/1.1\r\n\r\n").unwrap();
-            let mut answer = String::new();
-            stream.read_to_string(&mut answer).unwrap();
-            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
-        }
-
-        shutdown.store(true, Ordering::Relaxed);
-        ended.recv_timeout(Duration::from_secs(5)).unwrap();
-    }
+    Ok((Line::new(stream, newcomer::PATIENCE)?, peer))
 }
