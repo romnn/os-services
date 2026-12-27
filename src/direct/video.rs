@@ -50,7 +50,9 @@ pub enum Output {
         height: usize,
         source: Source,
     },
-    /// What fills an order: one picture, unless the encoder held one back.
+    /// The answer to an order: one picture, unless the encoder held one back.
+    /// None while the screen is still, so that the network can order a
+    /// keyframe.
     Pictures(Vec<Picture>),
 }
 
@@ -95,7 +97,7 @@ enum Failure {
 pub struct Video {
     orders: mpsc::Sender<Order>,
     output: mpsc::Receiver<Result<Output, String>>,
-    /// Whether the last order still waits for its picture.
+    /// Whether the last order still waits for its answer.
     pub ordered: bool,
 }
 
@@ -261,6 +263,10 @@ impl Stream {
             if self.abandoned() {
                 return Ok(Filled::ViewerLeft);
             }
+            let empty = pictures.is_empty();
+            if empty && began.is_some() {
+                continue;
+            }
             if let Some(began) = began.take() {
                 let _ = self.output.send(Ok(began));
             }
@@ -275,11 +281,13 @@ impl Stream {
                 Err(_) => return Ok(Filled::ViewerLeft),
             }
             order.keyframe |= keyframe;
-            deadline = due();
+            if !empty {
+                deadline = due();
+            }
         }
     }
 
-    /// Captures until a picture is encoded. Empty when the viewer is gone.
+    /// Captures once. Empty when nothing came, and when the viewer is gone.
     fn take(
         &self,
         capture: &mut impl Capture,
@@ -287,7 +295,7 @@ impl Stream {
         deadline: Instant,
     ) -> Result<Vec<Picture>, Failure> {
         let mut pictures = Vec::new();
-        while pictures.is_empty() && !self.abandoned() {
+        if !self.abandoned() {
             if Instant::now() >= deadline {
                 return Err(Failure::Fatal("the display gave no picture".into()));
             }
@@ -391,22 +399,41 @@ mod tests {
         }
     }
 
-    /// Orders a picture and waits for it, as the network does. Whether it is
-    /// the first of its capture.
-    fn get_picture(video: &mut Video, poll: &mut mio::Poll, kbps: i32, keyframe: bool) -> bool {
-        let mut first = false;
+    /// Orders a picture and waits for the answer, as the network does. Whether
+    /// the capture began with it, and for each picture whether it is a keyframe.
+    fn order(video: &mut Video, poll: &mut mio::Poll, order: Order) -> (bool, Vec<bool>) {
+        let (mut first, mut keyframes) = (false, Vec::new());
         let mut events = mio::Events::with_capacity(1);
         assert!(!video.ordered);
-        video.order(Order { kbps, keyframe });
+        video.order(order);
         while video.ordered {
             poll.poll(&mut events, Some(Duration::from_secs(5)))
                 .unwrap();
-            assert!(!events.is_empty(), "the order is not filled");
+            assert!(!events.is_empty(), "the order has no answer");
             while let Some(output) = video.next().unwrap() {
-                first |= matches!(output, Output::Began { .. });
+                match output {
+                    Output::Began { .. } => first = true,
+                    Output::Pictures(pictures) => {
+                        keyframes.extend(pictures.iter().map(|picture| picture.keyframe));
+                    }
+                    Output::Dark(reason) => panic!("{reason}"),
+                }
             }
         }
-        first
+        (first, keyframes)
+    }
+
+    /// Orders until there is a picture. Whether it is the first of its capture.
+    fn get_picture(video: &mut Video, poll: &mut mio::Poll, kbps: i32, keyframe: bool) -> bool {
+        let mut next = Order { kbps, keyframe };
+        loop {
+            let (first, keyframes) = order(video, poll, next);
+            if !keyframes.is_empty() {
+                return first;
+            }
+            assert!(!first);
+            next.keyframe = false;
+        }
     }
 
     #[test]
@@ -444,8 +471,8 @@ mod tests {
         let asked = [
             // It opened at the rate of the first order.
             "picture",
-            // The second order asks until it has a picture. That one is not
-            // the keyframe, so the third order asks for it again.
+            // The second order has no picture, and the one after it none that is
+            // the keyframe, so each next order asks for it again.
             "rate 28000",
             "keyframe",
             "keyframe",
@@ -456,6 +483,47 @@ mod tests {
         ];
         assert_eq!(first.asked, asked);
         assert_eq!(second.asked, ["picture"]);
+    }
+
+    #[test]
+    fn a_keyframe_can_be_ordered_while_the_screen_is_still() {
+        let mut poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let (mut video, stream) = Video::new(vec![VideoCodec::H265]);
+        let mut capture = Fake::new(vec![
+            Answer::Idle,
+            Answer::Picture,
+            Answer::Idle,
+            Answer::Idle,
+            Answer::Picture,
+        ]);
+
+        let kbps = 7_000;
+        let picture = Order {
+            kbps,
+            keyframe: false,
+        };
+        let keyframe = Order {
+            kbps,
+            keyframe: true,
+        };
+        thread::scope(|scope| {
+            let capture = &mut capture;
+            scope.spawn(move || {
+                let mut order = stream.orders.recv().unwrap();
+                let filled = stream.fill(&mut order, capture, began(), due(), &waker);
+                assert_eq!(filled, Ok(Filled::ViewerLeft));
+            });
+            // The first answer waits for a picture.
+            assert_eq!(order(&mut video, &mut poll, picture), (true, vec![false]));
+            assert_eq!(order(&mut video, &mut poll, picture), (false, vec![]));
+            assert_eq!(order(&mut video, &mut poll, keyframe), (false, vec![]));
+            assert_eq!(order(&mut video, &mut poll, picture), (false, vec![true]));
+            drop(video);
+        });
+
+        let asked = ["picture", "picture", "picture", "keyframe", "keyframe"];
+        assert_eq!(capture.asked, asked);
     }
 
     #[test]

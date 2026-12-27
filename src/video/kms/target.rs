@@ -11,7 +11,7 @@ use crate::supervisor::linux::{helper, Helper};
 use crate::video::display::{find_online, CaptureTarget, Display, DisplaySelector};
 use crate::video::pointer::Reach;
 use crate::video::schedule::Slot;
-use std::{error::Error, fmt, path::Path};
+use std::{error::Error, fmt, path::Path, time::Duration};
 
 /// An encoded picture.
 pub struct AccessUnit<'a> {
@@ -38,8 +38,14 @@ pub trait Capture {
     /// picture.
     fn set_slot(&mut self, slot: Slot);
     /// Waits for the next frame and encodes it; `callback` receives each
-    /// finished access unit.
-    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull;
+    /// finished access unit. A capture that sees the screen change waits for a
+    /// change no longer than `longest_wait`, and is idle then.
+    fn next(
+        &mut self,
+        force_idr: bool,
+        longest_wait: Duration,
+        callback: &mut dyn FnMut(AccessUnit<'_>),
+    ) -> Pull;
     fn snapshot_size(&self) -> (usize, usize);
     /// Reads what the display shows as XRGB8888 rows of `width` * 4 bytes,
     /// with the pointer on top when `pointer` is true. None when the read

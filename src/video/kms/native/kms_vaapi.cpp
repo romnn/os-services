@@ -632,13 +632,15 @@ void kms_vaapi_set_slot(void *handle, uint32_t delay_us, uint32_t window_us) {
 }
 
 int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
-                       const void *obj, int32_t force_idr) {
+                       const void *obj, int32_t force_idr,
+                       uint32_t longest_wait_us) {
   auto self = static_cast<KmsEncoder *>(handle);
   if (self->rate_rejected)
     return KMS_PULL_RATE_REJECTED;
 
   self->stages.begin_frame();
-  if (!self->capture.wait_for_frame(force_idr ? nullptr : &self->hw_cursor))
+  if (!self->capture.wait_for_frame(force_idr ? nullptr : &self->hw_cursor,
+                                    std::chrono::microseconds(longest_wait_us)))
     return KMS_PULL_IDLE;
   self->stages.mark("pace");
   KmsFrame grabbed;

@@ -184,9 +184,11 @@ struct KmsCapture {
   // Sleeps until the next frame is due, one period after the last. With a
   // cursor, the next is due a little sooner, and the wait goes on until
   // the display shows a new framebuffer or cursor, or until the picture is
-  // due anyway. With a slot, waits for it instead. False when the slot has
-  // no new picture and there is nothing to grab.
-  bool wait_for_frame(KmsCursor *cursor = nullptr);
+  // due anyway. With a slot, waits for it instead. False when there is
+  // nothing to grab: nothing changed for `longest`, or the slot has no new
+  // picture.
+  bool wait_for_frame(KmsCursor *cursor = nullptr,
+                      std::chrono::microseconds longest = {});
   // Grabs the current scanout. Returns KMS_PULL_ENCODED with `frame` held,
   // or, with nothing held, the pull to report: KMS_PULL_SCANOUT_CHANGED for
   // a new display configuration and KMS_PULL_GRAB_FAILED for a failed grab.

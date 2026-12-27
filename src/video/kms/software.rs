@@ -253,7 +253,12 @@ impl Capture for SoftwareEncoder {
         self.pace.wait_for(slot);
     }
 
-    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
+    fn next(
+        &mut self,
+        force_idr: bool,
+        _: Duration,
+        callback: &mut dyn FnMut(AccessUnit<'_>),
+    ) -> Pull {
         let told = if force_idr {
             // A viewer that asks for a keyframe sees nothing until it comes.
             // It shows all changes until now, so they start no other read.

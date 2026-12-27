@@ -10,7 +10,7 @@ use std::{
     ffi::{c_void, CString},
     os::raw::c_char,
     ptr,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// `X11Cursor` in the native pipeline: a cursor to draw on a copy.
@@ -159,7 +159,12 @@ impl Capture for X11Encoder {
         self.pace.wait_for(slot);
     }
 
-    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
+    fn next(
+        &mut self,
+        force_idr: bool,
+        _: Duration,
+        callback: &mut dyn FnMut(AccessUnit<'_>),
+    ) -> Pull {
         match self.screen.change_between(self.pace.allowed, self.pace.due) {
             Ok(changed) => self.pace.copied(Instant::now(), changed),
             Err(error) => {
