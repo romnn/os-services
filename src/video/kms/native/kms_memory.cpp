@@ -398,8 +398,9 @@ int32_t kms_memory_read(void *handle, const uint8_t **pixels) {
     return KMS_PULL_SCANOUT_CHANGED;
   drmtap_frame_info frame = {};
   Rows rows = {};
-  if (self->grab(frame, rows) < 0)
-    return KMS_PULL_GRAB_FAILED;
+  const int grabbed = self->grab(frame, rows);
+  if (grabbed < 0)
+    return grabbed == -ENODEV ? KMS_PULL_SCANOUT_CHANGED : KMS_PULL_GRAB_FAILED;
   int32_t pull = KMS_PULL_SCANOUT_CHANGED;
   if (int(frame.width) == capture.width && int(frame.height) == capture.height)
     pull = self->picture.update(rows, self->read_cursor()) ? KMS_PULL_ENCODED

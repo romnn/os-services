@@ -22,6 +22,8 @@ This is experimental. Use [jetkvm-desktop](https://github.com/romnn/jetkvm-deskt
 
 The service listens at port 8080 of the computer's Tailscale address, for example `100.64.0.7:8080`, and runs until you stop it with Ctrl+C. It waits for Tailscale, and listens again when that starts again or gives the computer another address. `--serve <address>:<port>` makes it listen at another port. It shows the primary display, or the first one where the desktop names none. It serves one viewer at a time, and a new one takes the place of the one before.
 
+When the screen sleeps on Linux, as after a time without input or when you lock it, the viewer stays connected and says that there is no picture. A key or a mouse move wakes the screen, as at the computer itself.
+
 ## Start with the desktop
 
 To have the service start each time you sign in, register it:

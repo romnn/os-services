@@ -131,6 +131,8 @@ pub struct Viewer<'a> {
     outgoing: VecDeque<Outgoing>,
     /// When something last came from it; None once that is too long ago.
     heard: Option<Instant>,
+    /// Why no display shows a picture, while none does.
+    dark: Option<String>,
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
     payload: Option<Pt>,
@@ -187,6 +189,7 @@ impl<'a> Viewer<'a> {
             hid: None,
             outgoing: VecDeque::new(),
             heard: None,
+            dark: None,
             size: None,
             payload: None,
             control: None,
@@ -568,6 +571,7 @@ impl<'a> Viewer<'a> {
             "width": width,
             "height": height,
             "source": "guest",
+            "error": self.dark,
             "guestInput": input,
             "guestClipboard": clipboard,
             "guestFile": {"receive": matches!(self.phase, Phase::Showing { .. })},
@@ -751,12 +755,15 @@ impl<'a> Viewer<'a> {
                 }) => {
                     input.show(Some(source))?;
                     self.payload = self.video_payload(codec);
+                    self.dark = None;
                     self.size = Some((width, height));
                     self.report_state();
                 }
-                Some(Output::Closed) => {
+                Some(Output::Dark(reason)) => {
                     input.show(None)?;
+                    self.dark = Some(reason);
                     self.size = None;
+                    self.report_state();
                 }
                 Some(Output::Pictures(pictures)) => {
                     for picture in pictures {

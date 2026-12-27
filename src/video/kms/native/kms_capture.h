@@ -55,7 +55,8 @@ enum KmsOpenFailure : int32_t {
 enum KmsPull : int32_t {
   KMS_PULL_ENCODED = 0,
   KMS_PULL_IDLE = 1,
-  // The scanout has another size or layout; rebuild the pipeline for it.
+  // The scanout has another size or layout, or is gone; rebuild the pipeline
+  // for the next one.
   KMS_PULL_SCANOUT_CHANGED = 2,
   // The driver refused a new rate for the running encoder; build a new
   // encoder at that rate.
