@@ -14,8 +14,8 @@
 #
 # - On Linux, the desktop is sway with Xwayland. It has exactly two displays,
 #   which are not scaled. SERVICE needs its --install-linux-access, and this
-#   script needs sudo without a password, xterm, xdotool, xrandr and
-#   wl-clipboard.
+#   script needs sudo without a password, xterm, xdotool, xrandr, wl-clipboard
+#   and grim.
 # - On Windows, this runs in the Bash of Git, as an administrator, with the
 #   usbip of usbip-win2.
 set -euo pipefail
@@ -74,23 +74,14 @@ clipboard_is() {
 # Whether the window of the test would get a "click", or what someone would
 # "type". The window logs each change of that.
 ready() {
-  ready_before=$(wc -l < "$file.window") && [[ $(tail -n 1 "$file.window") == *"$1"* ]]
+  [[ $(tail -n 1 "$file.window") == "ready for "*"$1"* ]]
 }
 
-# Clicks or types, as "input click" or "input type TEXT". Then "arrives" waits
-# until a command succeeds. In between, the desktop can still open something
-# over the window, which is no fault of the service.
+# Clicks or types, as "input click" or "input type TEXT".
 input() {
-  await ready "$1" || fail "the desktop is not ready for \"$1\" on $name: something is over the window"
-  given=$1
+  await ready "$1" ||
+    fail "the window on $name is not ready for \"$1\". It says: $(tail -n 1 "$file.window")"
   ask "$@"
-}
-arrives() {
-  await "$@" && return
-  if grep -qv "$given" < <(tail -n "+$((ready_before + 1))" "$file.window"); then
-    fail "the desktop opened something over the window at \"$given\" on $name"
-  fi
-  fail "\"$given\" did not arrive on $name"
 }
 
 # Whether the mouse, sent to this point of the picture in percent, is there on
@@ -133,6 +124,7 @@ shows() {
 # - attach: plugs the stand-in in
 # - pointer: sets X and Y to where the pointer is
 # - write_clipboard TEXT, read_clipboard: use the clipboard as a program does
+# - record_desktop: saves $work/desktop.png, and says which windows are open
 # - open_window COLOR NEXT: fills the display with a window of this color. It
 #   takes a left click, for which $file.clicked appears, and then a line, for
 #   $file.typed, and changes its color to the next one. $file.window is its log.
@@ -150,6 +142,7 @@ if [[ ${OS:-} == Windows_NT ]]; then
   pointer() { read -r X Y < <("$work/window.exe" pointer); }
   write_clipboard() { powershell -NoProfile -Command "Set-Clipboard '$1'"; }
   read_clipboard() { powershell -NoProfile -Command Get-Clipboard | tr -d '\r'; }
+  record_desktop() { timeout 20 "$work/window.exe" desktop "$work/desktop.png"; }
   open_window() {
     "$work/window.exe" "#$1" "#$2" "$left" "$top" "$width" "$height" "$file" &
     await test -e "$file.window" && await ready click
@@ -177,9 +170,13 @@ else
   pointer() { eval "$(xdotool getmouselocation --shell)"; }
   write_clipboard() { wl-copy --foreground "$1" 2> /dev/null & }
   read_clipboard() { wl-paste --no-newline 2> /dev/null; }
+  record_desktop() {
+    timeout 20 grim "$work/desktop.png"
+    timeout 20 swaymsg -t get_tree
+  }
   cat > "$work/window" <<'WINDOW'
 printf '\e[?9h'
-echo "$WINDOWID click type" > "$2.window"
+echo "ready for click type $WINDOWID" > "$2.window"
 read -rsn 6 click
 if [[ $click == $'\e[M '* ]]; then touch "$2.clicked"; fi
 read -r line
@@ -196,7 +193,7 @@ WINDOW
     swaymsg -q focus output "${name#*-}"
     xterm -fullscreen -b 0 -bw 0 -bg "#$1" -e bash "$work/window" "#$2" "$file" 2> /dev/null &
     await test -s "$file.window" || return
-    read -r id _ < "$file.window"
+    read -r _ _ _ _ id < "$file.window"
     # Sway can open a full-screen window on any display.
     xdotool windowmove "$id" "$left" "$top"
     await fills_display
@@ -226,7 +223,9 @@ end() {
 ended() {
   [[ -z $(jobs -pr) ]]
 }
-trap end EXIT
+# Only a failure leaves the script while this is set. Something on the desktop
+# can be the reason, such as a window over the one of this test.
+trap 'record_desktop > "$work/desktop.txt" 2>&1 || true; end' EXIT
 await test -e "$work/standin.log"
 hear '^fingerprint (.*)'
 fingerprint=${BASH_REMATCH[1]}
@@ -265,7 +264,7 @@ for i in "${!displays[@]}"; do
   read -r name width height left top <<< "${displays[i]}"
   file=$work/display-$i
   open_window "${colors[i]}" "${next[i]}" ||
-    fail "the desktop is not ready: the window of this test does not fill $name"
+    fail "the window of this test does not fill $name. It says: $(tail -n 1 "$file.window")"
 done
 
 for i in "${!displays[@]}"; do
@@ -285,12 +284,12 @@ for i in "${!displays[@]}"; do
       fail "the mouse for $point percent of $name is at $X $Y, and the display begins at $left $top"
   done
   input click
-  arrives test -e "$file.clicked"
+  await test -e "$file.clicked" || fail "the click did not arrive on $name"
 
   # What is typed changes the color, and the video has to follow.
   await shows "${colors[i]}" || fail "the video of $name shows \"$newest\" and not ${colors[i]}"
   input type "typed line $i"
-  arrives grep -qsx "typed line $i" "$file.typed"
+  await grep -qsx "typed line $i" "$file.typed" || fail "\"typed line $i\" did not arrive on $name"
   await shows "${next[i]}" || fail "the video of $name still shows \"$newest\" and not ${next[i]}"
 
   ask pause

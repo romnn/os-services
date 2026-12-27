@@ -144,19 +144,15 @@ jobs:
   windows-session:
     needs: windows
     if: github.ref_type != 'tag'
+    # On ARM, the session runs only when someone starts this workflow by hand.
+    # GitHub's computers with an ARM processor break it in three ways that are not
+    # the service's: a notification or a console opens over the window of the test,
+    # the Bash of Git ends early without an error, and the setup of usbip crashes.
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: windows-2025
-            arch: x86_64
-            usbip: USBip-0.9.8.1-x64.exe
-            checksum: 38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a
-          - runner: windows-11-arm
-            arch: arm64
-            usbip: USBip-0.9.8.1-arm64.exe
-            checksum: cab7ff97f79275eeb5c5b8bb2eb3111ff6b6c4eead07d9bec9be5bd1e3a35800
-    runs-on: ${{ matrix.runner }}
+        arch: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["x86_64", "arm64"]' || '["x86_64"]') }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 40
     defaults:
       run:
@@ -182,19 +178,22 @@ jobs:
           download ffmpeg.7z GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z \
             835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
           7z e -r ffmpeg.7z ffmpeg.exe ffprobe.exe
-          download usbip-setup.exe 'vadimgrn/usbip-win2/releases/download/v.0.9.8.1/${{ matrix.usbip }}' \
-            '${{ matrix.checksum }}'
+          download usbip-setup.exe vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}.exe \
+            ${{ matrix.arch == 'arm64' && 'cab7ff97f79275eeb5c5b8bb2eb3111ff6b6c4eead07d9bec9be5bd1e3a35800' || '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a' }}
           ./usbip-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
           cygpath -w "$PWD" '/c/Program Files/USBip' >> "$GITHUB_PATH"
       - name: Keep the display on, and ask no new user about privacy
         run: |
           powercfg /change monitor-timeout-ac 0
           reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE' /v DisablePrivacyExperience /t REG_DWORD /d 1 /f
+      # Where Bash ends early, it says 0, so only the last line counts.
       - name: Run the session
         timeout-minutes: 15
         run: |
           (cd tools && go build -o ../programs/standin.exe ./standin)
-          tools/standin/check.sh programs/ipkvm-os-services.exe programs/standin.exe "$RUNNER_TEMP/session"
+          tools/standin/check.sh programs/ipkvm-os-services.exe programs/standin.exe "$RUNNER_TEMP/session" |
+            tee results.txt
+          grep -qx PASSED results.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
