@@ -48,6 +48,8 @@ getrandom = { version = "0.3", features = ["std"] }
 # The image that answers video.snapshot. The bundled FFmpeg has only the
 # video encoders.
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+# A dropped file until it is complete.
+tempfile = "3"
 
 # The direct connection to a viewer (`--serve`): the WebSocket that sets it
 # up, the WebRTC peer, and the wait for both. str0m comes from a fork that

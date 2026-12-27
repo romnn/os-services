@@ -4,7 +4,7 @@
 //! and asks no more where the picture is.
 
 use super::{drm, edid_monitor_name};
-use crate::video::{kms::KmsFailure, x11};
+use crate::video::x11;
 use std::io;
 
 /// The length of the base block of an EDID, which holds the monitor's name
@@ -49,16 +49,19 @@ impl Display {
         Ok(Self::probe().0)
     }
 
-    /// The displays of both sources, and why those of a card are missing. That
-    /// does not matter where NVIDIA's X server draws the desktop: it knows its
-    /// displays without a card.
-    pub fn probe() -> (Vec<Self>, Option<KmsFailure>) {
+    /// The displays of both sources, and why one can be missing. A card does
+    /// not matter where NVIDIA's X server draws the desktop: that knows its
+    /// displays without one.
+    pub fn probe() -> (Vec<Self>, Option<String>) {
         let (connectors, failure) = drm::Display::all();
-        let outputs = x11::outputs();
-        let failure = failure.filter(|_| outputs.is_none());
+        let (outputs, failure) = match x11::outputs() {
+            Ok(Some(outputs)) => (outputs, None),
+            Ok(None) => (Vec::new(), failure.map(|failure| failure.to_string())),
+            Err(error) => (Vec::new(), Some(error)),
+        };
         let displays = Self::listed(
             connectors.into_iter().map(Self::from).collect(),
-            outputs.into_iter().flatten().map(Self::from).collect(),
+            outputs.into_iter().map(Self::from).collect(),
         );
         (displays, failure)
     }
