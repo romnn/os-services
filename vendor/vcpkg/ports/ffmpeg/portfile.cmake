@@ -1,7 +1,8 @@
 # FFmpeg with only the hardware encoders that the service opens, as static
-# release libraries for the x64-windows-static, x64-linux, arm64-linux and
-# arm64-osx triplets. The build steps follow vcpkg's own FFmpeg port; the
-# component list is this repository's. ../../UPSTREAM.md describes the patches.
+# release libraries for the x64-windows-static, arm64-windows-static,
+# x64-linux, arm64-linux and arm64-osx triplets. The build steps follow vcpkg's
+# own FFmpeg port; the component list is this repository's. ../../UPSTREAM.md
+# describes the patches.
 set(VCPKG_BUILD_TYPE release)
 # The triplets expect debug libraries too; the service links only release ones.
 set(VCPKG_POLICY_MISMATCHED_NUMBER_OF_BINARIES enabled)
@@ -73,7 +74,14 @@ set(ffmpeg_options
     --disable-securetransport
 )
 
-if(VCPKG_TARGET_IS_WINDOWS)
+if(VCPKG_TARGET_IS_WINDOWS AND VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
+    # The service opens no encoder on ARM yet.
+    list(APPEND ffmpeg_options
+        --target-os=win32
+        --toolchain=msvc
+        --extra-cflags=-DHAVE_UNISTD_H=0
+    )
+elseif(VCPKG_TARGET_IS_WINDOWS)
     # AMF, NVENC and Quick Sync, which takes the Intel Media SDK dispatcher.
     # The dispatcher installs its headers in include/mfx, and FFmpeg
     # includes them without that folder.
@@ -134,6 +142,9 @@ endif()
 
 if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
     list(APPEND ffmpeg_options --arch=x86_64 --enable-asm --enable-x86asm)
+elseif(VCPKG_TARGET_IS_WINDOWS AND VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
+    # Microsoft's assembler does not take FFmpeg's sources.
+    list(APPEND ffmpeg_options --arch=arm64 --disable-asm)
 elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
     list(APPEND ffmpeg_options --arch=arm64 --enable-asm --disable-x86asm)
 else()

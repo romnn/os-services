@@ -19,6 +19,7 @@ pub fn root(repository: &Path, target_os: &str) -> PathBuf {
 /// them.
 pub fn triplet(target_os: &str, target_arch: &str) -> &'static str {
     match (target_os, target_arch) {
+        ("windows", "aarch64") => "arm64-windows-static",
         ("windows", _) => "x64-windows-static",
         ("linux", "aarch64") => "arm64-linux",
         ("linux", _) => "x64-linux",

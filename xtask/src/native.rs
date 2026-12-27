@@ -100,7 +100,12 @@ fn install_libraries() -> Result {
 
 /// The Tauri release archive for this computer and its SHA-256.
 fn tauri_cli_archive() -> (&'static str, &'static str) {
-    if cfg!(windows) {
+    if cfg!(all(windows, target_arch = "aarch64")) {
+        (
+            "cargo-tauri-aarch64-pc-windows-msvc.zip",
+            "926b95544a67e0e098d895d7223a7e4eb47c758c3652f030d0dc2a070f7c082a",
+        )
+    } else if cfg!(windows) {
         (
             "cargo-tauri-x86_64-pc-windows-msvc.zip",
             "0743e30a661a35d63339b24cf63828f97ba5389a1d7f13b368a542794dd0a3f3",

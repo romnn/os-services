@@ -127,8 +127,14 @@ fn build_encoder(mut build: cc::Build, target_os: &str) -> Libraries {
     build.file(source);
     if target_os == "windows" {
         build.static_crt(true).compile("ffmpeg_encoder");
+        // The dispatcher of Quick Sync is for x86-64 only.
+        let arm = env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "aarch64");
         return (
-            &["avcodec", "avutil", "libmfx"],
+            if arm {
+                &["avcodec", "avutil"]
+            } else {
+                &["avcodec", "avutil", "libmfx"]
+            },
             &["user32", "bcrypt", "ole32", "advapi32", "d3d11", "dxgi"],
         );
     }
