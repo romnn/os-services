@@ -25,6 +25,8 @@ const WHEEL: [[u8; 2]; 2] = [[4, 5], [7, 6]];
 pub struct XServer {
     connection: RustConnection,
     root: Window,
+    /// The whole X screen, as large as it was when the viewer came.
+    whole: Bounds,
     /// The place of the display that the viewer sees.
     place: Option<Place>,
 }
@@ -37,8 +39,15 @@ impl XServer {
         // A window manager can hold the server for itself while it moves a
         // window. Input goes on all the same, or the move would never end.
         connection.xtest_grab_control(true)?.check()?;
+        let screen = &connection.setup().roots[screen];
+        let along = |length: u16| (0, i32::from(length) - 1);
+        let whole = Bounds {
+            x: along(screen.width_in_pixels),
+            y: along(screen.height_in_pixels),
+        };
         Ok(Self {
-            root: connection.setup().roots[screen].root,
+            root: screen.root,
+            whole,
             connection,
             place: None,
         })
@@ -85,12 +94,13 @@ impl Drop for XServer {
 }
 
 impl Device for XServer {
-    fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>> {
-        self.place = match source {
-            Some(source) => Place::follow(&self.connection, self.root, &source.target)?,
-            None => None,
-        };
+    fn show(&mut self, source: &Source) -> Result<(), Box<dyn Error>> {
+        self.place = Place::follow(&self.connection, self.root, &source.target)?;
         Ok(())
+    }
+
+    fn whole(&self) -> Option<Bounds> {
+        Some(self.whole)
     }
 
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
@@ -308,7 +318,7 @@ mod tests {
             output: String::from_utf8(output.name.clone()).unwrap(),
         };
         let name = String::new();
-        desktop.show(Some(&Source { name, target })).unwrap();
+        desktop.show(Some(Source { name, target })).unwrap();
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         observer.expect("+b1");
         connection.grab_server().unwrap().check().unwrap();

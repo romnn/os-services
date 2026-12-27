@@ -90,15 +90,15 @@ impl Shown {
     }
 }
 
-/// The outputs that NVIDIA's X server runs in this X11 session. There are
-/// none in another session, under another driver, and when the server cannot
-/// be asked; the log then says why, once for each reason.
-pub fn outputs() -> Vec<Output> {
+/// The outputs that NVIDIA's X server runs in this X11 session. None in
+/// another session, under another driver, and when the server cannot be asked;
+/// the log then says why, once for each reason.
+pub fn outputs() -> Option<Vec<Output>> {
     static LOGGED: Mutex<String> = Mutex::new(String::new());
     // A connection to Xwayland can start it, so a Wayland session is not
     // asked.
     if !on_x11() {
-        return Vec::new();
+        return None;
     }
     list_outputs().unwrap_or_else(|error| {
         let error = error.to_string();
@@ -107,14 +107,16 @@ pub fn outputs() -> Vec<Output> {
             eprintln!("the X server that DISPLAY names lists no displays: {error}");
             *logged = error;
         }
-        Vec::new()
+        None
     })
 }
 
-fn list_outputs() -> Result<Vec<Output>, Box<dyn Error>> {
+fn list_outputs() -> Result<Option<Vec<Output>>, Box<dyn Error>> {
     let (connection, screen) = x11rb::connect(None)?;
     let root = connection.setup().roots[screen].root;
-    let nvidia = nvidia_outputs(&connection, root)?;
+    let Some(nvidia) = nvidia_outputs(&connection, root)? else {
+        return Ok(None);
+    };
     let resources = connection
         .randr_get_screen_resources_current(root)?
         .reply()?;
@@ -140,7 +142,7 @@ fn list_outputs() -> Result<Vec<Output>, Box<dyn Error>> {
             shown: shown(&connection, &resources, output, info.crtc)?,
         });
     }
-    Ok(outputs)
+    Ok(Some(outputs))
 }
 
 /// The outputs that NVIDIA's driver runs when it also draws the screen. Only
@@ -151,20 +153,17 @@ fn list_outputs() -> Result<Vec<Output>, Box<dyn Error>> {
 fn nvidia_outputs(
     connection: &RustConnection,
     root: u32,
-) -> Result<Vec<randr::Output>, Box<dyn Error>> {
+) -> Result<Option<Vec<randr::Output>>, Box<dyn Error>> {
     connection.randr_query_version(1, 5)?.reply()?;
     let providers = connection.randr_get_providers(root)?.reply()?;
     let Some(&first) = providers.providers.first() else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let provider = connection
         .randr_get_provider_info(first, providers.timestamp)?
         .reply()?;
-    if provider.name.starts_with(NVIDIA_PROVIDER) {
-        Ok(provider.outputs)
-    } else {
-        Ok(Vec::new())
-    }
+    let nvidia = provider.name.starts_with(NVIDIA_PROVIDER);
+    Ok(nvidia.then_some(provider.outputs))
 }
 
 /// What `output` shows on `crtc`; None while it is off.

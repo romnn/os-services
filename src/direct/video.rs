@@ -27,7 +27,8 @@ use std::{
 /// The pictures of a second. The capture takes no more than the display
 /// shows.
 const FPS: i32 = 60;
-/// How long to wait before a display that changed is captured again.
+/// How long to wait before the display is opened again, when it changed and
+/// while there is none with a picture.
 const REOPEN_DELAY: Duration = Duration::from_millis(100);
 
 /// The network's order for the next picture.
@@ -39,6 +40,9 @@ pub struct Order {
 
 /// What the thread hands to the network.
 pub enum Output {
+    /// No display shows a picture, as while they sleep. The viewer reads this
+    /// in its place, until one does.
+    Dark(String),
     /// The capture gives pictures: what those that follow are. One that opens
     /// can still have none, and the viewer must not count on it.
     Began {
@@ -47,8 +51,6 @@ pub enum Output {
         height: usize,
         source: Source,
     },
-    /// The capture ended. Another one opens, unless the stream ends.
-    Closed,
     /// What fills an order: one picture, unless the encoder held one back.
     Pictures(Vec<Picture>),
 }
@@ -69,14 +71,24 @@ trait Capture {
     /// Waits a moment for the next picture and appends it to `pictures`: none
     /// when nothing came, and one from before it when the encoder held that
     /// back. An error when the capture ended.
-    fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), String>;
+    fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure>;
 }
 
-/// Why a display does not open.
-struct Failure {
-    reason: String,
+/// Why there is no picture, with the reason.
+#[derive(Debug, PartialEq)]
+enum Failure {
+    /// No display shows one now. One that wakes up does.
+    #[cfg_attr(
+        target_os = "macos",
+        expect(dead_code, reason = "a Mac wakes it itself")
+    )]
+    Dark(String),
+    /// The display is no longer as it was when it was opened.
+    Changed(String),
     /// The computer has no encoder for the codec, but can have one for another.
-    encoder_missing: bool,
+    NoEncoder(String),
+    /// Another try would end the same way.
+    Fatal(String),
 }
 
 /// The network's end of a viewer's video. The capture ends once it is
@@ -135,7 +147,7 @@ impl Video {
 }
 
 /// Serves the streams one after the other. `waker` tells the network of
-/// each picture, and of the end of a stream.
+/// what there is for the viewer, and of the end of a stream.
 pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
     for stream in streams {
         if let Err(error) = stream.serve(waker) {
@@ -147,26 +159,43 @@ pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
 }
 
 impl Stream {
-    /// Captures the display until the viewer is gone.
-    fn serve(&self, waker: &Waker) -> Result<(), Box<dyn Error>> {
+    /// Captures the display until the viewer is gone. While none shows a
+    /// picture it waits for one, since the viewer can wake it. An error when
+    /// there will be no picture.
+    fn serve(&self, waker: &Waker) -> Result<(), String> {
         let Ok(mut order) = self.orders.recv() else {
             return Ok(());
         };
+        // What the viewer reads in place of the picture.
+        let mut told = None;
+        // When the first picture has to be there, however often the display
+        // changes before it.
+        let mut deadline = None;
         loop {
-            let Some((mut capture, began)) = self.open(order.kbps)? else {
-                return Ok(());
-            };
-            // A display that changed is captured again, but not one that
-            // gave no picture at all.
-            match self.fill(&mut order, &mut capture, began, waker) {
-                Filled::ViewerLeft => return Ok(()),
-                Filled::Nothing => return Err("the display gave no picture".into()),
-                Filled::UntilCaptureEnded => {
-                    let _ = self.output.send(Output::Closed);
-                    let _ = waker.wake();
-                    thread::sleep(REOPEN_DELAY);
+            let captured = match self.open(order.kbps) {
+                Ok(Some((mut capture, began))) => {
+                    let deadline = *deadline.get_or_insert_with(due);
+                    self.fill(&mut order, &mut capture, began, deadline, waker)
                 }
+                Ok(None) => return Ok(()),
+                Err(failure) => Err(failure),
+            };
+            match captured {
+                Ok(Filled::ViewerLeft) => return Ok(()),
+                Ok(Filled::UntilCaptureEnded) => (told, deadline) = (None, None),
+                Err(Failure::Changed(reason)) => eprintln!("direct: the capture ended: {reason}"),
+                Err(Failure::Dark(reason)) => {
+                    deadline = None;
+                    if told.as_ref() != Some(&reason) {
+                        eprintln!("direct: {reason}");
+                        let _ = self.output.send(Output::Dark(reason.clone()));
+                        let _ = waker.wake();
+                        told = Some(reason);
+                    }
+                }
+                Err(Failure::NoEncoder(reason) | Failure::Fatal(reason)) => return Err(reason),
             }
+            thread::sleep(REOPEN_DELAY);
         }
     }
 
@@ -179,8 +208,8 @@ impl Stream {
     /// Opens the display with the first codec that this computer has an
     /// encoder for, and says what to send with the first picture. None when
     /// the viewer is gone.
-    fn open(&self, kbps: i32) -> Result<Option<(impl Capture, Output)>, String> {
-        let mut reason = String::new();
+    fn open(&self, kbps: i32) -> Result<Option<(impl Capture, Output)>, Failure> {
+        let mut missing = Failure::NoEncoder(String::new());
         for &codec in &self.codecs {
             if self.abandoned() {
                 return Ok(None);
@@ -198,40 +227,41 @@ impl Stream {
                     };
                     return Ok(Some((capture, began)));
                 }
-                Err(failure) => {
-                    reason = failure.reason;
-                    if !failure.encoder_missing {
-                        break;
-                    }
-                }
+                Err(failure @ Failure::NoEncoder(_)) => missing = failure,
+                Err(failure) => return Err(failure),
             }
         }
-        Err(reason)
+        Err(missing)
     }
 
     /// Fills orders from a capture that was opened at the bitrate of the
     /// first, and sends `began` with its first picture. An order that the
-    /// capture did not fill stays in `order`, for the next capture.
+    /// capture did not fill stays in `order`, for the next capture. An error
+    /// when it gave no picture at all.
     fn fill(
         &self,
         order: &mut Order,
         capture: &mut impl Capture,
         began: Output,
+        mut deadline: Instant,
         waker: &Waker,
-    ) -> Filled {
+    ) -> Result<Filled, Failure> {
         let mut kbps = order.kbps;
         let mut began = Some(began);
         loop {
             if order.kbps != kbps && !capture.set_rate(order.kbps) {
-                break;
+                return Ok(Filled::UntilCaptureEnded);
             }
             kbps = order.kbps;
-            let pictures = self.take(capture, order.keyframe);
+            let pictures = match self.take(capture, order.keyframe, deadline) {
+                Err(failure) if began.is_none() => {
+                    eprintln!("direct: the capture ended: {failure:?}");
+                    return Ok(Filled::UntilCaptureEnded);
+                }
+                taken => taken?,
+            };
             if self.abandoned() {
-                return Filled::ViewerLeft;
-            }
-            if pictures.is_empty() {
-                break;
+                return Ok(Filled::ViewerLeft);
             }
             if let Some(began) = began.take() {
                 let _ = self.output.send(began);
@@ -239,58 +269,54 @@ impl Stream {
             // The encoder can still hold a picture from before the keyframe.
             let keyframe = order.keyframe && !pictures.iter().any(|picture| picture.keyframe);
             if self.output.send(Output::Pictures(pictures)).is_err() {
-                return Filled::ViewerLeft;
+                return Ok(Filled::ViewerLeft);
             }
             let _ = waker.wake();
             match self.orders.recv() {
                 Ok(next) => *order = next,
-                Err(_) => return Filled::ViewerLeft,
+                Err(_) => return Ok(Filled::ViewerLeft),
             }
             order.keyframe |= keyframe;
-        }
-        match began {
-            Some(_) => Filled::Nothing,
-            None => Filled::UntilCaptureEnded,
+            deadline = due();
         }
     }
 
-    /// Captures until a picture is encoded. Empty when the capture ended or
-    /// gave no picture for too long, and when the viewer is gone.
-    fn take(&self, capture: &mut impl Capture, keyframe: bool) -> Vec<Picture> {
-        let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    /// Captures until a picture is encoded. Empty when the viewer is gone.
+    fn take(
+        &self,
+        capture: &mut impl Capture,
+        keyframe: bool,
+        deadline: Instant,
+    ) -> Result<Vec<Picture>, Failure> {
         let mut pictures = Vec::new();
         while pictures.is_empty() && !self.abandoned() {
-            let tried = if Instant::now() < deadline {
-                capture.next(keyframe, &mut pictures)
-            } else {
-                Err("no picture came".into())
-            };
-            if let Err(reason) = tried {
-                eprintln!("direct: the capture ended: {reason}");
-                break;
+            if Instant::now() >= deadline {
+                return Err(Failure::Fatal("the display gave no picture".into()));
             }
+            capture.next(keyframe, &mut pictures)?;
         }
-        pictures
+        Ok(pictures)
     }
+}
+
+/// When a picture that is ordered now has to be there.
+fn due() -> Instant {
+    Instant::now() + FIRST_FRAME_TIMEOUT
 }
 
 /// How far a capture got with the orders.
 #[derive(Debug, PartialEq)]
 enum Filled {
-    /// It gave no picture.
-    Nothing,
     /// It gave pictures until it ended.
     UntilCaptureEnded,
     ViewerLeft,
 }
 
-/// The display to show now: the primary one, or else the first with a picture.
-/// Each capture looks anew, since the one before can be gone.
-fn display() -> Result<Display, Box<dyn Error>> {
-    let displays = Display::all()?;
+/// The one of these displays to show: the primary one, or else the first with
+/// a picture. Each capture looks anew, since the one before can be gone.
+fn choose(displays: Vec<Display>) -> Option<Display> {
     let online = displays.into_iter().filter(Display::is_online);
-    let display = online.min_by_key(|display| !display.is_primary());
-    Ok(display.ok_or("no display shows a picture")?)
+    online.min_by_key(|display| !display.is_primary())
 }
 
 #[cfg(test)]
@@ -304,6 +330,7 @@ mod tests {
         OldPicture,
         Idle,
         Ended,
+        Failed,
     }
 
     /// Gives the answers in turn and records what it was asked for.
@@ -343,14 +370,15 @@ mod tests {
             true
         }
 
-        fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), String> {
+        fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
             let asked = if keyframe { "keyframe" } else { "picture" };
             self.asked.push(asked.into());
             match self.answers.next().expect("one picture for each order") {
                 Answer::Picture => pictures.push(picture(keyframe)),
                 Answer::OldPicture => pictures.push(picture(false)),
                 Answer::Idle => {}
-                Answer::Ended => return Err("the display changed".into()),
+                Answer::Ended => return Err(Failure::Changed("it changed".into())),
+                Answer::Failed => return Err(Failure::Fatal("no encoder left".into())),
             }
             Ok(())
         }
@@ -361,7 +389,7 @@ mod tests {
             codec: VideoCodec::H265,
             width: 1920,
             height: 1080,
-            source: Source::any(),
+            source: Source::numbered(1),
         }
     }
 
@@ -401,12 +429,12 @@ mod tests {
             let (first, second) = (&mut first, &mut second);
             scope.spawn(move || {
                 let mut order = stream.orders.recv().unwrap();
-                let filled = stream.fill(&mut order, first, began(), &waker);
-                assert_eq!(filled, Filled::UntilCaptureEnded);
+                let filled = stream.fill(&mut order, first, began(), due(), &waker);
+                assert_eq!(filled, Ok(Filled::UntilCaptureEnded));
                 let (kbps, keyframe) = (20_000, false);
                 assert_eq!(order, Order { kbps, keyframe });
-                let filled = stream.fill(&mut order, second, began(), &waker);
-                assert_eq!(filled, Filled::ViewerLeft);
+                let filled = stream.fill(&mut order, second, began(), due(), &waker);
+                assert_eq!(filled, Ok(Filled::ViewerLeft));
             });
             assert!(get_picture(&mut video, &mut poll, 7_000, false));
             assert!(!get_picture(&mut video, &mut poll, 28_000, true));
@@ -441,10 +469,20 @@ mod tests {
             kbps: 7_000,
             keyframe: true,
         };
-        let mut capture = Fake::new(vec![Answer::Idle, Answer::Ended]);
-        let filled = stream.fill(&mut order, &mut capture, began(), &waker);
-        assert_eq!(filled, Filled::Nothing);
-        assert!(video.next().unwrap().is_none());
+        for (answer, failure) in [
+            (Answer::Ended, Failure::Changed("it changed".into())),
+            (Answer::Failed, Failure::Fatal("no encoder left".into())),
+        ] {
+            let mut capture = Fake::new(vec![Answer::Idle, answer]);
+            let filled = stream.fill(&mut order, &mut capture, began(), due(), &waker);
+            assert_eq!(filled, Err(failure));
+            assert!(video.next().unwrap().is_none());
+        }
+
+        // The attempts before this one took all the time.
+        let mut capture = Fake::new(Vec::new());
+        let filled = stream.fill(&mut order, &mut capture, began(), Instant::now(), &waker);
+        assert!(matches!(filled, Err(Failure::Fatal(_))));
     }
 
     #[test]
@@ -460,9 +498,9 @@ mod tests {
         drop(video);
 
         let mut order = stream.orders.recv().unwrap();
-        let filled = stream.fill(&mut order, &mut capture, began(), &waker);
+        let filled = stream.fill(&mut order, &mut capture, began(), due(), &waker);
 
-        assert_eq!(filled, Filled::ViewerLeft);
+        assert_eq!(filled, Ok(Filled::ViewerLeft));
         assert!(capture.asked.is_empty());
     }
 }

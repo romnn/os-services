@@ -220,8 +220,8 @@ impl Quartz {
 }
 
 impl Device for Quartz {
-    fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>> {
-        self.display = source.map(|source| CGDisplay::new(source.id));
+    fn show(&mut self, source: &Source) -> Result<(), Box<dyn Error>> {
+        self.display = Some(CGDisplay::new(source.id));
         Ok(())
     }
 
