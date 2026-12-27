@@ -28,10 +28,10 @@ jobs:
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/vcpkg-cache
-          key: vcpkg-macos-${{ hashFiles('vendor/vcpkg/**') }}-${{ steps.vcpkg-paths.outputs.image }}
+          key: vcpkg-macos-${{ runner.arch }}-${{ hashFiles('vendor/vcpkg/**') }}-${{ steps.vcpkg-paths.outputs.image }}
           restore-keys: |
-            vcpkg-macos-${{ hashFiles('vendor/vcpkg/**') }}-
-            vcpkg-macos-
+            vcpkg-macos-${{ runner.arch }}-${{ hashFiles('vendor/vcpkg/**') }}-
+            vcpkg-macos-${{ runner.arch }}-
       - name: Install build tools
         run: brew install pkg-config nasm
       - name: Install the Rust toolchain from rust-toolchain.toml
