@@ -79,7 +79,7 @@ pub fn install_usb_access() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn install_rule(path: &str, rule: &str) -> Result<(), Box<dyn Error>> {
+pub(super) fn install_rule(path: &str, rule: &str) -> Result<(), Box<dyn Error>> {
     std::fs::write(path, rule).map_err(|error| format!("could not write {path}: {error}"))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
         .map_err(|error| format!("could not set permissions on {path}: {error}"))?;
@@ -298,7 +298,7 @@ pub fn announce_bundled_paths() {
     }
 }
 
-fn require_root() -> Result<(), &'static str> {
+pub(super) fn require_root() -> Result<(), &'static str> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("administrator privileges are required");
     }

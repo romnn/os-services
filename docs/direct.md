@@ -38,6 +38,10 @@ journalctl --user -u ipkvm-os-services-direct
 
 `--uninstall-service --serve` removes it. The service for a KVM is another one, so a computer can have both, and neither ends with the other. Nobody can connect before you sign in.
 
+## Without a monitor
+
+A computer without a monitor has no picture to show. [A computer without a monitor](without-a-monitor.md) says how to give it a 4K one, with a plug or with a command, and how to reach it after a restart.
+
 ## On a Mac
 
 1. Drag the app to **Applications**. You need not open it: that sets up the service for a KVM.
