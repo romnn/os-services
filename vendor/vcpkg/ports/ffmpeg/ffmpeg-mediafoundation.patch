@@ -1,0 +1,121 @@
+--- a/libavcodec/mfenc.c
++++ b/libavcodec/mfenc.c
+@@ -57,6 +57,8 @@ typedef struct MFContext {
+     int sample_sent;
+     int stream_started;
+     int async_need_input, async_have_output, async_marker;
++    // The bit rate that the encoder runs with.
++    int64_t mean_bit_rate;
+     int64_t reorder_delay;
+     ICodecAPI *codec_api;
+     // set by AVOption
+@@ -74,17 +76,21 @@ static int mf_setup_context(AVCodecContext *avctx);
+ // Sentinel value only used by us.
+ #define MF_INVALID_TIME AV_NOPTS_VALUE
+ 
+-static int mf_wait_events(AVCodecContext *avctx)
++// Waits until the encoder takes a frame or has a packet. With `poll`, looks for
++// a packet alone and does not wait.
++static int mf_wait_events(AVCodecContext *avctx, int poll)
+ {
+     MFContext *c = avctx->priv_data;
+ 
+     if (!c->async_events)
+         return 0;
+ 
+-    while (!(c->async_need_input || c->async_have_output || c->draining_done || c->async_marker)) {
++    while (!((c->async_need_input && !poll) || c->async_have_output || c->draining_done || c->async_marker)) {
+         IMFMediaEvent *ev = NULL;
+         MediaEventType ev_id = 0;
+-        HRESULT hr = IMFMediaEventGenerator_GetEvent(c->async_events, 0, &ev);
++        HRESULT hr = IMFMediaEventGenerator_GetEvent(c->async_events, poll ? MF_EVENT_FLAG_NO_WAIT : 0, &ev);
++        if (hr == MF_E_NO_EVENTS_AVAILABLE)
++            return 0;
+         if (FAILED(hr)) {
+             av_log(avctx, AV_LOG_ERROR, "IMFMediaEventGenerator_GetEvent() failed: %s\n",
+                    ff_hr_str(hr));
+@@ -515,7 +521,7 @@ static int mf_send_sample(AVCodecContext *avctx, IMFSample *sample)
+ 
+     if (sample) {
+         if (c->async_events) {
+-            if ((ret = mf_wait_events(avctx)) < 0)
++            if ((ret = mf_wait_events(avctx, 0)) < 0)
+                 return ret;
+             if (!c->async_need_input)
+                 return AVERROR(EAGAIN);
+@@ -545,7 +551,7 @@ static int mf_send_sample(AVCodecContext *avctx, IMFSample *sample)
+     return 0;
+ }
+ 
+-static int mf_receive_sample(AVCodecContext *avctx, IMFSample **out_sample)
++static int mf_receive_sample(AVCodecContext *avctx, IMFSample **out_sample, int poll)
+ {
+     MFContext *c = avctx->priv_data;
+     HRESULT hr;
+@@ -559,7 +565,7 @@ static int mf_receive_sample(AVCodecContext *avctx, IMFSample **out_sample)
+         sample = NULL;
+ 
+         if (c->async_events) {
+-            if ((ret = mf_wait_events(avctx)) < 0)
++            if ((ret = mf_wait_events(avctx, poll)) < 0)
+                 return ret;
+             if (!c->async_have_output || c->draining_done) {
+                 ret = 0;
+@@ -627,6 +633,25 @@ static int mf_receive_sample(AVCodecContext *avctx, IMFSample **out_sample)
+     return ret;
+ }
+ 
++/*
++ * Gives the running encoder the bit_rate of the codec context when the
++ * caller changed it after init. The encoder takes it from the next frame on,
++ * with no key frame.
++ */
++static void mf_follow_bit_rate(AVCodecContext *avctx)
++{
++    MFContext *c = avctx->priv_data;
++    HRESULT hr;
++
++    if (avctx->bit_rate <= 0 || c->mean_bit_rate == avctx->bit_rate)
++        return;
++    hr = ICodecAPI_SetValue(c->codec_api, &ff_CODECAPI_AVEncCommonMeanBitRate, FF_VAL_VT_UI4(avctx->bit_rate));
++    if (FAILED(hr))
++        av_log(avctx, AV_LOG_WARNING, "Cannot change the bit rate to %"PRId64": %s\n",
++               avctx->bit_rate, ff_hr_str(hr));
++    c->mean_bit_rate = avctx->bit_rate;
++}
++
+ static int mf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+ {
+     MFContext *c = avctx->priv_data;
+@@ -635,6 +660,13 @@ static int mf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+ 
+     if (!c->frame->buf[0]) {
+         ret = ff_encode_get_frame(avctx, c->frame);
++        // A hardware encoder asks for the next frame before it has finished
++        // the last one. Without a next frame, look for that packet, which
++        // would otherwise leave only with the next frame.
++        if (ret == AVERROR(EAGAIN) && c->async_events) {
++            ret = mf_receive_sample(avctx, &sample, 1);
++            goto received;
++        }
+         if (ret < 0 && ret != AVERROR_EOF)
+             return ret;
+     }
+@@ -646,6 +678,7 @@ static int mf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+             return ret;
+         }
+         if (c->is_video && c->codec_api) {
++            mf_follow_bit_rate(avctx);
+             if (c->frame->pict_type == AV_PICTURE_TYPE_I || !c->sample_sent)
+                 ICodecAPI_SetValue(c->codec_api, &ff_CODECAPI_AVEncVideoForceKeyFrame, FF_VAL_VT_UI4(1));
+         }
+@@ -676,7 +709,8 @@ static int mf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+     if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
+         return ret;
+ 
+-    ret = mf_receive_sample(avctx, &sample);
++    ret = mf_receive_sample(avctx, &sample, 0);
++received:
+     if (ret < 0)
+         return ret;
+ 

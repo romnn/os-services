@@ -1,5 +1,5 @@
-//! Hardware encoding of RAM frames with FFmpeg's AMF, NVENC, QSV and
-//! VideoToolbox encoders (`ffmpeg`).
+//! Hardware encoding of RAM frames with FFmpeg's AMF, NVENC, QSV, Media
+//! Foundation and VideoToolbox encoders (`ffmpeg`).
 
 use super::ffmpeg::{self, Codec, Packet};
 use crate::protocol::VideoCodec;

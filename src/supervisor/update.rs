@@ -192,7 +192,7 @@ pub(super) mod start {
     }
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(windows)]
 mod platform {
     use super::{Error, Path, PathBuf, UpdatePackage};
     use crate::supervisor::authenticode::{self, Publisher};
@@ -207,8 +207,12 @@ mod platform {
     pub const RESTART_STATUS: i32 = 0;
 
     /// The per-user installer puts its uninstaller next to the program. A
-    /// program without one was not installed by the installer.
+    /// program without one was not installed by the installer. The protocol
+    /// names a package for x86-64 alone.
     pub fn current() -> Option<(UpdatePackage, PathBuf)> {
+        if !cfg!(target_arch = "x86_64") {
+            return None;
+        }
         let folder = std::env::current_exe().ok()?.parent()?.to_path_buf();
         folder
             .join("uninstall.exe")
@@ -657,7 +661,7 @@ mod platform {
 
 /// A build with no release package for its OS and architecture.
 #[cfg(not(any(
-    all(windows, target_arch = "x86_64"),
+    windows,
     all(target_os = "macos", target_arch = "aarch64"),
     target_os = "linux"
 )))]

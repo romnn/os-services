@@ -1,7 +1,8 @@
 # FFmpeg with only the hardware encoders that the service opens, as static
-# release libraries for the x64-windows-static, x64-linux, arm64-linux and
-# arm64-osx triplets. The build steps follow vcpkg's own FFmpeg port; the
-# component list is this repository's. ../../UPSTREAM.md describes the patches.
+# release libraries for the x64-windows-static, arm64-windows-static,
+# x64-linux, arm64-linux and arm64-osx triplets. The build steps follow vcpkg's
+# own FFmpeg port; the component list is this repository's. ../../UPSTREAM.md
+# describes the patches.
 set(VCPKG_BUILD_TYPE release)
 # The triplets expect debug libraries too; the service links only release ones.
 set(VCPKG_POLICY_MISMATCHED_NUMBER_OF_BINARIES enabled)
@@ -22,6 +23,7 @@ vcpkg_from_github(
         ffmpeg-nvenc-bitrate.patch
         ffmpeg-windows-dll-search.patch
         ffmpeg-vaapi-x2bgr10.patch
+        ffmpeg-mediafoundation.patch
 )
 
 if(SOURCE_PATH MATCHES " ")
@@ -74,16 +76,27 @@ set(ffmpeg_options
 )
 
 if(VCPKG_TARGET_IS_WINDOWS)
-    # AMF, NVENC and Quick Sync, which takes the Intel Media SDK dispatcher.
-    # The dispatcher installs its headers in include/mfx, and FFmpeg
-    # includes them without that folder.
     list(APPEND ffmpeg_options
         --target-os=win32
         --toolchain=msvc
         --disable-inline-asm
         --extra-cflags=-DHAVE_UNISTD_H=0
-        "--extra-cflags=-I${CURRENT_INSTALLED_DIR}/include/mfx"
         --enable-d3d11va
+    )
+endif()
+
+if(VCPKG_TARGET_IS_WINDOWS AND VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
+    list(APPEND ffmpeg_options
+        --enable-mediafoundation
+        --enable-encoder=h264_mf
+        --enable-encoder=hevc_mf
+    )
+elseif(VCPKG_TARGET_IS_WINDOWS)
+    # AMF, NVENC and Quick Sync, which takes the Intel Media SDK dispatcher.
+    # The dispatcher installs its headers in include/mfx, and FFmpeg
+    # includes them without that folder.
+    list(APPEND ffmpeg_options
+        "--extra-cflags=-I${CURRENT_INSTALLED_DIR}/include/mfx"
         --enable-amf
         --enable-encoder=h264_amf
         --enable-encoder=hevc_amf
@@ -134,6 +147,10 @@ endif()
 
 if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
     list(APPEND ffmpeg_options --arch=x86_64 --enable-asm --enable-x86asm)
+elseif(VCPKG_TARGET_IS_WINDOWS AND VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
+    # Microsoft's assembler does not take FFmpeg's sources, and an encoder in
+    # hardware runs none of them.
+    list(APPEND ffmpeg_options --arch=arm64 --disable-asm)
 elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
     list(APPEND ffmpeg_options --arch=arm64 --enable-asm --disable-x86asm)
 else()

@@ -53,7 +53,8 @@ fn main() {
 /// vcpkg tree that `cargo xtask setup` installs: the KMS capture on Linux,
 /// the encoder wrapper on Windows and macOS.
 fn build_ffmpeg_users(target_os: &str) {
-    let installed = vcpkg_installed(target_os);
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let installed = vcpkg_installed(target_os, &target_arch);
     println!(
         "cargo:rustc-link-search=native={}",
         installed.join("lib").display()
@@ -62,7 +63,7 @@ fn build_ffmpeg_users(target_os: &str) {
     build.include(installed.join("include"));
     let (ffmpeg, system) = match target_os {
         "linux" => build_kms_capture(build),
-        _ => build_encoder(build, target_os),
+        _ => build_encoder(build, target_os, &target_arch),
     };
     for library in ffmpeg {
         println!("cargo:rustc-link-lib=static={library}");
@@ -82,14 +83,13 @@ fn build_ffmpeg_users(target_os: &str) {
 
 /// The installed tree of the target's triplet, where `cargo xtask setup`
 /// puts it.
-fn vcpkg_installed(target_os: &str) -> PathBuf {
+fn vcpkg_installed(target_os: &str, target_arch: &str) -> PathBuf {
     println!("cargo:rerun-if-env-changed=VCPKG_ROOT");
     println!("cargo:rerun-if-changed=xtask/src/vcpkg_layout.rs");
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     vcpkg_layout::root(&repository, target_os)
         .join("installed")
-        .join(vcpkg_layout::triplet(target_os, &target_arch))
+        .join(vcpkg_layout::triplet(target_os, target_arch))
 }
 
 type Libraries = (&'static [&'static str], &'static [&'static str]);
@@ -121,16 +121,23 @@ fn build_kms_capture(mut build: cc::Build) -> Libraries {
 }
 
 /// The encoder wrapper of Windows and macOS, and the libraries it links.
-fn build_encoder(mut build: cc::Build, target_os: &str) -> Libraries {
+fn build_encoder(mut build: cc::Build, target_os: &str, target_arch: &str) -> Libraries {
     let source = "src/video/ram/encoder.c";
     println!("cargo:rerun-if-changed={source}");
     build.file(source);
     if target_os == "windows" {
         build.static_crt(true).compile("ffmpeg_encoder");
-        return (
-            &["avcodec", "avutil", "libmfx"],
-            &["user32", "bcrypt", "ole32", "advapi32", "d3d11", "dxgi"],
-        );
+        return match target_arch {
+            // Media Foundation in place of the dispatcher of Quick Sync.
+            "aarch64" => (
+                &["avcodec", "avutil"],
+                &["user32", "bcrypt", "ole32", "mfuuid", "strmiids"],
+            ),
+            _ => (
+                &["avcodec", "avutil", "libmfx"],
+                &["user32", "bcrypt", "ole32", "advapi32", "d3d11", "dxgi"],
+            ),
+        };
     }
     build.compile("ffmpeg_encoder");
     (&["avcodec", "avutil"], &["m"])

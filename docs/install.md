@@ -18,6 +18,8 @@ After you install the service, allow the KVM. See [Allow the KVM](#allow-the-kvm
 
 Run the installer. It installs the service for the current user, in `%LOCALAPPDATA%\IP-KVM OS Services`, and starts it. The service then starts each time you sign in.
 
+The [releases of this fork](https://github.com/romnn/os-services/releases) also have an installer for a computer with an ARM processor. Its tests pass on one of GitHub's computers, but nobody has tried it on a real one yet. There, the service encodes with the hardware encoder that Windows' Media Foundation offers. Without one, the KVM shows its HDMI capture. A KVM cannot update the service on ARM, because the protocol has no package for it.
+
 ## macOS
 
 1. Open the DMG and drag **IP-KVM OS Services** to **Applications**.
@@ -74,7 +76,7 @@ On Linux, the GPU encodes the video with VAAPI (Intel and AMD) or NVENC (NVIDIA)
 
 ### Computers with an ARM processor
 
-The service also runs on 64-bit ARM, such as servers and single-board computers. Its tests pass there on one of GitHub's computers, but nobody has tried it on a real board yet. The [releases](#get-the-installer) have no AppImage for it. [Homebrew](direct.md#with-homebrew) installs it for a connection without a KVM, or [build it](development.md) on such a computer with `cargo xtask docker`.
+The service also runs on 64-bit ARM, such as servers and single-board computers. Its tests pass there on one of GitHub's computers, but nobody has tried it on a real board yet. The [releases of this fork](https://github.com/romnn/os-services/releases) have the AppImage, and [Homebrew](direct.md#with-homebrew) installs it for a connection without a KVM.
 
 An AMD card encodes with VAAPI, and an NVIDIA card with NVENC, as on x86-64. The service does not use the encoders of boards, such as that of a Jetson. There the CPU encodes, if it can read the picture of the display. Drivers such as those for Raspberry Pi, Rockchip and Apple computers may keep the picture in a layout that only the GPU can turn into pixels, and nobody knows yet where that works.
 

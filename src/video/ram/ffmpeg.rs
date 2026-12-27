@@ -172,7 +172,7 @@ impl Drop for FineTimer {
 }
 
 /// The encoders to try, in the order of preference.
-#[cfg(windows)]
+#[cfg(all(windows, not(target_arch = "aarch64")))]
 const CANDIDATES: [&str; 6] = [
     "h264_qsv",
     "hevc_qsv",
@@ -181,6 +181,10 @@ const CANDIDATES: [&str; 6] = [
     "h264_amf",
     "hevc_amf",
 ];
+/// Media Foundation has whichever encoder the processor or the graphics card
+/// comes with.
+#[cfg(all(windows, target_arch = "aarch64"))]
+const CANDIDATES: [&str; 2] = ["h264_mf", "hevc_mf"];
 #[cfg(target_os = "macos")]
 const CANDIDATES: [&str; 2] = ["h264_videotoolbox", "hevc_videotoolbox"];
 

@@ -17,7 +17,7 @@
 //! console; `windows` holds what replaces it, and `--stop` asks from the
 //! command line.
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(windows)]
 mod authenticode;
 #[cfg(target_os = "linux")]
 mod installed;

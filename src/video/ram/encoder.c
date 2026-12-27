@@ -22,8 +22,9 @@ typedef struct ipkvm_encoder {
   AVFrame *upload;
   AVPacket *packet;
   int qsv;
-  // AMF: encode waits for the packet of each frame (see ipkvm_encoder_encode).
-  int amf;
+  // AMF and Media Foundation: encode waits for the packet of each frame (see
+  // ipkvm_encoder_encode).
+  int waits;
   int force_idr;
 } ipkvm_encoder;
 
@@ -57,6 +58,9 @@ static int set_vendor_options(AVCodecContext *c, const char *name) {
     c->strict_std_compliance = FF_COMPLIANCE_UNOFFICIAL;
     return set(options, "async_depth", "1") < 0 || set(options, "forced_idr", "1") < 0 ? -1 : 0;
   }
+  // The hardware encoder, and the rate control that each has to have.
+  if (named(name, "_mf"))
+    return set(options, "hw_encoding", "1") < 0 || set(options, "rate_control", "cbr") < 0 ? -1 : 0;
   if (named(name, "videotoolbox"))
     return set(options, "realtime", "1") < 0 || set(options, "prio_speed", "1") < 0 ||
                    set(options, "allow_sw", "0") < 0
@@ -131,7 +135,7 @@ ipkvm_encoder *ipkvm_encoder_open(const char *name, int width, int height, int f
     goto fail;
   AVCodecContext *c = e->codec;
   e->qsv = named(name, "qsv");
-  e->amf = named(name, "amf");
+  e->waits = named(name, "amf") || named(name, "_mf");
   c->width = width;
   c->height = height;
   c->pix_fmt = AV_PIX_FMT_NV12;
@@ -181,8 +185,8 @@ fail:
 }
 
 // Encodes one NV12 frame and hands each packet the encoder has ready to
-// `packet`; on AMF, up to and including the packet of this frame. Returns 0
-// or a negative AVERROR.
+// `packet`; on AMF and Media Foundation, up to and including the packet of this
+// frame. Returns 0 or a negative AVERROR.
 int ipkvm_encoder_encode(ipkvm_encoder *e, const uint8_t *nv12, int length, int64_t pts,
                          ipkvm_packet_fn packet, void *context) {
   AVFrame *frame = e->frame;
@@ -201,16 +205,16 @@ int ipkvm_encoder_encode(ipkvm_encoder *e, const uint8_t *nv12, int length, int6
   e->force_idr = 0;
   if ((ret = avcodec_send_frame(e->codec, frame)) < 0)
     return ret;
-  // On AMF, the frame's packet is waited for, for up to a second. AMF has
-  // the packet only some time after the frame, and FFmpeg asks it again only
-  // when called again; a frame that left with a later one would add a frame
-  // of latency for as long as the encoder runs. FFmpeg's query waits up to
-  // 1 ms in a driver that supports AMF_VIDEO_ENCODER_QUERY_TIMEOUT; after a
-  // query that returned at once, the loop sleeps 1 ms instead. The other
-  // encoders hand out each packet at once, and VideoToolbox drops frames
-  // under load, which a wait would stall on.
+  // On AMF and Media Foundation, the frame's packet is waited for, for up to a
+  // second. They have the packet only some time after the frame, and FFmpeg
+  // asks them again only when called again; a frame that left with a later one
+  // would add a frame of latency for as long as the encoder runs. FFmpeg's
+  // query waits up to 1 ms in a driver that supports
+  // AMF_VIDEO_ENCODER_QUERY_TIMEOUT; after a query that returned at once, the
+  // loop sleeps 1 ms instead. The other encoders hand out each packet at once,
+  // and VideoToolbox drops frames under load, which a wait would stall on.
   int64_t deadline = av_gettime_relative() + 1000000;
-  int done = !e->amf;
+  int done = !e->waits;
   for (;;) {
     int64_t asked = av_gettime_relative();
     ret = avcodec_receive_packet(e->codec, e->packet);
