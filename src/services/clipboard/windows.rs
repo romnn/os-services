@@ -3,9 +3,11 @@
 
 use super::Checked;
 use clipboard_win::{
-    formats::CF_UNICODETEXT, is_format_avail, raw, register_format, Clipboard, Unicode,
+    count_formats, formats::CF_UNICODETEXT, is_format_avail, raw, register_format, Clipboard,
+    ErrorCode, Unicode,
 };
 use std::{error::Error, thread, time::Duration};
+use windows::Win32::Foundation::{SetLastError, ERROR_SUCCESS};
 
 /// The formats that mark a secret by being there: the one of Windows, and the
 /// older one of KeePass and others, which asks the programs that watch the
@@ -24,6 +26,13 @@ pub fn checked(_: &mut arboard::Clipboard) -> Result<Checked, Box<dyn Error>> {
     let _open = open()?;
     if marked()? {
         return Ok(Checked::Secret);
+    }
+    // SAFETY: this only forgets an earlier error, which would make one of a count of
+    // zero.
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    // Zero as after a start of Windows.
+    if count_formats().ok_or_else(ErrorCode::last_system)? == 0 {
+        return Ok(Checked::Nothing);
     }
     if !is_format_avail(CF_UNICODETEXT) {
         return Ok(Checked::Read(None));
@@ -55,7 +64,7 @@ fn allows(format: u32) -> bool {
 
 /// Opens the clipboard, which only one program at a time can. Another one holds
 /// it for a moment, so this tries as often as arboard does.
-fn open() -> Result<Clipboard, clipboard_win::ErrorCode> {
+fn open() -> Result<Clipboard, ErrorCode> {
     for _ in 0..5 {
         if let Ok(open) = Clipboard::new() {
             return Ok(open);

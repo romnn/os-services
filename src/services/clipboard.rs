@@ -296,7 +296,6 @@ fn serve(requests: mpsc::Receiver<Request>) {
 /// clipboard tools leave them alone.
 enum Checked {
     /// The clipboard holds nothing.
-    #[cfg_attr(windows, expect(dead_code, reason = "Windows does not tell"))]
     Nothing,
     /// A password manager marked the content as secret.
     Secret,
