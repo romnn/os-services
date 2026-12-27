@@ -2,18 +2,22 @@
 //! the sound server can be slow or gone, and the network does not wait.
 //!
 //! The computer's own speakers go on playing. The sound is captured in full
-//! quality (`linux`, `macos`) and sent in Opus (`encoder`).
+//! quality (`linux`, `macos`, `windows`) and sent in Opus (`encoder`).
 
 mod encoder;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
+#[cfg(windows)]
+use windows as platform;
 
 use encoder::Encoder;
 use mio::Waker;

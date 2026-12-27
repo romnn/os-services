@@ -7,8 +7,9 @@
 pub mod annex_b;
 pub mod bitrate;
 mod capture_failure;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod clock;
+#[cfg(any(windows, test))]
+pub mod desktop;
 pub mod display;
 #[cfg(target_os = "linux")]
 pub mod kms;
@@ -162,11 +163,9 @@ pub struct Configured {
 
 /// What one pass of the streaming thread's `Source` did. Each platform's
 /// `Source` has the same methods: `open`, `next`, `reopen`, `close`,
-/// `set_configured`, `keyframe_requested`, `stream_reset`,
-/// `needs_new_capturer` and `renew`.
-// Each platform produces only some of these: a KMS pass is always Idle, and
-// only Windows recovers from an invalidated capturer.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// `set_configured`, `keyframe_requested` and `stream_reset`.
+// A KMS pass is always Idle.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub enum Captured {
     /// A frame went to the worker.
     Frame,
@@ -174,9 +173,6 @@ pub enum Captured {
     Idle,
     /// The display no longer matches the capture: place it again.
     DisplayChanged,
-    /// Windows invalidated the DXGI capture, and capture went on with GDI;
-    /// capture again.
-    Recovered,
 }
 
 /// Paces the KMS streaming thread to the native frame rate. The Windows and

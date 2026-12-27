@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-$name = "IP-KVM OS Services $($identity.User.Value)"
+$name = "$env:OS_SERVICES_TASK $($identity.User.Value)"
 
 # Stops the task and waits for its process to exit, so the installer can
 # replace the executable.
@@ -22,7 +22,7 @@ if ($env:OS_SERVICES_INSTALL -eq '1') {
         Unregister-ScheduledTask -TaskName $name -Confirm:$false
     }
     $user = $identity.Name
-    $action = New-ScheduledTaskAction -Execute $env:OS_SERVICES_EXECUTABLE -Argument '--run'
+    $action = New-ScheduledTaskAction -Execute $env:OS_SERVICES_EXECUTABLE -Argument $env:OS_SERVICES_ARGUMENTS
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `

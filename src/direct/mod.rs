@@ -24,6 +24,8 @@ mod newcomer;
 pub mod permissions;
 #[cfg(target_os = "linux")]
 mod pulse;
+#[cfg(windows)]
+mod screen;
 mod shells;
 mod signaling;
 mod sound;
@@ -32,15 +34,18 @@ mod tests;
 mod video;
 mod viewer;
 
-use mio::{net::UdpSocket, Interest, Poll, Token, Waker};
+#[cfg(windows)]
+use crate::supervisor::Service;
+use mio::{
+    net::{TcpListener, UdpSocket},
+    Events, Interest, Poll, Token, Waker,
+};
 use newcomer::{Admission, Arrival, Line};
-use nix::poll::{PollFd, PollFlags};
 use socket2::Type;
 use std::{
     error::Error,
     io,
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
-    os::fd::AsFd as _,
+    net::{IpAddr, SocketAddr, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -65,6 +70,7 @@ const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 const WAKE: Token = Token(0);
 const PACKETS: Token = Token(1);
 const SIGNALS: Token = Token(2);
+const CALLERS: Token = Token(3);
 
 /// Serves viewers until the process is asked to stop: at `address`, or else at
 /// this computer's address in its tailnet. While that is not there, it waits.
@@ -83,12 +89,30 @@ pub fn run(address: Option<SocketAddr>, terminal: bool) -> Result<(), Box<dyn Er
     let shutdown = Arc::new(AtomicBool::new(false));
     let asked = shutdown.clone();
     ctrlc::set_handler(move || asked.store(true, Ordering::Relaxed))?;
+    #[cfg(windows)]
+    crate::supervisor::windows::watch_stop_requests(Service::Direct { terminal }, &shutdown);
+    // This thread outlives each door: Windows can still hold down what a viewer
+    // released, whatever became of Tailscale. It ends with the last of `inputs`.
+    let (inputs, sessions) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| input::run(sessions));
+        listen(address, terminal, inputs, &shutdown)
+    })
+}
+
+/// Opens the door again and again, and serves the viewers at it, until `shutdown`.
+fn listen(
+    address: Option<SocketAddr>,
+    terminal: bool,
+    inputs: mpsc::Sender<input::Session>,
+    shutdown: &AtomicBool,
+) -> Result<(), Box<dyn Error>> {
     let mut told = String::new();
     while !shutdown.load(Ordering::Relaxed) {
         match Door::open(address) {
             Ok(door) => {
                 told.clear();
-                serve(door, terminal, &shutdown)?;
+                serve(door, terminal, &inputs, shutdown)?;
             }
             Err(error) => {
                 let reason = error.to_string();
@@ -130,9 +154,17 @@ impl Door {
         Ok(Self {
             ip,
             place,
-            listener: listener.into(),
+            listener: TcpListener::from_std(listener.into()),
             udp: UdpSocket::from_std(udp.into()),
         })
+    }
+
+    /// What tells that a connection waits.
+    fn callers(&mut self) -> io::Result<Poll> {
+        let poll = Poll::new()?;
+        poll.registry()
+            .register(&mut self.listener, CALLERS, Interest::READABLE)?;
+        Ok(poll)
     }
 
     /// Whether viewers still get here. A socket stays bound to the interface
@@ -145,27 +177,31 @@ impl Door {
 /// Serves one viewer after another until `shutdown`, or until the door is
 /// closed. A new viewer replaces the one before once it has made an offer that
 /// can be fulfilled: that is mostly the same one, back from a connection it lost.
-fn serve(mut door: Door, terminal: bool, shutdown: &AtomicBool) -> Result<(), Box<dyn Error>> {
+fn serve(
+    mut door: Door,
+    terminal: bool,
+    inputs: &mpsc::Sender<input::Session>,
+    shutdown: &AtomicBool,
+) -> Result<(), Box<dyn Error>> {
     let mut poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
     poll.registry()
         .register(&mut door.udp, PACKETS, Interest::READABLE)?;
+    let callers = door.callers()?;
     let (sender, arrivals) = mpsc::sync_channel(MOST_NEWCOMERS);
     // The scope ends once the threads have: `threads` is gone by then, and
-    // with it the last capture and every key that is held.
+    // with it the last capture.
     let (streams, wanted) = mpsc::channel();
-    let (inputs, controlled) = mpsc::channel();
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
     thread::scope(|scope| {
-        scope.spawn(|| accept(&door, sender, &waker, shutdown));
+        scope.spawn(|| accept(&door, callers, sender, &waker, shutdown));
         scope.spawn(|| video::run(wanted, &waker));
-        scope.spawn(|| input::run(controlled, &waker));
         scope.spawn(|| clipboard::run(shared, &waker));
         scope.spawn(|| files::run(received, &waker));
         let threads = Threads {
             streams,
-            inputs,
+            inputs: inputs.clone(),
             clipboards,
             files,
             sounds: sound::start(scope, &waker),
@@ -206,6 +242,7 @@ fn serve_viewers(
 /// up the viewers after it.
 fn accept(
     door: &Door,
+    mut callers: Poll,
     viewers: mpsc::SyncSender<Arrival>,
     waker: &Arc<Waker>,
     shutdown: &AtomicBool,
@@ -214,7 +251,7 @@ fn accept(
     // Each connection gets a clone. This one counts for none.
     let admission = Admission::default();
     while !shutdown.load(Ordering::Relaxed) && door.is_open() {
-        let stream = match next_connection(&door.listener) {
+        let stream = match next_connection(&door.listener, &mut callers) {
             Ok(stream) => stream,
             Err(error) if matches!(error.kind(), Interrupted | WouldBlock) => continue,
             Err(error) => {
@@ -230,7 +267,7 @@ fn accept(
             continue;
         }
         let (admission, viewers, waker) = (admission.clone(), viewers.clone(), waker.clone());
-        let started = admit(stream).and_then(|(line, peer)| {
+        let started = admit(stream, &door.place).and_then(|(line, peer)| {
             let greet = move || match newcomer::greet(line, peer, admission) {
                 Ok(Some(arrival)) => {
                     // There is room for all that are admitted. The service ends
@@ -250,17 +287,22 @@ fn accept(
 }
 
 /// Waits for the next connection, until it is time to look for a shutdown.
-/// macOS ignores the listener's read timeout during `accept`.
-fn next_connection(listener: &TcpListener) -> io::Result<TcpStream> {
-    let mut ready = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
-    nix::poll::poll(&mut ready, SHUTDOWN_POLL.as_millis() as u16)?;
-    Ok(listener.accept()?.0)
+fn next_connection(listener: &TcpListener, callers: &mut Poll) -> io::Result<TcpStream> {
+    // `callers` tells only of what comes after a look that found nothing.
+    let (stream, _) = match listener.accept() {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            callers.poll(&mut Events::with_capacity(1), Some(SHUTDOWN_POLL))?;
+            listener.accept()?
+        }
+        accepted => accepted?,
+    };
+    Ok(stream.into())
 }
 
 /// Passes on a connection from a computer that may connect, and its address.
-fn admit(stream: TcpStream) -> Result<(Line, IpAddr), Box<dyn Error>> {
+fn admit(stream: TcpStream, place: &access::Place) -> Result<(Line, IpAddr), Box<dyn Error>> {
     let peer = stream.peer_addr()?.ip();
-    if !access::may_connect(peer, stream.local_addr()?.ip()) {
+    if !place.takes(peer)? {
         return Err(format!("{peer} is not another computer of the tailnet").into());
     }
     Ok((Line::new(stream, newcomer::PATIENCE)?, peer))

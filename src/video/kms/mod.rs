@@ -595,7 +595,11 @@ impl Source {
         Ok(Captured::Idle)
     }
 
-    pub fn reopen(&mut self, _display: Display) -> Result<(), Box<dyn Error>> {
+    pub fn reopen(
+        &mut self,
+        _display: Display,
+        _configured: &Configured,
+    ) -> Result<(), Box<dyn Error>> {
         Ok(())
     }
 
@@ -610,14 +614,6 @@ impl Source {
     }
 
     pub fn stream_reset(&mut self) -> Result<(), Box<dyn Error>> {
-        Ok(())
-    }
-
-    pub fn needs_new_capturer(&self) -> bool {
-        false
-    }
-
-    pub fn renew(&mut self, _display: Display) -> Result<(), Box<dyn Error>> {
         Ok(())
     }
 }

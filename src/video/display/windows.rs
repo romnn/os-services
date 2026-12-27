@@ -7,7 +7,6 @@ use winapi::{
     shared::{
         dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IID_IDXGIFactory1},
         dxgi1_2::IDXGIOutput1,
-        dxgitype::DXGI_MODE_ROTATION,
         minwindef::FALSE,
         winerror::S_OK,
     },
@@ -71,7 +70,6 @@ impl<T: Interface> Drop for Com<T> {
 pub struct Output {
     pub adapter: Com<IDXGIAdapter1>,
     pub output: Com<IDXGIOutput1>,
-    pub rotation: DXGI_MODE_ROTATION,
 }
 
 pub struct Display {
@@ -106,11 +104,6 @@ impl Display {
 
     pub fn name(&self) -> String {
         self.name.clone()
-    }
-
-    /// The GDI device name with its terminating NUL, for GDI calls.
-    pub fn wide_name(&self) -> Vec<u16> {
-        self.name.encode_utf16().chain([0]).collect()
     }
 
     pub fn width(&self) -> usize {
@@ -178,7 +171,6 @@ fn dxgi_displays() -> io::Result<Vec<Display>> {
                 dxgi: Some(Output {
                     adapter: adapter.clone(),
                     output,
-                    rotation: desc.Rotation,
                 }),
             });
         }

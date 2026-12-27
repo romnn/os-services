@@ -2,16 +2,14 @@
 //! ScreenCaptureKit hands over each change of the screen with the pointer in
 //! it, and VideoToolbox encodes the newest.
 
-use super::{Capture, Failure, Picture, FPS};
+use super::{
+    encoder::{failed, Encoder, REPEAT},
+    Capture, Failure, Picture, FPS,
+};
 use crate::direct::permissions;
 use crate::macos::screen_capture::{Next, ScreenCapture};
 use crate::protocol::VideoCodec;
-use crate::video::{
-    clock::now_us,
-    display::Display,
-    ram::{self, VideoEncoder},
-    QualityTarget,
-};
+use crate::video::display::Display;
 use core_foundation::{
     base::TCFType as _,
     string::{CFString, CFStringRef},
@@ -22,11 +20,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How often a still screen is sent again, which makes it sharper.
-const REPEAT: Duration = Duration::from_millis(250);
-/// How long the encoder has for a picture before it gets the same one again, for
-/// a viewer that needs a keyframe.
-const FRAME: Duration = Duration::from_micros(1_000_000 / FPS as u64);
 /// How often to keep the display on, and to look whether it is still the one to
 /// show, in the same size.
 const LOOK: Duration = Duration::from_secs(1);
@@ -54,10 +47,6 @@ pub struct Source {
 }
 
 impl Source {
-    pub fn new(display: &Display) -> Self {
-        Self { id: display.id() }
-    }
-
     /// The tests only tell one display from another.
     #[cfg(test)]
     pub fn numbered(id: u32) -> Self {
@@ -70,7 +59,7 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
     permissions::screen().map_err(Failure::Fatal)?;
     let mut power = Power::default();
     let (display, size) = power.turn_on().map_err(Failure::Fatal)?;
-    let (encoder, encoder_name) = open_encoder(codec, size, kbps).map_err(Failure::NoEncoder)?;
+    let encoder = Encoder::open(codec, size, FPS as u64, kbps)?;
     let (width, height) = size;
     let screen = ScreenCapture::start(display.id(), width, height, FPS as u64).map_err(failed)?;
     let capture = Screen {
@@ -79,16 +68,10 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
         screen,
         power,
         encoder,
-        encoder_name,
         nv12: Vec::new(),
-        submitted_us: now_us(),
         next_look: Instant::now() + LOOK,
     };
     Ok((display, capture))
-}
-
-fn failed(error: impl ToString) -> Failure {
-    Failure::Fatal(error.to_string())
 }
 
 /// The display to show now.
@@ -97,40 +80,15 @@ fn display() -> Result<Display, String> {
     super::choose(displays).ok_or_else(|| "no display shows a picture".into())
 }
 
-fn open_encoder(
-    codec: VideoCodec,
-    size: (usize, usize),
-    kbps: i32,
-) -> Result<(VideoEncoder, String), String> {
-    let codecs = ram::probe().map_err(|error| error.to_string())?;
-    let name = match codec {
-        VideoCodec::H264 => Some(codecs.h264.clone()),
-        VideoCodec::H265 => codecs.h265.clone(),
-    };
-    let name = name.ok_or("the Mac has no H.265 encoder")?;
-    let quality = QualityTarget {
-        max_fps: Some(FPS as u64),
-        ..QualityTarget::default()
-    };
-    let opened = codecs.open(codec, size, quality);
-    let mut encoder = opened.map_err(|error| error.to_string())?;
-    // `quality` would allow no more than four times the default for a KVM.
-    encoder.set_bitrate(kbps as u32);
-    Ok((encoder, name))
-}
-
 /// An open capture of a display, and its encoder.
 struct Screen {
     display_id: CGDirectDisplayID,
     size: (usize, usize),
     screen: ScreenCapture,
     power: Power,
-    encoder: VideoEncoder,
-    encoder_name: String,
+    encoder: Encoder,
     /// The last picture as the encoder takes it; empty before the first.
     nv12: Vec<u8>,
-    /// When the encoder last got a picture, whether it dropped that or not.
-    submitted_us: u64,
     next_look: Instant,
 }
 
@@ -139,12 +97,18 @@ impl Capture for Screen {
         self.size
     }
 
+    fn source(&self) -> Source {
+        Source {
+            id: self.display_id,
+        }
+    }
+
     fn encoder_name(&self) -> String {
-        self.encoder_name.clone()
+        self.encoder.name()
     }
 
     fn set_rate(&mut self, kbps: i32) -> bool {
-        self.encoder.set_bitrate(kbps as u32);
+        self.encoder.set_rate(kbps);
         true
     }
 
@@ -152,17 +116,13 @@ impl Capture for Screen {
         self.look().map_err(Failure::Changed)?;
         let began = !self.nv12.is_empty();
         let wait = if began {
-            // A viewer that needs a keyframe sees nothing until it comes.
-            let often = keyframe || self.encoder.takes_idle();
-            let pause = if often { FRAME } else { REPEAT };
-            let since = now_us().saturating_sub(self.submitted_us);
-            pause.saturating_sub(Duration::from_micros(since))
+            self.encoder.due_in(keyframe)
         } else {
             REPEAT
         };
         let still = match self.screen.next(wait) {
             Next::Frame(frame) => {
-                let layout = self.encoder.nv12_layout();
+                let layout = self.encoder.layout();
                 frame.copy_into(&mut self.nv12, &layout).map_err(failed)?;
                 false
             }
@@ -170,23 +130,9 @@ impl Capture for Screen {
             Next::Idle => return Ok(()),
             Next::Stopped(reason) => return Err(Failure::Fatal(reason)),
         };
-        if keyframe {
-            self.encoder.request_keyframe();
-        }
-        // VideoToolbox takes no two pictures with the same time, which is in
-        // milliseconds.
-        self.submitted_us = now_us().max(self.submitted_us + 1_000);
-        let nv12 = Some(&self.nv12[..]).filter(|_| !(still && self.encoder.takes_idle()));
-        let encoded = self.encoder.encode(nv12, self.submitted_us as i64 / 1_000);
-        // There is no packet when the encoder drops the picture, as it may.
-        for packet in encoded.map_err(failed)? {
-            pictures.push(Picture {
-                data: packet.data,
-                keyframe: packet.key,
-                captured_us: self.submitted_us,
-            });
-        }
-        Ok(())
+        let nv12 = Some(&self.nv12[..]).filter(|_| !(still && self.encoder.keeps_picture()));
+        // VideoToolbox may drop the picture.
+        self.encoder.encode(nv12, keyframe, pictures)
     }
 }
 

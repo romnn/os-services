@@ -55,21 +55,25 @@ impl Source {
             sent: false,
             schedule: Schedule::default(),
         };
-        source.reopen(display)?;
+        source.reopen(display, configured)?;
         Ok(source)
     }
 
     /// Captures the display afresh: one that came back after an EDID swap,
     /// or the same one for a new encoder.
-    pub fn reopen(&mut self, display: Display) -> Result<(), Box<dyn Error>> {
+    pub fn reopen(
+        &mut self,
+        display: Display,
+        configured: &Configured,
+    ) -> Result<(), Box<dyn Error>> {
         self.close();
+        self.set_configured(configured);
         self.capture = Some(ScreenCapture::start(
             display.id(),
             self.layout.width,
             self.layout.height,
             FPS,
         )?);
-        self.restart();
         Ok(())
     }
 
@@ -179,13 +183,5 @@ impl Source {
     pub fn stream_reset(&mut self) -> Result<(), Box<dyn Error>> {
         self.owed = true;
         Ok(())
-    }
-
-    pub fn needs_new_capturer(&self) -> bool {
-        false
-    }
-
-    pub fn renew(&mut self, display: Display) -> Result<(), Box<dyn Error>> {
-        self.reopen(display)
     }
 }

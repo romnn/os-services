@@ -4,9 +4,10 @@
 //! Two things reach the running sender instead, and each sets the flag that
 //! ends the session cleanly:
 //!
-//! - A named event, which `--stop` sets. The event is global, so a command
-//!   in another Windows session, such as an SSH login, finds it, and its
-//!   name ends in the user's ID, as the scheduled task's name does.
+//! - A named event, which `--stop` sets. Each service has its own. The event
+//!   is global, so a command in another Windows session, such as an SSH
+//!   login, finds it, and its name ends in the user's ID, as the scheduled
+//!   task's name does.
 //!   Every account can create a global event, so the sender uses only an
 //!   event that its own account made.
 //! - A window that is never shown. Task Scheduler ends a task by sending
@@ -20,6 +21,7 @@
 //! child process and starts it again after a failure (see `keep`). The
 //! sender is in a job that ends it when the keeper exits (see `sender_job`).
 
+use super::Service;
 use std::{
     cell::RefCell,
     io,
@@ -101,18 +103,19 @@ pub fn task_process_id() -> u32 {
 
 /// Keeps the sender running until it ends successfully or this process is
 /// asked to stop (see `keep_running`).
-pub fn keep() {
+pub fn keep(service: Service) {
     let shutdown = Arc::new(AtomicBool::new(false));
-    watch_stop_requests(&shutdown);
+    watch_stop_requests(service, &shutdown);
+    let log = |line: &str| super::append_to_log(service, line);
     let job = sender_job();
     if let Err(error) = &job {
-        super::append_to_log(&format!(
+        log(&format!(
             "a service that does not stop can outlive its task: {error}"
         ));
     }
     let start = || {
         let sender = Command::new(std::env::current_exe()?)
-            .arg("--run")
+            .args(service.task_arguments())
             .env(KEPT, std::process::id().to_string())
             .spawn()?;
         if let Ok(job) = &job {
@@ -120,7 +123,7 @@ pub fn keep() {
         }
         Ok(sender)
     };
-    keep_running(start, &shutdown, super::append_to_log);
+    keep_running(service, start, &shutdown, log);
 }
 
 /// A job that ends the sender when the keeper exits. Task Scheduler ends
@@ -156,9 +159,14 @@ fn sender_job() -> io::Result<Handle> {
 /// until it ends successfully or `shutdown` is set. The sender ends
 /// successfully after a stop request, at a sign-out, and for an update,
 /// whose script starts the task again.
-fn keep_running(start: impl Fn() -> io::Result<Child>, shutdown: &AtomicBool, log: impl Fn(&str)) {
+fn keep_running(
+    service: Service,
+    start: impl Fn() -> io::Result<Child>,
+    shutdown: &AtomicBool,
+    log: impl Fn(&str),
+) {
     loop {
-        let ended = start().and_then(|sender| wait_for_sender(sender, shutdown));
+        let ended = start().and_then(|sender| wait_for_sender(service, sender, shutdown));
         if shutdown.load(Ordering::Relaxed) {
             return;
         }
@@ -180,7 +188,11 @@ fn keep_running(start: impl Fn() -> io::Result<Child>, shutdown: &AtomicBool, lo
 /// Waits until the sender ends. A stop request can reach the keeper alone,
 /// for example through its window, so the keeper passes the request on
 /// with the stop event.
-fn wait_for_sender(mut sender: Child, shutdown: &AtomicBool) -> io::Result<ExitStatus> {
+fn wait_for_sender(
+    service: Service,
+    mut sender: Child,
+    shutdown: &AtomicBool,
+) -> io::Result<ExitStatus> {
     let mut asked = false;
     loop {
         if let Some(status) = sender.try_wait()? {
@@ -190,7 +202,7 @@ fn wait_for_sender(mut sender: Child, shutdown: &AtomicBool) -> io::Result<ExitS
             asked = true;
             // Without the event, the sender ends with the task or the
             // session, as it does without a keeper.
-            let _ = stop_event_name().and_then(|name| request_stop(&name));
+            let _ = stop_event_name(service).and_then(|name| request_stop(&name));
         }
         thread::sleep(KEEPER_POLL);
     }
@@ -216,8 +228,8 @@ fn wide(text: &str) -> Vec<u16> {
 /// Scheduler ending the task, or by a sign-out or shutdown. The event and
 /// the window work without each other, so when one cannot be made, the
 /// other still takes its requests.
-pub fn watch_stop_requests(shutdown: &Arc<AtomicBool>) {
-    match stop_event_name().and_then(|name| create_event(&name)) {
+pub fn watch_stop_requests(service: Service, shutdown: &Arc<AtomicBool>) {
+    match stop_event_name(service).and_then(|name| create_event(&name)) {
         Ok(event) => watch_stop_event(event, shutdown.clone()),
         Err(error) => eprintln!("ipkvm-os-services: --stop cannot reach this service: {error}"),
     }
@@ -231,8 +243,8 @@ pub fn watch_stop_requests(shutdown: &Arc<AtomicBool>) {
 
 /// Asks this user's running sender to end its session and exit, and waits
 /// until it has exited. Succeeds at once when no sender runs.
-pub fn stop_sender() -> Result<(), Box<dyn std::error::Error>> {
-    let name = stop_event_name()?;
+pub fn stop_sender(service: Service) -> Result<(), Box<dyn std::error::Error>> {
+    let name = stop_event_name(service)?;
     if request_stop(&name)? && !wait_until_gone(&name, STOP_TIMEOUT)? {
         return Err(format!(
             "the running service did not stop within {} seconds",
@@ -244,9 +256,13 @@ pub fn stop_sender() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The name of the stop event of this user's sender.
-fn stop_event_name() -> io::Result<Vec<u16>> {
+fn stop_event_name(service: Service) -> io::Result<Vec<u16>> {
+    let kind = match service {
+        Service::Kvm => "",
+        Service::Direct { .. } => "direct-",
+    };
     Ok(wide(&format!(
-        "Global\\ipkvm-os-services-stop-{}",
+        "Global\\ipkvm-os-services-{kind}stop-{}",
         user_sid()?
     )))
 }
@@ -521,6 +537,7 @@ mod tests {
         let lines = RefCell::new(Vec::new());
         let began = Instant::now();
         keep_running(
+            Service::Kvm,
             || {
                 starts.set(starts.get() + 1);
                 exits_with(if starts.get() == 1 { 5 } else { 0 }).spawn()
@@ -563,6 +580,7 @@ mod tests {
         let starts = std::cell::Cell::new(0);
         let shutdown = AtomicBool::new(false);
         keep_running(
+            Service::Kvm,
             || {
                 starts.set(starts.get() + 1);
                 // A second start would be the defect; it ends the keeper,
@@ -648,7 +666,7 @@ mod tests {
 
     #[test]
     fn the_stop_event_is_named_after_the_user() {
-        let name = String::from_utf16(&stop_event_name().unwrap()).unwrap();
+        let name = String::from_utf16(&stop_event_name(Service::Kvm).unwrap()).unwrap();
         let sid = name
             .strip_prefix("Global\\ipkvm-os-services-stop-S-1-")
             .and_then(|rest| rest.strip_suffix('\0'))

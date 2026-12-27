@@ -3,22 +3,23 @@
 //! So the service listens only at the computer's address in it. An address
 //! proves nothing: Linux takes packets for it on every interface, and a
 //! computer on the local network can send from any address. What keeps those
-//! out is with each system (`linux`, `macos`).
+//! out is with each system (`linux`, `macos`, `windows`).
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
+#[cfg(windows)]
+use windows as platform;
 
-use nix::{
-    ifaddrs::{getifaddrs, InterfaceAddress},
-    net::if_::if_nametoindex,
-};
+use if_addrs::get_if_addrs;
 use socket2::{Domain, Socket, Type};
 use std::{
     io,
@@ -66,6 +67,20 @@ struct Interface {
     number: u32,
 }
 
+impl Place {
+    /// Whether a connection from `peer` that arrived here is taken.
+    pub fn takes(&self, peer: IpAddr) -> io::Result<bool> {
+        // Elsewhere the socket itself keeps to the interface.
+        #[cfg(windows)]
+        if let Some(interface) = &self.interface {
+            if !platform::leads_through(interface, peer)? {
+                return Ok(false);
+            }
+        }
+        Ok(may_connect(peer, self.ip))
+    }
+}
+
 /// The place at `ip`, or else at this computer's address in its tailnet.
 pub fn place(ip: Option<IpAddr>) -> io::Result<Place> {
     if let Some(ip) = ip.filter(IpAddr::is_loopback) {
@@ -73,31 +88,32 @@ pub fn place(ip: Option<IpAddr>) -> io::Result<Place> {
         return Ok(Place { ip, interface });
     }
     let waiting = || io::Error::other("waiting for Tailscale");
-    let name = platform::interface()?.ok_or_else(waiting)?;
-    let ip = getifaddrs()?
-        .filter(|interface| interface.interface_name == name)
-        .filter_map(|interface| address(&interface))
-        .filter(|own| in_tailnet(*own) && ip.is_none_or(|ip| ip == *own))
+    // The system's list has an entry for each address of an interface.
+    let addresses = get_if_addrs()?;
+    let tailscale = addresses.iter().find(|own| platform::is_tailscale(own));
+    let name = &tailscale.ok_or_else(waiting)?.name;
+    let own = addresses
+        .iter()
+        .filter(|own| own.name == *name && in_tailnet(own.ip()))
+        .filter(|own| ip.is_none_or(|ip| ip == own.ip()))
         // People know the IPv4 address.
-        .min_by_key(IpAddr::is_ipv6)
+        .min_by_key(|own| own.ip().is_ipv6())
         .ok_or_else(waiting)?;
-    let number = if_nametoindex(name.as_str())?;
-    let interface = Some(Interface { name, number });
-    Ok(Place { ip, interface })
-}
-
-/// The IP address in an entry of the system's list, which has one for each
-/// address of an interface, and others.
-fn address(interface: &InterfaceAddress) -> Option<IpAddr> {
-    let address = interface.address?;
-    let v4 = address.as_sockaddr_in().map(|v4| v4.ip().into());
-    v4.or_else(|| Some(address.as_sockaddr_in6()?.ip().into()))
+    let interface = Interface {
+        name: name.clone(),
+        number: own.index.ok_or_else(waiting)?,
+    };
+    Ok(Place {
+        ip: own.ip(),
+        interface: Some(interface),
+    })
 }
 
 /// Binds a socket for the tailnet, or, at a loopback address, for this computer.
 pub fn bind(place: &Place, port: u16, kind: Type) -> io::Result<Socket> {
     let address = SocketAddr::new(place.ip, port);
     let socket = Socket::new(Domain::for_address(address), kind, None)?;
+    #[cfg(unix)]
     if let Some(interface) = &place.interface {
         platform::keep_to(&socket, interface, place.ip).map_err(|error| {
             let name = &interface.name;
@@ -105,7 +121,10 @@ pub fn bind(place: &Place, port: u16, kind: Type) -> io::Result<Socket> {
         })?;
     }
     // A service that starts again gets its port back at once.
+    #[cfg(unix)]
     socket.set_reuse_address(kind == Type::STREAM)?;
+    #[cfg(windows)]
+    platform::claim_port(&socket, kind)?;
     socket.bind(&address.into())?;
     Ok(socket)
 }
@@ -113,7 +132,7 @@ pub fn bind(place: &Place, port: u16, kind: Type) -> io::Result<Socket> {
 /// Whether a connection from `peer` to `local` is taken. Another user of
 /// this computer reaches its tailnet address too, and comes from that same
 /// address, so that is refused.
-pub fn may_connect(peer: IpAddr, local: IpAddr) -> bool {
+fn may_connect(peer: IpAddr, local: IpAddr) -> bool {
     if local.is_loopback() {
         return peer.is_loopback();
     }

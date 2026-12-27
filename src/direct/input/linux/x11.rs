@@ -237,16 +237,13 @@ mod tests {
     const A: u8 = 0x04;
     const SHIFT: u8 = 0xE1;
 
-    fn desktop(name: &str) -> Desktop {
-        Desktop::new(Box::new(XServer::open(Some(name)).unwrap()))
-    }
-
     #[test]
     #[ignore = "takes over the X server that IPKVM_TEST_DISPLAY names"]
     fn the_x_server_gets_what_the_viewer_does() {
         let name = std::env::var("IPKVM_TEST_DISPLAY").unwrap();
         let observer = Observer::open(&name);
-        let mut desktop = desktop(&name);
+        let mut server = XServer::open(Some(&name)).unwrap();
+        let mut desktop = Desktop::new(&mut server);
         check_keys(&observer, &mut desktop);
         check_mouse(&observer, &name);
         check_grab(&observer, &mut desktop);
@@ -338,10 +335,13 @@ mod tests {
     /// server can see either first, so one time proves nothing.
     fn check_end(observer: &Observer, name: &str) {
         for _ in 0..50 {
-            let (input, session) = Input::new();
             let (_poll, waker) = waker();
+            let (input, session) = Input::new(waker);
             thread::scope(|scope| {
-                scope.spawn(move || session.control(desktop(name), &waker).unwrap());
+                scope.spawn(move || {
+                    let mut server = XServer::open(Some(name)).unwrap();
+                    session.control(Desktop::new(&mut server)).unwrap();
+                });
                 input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
                 observer.expect("+50");
                 drop(input);

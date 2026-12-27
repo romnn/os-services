@@ -1,4 +1,5 @@
-//! macOS lets only a driver that an administrator installs add a microphone.
+//! macOS and Windows let only a driver that an administrator installs add a
+//! microphone.
 
 use super::Microphones;
 use mio::Waker;

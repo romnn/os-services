@@ -113,6 +113,13 @@ enum Inner {
     Software(SoftwareCodec),
 }
 
+/// What a viewer decodes at once: a picture.
+pub struct AccessUnit {
+    pub data: Vec<u8>,
+    pub idr: bool,
+    pub has_parameter_sets: bool,
+}
+
 pub struct VideoEncoder {
     inner: Inner,
     codec: VideoCodec,
@@ -120,9 +127,6 @@ pub struct VideoEncoder {
     pub default_kbps: u32,
     first: bool,
     parameter_sets: Vec<u8>,
-    /// An IDR with its parameter sets prepended; reused so a keyframe costs
-    /// no allocation.
-    repeated: Vec<u8>,
     pub last_encode: Duration,
     #[cfg(windows)]
     _timer: ffmpeg::FineTimer,
@@ -156,7 +160,6 @@ impl VideoEncoder {
             default_kbps,
             first: true,
             parameter_sets: Vec::new(),
-            repeated: Vec::new(),
             last_encode: Duration::ZERO,
             #[cfg(windows)]
             _timer: ffmpeg::FineTimer::start(),
@@ -231,46 +234,38 @@ impl VideoEncoder {
         capture_us: u64,
     ) -> Result<(usize, bool), WorkerFailure> {
         let (mut bytes, mut keyframe) = (0, false);
-        for Packet { data: unit, .. } in packets {
-            if !is_annex_b(&unit) {
-                return Err(wire.fail("the encoder wrote a packet without start codes"));
-            }
-            let idr = unit_has_idr(self.codec, &unit);
-            let has_parameter_sets = unit_has_parameter_sets(self.codec, &unit);
-            let unit = self.with_parameter_sets(&unit, idr, has_parameter_sets, wire)?;
-            wire.write_access_unit(unit, capture_us, idr, has_parameter_sets || idr)?;
-            bytes += unit.len();
-            keyframe |= idr;
+        for packet in packets {
+            let unit = self.unit(packet).map_err(|reason| wire.fail(reason))?;
+            wire.write_access_unit(&unit.data, capture_us, unit.idr, unit.has_parameter_sets)?;
+            bytes += unit.data.len();
+            keyframe |= unit.idr;
         }
         Ok((bytes, keyframe))
     }
 
-    /// The unit to send: the first one must be an IDR with parameter sets,
-    /// which are kept and prepended to every later IDR that lacks them.
-    fn with_parameter_sets<'a>(
-        &'a mut self,
-        unit: &'a [u8],
-        idr: bool,
-        has_parameter_sets: bool,
-        wire: &Wire,
-    ) -> Result<&'a [u8], WorkerFailure> {
+    /// The unit to send for a packet: the first one must be an IDR with parameter
+    /// sets, which are kept and prepended to every later IDR that lacks them.
+    pub fn unit(&mut self, packet: Packet) -> Result<AccessUnit, &'static str> {
+        let mut data = packet.data;
+        if !is_annex_b(&data) {
+            return Err("the encoder wrote a packet without start codes");
+        }
+        let idr = unit_has_idr(self.codec, &data);
+        let has_parameter_sets = unit_has_parameter_sets(self.codec, &data);
         if self.first {
             if !has_parameter_sets || !idr {
-                return Err(
-                    wire.fail("first access unit does not contain parameter sets and an IDR")
-                );
+                return Err("first access unit does not contain parameter sets and an IDR");
             }
-            self.parameter_sets = extract_parameter_sets(self.codec, unit);
+            self.parameter_sets = extract_parameter_sets(self.codec, &data);
             self.first = false;
-            return Ok(unit);
+        } else if idr && !has_parameter_sets {
+            data = [&self.parameter_sets[..], &data].concat();
         }
-        if !idr || has_parameter_sets {
-            return Ok(unit);
-        }
-        self.repeated.clear();
-        self.repeated.extend_from_slice(&self.parameter_sets);
-        self.repeated.extend_from_slice(unit);
-        Ok(&self.repeated)
+        Ok(AccessUnit {
+            data,
+            idr,
+            has_parameter_sets: has_parameter_sets || idr,
+        })
     }
 }
 
