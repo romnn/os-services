@@ -602,7 +602,7 @@ The terminal service runs shells on the target for the terminal in the browser. 
 
 ## File service
 
-The file service sends files from the browser to the target. The sender writes them to the user's Downloads folder, or to the home folder if there is no Downloads folder. The KVM forwards the bytes and keeps no copy.
+The file service sends files from the browser to the target. The sender writes them to the user's Downloads folder, and creates it if there is none. The KVM forwards the bytes and keeps no copy.
 
 | Kind | Message | Direction | Payload |
 |---:|---|---|---|
