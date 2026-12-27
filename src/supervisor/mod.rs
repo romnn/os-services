@@ -393,15 +393,17 @@ mod platform {
         if enable {
             register(&registration)?;
             // Without the desktop's variables it would have no keyboard and
-            // mouse, and the sign-in does not start it a second time. One that
-            // runs has them already.
+            // mouse, and the sign-in does not start it a second time.
             let runs = |unit| run("systemctl", &["--user", "--quiet", "is-active", unit]).is_ok();
             let desktop = in_desktop() || runs("graphical-session.target");
             if desktop || runs(registration.service.unit()) {
                 start(registration.service)?;
-                println!("the service runs");
+                println!("the service was started");
             } else {
-                println!("the service starts when you sign in to the desktop");
+                println!(
+                    "the service starts when you sign in to the desktop; a window manager alone, \
+                     such as sway or i3, may need this command in its configuration"
+                );
             }
             return Ok(());
         }
@@ -573,13 +575,19 @@ mod platform {
         !named("SSH_CONNECTION") && (named("DISPLAY") || named("WAYLAND_DISPLAY"))
     }
 
-    /// Restarts the service, with the desktop's variables if this program has
-    /// them. Those that systemd has already stay otherwise.
+    /// Restarts the service. If this program runs in the desktop, systemd gets
+    /// that one's variables first, and forgets those of an earlier desktop.
     fn start(service: Service) -> Result<(), Box<dyn Error>> {
         if in_desktop() {
-            let mut args = vec!["--user", "import-environment"];
-            args.extend(unit_files::SESSION_VARIABLES);
-            run("systemctl", &args)?;
+            for name in unit_files::SESSION_VARIABLES {
+                let has = std::env::var_os(name).is_some();
+                let change = if has {
+                    "import-environment"
+                } else {
+                    "unset-environment"
+                };
+                run("systemctl", &["--user", change, name])?;
+            }
         }
         run("systemctl", &["--user", "restart", service.unit()]).map_err(Into::into)
     }
