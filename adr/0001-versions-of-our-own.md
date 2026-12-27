@@ -40,5 +40,5 @@ The service sends its version in its first message and compares nothing itself.
 
 ## References
 
-- `.bumpversion.toml`, `CHANGELOG.md` and `.github/workflows/homebrew.yml`
+- `.bumpversion.toml`, `CHANGELOG.md` and `.github/workflows/release.yml`
 - `SENDER_VERSION` in `src/protocol/mod.rs`, sent by `src/direct/signaling.rs`

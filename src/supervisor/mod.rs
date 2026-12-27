@@ -678,7 +678,8 @@ mod platform {
         let plist = agents.join(format!("{label}.plist"));
         let domain = format!("gui/{}", unsafe { libc::getuid() });
         let target = format!("{domain}/{label}");
-        let executable = std::env::current_exe()?;
+        // The program can be started through a link, as Homebrew makes one.
+        let executable = std::env::current_exe()?.canonicalize()?;
         let path = executable.to_string_lossy();
         // An app opened from the DMG, or from a download folder that macOS
         // runs from a random path, is gone after the next restart.
@@ -688,6 +689,11 @@ mod platform {
                     .into(),
             );
         }
+        // In a shell that a viewer opened, the service that ends takes the
+        // terminal with it, but not this process before the new one starts.
+        //
+        // SAFETY: this only makes the process ignore the signal.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
         unload(&target)?;
         if !enable {
             if plist.exists() {

@@ -1,56 +1,87 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
-# Releases the Linux program for Homebrew. It packs the files of the AppImage
-# in dist/, so both have the same program, libraries and notices. To try it:
-#   rm -rf dist && cargo xtask docker
+# Releases what the jobs of build.yml made, for every system at once. To try it,
+# put the artifacts of a run of build.yml into dist/, each in a folder of its
+# name, and run:
 #   goreleaser release --snapshot --clean
 version: 2
 project_name: os-services
-# dist/ holds the AppImage.
+# dist/ holds the artifacts.
 dist: target/goreleaser
 
 before:
   hooks:
-    - packaging/linux/homebrew.sh
+    - packaging/release.sh
 
+# The programs are built already. The hook puts the command of each system where
+# Cargo would, which on macOS is a link into the app, and the rest into tree/.
 builds:
   - builder: rust
-    # The program finds its other files in ../lib.
     binary: bin/ipkvm-os-services
-    targets: [x86_64-unknown-linux-gnu]
-    # The program is built already, and the hook put it where Cargo would.
+    targets:
+      - x86_64-unknown-linux-gnu
+      - aarch64-unknown-linux-gnu
+      - x86_64-apple-darwin
+      - aarch64-apple-darwin
     tool: "true"
     flags: [--package=ipkvm-os-services]
 
 archives:
-  - files:
-      - LICENSE
-      - src: target/x86_64-unknown-linux-gnu/release/squashfs-root/usr/lib
-        dst: lib
-      - src: target/x86_64-unknown-linux-gnu/release/squashfs-root/usr/share/doc
-        dst: share/doc
+  # Fixed times for what GoReleaser and Git write anew, so that a release that
+  # runs again has the same files, with the same checksums.
+  - builds_info:
+      mtime: "{{ .CommitDate }}"
+    files:
+      - src: LICENSE
+        info:
+          mtime: "{{ .CommitDate }}"
+      - src: target/{{ .Target }}/release/tree
+        dst: .
 
 changelog:
   # CHANGELOG.md has it: most commits since the tag before are upstream's.
   disable: true
 
 release:
-  footer: "[What changed](https://github.com/romnn/os-services/blob/{{ .Tag }}/CHANGELOG.md)"
-  # A run that uploaded these and then failed to write the cask can run again.
+  footer: |
+    [What changed](https://github.com/romnn/os-services/blob/{{ .Tag }}/CHANGELOG.md)
+
+    `brew install romnn/tap/os-services` installs it on Linux and on a Mac. The setup for Windows works through a KVM only.
+  # A run that uploaded these and then failed to write the cask can run again. It
+  # replaces them with equal files.
   replace_existing_artifacts: true
   extra_files:
+    - glob: dist/linux-x86_64/*.AppImage
+      name_template: "{{ .ProjectName }}_{{ .Version }}_linux_amd64.AppImage"
+    - glob: dist/linux-arm64/*.AppImage
+      name_template: "{{ .ProjectName }}_{{ .Version }}_linux_arm64.AppImage"
+    - glob: dist/windows-x86_64/*.exe
+      name_template: "{{ .ProjectName }}_{{ .Version }}_windows_amd64_setup.exe"
+    - glob: dist/windows-arm64/*.exe
+      name_template: "{{ .ProjectName }}_{{ .Version }}_windows_arm64_setup.exe"
     # Its licence asks for the source. The patches are in vendor/vcpkg/ports/ffmpeg.
-    - glob: target/x86_64-unknown-linux-gnu/release/ffmpeg-source.tar.gz
+    - glob: target/ffmpeg-source.tar.gz
 
 homebrew_casks:
   - description: Shows and controls the screen of this computer from another one
     homepage: https://github.com/romnn/os-services
     binaries: [bin/ipkvm-os-services]
+    custom_block: |
+      on_macos do
+        app "IP-KVM OS Services.app"
+      end
+    hooks:
+      pre:
+        # The app is not notarized, so macOS would not start it with the mark of a
+        # download. Homebrew moves it to the applications after this.
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr",
+                args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/IP-KVM OS Services.app"]
+          end
     caveats: |
-      How to set it up, and who can then control this computer:
-        https://github.com/romnn/os-services/blob/main/docs/direct.md#with-homebrew
-
-      After an upgrade, start the new version:
-        ipkvm-os-services --install-service --serve
+      How to set it up, who can then control this computer, and how to start the
+      new version after an upgrade:
+        https://github.com/romnn/os-services/blob/main/docs/direct.md
     commit_author:
       name: romnn
       email: contact@romnn.com
