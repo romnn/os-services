@@ -1,11 +1,16 @@
 //! The clipboard for a viewer, on a thread of its own: the program that holds
 //! it can take a while to hand it over, and the network does not wait.
 
+use super::viewer::LARGEST_MESSAGE;
 use crate::protocol::{ClipboardCapabilities, ClipboardStatus};
 use crate::services::clipboard::{self, GetResult};
 use mio::Waker;
 use serde_json::{json, Value};
 use std::sync::mpsc;
+
+/// The most that a result can have of a message. The rest is for the ID that the
+/// viewer gave its call.
+const LONGEST_RESULT: usize = LARGEST_MESSAGE - 1024;
 
 /// The network's end of a viewer's clipboard.
 pub struct Clipboard {
@@ -97,6 +102,9 @@ impl Session {
 /// which the protocol with a KVM has no place. It lets the viewer send a text
 /// again that the computer lost in a restart, without replacing a picture or
 /// files.
+///
+/// A text that is too long, as the escapes of JSON can make it, is left out: its
+/// start must never pass for the whole.
 fn content(content: GetResult) -> Value {
     let GetResult {
         status,
@@ -104,7 +112,12 @@ fn content(content: GetResult) -> Value {
         text,
         nothing,
     } = content;
-    json!({"status": name(status), "truncated": truncated, "text": text, "nothing": nothing})
+    let status = name(status);
+    let whole = json!({"status": status, "truncated": false, "text": text, "nothing": nothing});
+    if truncated || whole.to_string().len() > LONGEST_RESULT {
+        return json!({"status": status, "truncated": true, "text": "", "nothing": false});
+    }
+    whole
 }
 
 fn name(status: ClipboardStatus) -> &'static str {
@@ -123,15 +136,31 @@ mod tests {
     use crate::services::clipboard::without_text;
 
     #[test]
-    fn the_viewer_gets_the_result_of_a_kvm_and_whether_nothing_is_there() {
-        let text = GetResult {
-            truncated: true,
-            text: "text".into(),
-            ..without_text(ClipboardStatus::Ok)
-        };
-        let expected = json!({"status": "ok", "truncated": true, "text": "text", "nothing": false});
-        assert_eq!(content(text), expected);
+    fn the_viewer_gets_a_text_whole_or_not_at_all() {
+        // The longest text that a message with a KVM can have.
+        let longest = crate::protocol::CLIPBOARD_MAX_TEXT;
+        // Of the last one, each character has an escape of six bytes.
+        let [plain, quotes, escapes] = ["a", "\"", "\u{1b}"].map(|text| text.repeat(longest));
+        for (text, was_cut, kept) in [
+            (&plain, false, &plain),
+            (&quotes, false, &quotes),
+            (&escapes, false, &String::new()),
+            (&plain, true, &String::new()),
+        ] {
+            let result = content(GetResult {
+                truncated: was_cut,
+                text: text.clone(),
+                ..without_text(ClipboardStatus::Ok)
+            });
+            let expected = json!({
+                "status": "ok", "truncated": text != kept, "text": kept, "nothing": false,
+            });
+            assert_eq!(result, expected);
+        }
+    }
 
+    #[test]
+    fn the_viewer_learns_whether_nothing_is_there() {
         let empty = GetResult {
             nothing: true,
             ..without_text(ClipboardStatus::Empty)
