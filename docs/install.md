@@ -18,6 +18,8 @@ After you install the service, allow the KVM. See [Allow the KVM](#allow-the-kvm
 
 Run the installer. It installs the service for the current user, in `%LOCALAPPDATA%\IP-KVM OS Services`, and starts it. The service then starts each time you sign in.
 
+On a computer with an ARM processor, the service has everything but video of its own: it has no encoder there yet, so the KVM shows the picture of its HDMI input. The [releases](#get-the-installer) have no installer for it, so [build it](development.md) on such a computer with `cargo xtask ci --skip-go`. Its tests pass on one of GitHub's computers, but nobody has tried it with a KVM yet.
+
 ## macOS
 
 1. Open the DMG and drag **IP-KVM OS Services** to **Applications**.

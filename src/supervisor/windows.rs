@@ -91,6 +91,7 @@ pub fn keeper_needed() -> bool {
 /// The ID of the process that the task runs for this sender: its keeper, or
 /// the sender itself when it has none. The task accepts a new start only
 /// after this process has exited.
+#[cfg(target_arch = "x86_64")]
 pub fn task_process_id() -> u32 {
     std::env::var(KEPT)
         .ok()
