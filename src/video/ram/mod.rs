@@ -193,9 +193,10 @@ pub struct RamPipeline {
     codecs: Option<EncoderCodecs>,
     encoder: Option<VideoEncoder>,
     dims: (usize, usize),
-    quality: QualityTarget,
-    /// The bitrate that the encoder gets, which `quality` limits.
+    /// What the KVM asks for, and what of it the encoder gets.
     backpressure: Backpressure,
+    /// The last configuration, for the status of a stream that goes on.
+    config: Option<VideoConfig>,
     codec: VideoCodec,
     /// When the frame-rate cap next lets a frame through.
     next_emit: Option<Instant>,
@@ -214,8 +215,8 @@ impl RamPipeline {
             codecs: None,
             encoder: None,
             dims: (0, 0),
-            quality: QualityTarget::default(),
-            backpressure: Backpressure::new(0),
+            backpressure: Backpressure::new(QualityTarget::default(), 0),
+            config: None,
             codec: VideoCodec::H264,
             next_emit: None,
             last_idr: None,
@@ -246,7 +247,7 @@ impl RamPipeline {
 
     /// Frames the cap drops return false.
     fn frame_rate_allows(&mut self, job: &FrameJob) -> bool {
-        let Some(cap) = self.quality.max_fps else {
+        let Some(cap) = self.backpressure.quality().max_fps else {
             return true;
         };
         let now = Instant::now();
@@ -295,8 +296,14 @@ impl RamPipeline {
             return;
         }
         let write = write_started.elapsed();
-        if let Some(kbps) = self.backpressure.wrote(bytes, write, Instant::now()) {
-            active.set_bitrate(kbps);
+        if self.backpressure.wrote(bytes, write, Instant::now()) {
+            let quality = self.backpressure.quality();
+            let default_kbps = active.default_kbps;
+            active.set_bitrate(quality.effective_kbps(default_kbps));
+            if let Some(config) = self.config {
+                let (codec, dims) = (self.codec, self.dims);
+                let _ = wire.announce_stream(config, codec, dims, default_kbps, quality, false);
+            }
         }
         if keyframe {
             self.last_idr = Some(Instant::now());
@@ -360,23 +367,24 @@ impl Pipeline for RamPipeline {
         self.codec = codecs.resolve(request.config.codec);
         self.dims = (request.width, request.height);
         self.drop_newest();
-        self.quality = QualityTarget::from_config(request.config);
+        let quality = QualityTarget::from_config(request.config);
         let encoder = self
-            .open_encoder(self.quality)
+            .open_encoder(quality)
             .map_err(|err| self.fault.record(err))?;
         wire.announce_stream(
             request.config,
             self.codec,
             self.dims,
             encoder.default_kbps,
-            self.quality,
+            quality,
             true,
         )?;
         let configured = Configured {
             bitrate: encoder.bitrate,
             layout: encoder.nv12_layout(),
         };
-        self.backpressure = Backpressure::new(encoder.bitrate);
+        self.backpressure = Backpressure::new(quality, encoder.default_kbps);
+        self.config = Some(request.config);
         self.encoder = Some(encoder);
         Ok(configured)
     }
@@ -388,8 +396,10 @@ impl Pipeline for RamPipeline {
         config: VideoConfig,
         wire: &mut Wire,
     ) -> Result<bool, WorkerFailure> {
-        let quality = QualityTarget::from_config(config);
-        let bitrate_only = self.quality.max_fps == quality.max_fps;
+        let asked = QualityTarget::from_config(config);
+        let bitrate_only = self.backpressure.quality().max_fps == asked.max_fps;
+        self.backpressure.ask(asked);
+        let quality = self.backpressure.quality();
         let replacement = match self.encoder.as_mut() {
             Some(active) if bitrate_only => {
                 active.set_bitrate(quality.effective_kbps(active.default_kbps));
@@ -407,8 +417,7 @@ impl Pipeline for RamPipeline {
             .default_kbps;
         let reset = replacement.is_some();
         wire.announce_stream(config, self.codec, self.dims, default_kbps, quality, reset)?;
-        self.quality = quality;
-        self.backpressure = Backpressure::new(quality.effective_kbps(default_kbps));
+        self.config = Some(config);
         if let Some(encoder) = replacement {
             self.replace_encoder(encoder);
         }

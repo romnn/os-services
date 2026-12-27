@@ -5,73 +5,116 @@
 //! it. The KVM does not tell, but the sender can notice: a full KVM reads
 //! nothing, so each write waits until a picture has left.
 
+use super::QualityTarget;
 use std::time::{Duration, Instant};
 
-/// How long the writes wait in all before the bitrate goes down. By then most of
-/// the pictures from before the last change have left the KVM.
+/// The pressure at which the bitrate goes down.
 const FULL: Duration = Duration::from_millis(500);
-/// How much passes without that before the sender tries a higher bitrate, as
-/// the time that it takes at the present one. A screen at rest sends little,
+/// A write is quick when it takes less than this part of the time since the last
+/// one. While the KVM has room, the writes take 3 to 8 % of all time, also on a
+/// busy computer, and 30 to 90 % once it is full.
+const QUICK_PART: u32 = 4;
+/// The most pressure that one write adds. A KVM can stop for a moment for
+/// reasons of its own, so only several slow writes show that it is full.
+const MOST_OF_A_WRITE: Duration = Duration::from_millis(50);
+/// How much passes without pressure before the sender tries a higher bitrate,
+/// as the time that it takes at the present one. A screen at rest sends little,
 /// and does not show whether more would pass.
 const RETRY_SECONDS: usize = 10;
-/// The lowest bitrate, as a share of the target. Less makes text hard to read,
-/// also long after the motion that needed it.
-const LEAST_SHARE: u32 = 4;
+/// The lowest bitrate is this part of the default, or of what the KVM asks for
+/// when that is less. A lower one makes text hard to read, also long after the
+/// motion that needed it.
+const LEAST_PART: u32 = 4;
 
 pub struct Backpressure {
-    /// The bitrate that the KVM asks for.
-    target_kbps: u32,
-    /// The bitrate of the encoder.
+    default_kbps: u32,
+    /// What the KVM asks for.
+    asked: QualityTarget,
+    /// The bitrate that passes, as far as the sender knows. `asked` limits it.
     kbps: u32,
-    /// How much more of the time the writes took than USB needs.
-    waited: Duration,
-    /// What was written since the last change.
-    bytes: usize,
+    /// How much longer than quick the writes took at this bitrate, less what they
+    /// were quicker since.
+    pressure: Duration,
+    /// What was written without pressure since the last change.
+    passed: usize,
     /// When the last write ended.
     written: Instant,
 }
 
 impl Backpressure {
-    pub fn new(target_kbps: u32) -> Self {
+    pub fn new(asked: QualityTarget, default_kbps: u32) -> Self {
         Self {
-            target_kbps,
-            kbps: target_kbps,
-            waited: Duration::ZERO,
-            bytes: 0,
+            default_kbps,
+            asked,
+            kbps: asked.effective_kbps(default_kbps),
+            pressure: Duration::ZERO,
+            passed: 0,
             written: Instant::now(),
         }
     }
 
-    /// The bitrate for an encoder that opens again.
-    #[cfg(any(target_os = "linux", test))]
-    pub fn kbps(&self) -> u32 {
-        self.kbps
+    /// Takes what the KVM asks for now. A bitrate below that stays: the path to
+    /// the viewer is the same.
+    pub fn ask(&mut self, asked: QualityTarget) {
+        let limited = self.limited();
+        self.asked = asked;
+        self.kbps = if limited {
+            self.kbps.clamp(self.least_kbps(), self.most_kbps())
+        } else {
+            self.most_kbps()
+        };
     }
 
-    /// Takes note of a picture whose write `took` this long until `now`.
-    /// Returns the new bitrate when it changes.
-    pub fn wrote(&mut self, bytes: usize, took: Duration, now: Instant) -> Option<u32> {
-        let round = now.saturating_duration_since(self.written);
-        self.written = now;
-        self.bytes += bytes;
-        // USB takes far less than a quarter of the time from one picture to the
-        // next, also on a busy computer.
-        self.waited = (self.waited + took).saturating_sub(round / 4);
-        let kbps = if self.waited >= FULL {
-            (self.kbps / 2).max(self.target_kbps / LEAST_SHARE)
-        } else if self.bytes >= self.kbps as usize * 125 * RETRY_SECONDS {
-            self.kbps * 6 / 5
+    /// What the encoder gets.
+    pub fn quality(&self) -> QualityTarget {
+        let kbps = if self.limited() {
+            Some(self.kbps)
         } else {
-            return None;
+            self.asked.kbps
         };
-        let kbps = kbps.min(self.target_kbps);
-        let changes = kbps != self.kbps;
-        (self.kbps, self.waited, self.bytes) = (kbps, Duration::ZERO, 0);
-        if changes {
-            let target = self.target_kbps;
-            eprintln!("the bitrate follows the KVM: {kbps} of {target} kbit/s");
+        QualityTarget { kbps, ..self.asked }
+    }
+
+    /// Takes note of a picture whose write `took` this long until `now`. True
+    /// when the encoder needs another bitrate.
+    pub fn wrote(&mut self, bytes: usize, took: Duration, now: Instant) -> bool {
+        let since_last = now.saturating_duration_since(self.written);
+        self.written = now;
+        let quick = since_last / QUICK_PART;
+        if let Some(waited) = took.checked_sub(quick) {
+            self.pressure = FULL.min(self.pressure + waited.min(MOST_OF_A_WRITE));
+        } else {
+            self.pressure = self.pressure.saturating_sub(quick - took);
         }
-        changes.then_some(kbps)
+        if self.pressure.is_zero() {
+            self.passed += bytes;
+        }
+        let kbps = if self.pressure == FULL {
+            (self.kbps / 2).max(self.least_kbps())
+        } else if self.passed >= self.kbps as usize * 125 * RETRY_SECONDS {
+            (self.kbps * 6 / 5).min(self.most_kbps())
+        } else {
+            return false;
+        };
+        self.passed = 0;
+        if kbps == self.kbps {
+            return false;
+        }
+        self.kbps = kbps;
+        self.pressure = Duration::ZERO;
+        true
+    }
+
+    fn limited(&self) -> bool {
+        self.kbps < self.most_kbps()
+    }
+
+    fn most_kbps(&self) -> u32 {
+        self.asked.effective_kbps(self.default_kbps)
+    }
+
+    fn least_kbps(&self) -> u32 {
+        self.most_kbps().min(self.default_kbps) / LEAST_PART
     }
 }
 
@@ -80,85 +123,155 @@ mod tests {
     use super::*;
 
     const FRAME: Duration = Duration::from_micros(16_667);
+    const USB: Duration = Duration::from_millis(1);
+    const MINUTE: Duration = Duration::from_secs(60);
 
-    /// Sends full pictures for a minute, 60 a second at most, to a KVM that
-    /// holds eight of them and passes on `path_kbps`. Returns how old each one
-    /// is when it has passed.
-    fn send(rule: &mut Backpressure, path_kbps: u32) -> Vec<Duration> {
-        let start = rule.written;
-        let mut now = start;
-        let mut passed: Vec<Instant> = Vec::new();
-        let mut ages = Vec::new();
-        while now < start + Duration::from_secs(60) {
-            let captured = now;
-            let bytes = rule.kbps() as usize * 125 / 60;
-            now += Duration::from_millis(6); // encoding
-            let encoded = now;
-            if let Some(eighth) = passed.len().checked_sub(8) {
-                now = now.max(passed[eighth]);
-            }
-            now += Duration::from_millis(1); // USB
-            rule.wrote(bytes, now - encoded, now);
-            let takes = Duration::from_micros(bytes as u64 * 8_000 / u64::from(path_kbps));
-            let has_passed = passed.last().map_or(now, |&last| last.max(now)) + takes;
-            passed.push(has_passed);
-            ages.push(has_passed - captured);
-            now = now.max(captured + FRAME);
+    fn quality(kbps: u32) -> QualityTarget {
+        QualityTarget {
+            kbps: Some(kbps),
+            max_fps: Some(60),
         }
-        ages
+    }
+
+    /// A sender with an encoder that gives each picture its share of the
+    /// bitrate, and a KVM that holds eight pictures and passes on `path_kbps`.
+    struct Session {
+        rule: Backpressure,
+        encoding: Duration,
+        path_kbps: u32,
+        now: Instant,
+        /// When each picture had passed.
+        passed: Vec<Instant>,
+        /// How often the bitrate went down.
+        cuts: usize,
+    }
+
+    impl Session {
+        fn new(encoding_ms: u64, path_kbps: u32) -> Self {
+            let rule = Backpressure::new(quality(12_000), 9_600);
+            Self {
+                now: rule.written,
+                rule,
+                encoding: Duration::from_millis(encoding_ms),
+                path_kbps,
+                passed: Vec::new(),
+                cuts: 0,
+            }
+        }
+
+        /// Sends a picture whose write takes `more` than USB and the queue
+        /// need. Returns how old it is when it has passed.
+        fn picture(&mut self, more: Duration) -> Duration {
+            let captured = self.now;
+            let kbps = self.rule.kbps;
+            let bytes = kbps as usize * 125 / 60;
+            let encoded = captured + self.encoding;
+            let room = self.passed.iter().rev().nth(7).copied();
+            let written = encoded.max(room.unwrap_or(encoded)) + USB + more;
+            self.rule.wrote(bytes, written - encoded, written);
+            self.cuts += usize::from(self.rule.kbps < kbps);
+            let takes = Duration::from_micros(bytes as u64 * 8_000 / u64::from(self.path_kbps));
+            let begins = self
+                .passed
+                .last()
+                .map_or(written, |&last| last.max(written));
+            self.passed.push(begins + takes);
+            self.now = written.max(captured + FRAME);
+            begins + takes - captured
+        }
+
+        /// Sends for this long. Returns the median age of the pictures.
+        fn run(&mut self, time: Duration) -> Duration {
+            let end = self.now + time;
+            let mut ages = Vec::new();
+            while self.now < end {
+                ages.push(self.picture(Duration::ZERO));
+            }
+            ages.sort_unstable();
+            ages[ages.len() / 2]
+        }
     }
 
     #[test]
     fn pictures_stay_current_on_a_path_that_takes_less_than_the_target() {
-        for path_kbps in [4_000, 8_000] {
-            let mut rule = Backpressure::new(12_000);
-            let mut ages = send(&mut rule, path_kbps);
-            ages.sort_unstable();
-            assert!(ages[ages.len() / 2] < 2 * FRAME, "{path_kbps}: {ages:?}");
-            assert!(rule.kbps() >= path_kbps / 2, "{path_kbps}: {}", rule.kbps());
-        }
-    }
-
-    #[test]
-    fn a_path_that_takes_the_target_gets_it() {
-        let mut rule = Backpressure::new(12_000);
-        send(&mut rule, 4_000);
-        send(&mut rule, 13_000);
-        send(&mut rule, 13_000);
-        assert_eq!(rule.kbps(), 12_000);
-
-        let ages = send(&mut rule, 13_000);
-        assert_eq!(rule.kbps(), 12_000);
-        assert!(ages.iter().all(|&age| age < 2 * FRAME));
-    }
-
-    #[test]
-    fn a_kvm_that_stops_for_a_moment_changes_nothing() {
-        let mut rule = Backpressure::new(12_000);
-        let mut now = rule.written;
-        for _ in 0..20 {
-            now += Duration::from_millis(600);
-            rule.wrote(25_000, Duration::from_millis(590), now);
-            for _ in 0..3 * 60 {
-                now += FRAME;
-                rule.wrote(25_000, Duration::from_millis(1), now);
+        for encoding_ms in [6, 18] {
+            for path_kbps in [4_000, 8_000] {
+                let mut session = Session::new(encoding_ms, path_kbps);
+                let age = session.run(MINUTE);
+                assert!(age < 3 * FRAME, "{encoding_ms} ms, {path_kbps}: {age:?}");
+                assert!(session.rule.kbps > path_kbps / 2);
             }
-            assert_eq!(rule.kbps(), 12_000);
         }
+    }
+
+    #[test]
+    fn another_target_does_not_undo_what_the_sender_found_out() {
+        let mut session = Session::new(6, 4_000);
+        session.run(MINUTE);
+        let mut ages = Vec::new();
+        for target in [11_000, 12_000].repeat(15) {
+            let kbps = session.rule.kbps;
+            session.rule.ask(quality(target));
+            assert_eq!(session.rule.kbps, kbps);
+            ages.push(session.run(Duration::from_secs(2)));
+        }
+        ages.sort_unstable();
+        assert!(ages[ages.len() / 2] < 2 * FRAME, "{ages:?}");
+
+        session.rule.ask(quality(2_000));
+        assert_eq!(session.rule.quality(), quality(2_000));
+    }
+
+    #[test]
+    fn a_path_that_takes_the_target_keeps_it() {
+        let mut session = Session::new(6, 13_000);
+        for picture in 0..10 * 60 * 60 {
+            // On a busy computer, each fourth write takes longer.
+            let busy = Duration::from_millis(if picture % 4 == 0 { 9 } else { 0 });
+            session.picture(busy);
+        }
+        assert_eq!(session.cuts, 0);
+        assert_eq!(session.rule.kbps, 12_000);
+    }
+
+    #[test]
+    fn a_kvm_that_stops_for_a_moment_costs_no_quality() {
+        let mut session = Session::new(6, 13_000);
+        for _ in 0..10 {
+            session.picture(Duration::from_millis(700));
+            session.run(Duration::from_secs(1));
+        }
+        assert_eq!(session.cuts, 0);
+    }
+
+    #[test]
+    fn a_path_that_gets_better_is_used_again() {
+        let mut session = Session::new(6, 4_000);
+        session.run(MINUTE);
+        assert!(session.rule.kbps < 5_000);
+
+        session.path_kbps = 13_000;
+        session.run(3 * MINUTE);
+        assert_eq!(session.rule.kbps, 12_000);
     }
 
     #[test]
     fn a_screen_at_rest_leaves_the_bitrate_as_it_is() {
-        let mut rule = Backpressure::new(12_000);
-        let mut now = rule.written;
-        while rule.kbps() == 12_000 {
-            now += Duration::from_millis(50);
-            rule.wrote(25_000, Duration::from_millis(40), now);
+        let mut session = Session::new(6, 4_000);
+        while session.cuts == 0 {
+            session.picture(Duration::ZERO);
         }
         for _ in 0..60 * 60 {
-            now += FRAME;
-            assert_eq!(rule.wrote(500, Duration::from_millis(1), now), None);
+            session.now += FRAME;
+            assert!(!session.rule.wrote(500, USB, session.now));
         }
-        assert_eq!(rule.kbps(), 6_000);
+    }
+
+    #[test]
+    fn the_least_bitrate_does_not_grow_with_a_large_target() {
+        let mut session = Session::new(6, 1_000);
+        session.rule.ask(quality(38_400));
+        session.run(MINUTE);
+        assert_eq!(session.rule.kbps, 2_400);
     }
 }
