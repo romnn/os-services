@@ -2,14 +2,15 @@
 //! WebRTC video, with its sound. The service takes the place of a JetKVM, so a
 //! viewer connects to it the same way.
 //!
-//! Seven threads share the work. One takes connections, so that nobody who
+//! Eight threads share the work. One takes connections, so that nobody who
 //! connects can hold up the current viewer. One owns the network connection
 //! of the viewer (`viewer`), one the capture and its encoder (`video`), one
 //! enters keyboard and mouse input (`input`), one reads and writes the
-//! clipboard (`clipboard`), one writes the files that the viewer drops
-//! (`files`), and one captures the sound (`sound`) on a system where the
-//! service can. Each shell of the viewer (`shells`) has threads of its own, and
-//! each connection has one until it is a viewer's (`newcomer`).
+//! clipboard (`clipboard`), and one writes the files that the viewer drops
+//! (`files`). On a system where the service can, one more captures the sound
+//! (`sound`), and one gives programs the viewer's microphone (`microphone`).
+//! Each shell of the viewer (`shells`) has threads of its own, and each
+//! connection has one until it is a viewer's (`newcomer`).
 
 mod access;
 mod clipboard;
@@ -17,9 +18,12 @@ mod files;
 mod input;
 #[cfg(target_os = "linux")]
 mod logind;
+mod microphone;
 mod newcomer;
 #[cfg(target_os = "macos")]
 pub mod permissions;
+#[cfg(target_os = "linux")]
+mod pulse;
 mod shells;
 mod signaling;
 mod sound;
@@ -165,6 +169,7 @@ fn serve(mut door: Door, terminal: bool, shutdown: &AtomicBool) -> Result<(), Bo
             clipboards,
             files,
             sounds: sound::start(scope, &waker),
+            microphones: microphone::start(scope, &waker),
             terminal,
             waker: waker.clone(),
         };

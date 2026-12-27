@@ -6,6 +6,7 @@ use super::{
     clipboard::{self, Clipboard},
     files::{self, Files},
     input::{self, Control, Input},
+    microphone::{self, Answer, Microphone, Microphones},
     newcomer::{Arrival, Connection},
     shells::Shells,
     signaling::{self, Signal},
@@ -35,7 +36,7 @@ use str0m::{
     channel::{ChannelData, ChannelId},
     crypto::dtls::SrtpProfile,
     format::{Codec, PayloadParams},
-    media::{Frequency, MediaKind, MediaTime, Mid, Pt},
+    media::{Frequency, MediaData, MediaKind, MediaTime, Mid, Pt},
     net::{Protocol, Receive},
     Candidate, Event, IceConnectionState, Rtc,
 };
@@ -88,6 +89,7 @@ const HID_HANDSHAKE: [u8; 2] = [1, 1];
 /// The JSON-RPC errors that a KVM gives too.
 const METHOD_NOT_FOUND: (i32, &str) = (-32601, "Method not found");
 const INVALID_PARAMS: (i32, &str) = (-32602, "Invalid params");
+const NO_MICROPHONE: (i32, &str) = (-32000, "The sound server adds no microphone");
 
 /// The ways to the other threads, each of which serves one viewer after
 /// another.
@@ -98,6 +100,8 @@ pub struct Threads {
     pub files: mpsc::Sender<files::Session>,
     /// None on a system whose sound the service cannot capture.
     pub sounds: Option<Sounds>,
+    /// None on a system where the service cannot add a microphone.
+    pub microphones: Option<Microphones>,
     /// Whether a viewer can open a shell.
     pub terminal: bool,
     /// Wakes the network thread, for the threads of the viewer's shells.
@@ -124,6 +128,8 @@ pub struct Viewer<'a> {
     track: Option<Mid>,
     /// The track for the sound, if the viewer wants any.
     sound_track: Option<Mid>,
+    /// What brings the viewer's voice.
+    voice_track: Option<Mid>,
     bandwidth: Bitrate,
     /// Whether the viewer needs a keyframe to go on.
     keyframe: bool,
@@ -163,6 +169,8 @@ enum Phase {
         shells: Shells,
         /// None while the viewer has no track for it that takes Opus.
         sound: Option<(Pt, Sound)>,
+        /// None where the service cannot add a microphone.
+        microphone: Option<Microphone>,
     },
 }
 
@@ -239,6 +247,7 @@ impl<'a> Viewer<'a> {
             phase: Phase::Setup { until: now + SETUP },
             track: None,
             sound_track: None,
+            voice_track: None,
             bandwidth: FIRST_ESTIMATE,
             keyframe: false,
             calls: None,
@@ -264,14 +273,19 @@ impl<'a> Viewer<'a> {
         self.answer = signaling::answer(&answer.to_sdp_string());
         self.drain()?;
         for line in &answer.media_lines {
-            let media = self.rtc.media(line.mid());
             // The line for the channels is none.
-            let Some(media) = media.filter(|media| media.direction().is_sending()) else {
+            let Some(media) = self.rtc.media(line.mid()) else {
                 continue;
             };
-            match media.kind() {
-                MediaKind::Video => self.track = Some(media.mid()),
-                MediaKind::Audio => self.sound_track = Some(media.mid()),
+            let (kind, direction) = (media.kind(), media.direction());
+            if direction.is_sending() {
+                match kind {
+                    MediaKind::Video => self.track = Some(line.mid()),
+                    MediaKind::Audio => self.sound_track = Some(line.mid()),
+                }
+            }
+            if direction.is_receiving() && kind == MediaKind::Audio {
+                self.voice_track = Some(line.mid());
             }
         }
         // There is a track also for a viewer that takes none of the codecs.
@@ -384,6 +398,7 @@ impl<'a> Viewer<'a> {
         self.serve_clipboard();
         self.serve_files();
         self.serve_shells();
+        self.serve_microphone();
         Ok(())
     }
 
@@ -415,6 +430,7 @@ impl<'a> Viewer<'a> {
 
     fn on_event(&mut self, event: Event) -> Result<(), Box<dyn Error>> {
         match event {
+            Event::MediaData(voice) => self.play_voice(voice),
             Event::Connected => self.start()?,
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 return Err("the connection was lost".into())
@@ -461,6 +477,7 @@ impl<'a> Viewer<'a> {
         self.threads.clipboards.send(session)?;
         let (files, session) = Files::new();
         self.threads.files.send(session)?;
+        let microphones = self.threads.microphones.as_ref();
         self.phase = Phase::Showing {
             video: self.start_video()?,
             input,
@@ -468,6 +485,7 @@ impl<'a> Viewer<'a> {
             files,
             shells: Shells::new(self.threads.terminal, self.threads.waker.clone()),
             sound: self.start_sound()?,
+            microphone: microphones.and_then(Microphones::open),
         };
         Ok(())
     }
@@ -602,6 +620,7 @@ impl<'a> Viewer<'a> {
     fn answer(&mut self, call: &[u8]) -> Option<Vec<u8>> {
         let call: Value = serde_json::from_slice(call).ok()?;
         let id = call.get("id")?;
+        let microphones = self.threads.microphones.as_ref();
         let result = match (call["method"].as_str()?, &mut self.phase) {
             ("getVideoState", _) => Ok(json!(self.video_state())),
             // A KVM is also a sound card of the computer it is plugged into,
@@ -612,6 +631,29 @@ impl<'a> Viewer<'a> {
                 let enabled = sounds.is_some_and(|sounds| (sounds.is_available)());
                 Ok(json!({"enabled": enabled}))
             }
+            (
+                "getMicrophoneState",
+                Phase::Showing {
+                    microphone: Some(_),
+                    ..
+                },
+            ) if microphones.is_some_and(|all| (all.is_available)()) => {
+                Ok(json!({"enabled": true}))
+            }
+            (
+                "guestMicrophoneSet",
+                Phase::Showing {
+                    microphone: Some(microphone),
+                    ..
+                },
+            ) => match call["params"]["enabled"].as_bool() {
+                Some(true) if self.voice_track.is_none() => Err(NO_MICROPHONE),
+                Some(on) => {
+                    microphone.turn(on, id.clone());
+                    return None;
+                }
+                None => Err(INVALID_PARAMS),
+            },
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
                 clipboard.get(id.clone());
                 return None;
@@ -731,6 +773,20 @@ impl<'a> Viewer<'a> {
         due.unwrap_or(SHUTDOWN_POLL)
     }
 
+    fn serve_microphone(&mut self) {
+        while let Phase::Showing {
+            microphone: Some(microphone),
+            ..
+        } = &self.phase
+        {
+            let Some(Answer { call, done }) = microphone.answer() else {
+                break;
+            };
+            let result = done.then_some(Value::Null).ok_or(NO_MICROPHONE);
+            self.tell(&answer(&call, result));
+        }
+    }
+
     /// Reads the packets that arrived. Returns whether there can be more.
     fn read_packets(&mut self) -> Result<bool, Box<dyn Error>> {
         let mut buffer = [0; DATAGRAM];
@@ -791,6 +847,25 @@ impl<'a> Viewer<'a> {
 
     fn signal(&mut self, message: String) -> Result<(), Box<dyn Error>> {
         Ok(self.connection.socket.send(Message::text(message))?)
+    }
+
+    /// Plays what the viewer says, while its microphone is on.
+    fn play_voice(&self, voice: MediaData) {
+        let is_voice =
+            self.voice_track == Some(voice.mid) && voice.params.spec().codec == Codec::Opus;
+        if let Phase::Showing {
+            microphone: Some(microphone),
+            ..
+        } = &self.phase
+        {
+            if is_voice {
+                microphone.play(microphone::Packet {
+                    number: **voice.seq_range.start(),
+                    position: voice.time.rebase(Frequency::FORTY_EIGHT_KHZ).numer(),
+                    data: voice.data,
+                });
+            }
+        }
     }
 
     fn send_sound(&mut self) -> Result<(), Box<dyn Error>> {
@@ -905,6 +980,8 @@ fn peer(sound: bool, now: Instant) -> Rtc {
         // Each packet of sound repeats the one before, so that a loss is made
         // good 10 ms later instead of heard.
         .enable_opus(sound, true)
+        // The microphone puts the viewer's voice in order itself.
+        .set_reordering_size_audio(0)
         .enable_bwe(Some(FIRST_ESTIMATE))
         // The mean of three seconds is too old to follow a network that got
         // slower.

@@ -8,6 +8,7 @@ The first release of the fork. It is based on version 0.4.8 of upstream.
 
 - **Shows and controls a computer without a KVM**, over Tailscale: `--serve` lets [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) connect straight to it, on Linux and on a Mac. [How to set it up](docs/direct.md)
 - **Picture, keyboard, mouse, sound, clipboard and files** go over that connection, and with `--terminal` a shell does too.
+- **On Linux, programs hear you** while you have the microphone on in the viewer: they find one named **jetkvm-desktop**. This needs PipeWire 1.0 or PulseAudio 16.
 - **Starts with the desktop** after `--install-service --serve`.
 - **On Linux, the viewer stays connected while the screen sleeps,** and a key or a mouse move wakes it.
 - **Works under NVIDIA's X server,** and in a virtual machine or on a computer whose graphics card cannot encode.
