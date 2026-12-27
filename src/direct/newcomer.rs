@@ -6,16 +6,12 @@ use super::{
     access,
     signaling::{self, Signal},
 };
-use nix::{
-    errno::Errno,
-    poll::{PollFd, PollFlags},
-};
 use serde_json::json;
+use socket2::SockRef;
 use std::{
     error::Error,
     io::{self, BufRead as _, BufReader, Read, Write},
     net::{IpAddr, TcpStream},
-    os::fd::AsFd as _,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -72,7 +68,8 @@ pub struct Line {
 impl Line {
     pub fn new(stream: TcpStream, patience: Duration) -> io::Result<Self> {
         stream.set_nodelay(true)?;
-        stream.set_nonblocking(true)?;
+        // The time limits of a socket count only where a read waits.
+        stream.set_nonblocking(false)?;
         Ok(Self {
             stream: mio::net::TcpStream::from_std(stream),
             until: Some(Instant::now() + patience),
@@ -84,22 +81,35 @@ impl Line {
         &mut self.stream
     }
 
-    fn wait_for(&self, event: PollFlags) -> io::Result<()> {
+    /// Leaves the connection to the network thread, whose reads never wait.
+    fn hand_over(&mut self) -> io::Result<()> {
+        SockRef::from(&self.stream).set_nonblocking(true)?;
+        self.until = None;
+        Ok(())
+    }
+
+    /// Reads or writes once, for no longer than there is time.
+    fn once<T>(&self, mut act: impl FnMut(&mio::net::TcpStream) -> io::Result<T>) -> io::Result<T> {
+        use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+        let late = || io::Error::new(TimedOut, "it made no offer in time");
         let Some(until) = self.until else {
-            return Ok(());
+            return act(&self.stream);
         };
         loop {
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                let late = "it made no offer in time";
-                return Err(io::Error::new(io::ErrorKind::TimedOut, late));
+            // For the systems, no time at all is no limit.
+            if left < Duration::from_millis(1) {
+                return Err(late());
             }
-            let mut ready = [PollFd::new(self.stream.as_fd(), event)];
-            match nix::poll::poll(&mut ready, left.as_millis() as u16) {
+            let socket = SockRef::from(&self.stream);
+            socket.set_read_timeout(Some(left))?;
+            socket.set_write_timeout(Some(left))?;
+            match act(&self.stream) {
                 // A signal to the program says nothing about the connection.
-                Ok(0) | Err(Errno::EINTR) => {}
-                Ok(_) => return Ok(()),
-                Err(error) => return Err(error.into()),
+                Err(error) if error.kind() == Interrupted => {}
+                // The name that Unix has for it is the second one.
+                Err(error) if matches!(error.kind(), TimedOut | WouldBlock) => return Err(late()),
+                done => return done,
             }
         }
     }
@@ -107,15 +117,13 @@ impl Line {
 
 impl Read for Line {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.wait_for(PollFlags::POLLIN)?;
-        self.stream.read(buffer)
+        self.once(|mut stream| stream.read(buffer))
     }
 }
 
 impl Write for Line {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.wait_for(PollFlags::POLLOUT)?;
-        self.stream.write(bytes)
+        self.once(|mut stream| stream.write(bytes))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -131,8 +139,7 @@ pub fn greet(
     admission: Admission,
 ) -> Result<Option<Arrival>, Box<dyn Error>> {
     let mut start = [0; STATUS_REQUEST.len()];
-    line.wait_for(PollFlags::POLLIN)?;
-    line.stream.peek(&mut start)?;
+    line.once(|stream| stream.peek(&mut start))?;
     if start == STATUS_REQUEST {
         return Ok(answer_status(line).map(|()| None)?);
     }
@@ -146,7 +153,7 @@ pub fn greet(
     let mut connection = Connection { socket, peer };
     match hear_offer(&mut connection.socket) {
         Ok(offer) => {
-            connection.socket.get_mut().until = None;
+            connection.socket.get_mut().hand_over()?;
             Ok(Some(Arrival {
                 connection,
                 offer,
@@ -209,6 +216,7 @@ mod tests {
         for request in ["GET /device/status HTTP/1.1\r\n", upgrade] {
             let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (accepted, peer) = listener.accept().unwrap();
+            let began = Instant::now();
             let line = Line::new(accepted, Duration::from_millis(500)).unwrap();
             stream.write_all(request.as_bytes()).unwrap();
             // One byte after the other, for much longer than that.
@@ -225,7 +233,24 @@ mod tests {
                 .unwrap()
                 .to_string();
             assert!(ended.contains("no offer in time"), "{ended}");
+            assert!(began.elapsed() < Duration::from_secs(5));
             trickle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn who_says_nothing_has_no_more_time() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _silent = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, peer) = listener.accept().unwrap();
+        let (began, patience) = (Instant::now(), Duration::from_millis(500));
+        let line = Line::new(accepted, patience).unwrap();
+        let ended = greet(line, peer.ip(), Admission::default()).err().unwrap();
+        assert!(ended.to_string().contains("no offer in time"), "{ended}");
+        let took = began.elapsed();
+        assert!(
+            took >= patience / 2 && took < Duration::from_secs(5),
+            "{took:?}"
+        );
     }
 }

@@ -15,10 +15,7 @@ use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
-use nix::{
-    ifaddrs::{getifaddrs, InterfaceAddress},
-    net::if_::if_nametoindex,
-};
+use if_addrs::get_if_addrs;
 use socket2::{Domain, Socket, Type};
 use std::{
     io,
@@ -73,25 +70,25 @@ pub fn place(ip: Option<IpAddr>) -> io::Result<Place> {
         return Ok(Place { ip, interface });
     }
     let waiting = || io::Error::other("waiting for Tailscale");
-    let name = platform::interface()?.ok_or_else(waiting)?;
-    let ip = getifaddrs()?
-        .filter(|interface| interface.interface_name == name)
-        .filter_map(|interface| address(&interface))
-        .filter(|own| in_tailnet(*own) && ip.is_none_or(|ip| ip == *own))
+    // The system's list has an entry for each address of an interface.
+    let addresses = get_if_addrs()?;
+    let tailscale = addresses.iter().find(|own| platform::is_tailscale(own));
+    let name = &tailscale.ok_or_else(waiting)?.name;
+    let own = addresses
+        .iter()
+        .filter(|own| own.name == *name && in_tailnet(own.ip()))
+        .filter(|own| ip.is_none_or(|ip| ip == own.ip()))
         // People know the IPv4 address.
-        .min_by_key(IpAddr::is_ipv6)
+        .min_by_key(|own| own.ip().is_ipv6())
         .ok_or_else(waiting)?;
-    let number = if_nametoindex(name.as_str())?;
-    let interface = Some(Interface { name, number });
-    Ok(Place { ip, interface })
-}
-
-/// The IP address in an entry of the system's list, which has one for each
-/// address of an interface, and others.
-fn address(interface: &InterfaceAddress) -> Option<IpAddr> {
-    let address = interface.address?;
-    let v4 = address.as_sockaddr_in().map(|v4| v4.ip().into());
-    v4.or_else(|| Some(address.as_sockaddr_in6()?.ip().into()))
+    let interface = Interface {
+        name: name.clone(),
+        number: own.index.ok_or_else(waiting)?,
+    };
+    Ok(Place {
+        ip: own.ip(),
+        interface: Some(interface),
+    })
 }
 
 /// Binds a socket for the tailnet, or, at a loopback address, for this computer.
@@ -104,8 +101,7 @@ pub fn bind(place: &Place, port: u16, kind: Type) -> io::Result<Socket> {
             io::Error::other(format!("cannot use {name} of Tailscale: {error}"))
         })?;
     }
-    // A service that starts again gets its port back at once.
-    socket.set_reuse_address(kind == Type::STREAM)?;
+    platform::claim_port(&socket, kind)?;
     socket.bind(&address.into())?;
     Ok(socket)
 }

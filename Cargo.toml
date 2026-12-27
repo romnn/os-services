@@ -64,7 +64,7 @@ openh264-sys2 = "0.9"
 str0m = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351", default-features = false }
 mio = { version = "1", features = ["net", "os-poll"] }
 socket2 = { version = "0.6", features = ["all"] }
-nix = { version = "0.31", default-features = false, features = ["net", "poll"] }
+if-addrs = "0.15"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 base64 = "0.22"
 # The codes of the kernel, of X and of macOS for USB key usages.
@@ -108,6 +108,8 @@ libc = "0.2"
 sequoia-openpgp = { version = "2.4", default-features = false, features = ["crypto-openssl"] }
 openssl-sys = { version = "0.9", features = ["vendored"] }
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
+# The waits for the clipboard and the sound server, and who that one is.
+nix = { version = "0.31", default-features = false, features = ["poll", "socket"] }
 # The accessibility service reads AT-SPI over D-Bus. `default-rt` runs the
 # connection on zbus's own small runtime, without tokio; `zbus::block_on`
 # waits for each call.

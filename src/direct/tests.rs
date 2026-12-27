@@ -40,11 +40,12 @@ fn with_door(test: impl FnOnce(&Door, Poll, &Arc<Waker>, mpsc::Receiver<Arrival>
     poll.registry()
         .register(&mut door.udp, PACKETS, Interest::READABLE)
         .unwrap();
+    let callers = door.callers().unwrap();
     let (viewers, arrivals) = mpsc::sync_channel(MOST_NEWCOMERS);
     let shutdown = AtomicBool::new(false);
     thread::scope(|scope| {
         let end = End(&shutdown);
-        scope.spawn(|| accept(&door, viewers, &waker, &shutdown));
+        scope.spawn(|| accept(&door, callers, viewers, &waker, &shutdown));
         test(&door, poll, &waker, arrivals, end);
     });
 }
