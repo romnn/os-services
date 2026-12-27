@@ -177,7 +177,7 @@ pub enum KmsFailure {
 }
 
 impl KmsFailure {
-    pub(super) fn from_code(code: i32) -> Self {
+    pub fn from_code(code: i32) -> Self {
         match code {
             1 => Self::LibraryUnavailable,
             2 => Self::DeviceUnavailable,
@@ -247,7 +247,8 @@ pub enum Pull {
     /// The VAAPI filter graph took the frame and has no frame out yet, so
     /// nothing was encoded.
     Idle,
-    /// The scanout has another size or layout: rebuild the capture for it.
+    /// The scanout has another size or layout, or is gone: rebuild the capture
+    /// for the next one.
     ScanoutChanged,
     /// The grab failed, as it does while the display is re-plugging.
     GrabFailed,

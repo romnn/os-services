@@ -65,9 +65,14 @@ impl Uinput {
 }
 
 impl Device for Uinput {
-    fn show(&mut self, source: Option<&Source>) -> Result<(), Box<dyn Error>> {
-        self.place = source.and_then(|source| Place::follow(&source.name));
+    fn show(&mut self, source: &Source) -> Result<(), Box<dyn Error>> {
+        self.place = Place::follow(&source.name);
         Ok(())
+    }
+
+    fn whole(&self) -> Option<Bounds> {
+        let all = (0, POINTER_RANGE);
+        Some(Bounds { x: all, y: all })
     }
 
     fn answered(&self) -> bool {

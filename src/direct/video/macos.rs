@@ -48,6 +48,7 @@ extern "C" {
 }
 
 /// The display that the pictures show.
+#[derive(PartialEq)]
 pub struct Source {
     pub id: CGDirectDisplayID,
 }
@@ -57,29 +58,21 @@ impl Source {
         Self { id: display.id() }
     }
 
-    /// The tests only check whether a display is present.
+    /// The tests only tell one display from another.
     #[cfg(test)]
-    pub fn any() -> Self {
-        Self { id: 0 }
+    pub fn numbered(id: u32) -> Self {
+        Self { id }
     }
 }
 
 /// Opens the capture of the display to show, and its encoder.
 pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Failure> {
-    let failed = |reason| Failure {
-        reason,
-        encoder_missing: false,
-    };
-    permissions::screen().map_err(failed)?;
+    permissions::screen().map_err(Failure::Fatal)?;
     let mut power = Power::default();
-    let (display, size) = power.turn_on().map_err(failed)?;
-    let (encoder, encoder_name) = open_encoder(codec, size, kbps).map_err(|reason| Failure {
-        reason,
-        encoder_missing: true,
-    })?;
+    let (display, size) = power.turn_on().map_err(Failure::Fatal)?;
+    let (encoder, encoder_name) = open_encoder(codec, size, kbps).map_err(Failure::NoEncoder)?;
     let (width, height) = size;
-    let screen = ScreenCapture::start(display.id(), width, height, FPS as u64)
-        .map_err(|error| failed(error.to_string()))?;
+    let screen = ScreenCapture::start(display.id(), width, height, FPS as u64).map_err(failed)?;
     let capture = Screen {
         display_id: display.id(),
         size,
@@ -92,6 +85,16 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
         next_look: Instant::now() + LOOK,
     };
     Ok((display, capture))
+}
+
+fn failed(error: impl ToString) -> Failure {
+    Failure::Fatal(error.to_string())
+}
+
+/// The display to show now.
+fn display() -> Result<Display, String> {
+    let displays = Display::all().map_err(|error| error.to_string())?;
+    super::choose(displays).ok_or_else(|| "no display shows a picture".into())
 }
 
 fn open_encoder(
@@ -145,8 +148,8 @@ impl Capture for Screen {
         true
     }
 
-    fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), String> {
-        self.look()?;
+    fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
+        self.look().map_err(Failure::Changed)?;
         let began = !self.nv12.is_empty();
         let wait = if began {
             // A viewer that needs a keyframe sees nothing until it comes.
@@ -159,11 +162,11 @@ impl Capture for Screen {
         match self.screen.next(wait) {
             Next::Frame(frame) => frame
                 .copy_into(&mut self.nv12, &self.encoder.nv12_layout())
-                .map_err(|error| error.to_string())?,
+                .map_err(failed)?,
             // The screen is still.
             Next::Idle if began => {}
             Next::Idle => return Ok(()),
-            Next::Stopped(reason) => return Err(reason),
+            Next::Stopped(reason) => return Err(Failure::Fatal(reason)),
         }
         if keyframe {
             self.encoder.request_keyframe();
@@ -175,7 +178,7 @@ impl Capture for Screen {
             .encoder
             .encode(&self.nv12, self.submitted_us as i64 / 1_000);
         // There is no packet when VideoToolbox drops the picture, as it may.
-        for packet in encoded.map_err(|error| error.to_string())? {
+        for packet in encoded.map_err(failed)? {
             pictures.push(Picture {
                 data: packet.data,
                 keyframe: packet.key,
@@ -196,7 +199,7 @@ impl Screen {
         }
         self.next_look = now + LOOK;
         self.power.keep_on();
-        let display = super::display().map_err(|error| error.to_string())?;
+        let display = display()?;
         if display.id() != self.display_id {
             return Err("another display is the main one".into());
         }
@@ -223,8 +226,7 @@ impl Power {
         self.keep_on();
         let deadline = Instant::now() + TURN_ON;
         loop {
-            let found = super::display().map_err(|error| error.to_string());
-            let shown = found.and_then(|display| match size(display.id()) {
+            let shown = display().and_then(|display| match size(display.id()) {
                 Some(size) => Ok((display, size)),
                 None => Err("the display does not turn on".into()),
             });
