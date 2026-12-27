@@ -43,6 +43,8 @@ sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-capture-access
 sudo usermod -aG ipkvm-capture <user>
 ```
 
+**Every program that a member of the group `ipkvm-capture` runs can read the screen at any time**, whoever is signed in, and also at the sign-in screen. Otherwise, a program on a Wayland desktop has to ask you first.
+
 If the AppImage does not start or shows an error, check that the computer has what it needs:
 
 - glibc 2.35 or newer, for example Debian 12, Ubuntu 22.04 or Fedora 36 and newer. On an older system, the AppImage does not start.

@@ -1532,6 +1532,7 @@ dependencies = [
  "opus-rs",
  "portable-pty",
  "pulseaudio",
+ "same-file",
  "security-framework",
  "sequoia-openpgp",
  "serde",

@@ -1,13 +1,13 @@
 //! File reception. The browser drops files on the KVM, which relays them
 //! over USB; they are written one at a time into the user's Downloads
-//! folder, or the home folder when there is none. A credit window paces
-//! the transfer. A file gets its name once it is complete, and one that is
-//! cut off is deleted.
+//! folder. A credit window paces the transfer. A file gets its name once it
+//! is complete, and one that is cut off is deleted.
 
 use super::credit::{Credit, WINDOW};
 use crate::protocol::{DroppedFile, FileCapabilities, FileRecord, FileReply, FileStatus};
 use std::{
     collections::VecDeque,
+    fs,
     io::{self, Write},
     path::{Component, Path, PathBuf},
 };
@@ -33,7 +33,11 @@ struct Active {
 /// One session's file reception, driven by the thread that reads the USB
 /// link; replies go out through `reply`, on whatever thread owns the wire.
 pub struct Files {
-    destination: Option<PathBuf>,
+    /// The folder for the next file. The user can choose another one at any time.
+    destination: Box<dyn Fn() -> Option<PathBuf> + Send>,
+    /// No file is saved here: programs run some files in it only for their
+    /// names, such as `.bash_profile`.
+    home: Option<PathBuf>,
     allowed: bool,
     pending: VecDeque<DroppedFile>,
     active: Option<Active>,
@@ -42,14 +46,18 @@ pub struct Files {
 
 impl Files {
     pub fn new(allowed: bool, reply: impl Fn(FileReply) + Send + 'static) -> Self {
-        let mut files = Self::in_dir(receive_dir(), reply);
+        let mut files = Self::in_dir(receive_dir, reply);
         files.allowed = allowed;
         files
     }
 
-    fn in_dir(destination: Option<PathBuf>, reply: impl Fn(FileReply) + Send + 'static) -> Self {
+    fn in_dir(
+        destination: impl Fn() -> Option<PathBuf> + Send + 'static,
+        reply: impl Fn(FileReply) + Send + 'static,
+    ) -> Self {
         Self {
-            destination,
+            destination: Box::new(destination),
+            home: dirs::home_dir(),
             allowed: true,
             pending: VecDeque::new(),
             active: None,
@@ -108,16 +116,15 @@ impl Files {
             let Some(next) = self.pending.pop_front() else {
                 return;
             };
-            let created = self
-                .destination
-                .as_deref()
-                .ok_or_else(|| "no Downloads or home folder is available".to_owned())
+            let created = (self.destination)()
+                .ok_or_else(|| "there is no home folder for a Downloads folder".to_owned())
                 .and_then(|dir| {
                     if !storable(&next.name) {
                         return Err("this computer cannot store a file with that name".into());
                     }
-                    let file = create(dir, &next.name).map_err(|err| err.to_string())?;
-                    Ok((file, dir.to_owned()))
+                    let file = create(&dir, self.home.as_deref(), &next.name)
+                        .map_err(|err| err.to_string())?;
+                    Ok((file, dir))
                 });
             let (file, dir) = match created {
                 Ok(created) => created,
@@ -216,15 +223,34 @@ impl Files {
     }
 }
 
+/// The folder that the system names for downloads, or `Downloads` in the home
+/// folder where it names none. It can be missing.
 fn receive_dir() -> Option<PathBuf> {
-    // Respect redirected Windows known folders and Linux XDG user directories.
-    existing_destination(dirs::download_dir(), dirs::home_dir())
+    download_dir().or_else(|| Some(dirs::home_dir()?.join("Downloads")))
 }
 
-fn existing_destination(downloads: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
-    downloads
-        .filter(|path| path.is_dir())
-        .or_else(|| home.filter(|path| path.is_dir()))
+// On Linux, it reads the user's choice from `user-dirs.dirs`.
+#[cfg(not(windows))]
+use dirs::download_dir;
+
+/// The folder that the user chose in the Explorer. `dirs` gives none when it is
+/// missing, as on a disk that is not connected.
+#[cfg(windows)]
+fn download_dir() -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
+    };
+
+    // SAFETY: Windows gives a string that ends with a zero and is this
+    // function's to free, and nothing uses it after that.
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let folder = OsString::from_wide(path.as_wide());
+        CoTaskMemFree(Some(path.as_ptr().cast()));
+        Some(folder.into())
+    }
 }
 
 /// Marks the file as one that came from another computer, as a browser
@@ -236,7 +262,7 @@ fn mark_as_received(path: &Path) {
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
     // Zone 3 is the Internet zone.
-    let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    let _ = fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
 }
 
 #[cfg(target_os = "macos")]
@@ -303,10 +329,18 @@ fn storable_on_windows(name: &str) -> bool {
     !name.contains(refused) && !name.ends_with(['.', ' ']) && !device
 }
 
-/// Creates a file in `dir` for what arrives. It is deleted unless it is saved.
-/// An error when the folder takes no file of that name, such as one that is too
-/// long: only the folder knows how it counts, and asking creates nothing.
-fn create(dir: &Path, name: &str) -> io::Result<NamedTempFile> {
+/// Creates a file in `dir` for what arrives, and `dir` if it is missing. The
+/// file is deleted unless it is saved. An error when `dir` is `home`, however it
+/// is called, and when the folder takes no file of that name, such as one that
+/// is too long: only the folder knows how it counts, and asking creates nothing.
+fn create(dir: &Path, home: Option<&Path>, name: &str) -> io::Result<NamedTempFile> {
+    fs::create_dir_all(dir)?;
+    // Windows takes a path of more than 260 characters only in the form that
+    // this gives. A folder on a share can refuse to tell it.
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    if home.map_or(Ok(false), |home| same_file::is_same_file(&dir, home))? {
+        return Err(io::Error::other("the Downloads folder is the home folder"));
+    }
     for name in names(name) {
         if !dir.join(name).try_exists()? {
             break;
@@ -318,9 +352,7 @@ fn create(dir: &Path, name: &str) -> io::Result<NamedTempFile> {
     // As for any new file, the user's umask says who may read it.
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-    // Windows takes a path of more than 260 characters only in the form that
-    // this gives. A folder on a share can refuse to tell it.
-    builder.tempfile_in(dir.canonicalize().unwrap_or_else(|_| dir.to_owned()))
+    builder.tempfile_in(dir)
 }
 
 /// Gives a complete file its name in `dir`, or the first other one that does
@@ -351,10 +383,7 @@ fn names(name: &str) -> impl Iterator<Item = String> + '_ {
 mod tests {
     use super::*;
     use crate::services::credit::STEP as CREDIT_STEP;
-    use std::{
-        fs,
-        sync::{Arc, Mutex},
-    };
+    use std::sync::{Arc, Mutex};
 
     type Replies = Arc<Mutex<Vec<FileReply>>>;
 
@@ -364,9 +393,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let replies: Replies = Arc::default();
         let sink = replies.clone();
-        let files = Files::in_dir(Some(dir.clone()), move |reply| {
-            sink.lock().unwrap().push(reply)
-        });
+        let folder = dir.clone();
+        let files = Files::in_dir(
+            move || Some(folder.clone()),
+            move |reply| sink.lock().unwrap().push(reply),
+        );
         (files, replies, dir)
     }
 
@@ -407,35 +438,54 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn downloads_are_preferred_with_home_as_the_fallback() {
-        let (_, _, home) = files_in_temp_dir("destination");
-        let downloads = home.join("custom-downloads");
-        assert_eq!(
-            existing_destination(None, Some(home.clone())),
-            Some(home.clone())
-        );
-        assert_eq!(
-            existing_destination(Some(downloads.clone()), Some(home.clone())),
-            Some(home.clone())
-        );
-        fs::write(&downloads, b"not a directory").unwrap();
-        assert_eq!(
-            existing_destination(Some(downloads.clone()), Some(home.clone())),
-            Some(home.clone())
-        );
-        fs::remove_file(&downloads).unwrap();
-        fs::create_dir(&downloads).unwrap();
-        assert_eq!(
-            existing_destination(Some(downloads.clone()), Some(home.clone())),
-            Some(downloads.clone())
-        );
-        assert_eq!(
-            existing_destination(Some(downloads), None),
-            Some(home.join("custom-downloads"))
-        );
-        assert_eq!(existing_destination(None, None), None);
-        assert_eq!(existing_destination(None, Some(home.join("missing"))), None);
+    fn the_home_folder_takes_no_file_however_it_is_called() {
+        let (mut files, replies, home) = files_in_temp_dir("home");
+        files.home = Some(home.clone());
+        let link = home.join("Downloads");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        for downloads in [home.clone(), home.join("."), link.clone()] {
+            files.destination = Box::new(move || Some(downloads.clone()));
+            assert!(!drop_stores(&mut files, &replies, ".bash_profile"));
+        }
+        assert_eq!(names_in(&home), ["Downloads"]);
+
+        // The link becomes a folder of its own while the viewer is connected.
+        fs::remove_file(&link).unwrap();
+        fs::create_dir(&link).unwrap();
+        assert!(drop_stores(&mut files, &replies, ".bash_profile"));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn each_file_goes_to_the_folder_that_is_chosen_then() {
+        let (mut files, replies, dir) = files_in_temp_dir("chosen");
+        let folders = dir.clone();
+        let chosen = Arc::new(Mutex::new("one"));
+        let choice = chosen.clone();
+        files.destination = Box::new(move || Some(folders.join(*choice.lock().unwrap())));
+        assert!(drop_stores(&mut files, &replies, "a.txt"));
+        *chosen.lock().unwrap() = "two";
+        assert!(drop_stores(&mut files, &replies, "b.txt"));
+        assert_eq!(names_in(&dir.join("one")), ["a.txt"]);
+        assert_eq!(names_in(&dir.join("two")), ["b.txt"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_downloads_folder_is_created_or_refused() {
+        let (mut files, replies, home) = files_in_temp_dir("missing");
+        files.home = Some(home.clone());
+        let downloads = home.join("disk/incoming");
+        let folder = downloads.clone();
+        files.destination = Box::new(move || Some(folder.clone()));
+        fs::write(home.join("disk"), b"no folder can be created in this").unwrap();
+        assert!(!drop_stores(&mut files, &replies, "a.txt"));
+        assert_eq!(names_in(&home), ["disk"]);
+        fs::remove_file(home.join("disk")).unwrap();
+        assert!(drop_stores(&mut files, &replies, "a.txt"));
+        assert_eq!(names_in(&downloads), ["a.txt"]);
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -443,7 +493,7 @@ mod tests {
     fn missing_destination_refuses_the_transfer() {
         let replies: Replies = Arc::default();
         let sink = replies.clone();
-        let mut files = Files::in_dir(None, move |reply| sink.lock().unwrap().push(reply));
+        let mut files = Files::in_dir(|| None, move |reply| sink.lock().unwrap().push(reply));
         files.handle(FileRecord::Drop {
             files: vec![dropped(1, 0, "no-destination.txt")],
         });
@@ -507,7 +557,7 @@ mod tests {
             (".env", ".env"),
             (".env", ".env (2)"),
         ] {
-            let path = save(create(&dir, name).unwrap(), &dir, name).unwrap();
+            let path = save(create(&dir, None, name).unwrap(), &dir, name).unwrap();
             assert_eq!(path, dir.join(stored));
         }
         let _ = fs::remove_dir_all(&dir);
