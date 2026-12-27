@@ -5,7 +5,7 @@ use super::{
     ffmpeg::{self, Codec, Packet},
     software::SoftwareCodec,
 };
-use crate::protocol::{VideoCodec, VideoConfig};
+use crate::protocol::VideoCodec;
 use crate::session::worker::{Wire, WorkerFailure};
 use crate::video::{
     annex_b::{extract_parameter_sets, is_annex_b, unit_has_idr, unit_has_parameter_sets},
@@ -70,14 +70,14 @@ fn hardware_failed() {
 }
 
 impl EncoderCodecs {
-    /// The quality that `config` asks for, at a frame rate that the encoders
-    /// keep up with.
-    pub fn quality(&self, config: VideoConfig) -> QualityTarget {
-        let mut quality = QualityTarget::from_config(config);
+    /// The frame rate that the encoders keep up with, of a display that shows
+    /// `shown_fps`.
+    pub fn native_fps(&self, shown_fps: u64) -> u64 {
         if self.h264 == openh264::NAME {
-            quality.max_fps = Some(quality.effective_fps().min(openh264::MOST_FPS as u64));
+            shown_fps.min(openh264::MOST_FPS as u64)
+        } else {
+            shown_fps
         }
-        quality
     }
 
     /// The codec this machine encodes for a requested one.
@@ -97,11 +97,14 @@ impl EncoderCodecs {
         (width, height): (usize, usize),
         quality: QualityTarget,
     ) -> Result<VideoEncoder, Box<dyn Error>> {
-        let name = match codec {
+        VideoEncoder::new(self.name(codec), codec, width, height, quality)
+    }
+
+    pub fn name(&self, codec: VideoCodec) -> &str {
+        match codec {
             VideoCodec::H265 => self.h265.as_ref().expect("resolve returned H.265"),
             VideoCodec::H264 => &self.h264,
-        };
-        VideoEncoder::new(name, codec, width, height, quality)
+        }
     }
 }
 
@@ -189,23 +192,29 @@ impl VideoEncoder {
         }
     }
 
-    /// When the last frame looks better if it is encoded again, how long after
-    /// it that may be. The hardware does not tell.
-    pub fn refine_after(&self) -> Option<Duration> {
-        match &self.inner {
-            Inner::Hardware(_) => None,
-            Inner::Software(codec) => codec.refine_after,
-        }
+    /// Whether it takes a pass of the capture without a change too, and decides
+    /// itself whether a still screen is worth another picture.
+    pub fn takes_idle(&self) -> bool {
+        matches!(self.inner, Inner::Software(_))
     }
 
-    pub fn encode(&mut self, yuv: &[u8], pts_ms: i64) -> Result<Vec<Packet>, Box<dyn Error>> {
+    /// Encodes a frame, or without one the last one again, which an encoder can
+    /// decline.
+    pub fn encode(
+        &mut self,
+        yuv: Option<&[u8]>,
+        pts_ms: i64,
+    ) -> Result<Vec<Packet>, Box<dyn Error>> {
         let started = Instant::now();
-        let packets = match &mut self.inner {
-            Inner::Hardware(codec) => codec.encode(yuv, pts_ms).map_err(|code| {
+        let packets = match (&mut self.inner, yuv) {
+            (Inner::Hardware(codec), Some(yuv)) => codec.encode(yuv, pts_ms).map_err(|code| {
                 hardware_failed();
                 format!("hardware video encode failed: {code}")
             })?,
-            Inner::Software(codec) => vec![codec.encode(yuv).ok_or("software encode failed")?],
+            (Inner::Hardware(_), None) => Vec::new(),
+            (Inner::Software(codec), yuv) => codec
+                .encode(yuv)
+                .map_err(|code| format!("OpenH264 could not encode: {code}"))?,
         };
         self.last_encode = started.elapsed();
         Ok(packets)
@@ -292,7 +301,7 @@ mod tests {
             let mut pixels = vec![128; encoder.nv12_layout().buffer_len()];
             for pts in [0, 17, 34, 51, 2000, 2017] {
                 pixels[..1280].fill((pts % 200 + 16) as u8);
-                let packets = encoder.encode(&pixels, pts).expect("frame encodes");
+                let packets = encoder.encode(Some(&pixels), pts).expect("frame encodes");
                 // One packet for each frame, from the first on, so the
                 // encoder holds no frame back.
                 assert_eq!(packets.len(), 1, "{name} withheld frame {pts}");
@@ -330,7 +339,9 @@ mod tests {
                         encoder.set_bitrate(2000);
                     }
                     pixels[..1280].fill((frame % 200 + 16) as u8);
-                    let packets = encoder.encode(&pixels, frame * 33).expect("frame encodes");
+                    let packets = encoder
+                        .encode(Some(&pixels), frame * 33)
+                        .expect("frame encodes");
                     packets
                         .into_iter()
                         .any(|packet| unit_has_idr(codec, &packet.data))
@@ -367,7 +378,9 @@ mod tests {
                     state ^= state << 17;
                     *byte = 112 + (state as u8 & 31);
                 }
-                let packets = encoder.encode(&pixels, frame * 33).expect("frame encodes");
+                let packets = encoder
+                    .encode(Some(&pixels), frame * 33)
+                    .expect("frame encodes");
                 packets.iter().map(|packet| packet.data.len()).sum()
             })
             .collect()

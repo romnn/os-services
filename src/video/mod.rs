@@ -147,10 +147,16 @@ pub struct EncoderRequest {
 
 /// The encoder a pipeline configured.
 pub struct Configured {
+    /// The name of the encoder, for the log.
+    pub encoder: String,
     pub bitrate: u32,
     /// The NV12 layout the encoder reads, which the capture writes.
     #[cfg(not(target_os = "linux"))]
     pub layout: nv12::Nv12Layout,
+    /// Whether the encoder also takes the passes of the capture without a
+    /// change.
+    #[cfg(not(target_os = "linux"))]
+    pub takes_idle: bool,
 }
 
 /// What one pass of the streaming thread's `Source` did. Each platform's

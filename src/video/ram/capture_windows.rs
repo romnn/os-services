@@ -51,6 +51,8 @@ pub struct Source {
     origin: (i32, i32),
     /// The NV12 layout the encoder reads.
     encoder_layout: Nv12Layout,
+    /// `Configured::takes_idle`.
+    takes_idle: bool,
     clock: FrameClock,
     /// The last fresh frame: the pointer overlay draws on it, and a
     /// keyframe request on an idle desktop re-sends it.
@@ -79,6 +81,7 @@ impl Source {
             height: 0,
             origin: (0, 0),
             encoder_layout: configured.layout,
+            takes_idle: configured.takes_idle,
             clock: FrameClock::new(),
             last_frame: Vec::new(),
             cursor: CursorCompositor::new()?,
@@ -111,6 +114,7 @@ impl Source {
     /// The encoder changed: convert into its layout from the next frame on.
     pub fn set_configured(&mut self, configured: &Configured) {
         self.encoder_layout = configured.layout;
+        self.takes_idle = configured.takes_idle;
         self.restart();
     }
 
@@ -206,34 +210,33 @@ impl Source {
             .map_err(|err| format!("capture failed: {err}"))?;
         self.pointer_in_frame = capturer.pointer_in_frame();
         let (capture_us, capture_wait) = self.clock.pass(started);
-        let job = |nv12, capture_wait, convert, fresh, keyframe_resend| FrameJob {
-            nv12,
-            capture_us,
-            capture_wait,
-            convert,
-            fresh,
-            keyframe_resend,
-        };
+        let idle = FrameJob::idle(capture_us, capture_wait);
         match grabbed {
             Grab::Frame { convert } => {
-                let nv12 = self.fresh_frame(worker)?;
-                worker.submit(job(
-                    nv12,
-                    capture_wait.saturating_sub(convert),
+                worker.submit(FrameJob {
+                    nv12: Some(self.fresh_frame(worker)?),
+                    capture_wait: capture_wait.saturating_sub(convert),
                     convert,
-                    true,
-                    false,
-                ));
+                    fresh: true,
+                    ..idle
+                });
                 Ok(Captured::Frame)
             }
             Grab::Resized => Ok(Captured::DisplayChanged),
             Grab::Unchanged => {
                 self.clock.check_first_frame(!self.last_frame.is_empty())?;
                 match self.idle_frame(worker)? {
-                    Some(IdleFrame { nv12, resend }) => {
-                        worker.submit(job(nv12, capture_wait, Duration::ZERO, false, resend))
+                    Some(IdleFrame { nv12, resend }) => worker.submit(FrameJob {
+                        nv12: Some(nv12),
+                        keyframe_resend: resend,
+                        ..idle
+                    }),
+                    None => {
+                        worker.note_idle();
+                        if self.takes_idle {
+                            worker.submit(idle);
+                        }
                     }
-                    None => worker.note_idle(),
                 }
                 Ok(Captured::Idle)
             }

@@ -35,7 +35,6 @@ const MODE_ADOPT_POLL: Duration = Duration::from_millis(50);
 pub fn stream_video(
     startup: &Instant,
     device: &str,
-    encoder_label: &str,
     selector: &mut DisplaySelector,
     config: VideoConfig,
     worker: &Worker,
@@ -59,8 +58,8 @@ pub fn stream_video(
     link.capture_stop.failed = false;
     log_startup(startup, "capturer_ready");
     eprintln!(
-        "usb={device} display={width}x{height} encoder={encoder_label} bitrate={}kbit/s native_fps={}",
-        configured.bitrate, shown.fps
+        "usb={device} display={width}x{height} encoder={} bitrate={}kbit/s native_fps={}",
+        configured.encoder, configured.bitrate, shown.fps
     );
     VideoStream {
         worker,
@@ -234,24 +233,26 @@ impl VideoStream<'_, '_> {
         self.shown = Shown::by(&display);
         (self.width, self.height) = capture_size(self.shown.size);
         self.source.close();
-        let bitrate = self.configure_encoder()?;
+        let Configured {
+            encoder, bitrate, ..
+        } = self.configure_encoder()?;
         self.source.reopen(display)?;
         self.link.capture_stop.failed = false;
         eprintln!(
-            "capture display reconfigured: {}x{} bitrate={bitrate}kbit/s native_fps={}",
+            "capture display reconfigured: {}x{} encoder={encoder} bitrate={bitrate}kbit/s native_fps={}",
             self.width, self.height, self.shown.fps
         );
         Ok(true)
     }
 
     /// Creates the encoder for the current size; the capture converts into
-    /// the layout it reports. Returns the bitrate.
-    fn configure_encoder(&mut self) -> Result<u32, Box<dyn Error>> {
+    /// the layout it reports.
+    fn configure_encoder(&mut self) -> Result<Configured, Box<dyn Error>> {
         let size = (self.width, self.height);
         let request = request(self.selector, size, self.shown.fps, self.config);
-        let configured: Configured = self.worker.configure(request, self.link)?;
+        let configured = self.worker.configure(request, self.link)?;
         self.source.set_configured(&configured);
-        Ok(configured.bitrate)
+        Ok(configured)
     }
 
     /// Acts on a record for the video service. False when the session is

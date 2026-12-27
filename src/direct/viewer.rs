@@ -1082,10 +1082,8 @@ mod tests {
         let mut encoder = OpenH264::new((width, height), FPS, MOST_KBPS as i32).unwrap();
         let sampling = YuvChromaSubsampling::Yuv420;
         let picture = YuvPlanarImageMut::alloc(width as u32, height as u32, sampling);
-        let picture = encoder
-            .encode(&picture.to_fixed(), false, true)
-            .unwrap()
-            .data;
+        let picture = encoder.encode(&picture.to_fixed(), false, true, Instant::now());
+        let picture = picture.unwrap().unwrap().data;
         // The parameters of the sequence start with the profile and the level.
         let start = [0, 0, 1, 0x67];
         let at = picture.windows(4).position(|bytes| bytes == start).unwrap();

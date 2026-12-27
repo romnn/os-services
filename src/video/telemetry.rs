@@ -66,8 +66,8 @@ impl StageWindow {
         self.late += count;
     }
 
-    /// A captured frame that the frame-rate cap held back. A newer one can
-    /// replace it before it is encoded.
+    /// A captured frame dropped by the KVM-requested frame-rate cap before
+    /// encoding.
     #[cfg(not(target_os = "linux"))]
     pub fn record_capped(&mut self, capture_wait: Duration) {
         self.capped += 1;

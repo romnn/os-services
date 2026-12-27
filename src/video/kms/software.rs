@@ -23,9 +23,6 @@ use yuv::{
     YuvStandardMatrix,
 };
 
-/// How often a still screen is sent again. A viewer that lost the last picture,
-/// or that asks for a keyframe, waits a read longer than this at most.
-const REPEAT: Duration = Duration::from_millis(250);
 /// How long a screen has not changed when it is read less often, and the time
 /// from one read to the next then.
 const REST_AFTER: Duration = Duration::from_secs(1);
@@ -157,48 +154,8 @@ pub struct SoftwareEncoder {
     planes: YuvPlanarImageMut<'static, u8>,
     encoder: OpenH264,
     pace: Pace,
-    stillness: Stillness,
-}
-
-/// How long the screen has been still, and what is left to do for it.
-struct Stillness {
-    /// Whether another picture of the screen would look the same.
-    settled: bool,
     /// When the screen last changed.
     changed: Instant,
-    /// When the screen as it is gets the next picture.
-    next: Instant,
-}
-
-impl Stillness {
-    fn new(now: Instant) -> Self {
-        Self {
-            settled: false,
-            changed: now,
-            next: now,
-        }
-    }
-
-    fn screen_changed(&mut self, now: Instant) {
-        self.settled = false;
-        self.changed = now;
-        self.next = now;
-    }
-
-    fn picture_encoded(&mut self, refine_after: Option<Duration>, now: Instant) {
-        self.settled = refine_after.is_none();
-        self.next = now + refine_after.unwrap_or(REPEAT);
-    }
-
-    /// Whether the screen as it is now is worth a picture.
-    fn wants_picture(&self, now: Instant) -> bool {
-        now >= self.next
-    }
-
-    /// Whether to read the screen less often.
-    fn rests(&self, now: Instant) -> bool {
-        self.settled && now.duration_since(self.changed) >= REST_AFTER
-    }
 }
 
 impl SoftwareEncoder {
@@ -220,7 +177,7 @@ impl SoftwareEncoder {
             encoder,
             scanout,
             pace: Pace::new(framerate),
-            stillness: Stillness::new(Instant::now()),
+            changed: Instant::now(),
         })
     }
 }
@@ -242,8 +199,10 @@ impl Capture for SoftwareEncoder {
 
     fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
         let framerate = framerate.min(MOST_FPS);
-        (self.encoder.framerate, self.encoder.kbps) = (framerate, kbps);
-        self.pace.set_framerate(framerate, Instant::now());
+        let now = Instant::now();
+        self.encoder.framerate = framerate;
+        self.encoder.set_kbps(kbps, now);
+        self.pace.set_framerate(framerate, now);
         true
     }
 
@@ -270,7 +229,7 @@ impl Capture for SoftwareEncoder {
             let told = self.scanout.change_between(from, until);
             let now = Instant::now();
             // A slot at rest can end before the next read is due.
-            if !told && now < self.pace.due && self.stillness.rests(now) {
+            if !told && now < self.pace.due && now >= self.changed + REST_AFTER {
                 return Pull::Idle;
             }
             self.pace.copied(now, told);
@@ -286,13 +245,10 @@ impl Capture for SoftwareEncoder {
         }
         let now = Instant::now();
         if changed {
-            self.stillness.screen_changed(now);
+            self.changed = now;
         }
-        if !told && self.stillness.rests(now) {
+        if !told && now >= self.changed + REST_AFTER {
             self.pace.rest_until(started + REST_PERIOD);
-        }
-        if !force_idr && !self.stillness.wants_picture(now) {
-            return Pull::Idle;
         }
         if changed {
             let (range, matrix) = (YuvRange::Limited, YuvStandardMatrix::Bt601);
@@ -304,11 +260,14 @@ impl Capture for SoftwareEncoder {
             }
         }
         let planes = self.planes.to_fixed();
-        let Some(picture) = self.encoder.encode(&planes, !changed, force_idr) else {
-            return Pull::Failed(-3);
+        let picture = match self.encoder.encode(&planes, !changed, force_idr, now) {
+            Ok(Some(picture)) => picture,
+            Ok(None) => return Pull::Idle,
+            Err(code) => {
+                eprintln!("OpenH264 could not encode: {code}");
+                return Pull::Failed(-3);
+            }
         };
-        self.stillness
-            .picture_encoded(picture.refine_after, Instant::now());
         callback(AccessUnit {
             data: picture.data,
             keyframe: picture.keyframe,
@@ -324,42 +283,5 @@ impl Capture for SoftwareEncoder {
 
     fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
         self.scanout.snapshot(pointer)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const FRAME: Duration = Duration::from_millis(16);
-
-    #[test]
-    fn a_still_screen_is_encoded_until_it_is_fine_and_then_seldom() {
-        let start = Instant::now();
-        let mut stillness = Stillness::new(start);
-        assert!(stillness.wants_picture(start));
-        stillness.picture_encoded(Some(2 * FRAME), start);
-        assert!(!stillness.wants_picture(start + FRAME));
-        assert!(stillness.wants_picture(start + 2 * FRAME));
-        let last = start + 2 * FRAME;
-        stillness.picture_encoded(None, last);
-        assert!(!stillness.wants_picture(last + FRAME));
-        assert!(stillness.wants_picture(last + REPEAT));
-        stillness.screen_changed(last + FRAME);
-        assert!(stillness.wants_picture(last + FRAME));
-    }
-
-    #[test]
-    fn a_screen_rests_once_it_is_still_for_a_while_and_shown_finely() {
-        let start = Instant::now();
-        let later = start + REST_AFTER;
-        let mut stillness = Stillness::new(start);
-        stillness.picture_encoded(Some(FRAME), start);
-        assert!(!stillness.rests(later));
-        stillness.picture_encoded(None, later);
-        assert!(!stillness.rests(start + FRAME));
-        assert!(stillness.rests(later));
-        stillness.screen_changed(later);
-        assert!(!stillness.rests(later));
     }
 }

@@ -413,8 +413,10 @@ impl Pipeline for KmsPipeline {
             opened = self.open_capture(quality, self.codec, wire);
         }
         let capture = opened.map_err(|err| self.fault.record(err.to_string()))?;
+        let encoder = capture.encoder_name();
         self.start(capture, request.config, quality, wire)?;
         Ok(Configured {
+            encoder,
             bitrate: quality.effective_kbps(self.default_kbps),
         })
     }

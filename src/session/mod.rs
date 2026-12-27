@@ -80,15 +80,6 @@ impl Drop for Session<'_> {
     }
 }
 
-/// What the capture probes found.
-struct CaptureBackend {
-    #[cfg(not(target_os = "linux"))]
-    codecs: video::ram::EncoderCodecs,
-    capabilities: protocol::VideoCapabilities,
-    /// The H.264 encoder's name, for the log.
-    encoder_label: String,
-}
-
 /// A display asleep when video last stopped: the display the user picked,
 /// if any, and the display's name.
 type PausedDisplay = (Option<String>, String);
@@ -161,27 +152,17 @@ fn serve_video(
             break;
         };
         let mut selector = display::DisplaySelector::new(link.capture_display());
-        #[cfg(not(target_os = "linux"))]
-        worker.attach_codecs(found.codecs);
         worker.register(Registration::Video(protocol::VideoCapabilities {
             sets_display_mode: link.sets_display_mode(),
             snapshot: link.offers_snapshot(),
             schedule: link.offers_schedule(),
-            ..found.capabilities
+            ..found
         }));
         let Some(config) = wait_for_video_config(worker, link)? else {
             break;
         };
         log_startup(startup, "video_registered");
-        let streamed = stream::stream_video(
-            startup,
-            device,
-            &found.encoder_label,
-            &mut selector,
-            config,
-            worker,
-            link,
-        );
+        let streamed = stream::stream_video(startup, device, &mut selector, config, worker, link);
         match streamed {
             Ok(()) => break,
             Err(err) if worker.failure().is_some() => return Err(err),
@@ -244,7 +225,7 @@ fn wait_for_capture(
     paused: Option<&PausedDisplay>,
     worker: &Worker,
     link: &mut ControlLink,
-) -> Result<Option<CaptureBackend>, Box<dyn Error>> {
+) -> Result<Option<protocol::VideoCapabilities>, Box<dyn Error>> {
     let mut schedule = ProbeSchedule::new(Instant::now(), first_probe);
     let mut last_reason = None;
     let mut probe = Probe::default();
@@ -347,7 +328,7 @@ impl ProbeSchedule {
 /// with AMF on Windows), and the session thread must keep answering the
 /// KVM meanwhile: the KVM gives a clipboard request 2 s.
 #[derive(Default)]
-struct Probe(Option<std::thread::JoinHandle<Result<CaptureBackend, CaptureFailure>>>);
+struct Probe(Option<std::thread::JoinHandle<Result<protocol::VideoCapabilities, CaptureFailure>>>);
 
 impl Probe {
     fn start(&mut self, pick: Option<String>) {
@@ -364,7 +345,7 @@ impl Probe {
 
     /// The result of a probe that has finished. A probe that panicked
     /// reports the failure that asks for the log.
-    fn result(&mut self) -> Option<Result<CaptureBackend, CaptureFailure>> {
+    fn result(&mut self) -> Option<Result<protocol::VideoCapabilities, CaptureFailure>> {
         if !self.0.as_ref()?.is_finished() {
             return None;
         }
@@ -418,12 +399,12 @@ fn capture_display_present(
     })
 }
 
-/// The capture backend and the capabilities to register, or why there is
-/// none yet. The answer changes while the session is open: a grant arrives,
-/// a display comes back. On Linux, the display that the user picked (`pick`)
-/// decides where the probe looks.
+/// The capabilities to register, or why there is no capture yet. The answer
+/// changes while the session is open: a grant arrives, a display comes back. On
+/// Linux, the display that the user picked (`pick`) decides where the probe
+/// looks.
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-fn probe_capture(pick: Option<String>) -> Result<CaptureBackend, CaptureFailure> {
+fn probe_capture(pick: Option<String>) -> Result<protocol::VideoCapabilities, CaptureFailure> {
     #[cfg(target_os = "linux")]
     {
         // The probe grabs a live scanout, which is absent while the KVM
@@ -431,19 +412,14 @@ fn probe_capture(pick: Option<String>) -> Result<CaptureBackend, CaptureFailure>
         let video::kms::Probed { target, encoder } =
             video::kms::probe(pick).map_err(CaptureFailure::Kms)?;
         eprintln!("KMS capture available on {target} with {encoder}");
-        Ok(CaptureBackend {
-            capabilities: protocol::VideoCapabilities::new(video::kms::h265_enabled(&target)),
-            encoder_label: encoder,
-        })
+        Ok(protocol::VideoCapabilities::new(video::kms::h265_enabled(
+            &target,
+        )))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let codecs = video::ram::probe()?;
-        Ok(CaptureBackend {
-            encoder_label: codecs.h264.clone(),
-            capabilities: protocol::VideoCapabilities::new(codecs.h265.is_some()),
-            codecs,
-        })
+        Ok(protocol::VideoCapabilities::new(codecs.h265.is_some()))
     }
 }
 
