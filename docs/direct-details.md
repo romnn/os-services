@@ -5,12 +5,12 @@
 ## The service
 
 - **Where it listens:** at port 8080 of the computer's Tailscale address, for example `100.64.0.7:8080`. It waits for Tailscale, and listens again when that starts again or gives the computer another address.
-- **One viewer at a time:** a new one takes the place of the one before.
+- **One viewer at a time:** a new one takes the place of the one before, but not of someone at a JetKVM.
 - **By hand:** `ipkvm-os-services --serve` runs it in a terminal until you press Ctrl+C. On Windows, it opens a window of its own.
 - **At another port,** only by hand and with the address of the computer: `ipkvm-os-services --serve 100.64.0.7:8081`.
 - **On one computer, to try it:** `ipkvm-os-services --serve 127.0.0.1:8080`. Every user of that computer can then connect. The viewer hears itself too, so mute it.
 
-Only one copy can have the port, so do not start it by hand while it runs already. The service for a KVM is another one: a computer can have both, and neither ends with the other.
+Only one copy can have the port, so do not start it by hand while it runs already. The service for a JetKVM is another one: a computer can have both, and neither ends with the other.
 
 ## The picture
 
@@ -28,21 +28,9 @@ The log names it, as in `direct: capturing card0-DP-1 at 2560x1440`.
 
 ### Without a video encoder
 
-The graphics card encodes the video. Without an encoder, as in most virtual machines, the processor does that in H.264, by itself:
+The graphics card encodes the video. Without an encoder, as in most virtual machines, the processor does that by itself, in H.264 and up to 3840x2160. That takes one or two cores while the screen moves. When the processor is too slow, there are fewer pictures, and none waits in a queue.
 
-- **On Linux** and **on Windows,** up to 3840x2160. A larger display has no video.
-- **Not under NVIDIA's own driver with X11.** Only the encoder of the card can take that picture.
-- **Not on a Mac,** which needs its encoder.
-
-These are the pictures a second while the screen scrolls, measured in a virtual machine with Linux on a processor of 2017:
-
-| Screen | 2 cores | 4 cores |
-| --- | --- | --- |
-| 1920x1080 | 60 | 60 |
-| 2560x1440 | 40 to 55 | 55 |
-| 3840x2160 | 15 | 20 to 25 |
-
-That takes one core, and up to two on a larger screen. When the processor is too slow, there are fewer pictures, and none waits in a queue. While nothing changes on the screen, the service takes a tenth of a core, and a quarter at 3840x2160.
+NVIDIA's own driver with X11 always needs its encoder, because nothing else can take that picture.
 
 ### Virtual machines
 
@@ -114,7 +102,7 @@ On Windows and on a Mac, programs cannot hear you, because only an installed dri
 
 ## Clipboard
 
-Text that you copy on one computer can be pasted on the other. [The viewer](https://github.com/romnn/jetkvm-desktop-rs/blob/main/docs/use.md#clipboard) sends yours when you click into it, and gets the other one when you leave it.
+Text that you copy on one computer can be pasted on the other. [The viewer](https://github.com/romnn/jetkvm-desktop-rs/blob/main/docs/use.md#clipboard) sends yours when its window gets the focus, or connects while it has it, and gets the other one when it loses the focus.
 
 - **What a password manager marks as secret** never leaves the other computer. The viewer does the same on yours, unless its settings file says otherwise. Sway and other desktops that are built on wlroots lose the mark of a program that runs through Xwayland, so what it copies is shared.
 - **Text only,** up to about 64 KB. A longer text, a picture and files stay where they are.
@@ -167,7 +155,7 @@ The service knows Tailscale's network interface by the ID that Tailscale gives i
 
 If you turned on that Windows forwards packets for other computers, it takes them, and the service refuses every viewer that it would not answer through Tailscale. As a subnet router or an exit node, Tailscale does not turn that on.
 
-The service decides this when a viewer comes. If on such a computer only the way to that viewer changes later, for example because you remove its computer from the network, the packets of the open connection can go to the local network until the service notices the loss, which took 13 seconds when we tried it. Nobody there can read the picture, the sound or the input, which are encrypted, or take control. The packets that only check the connection are signed, but not encrypted.
+The service decides this when a viewer comes. If on such a computer only the way to that viewer changes later, for example because you remove its computer from the network, the packets of the open connection can go to the local network until the service notices the loss. The one time that we tried it, that took 13 seconds. Nobody there can read the picture, the sound or the input, which are encrypted, or take control. The packets that only check the connection are signed, but not encrypted.
 
 ### On a Mac
 

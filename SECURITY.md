@@ -20,10 +20,6 @@ A report is in scope if it lets someone use these abilities without the permissi
 - **Clipboard.** The KVM can read and set the clipboard text while clipboard sharing is on.
 - **Controls on the screen.** The KVM can read the titles of the windows on the display, and the names and the content of the controls in the window that has the keyboard focus. This includes text that the screen shows, and text in a field that is longer than the field shows. The service does not send the content of a password field. The settings of the KVM turn this ability on and off. On macOS, the user must also give the Accessibility permission. This permission lets a program also operate other applications. The service uses it only to read. To get the content of web pages, the service asks an application to make its controls available, as a screen reader does: on Linux for the desktop session, and on macOS for a Chromium or Electron application.
 - **Still images.** While the service sends video, the KVM can ask for a JPEG image of the stream. The image shows what the video shows.
-- **Updates.** The KVM can replace the installed service with a package that it sends. The service checks the size and the SHA-256 hash that the KVM sends with the package. The KVM must verify the package signature before it sends the package.
-  - On macOS, a service that a Developer ID team signed also checks the code signature of the app in the package. It installs the app only if the signature is valid and comes from the same team. A service without such a signature, such as a development build, does not check.
-  - On Windows, a service that has an Authenticode signature also checks the installer. It runs only an installer that the publisher of the service signed. The Windows release has no Authenticode signature, so it does not do this check.
-  - On Linux, a release AppImage carries a signature of the release key and the public part of that key. An installed release accepts a package only if the package carries a signature from the same release key. An AppImage without a signature, such as a development build, accepts every package.
 
 The service for a KVM accepts these requests only through the USB connection of the KVM, and only from a KVM that the signed-in user allowed. It opens no network port. Only a service that a user starts with `--serve` does (see below). All users with access to the web UI of the KVM can use these abilities, so the access control of the KVM protects them.
 
@@ -32,4 +28,4 @@ A service that a user starts with `--serve` shows the screen to a viewer over th
 ## Out of scope
 
 - **A device between the computer and the KVM on the USB cable.** The keyboard of the KVM uses the same cable without protection. Such a device can read and type keystrokes, including the login password.
-- **A KVM that an attacker controls.** The user allowed the key of that KVM, so the service trusts it by design. This includes the update ability where the service does not check the publisher of a package: such a KVM can install any program as the service.
+- **A KVM that an attacker controls.** The user allowed the key of that KVM, so the service trusts it by design.

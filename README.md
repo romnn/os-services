@@ -4,7 +4,7 @@
 
 <p align="center">
     <a href="#connect-directly">Connect directly</a> ·
-    <a href="#behind-a-kvm">Behind a KVM</a> ·
+    <a href="#behind-a-jetkvm">Behind a JetKVM</a> ·
     <a href="#documentation">Documentation</a>
 </p>
 
@@ -16,12 +16,12 @@
     /></a>
 </p>
 
-IP-KVM OS Services is a small program for a computer with Linux, macOS or Windows 11. It sends the screen to another computer, and takes the keyboard and the mouse from there. It also shares the clipboard, receives files and can open a shell.
+IP-KVM OS Services is a small program for a computer with Linux, macOS or Windows 11. It sends the screen to another computer, and takes the keyboard and the mouse from there.
 
 There are two ways to use it, and you need only one:
 
-- **Directly, over [Tailscale](https://tailscale.com).** You need no KVM: [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) on your computer shows the other one, with its sound. This is what this fork adds to [the original](https://github.com/jetkvm/os-services).
-- **Behind a KVM,** such as a [JetKVM](https://jetkvm.com), which is plugged into the computer. The program gives the KVM what its hardware cannot: the picture in up to 3840x2160, a shared clipboard, files, a terminal, and the windows and controls on the screen as text.
+- **Directly, over [Tailscale](https://tailscale.com).** You need no other device: [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) on your computer shows the other one. This is what this fork adds to [the original](https://github.com/jetkvm/os-services).
+- **Behind a [JetKVM](https://jetkvm.com),** a small device that is plugged into the computer. The program gives it what its hardware cannot: the picture in up to 3840x2160, a shared clipboard, files, a terminal, and the windows and controls on the screen as text.
 
 <p align="center">
     <br />
@@ -43,23 +43,23 @@ There are two ways to use it, and you need only one:
 
 Good for:
 
-- **Working on another computer of your own,** with its picture, sound, keyboard, mouse and clipboard.
+- **Working on another computer of your own,** with its sound, a shared clipboard, files and a shell.
 - **A virtual machine,** also one without a graphics card. The processor then encodes the picture.
 - **Both ways at once:** the viewer shows the computer directly, and [changes to the JetKVM](https://github.com/romnn/jetkvm-desktop-rs#use-both) by itself when that fails.
 
 Not for:
 
-- **A computer that nobody has signed in to,** without a KVM. The program starts when you sign in, so it shows no BIOS, and nothing right after a restart.
-- **Administering Windows without a KVM.** Windows keeps [some things](docs/direct.md#what-to-know-on-windows) from it: the lock screen, questions whether an app may make changes, and programs that run as an administrator.
-- **Several viewers at once.** The last one to connect takes the place of the one before.
-- **A KVM that keeps OS Services up to date.** It does that for [the original](https://github.com/jetkvm/os-services), but not for this fork.
+- **A computer that nobody has signed in to,** without a JetKVM. The program starts when you sign in, so it shows no BIOS, and nothing right after a restart.
+- **Administering Windows without a JetKVM.** [Some things](docs/direct.md#what-to-know-on-windows) do not work: the lock screen, questions whether an app may make changes, and input to programs that run as an administrator.
+- **Several viewers at once.** Each of the two ways has one, and the last one to connect takes its place.
+- **A JetKVM that keeps OS Services up to date.** It does that for [the original](https://github.com/jetkvm/os-services), but not for this fork.
 
 ## Connect directly
 
-1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network. On your computer, install the viewer too, with `brew install romnn/tap/jetkvm-desktop` or [without Homebrew](https://github.com/romnn/jetkvm-desktop-rs#install).
-
 > [!WARNING]
-> After the next step, every computer in your Tailscale network can see and control the other computer, without a password. To allow only your own devices, see [Who can connect](docs/direct.md#who-can-connect).
+> Once OS Services runs, every computer in your Tailscale network can see and control the other computer, without a password. To allow only your own devices, see [Who can connect](docs/direct.md#who-can-connect) first.
+
+1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network. On your computer, install the viewer, with `brew install romnn/tap/jetkvm-desktop` or [without Homebrew](https://github.com/romnn/jetkvm-desktop-rs#install).
 
 2. On the other computer, install OS Services and start it.
 
@@ -67,12 +67,15 @@ Not for:
 
    ```sh
    brew install romnn/tap/os-services
+   ```
 
-   # Lets it see the screen, and every program that you run too
+   Let it see the screen and, on a Wayland desktop, type and click. **Every program that you run can then do that too.** Over SSH, or with NVIDIA graphics, [some steps differ](docs/direct.md#on-linux).
+
+   ```sh
    sudo "$(command -v ipkvm-os-services)" --install-linux-capture-access
    sudo usermod -aG ipkvm-capture "$USER"
 
-   # Only for a Wayland desktop: lets them type and click too
+   # Only for Wayland
    sudo "$(command -v ipkvm-os-services)" --install-linux-input-access
    ```
 
@@ -91,48 +94,48 @@ Not for:
 
    macOS asks for [two permissions](docs/direct.md#on-a-mac). Allow both, and run the second command again.
 
-   **On Windows,** download the file that ends in `windows_amd64_setup.exe`, or in `windows_arm64_setup.exe` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest), and run it. Then open **Terminal**, but not as an administrator:
+   **On Windows,** download the file that ends in `windows_amd64_setup.exe`, or in `windows_arm64_setup.exe` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest), and run it. Then open **PowerShell**, but not as an administrator:
 
    ```powershell
    & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --install-service --serve
    ```
 
-3. On your computer, start the viewer with the address that `tailscale ip -4` prints on the other one:
+3. On your computer, start the viewer with port 8080 and the address that `tailscale ip -4` prints on the other one, or [the log](docs/direct.md#on-a-mac) on a Mac:
 
    ```sh
    jetkvm-desktop 100.64.0.7:8080
    ```
 
-[Connect directly](docs/direct.md) has each step in detail, and [what to do if there is no picture](docs/troubleshooting.md#a-direct-connection-does-not-work).
+[Connect directly](docs/direct.md) has the details, and [Troubleshooting](docs/troubleshooting.md) what to do if there is no picture.
 
-## Behind a KVM
+## Behind a JetKVM
 
-This works with a [JetKVM](https://github.com/jetkvm/kvm) from firmware 0.5.11 on, and with a [JetKVM Mini](https://github.com/jetkvm/mini). Install OS Services on the computer that the KVM is plugged into:
+This works with a [JetKVM](https://github.com/jetkvm/kvm) from firmware 0.5.11 on, and with a [JetKVM Mini](https://github.com/jetkvm/mini).
 
-- **On Windows,** run the setup from step 2 above.
-- **On a Mac,** run `brew install romnn/tap/os-services`, and open **IP-KVM OS Services** in **Applications**. Then allow it to record the screen, as macOS asks.
-- **On Linux,** download the file that ends in `linux_amd64.AppImage`, or in `linux_arm64.AppImage` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest), and open it:
+1. On the JetKVM's web page, turn on **Settings > OS Services > Enable OS Services**.
 
-  ```sh
-  chmod +x os-services_*.AppImage
-  ./os-services_*.AppImage
-  ```
+2. Install OS Services on the computer that the JetKVM is plugged into:
 
-  At **Allow USB access?**, click **Allow USB Access** and enter an administrator password. Restart the computer afterwards, so that the KVM can show the screen.
+   - **On Windows,** run only the setup of step 2 above, not the command after it.
+   - **On a Mac,** run `brew install romnn/tap/os-services`, open **IP-KVM OS Services** in **Applications**, and allow it to record the screen.
+   - **On Linux,** download the file that ends in `linux_amd64.AppImage`, or in `linux_arm64.AppImage` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest), and open it:
 
-It then asks **Allow this KVM?** Allow it only if the fingerprint is the same as the one in the KVM's OS Services settings.
+     ```sh
+     chmod +x os-services_*.AppImage
+     ./os-services_*.AppImage
+     ```
 
-[Install](docs/install.md) has more on each system.
+     At **Allow USB access?**, click **Allow USB Access**. Restart the computer after step 3.
+
+3. At **Allow this KVM?**, allow it only if the fingerprint is the one in the JetKVM's settings, which then say **Connected**.
 
 ## What it runs on
 
 | System | Processor | Video encoder |
 | --- | --- | --- |
 | Linux | x64 or ARM | Intel, AMD or NVIDIA graphics, or else the processor |
-| macOS 12.3 or later | Apple silicon or Intel | The Mac's own |
+| macOS 12.3 or later | Apple silicon or Intel | The Mac's own, or else the processor |
 | Windows 11 | x64 or ARM | Intel, AMD or NVIDIA graphics, or else the processor |
-
-Linux with NVIDIA's own driver and an X11 desktop always needs the encoder of the card.
 
 Nobody has tried these on the real thing yet:
 

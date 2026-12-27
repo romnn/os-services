@@ -1,6 +1,6 @@
 # Connect directly
 
-A viewer can show and control another computer straight over [Tailscale](https://tailscale.com), without a KVM. The viewer is [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs).
+A viewer can show and control another computer straight over [Tailscale](https://tailscale.com), without a device in between. The viewer is [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs).
 
 This guide goes from nothing to the first picture. **The other computer** is the one that you want to see, and **your computer** is the one that you sit at.
 
@@ -44,7 +44,7 @@ Tailscale encrypts the connection, and its [access controls](https://tailscale.c
 }
 ```
 
-Rules only add to each other, so it has no effect until you remove the default one, which allows everything. Then add rules for the other connections that you use.
+Rules only add to each other, so it has no effect until you remove the default one, which allows everything. In the same edit, add rules for the other connections that you need, such as SSH and a JetKVM, or you lock yourself out.
 
 The service cannot tell apart who uses an address of the network. So once a computer may connect, all of these can:
 
@@ -54,11 +54,17 @@ The service cannot tell apart who uses an address of the network. So once a comp
 
 A device with a [tag](https://tailscale.com/kb/1068/tags) belongs to no user, so the rule above leaves it out. Give a tag to a server whose programs or containers must not reach your desktop.
 
-Nothing on the screen of the other computer tells that a viewer is connected. The [log](troubleshooting.md#logs) names each one.
+Nothing on the screen of the other computer tells that a viewer is connected. The [log](troubleshooting.md#logs) names each one. A JetKVM at that computer is another way in: whoever connects to that sees and controls the computer at the same time.
 
 ## On Linux
 
 This needs a desktop with systemd. [A computer with an ARM processor](install.md#computers-with-an-arm-processor) works too, but nobody has tried a real one yet.
+
+Some steps depend on the computer:
+
+- **Wayland or X11?** In a terminal of the desktop, `echo "$XDG_SESSION_TYPE"` says which one it is.
+- **With NVIDIA's own driver and X11,** leave out steps 2 to 4. The service needs no rights and no restart there, only the encoder of the driver, NVENC. A display at [another graphics card](install.md#nvidia) of the computer still needs steps 2 and 4.
+- **Over SSH,** do the steps as the user of the desktop. This user also has to be signed in at the computer, again after the restart in step 4, unless [the desktop does that by itself](direct-details.md#without-a-monitor). In GNOME and KDE, `systemctl --user is-active graphical-session.target` then says `active`, and the service starts at once. Otherwise it starts at the next sign-in there.
 
 ### With Homebrew
 
@@ -77,8 +83,6 @@ This needs a desktop with systemd. [A computer with an ARM processor](install.md
    sudo usermod -aG ipkvm-capture "$USER"
    ```
 
-   You can leave this out where NVIDIA's own driver runs an X11 desktop.
-
 3. On a Wayland desktop, let it use the keyboard and the mouse. **Every program that you run can then type and click everywhere on this computer:** in every window, in a password prompt and at the sign-in screen, whoever is signed in.
 
    ```sh
@@ -95,7 +99,7 @@ This needs a desktop with systemd. [A computer with an ARM processor](install.md
    ipkvm-os-services --install-service --serve
    ```
 
-6. On your computer, start the viewer with the address that `tailscale ip -4` prints on the other one:
+6. On your computer, start the viewer with the address that `tailscale ip -4` prints on the other one, and port 8080:
 
    ```sh
    jetkvm-desktop 100.64.0.7:8080
@@ -103,23 +107,11 @@ This needs a desktop with systemd. [A computer with an ARM processor](install.md
 
    Without an address, it lists what it finds in your networks. Choose the other computer under **Found**.
 
-You now see the desktop, and can type and click there. The log on the other computer says so too:
-
-```sh
-journalctl --user -u ipkvm-os-services-direct -o cat | grep direct:
-```
-
-```text
-direct: waiting for a viewer at 100.64.0.7:8080
-direct: 100.64.0.9 connected
-direct: capturing card0-DP-1 at 2560x1440 with h264_vaapi
-```
-
-If it says something else, [Troubleshooting](troubleshooting.md#a-direct-connection-does-not-work) has the reasons.
+You now see the desktop, and can type and click there. If not, [Troubleshooting](troubleshooting.md) goes on from what you see.
 
 ### Without Homebrew
 
-Download the file that ends in `linux_amd64.AppImage`, or in `linux_arm64.AppImage` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest). These commands take the place of steps 1 to 3 and 5 above, so read there what they allow:
+Download the file that ends in `linux_amd64.AppImage`, or in `linux_arm64.AppImage` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest). They start the service at once, so decide [who can connect](#who-can-connect) first. In the folder with the file, these commands take the place of steps 1 to 3 and 5 above, which say what they allow:
 
 ```sh
 # Installs it for you, and starts it now and each time you sign in
@@ -138,14 +130,6 @@ Then restart the computer, sign in, and go on with step 6.
 
 The program is now `~/.local/share/ipkvm-os-services/app/AppRun`. Use that where this guide says `ipkvm-os-services`. You can delete the AppImage. If it did not start, see [what it needs](install.md#linux).
 
-### Over SSH
-
-The same steps work over SSH, as the user of the desktop. An SSH login is no desktop, though, so someone has to sign in at the computer too.
-
-- **If you are signed in to GNOME or KDE there,** the service starts at once.
-- **Otherwise,** the command says that the service starts when you sign in to the desktop.
-- **After the restart in step 4,** someone has to sign in there again, unless [the desktop does it by itself](direct-details.md#without-a-monitor).
-
 ### Without a desktop environment, or without systemd
 
 - **A window manager alone,** such as sway or i3, may not start the service. Then put the command of step 5 into its configuration, with the [full path](install.md#where-the-program-is) of the program.
@@ -161,17 +145,17 @@ On Linux, a viewer sees and controls only your own desktop. While another user h
 
 1. Download the file that ends in `windows_amd64_setup.exe`, or in `windows_arm64_setup.exe` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest), and run it. It needs no administrator. It is not signed, so Windows may warn you.
 
-   The setup also starts the service for a KVM, which does nothing without one.
+   The setup also starts the service for a JetKVM, which does nothing without one.
 
-2. Open **Terminal**, but not as an administrator, and start the service, now and each time you sign in:
+2. Open **PowerShell**, but not as an administrator: the limits below hold only for a service without those rights. Start the service, now and each time you sign in:
 
    ```powershell
    & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --install-service --serve
    ```
 
-   Windows asks for no permission. As an administrator, do not run this: the limits below hold only for a service without those rights.
+   Windows asks for no permission. If its firewall asks about the program, allow it.
 
-3. On your computer, start the viewer with the address that `tailscale ip -4` prints on the other one:
+3. On your computer, start the viewer with the address that `tailscale ip -4` prints on the other one, and port 8080:
 
    ```sh
    jetkvm-desktop 100.64.0.7:8080
@@ -179,23 +163,15 @@ On Linux, a viewer sees and controls only your own desktop. While another user h
 
    Without an address, it lists what it finds in your networks. Choose the other computer under **Found**.
 
-You now see the desktop, and can type and click there. The log on the other computer, `%LOCALAPPDATA%\IP-KVM OS Services\logs\direct.log`, says so too:
-
-```text
-direct: waiting for a viewer at 100.64.0.7:8080
-direct: 100.64.0.9 connected
-direct: capturing \\.\DISPLAY1 at 1920x1080 with openh264
-```
-
-If it says something else, [Troubleshooting](troubleshooting.md#a-direct-connection-does-not-work) has the reasons.
+You now see the desktop, and can type and click there. If not, [Troubleshooting](troubleshooting.md) goes on from what you see.
 
 ### What to know on Windows
 
-These do not work, because Windows allows them only to programs that Microsoft or an administrator trusts. Someone at the computer can do them, and so can a KVM:
+These do not work, because Windows allows them only to programs that Microsoft or an administrator trusts. Someone at the computer can do them, and so can a JetKVM:
 
 - **The lock screen and the sign-in screen.** The viewer says that the computer is locked, and has no picture until someone unlocks it. So do not lock it from the viewer. Windows also locks it on its own, unless **Settings > Accounts > Sign-in options > If you've been away, when should Windows require you to sign in again?** is **Never**. **Anyone who can touch the computer can then use it as you,** so choose that only where nobody else gets to it.
 - **The question whether an app may make changes**, for which the screen turns dark while Windows shows it on its secure desktop, as it does by default. The viewer says so, and the picture returns once someone has answered. Where Windows is set to ask on the normal desktop instead, the viewer sees the question, but cannot answer it.
-- **Typing and clicking in a program that runs as an administrator**, such as Task Manager or an installer. You see its window, but it takes nothing. While it is in front, the other windows take nothing from the viewer either, not even a click, the pointer stays where it is, and a display that is off does not turn on. Someone at the computer has to bring another window to the front or close it, or a KVM.
+- **Typing and clicking in a program that runs as an administrator**, such as Task Manager or an installer. You see its window, but it takes nothing. While it is in front, the other windows take nothing from the viewer either, not even a click, the pointer stays where it is, and a display that is off does not turn on. Someone at the computer has to bring another window to the front or close it, or use a JetKVM.
 - **Ctrl+Alt+Delete.**
 
 While Windows is locked, asks for permission on its secure desktop, or shows the desktop of another user, the service tells the viewer that neither the keyboard nor the mouse works. A viewer that also reaches a KVM can switch to it. If the viewer keeps the direct connection, clipboard, files and, with `--terminal`, shells go on. The sound stops only while another user has the screen.
@@ -212,7 +188,7 @@ Nobody has tried this on a real Windows computer yet, with a graphics card that 
    brew install romnn/tap/os-services
    ```
 
-   This also puts **IP-KVM OS Services** into **Applications**, since macOS gives permissions only to an app. Do not open it: that starts the service for a KVM.
+   This also puts **IP-KVM OS Services** into **Applications**, since macOS gives permissions only to an app. Do not open it: that starts the service for a JetKVM.
 
 2. Start the service, now and each time you sign in:
 
@@ -247,7 +223,7 @@ Nobody has tried this on a real Windows computer yet, with a graphics card that 
 
    Without an address, it lists what it finds in your networks. Choose the other computer under **Found**.
 
-You now see the desktop, and can type and click there. If not, [Troubleshooting](troubleshooting.md#a-direct-connection-does-not-work) has the reasons.
+You now see the desktop, and can type and click there. If not, [Troubleshooting](troubleshooting.md) goes on from what you see.
 
 ### What to know on a Mac
 
@@ -256,7 +232,7 @@ You now see the desktop, and can type and click there. If not, [Troubleshooting]
 - **If the service does not start after you sign in,** turn the app on in **System Settings > General > Login Items & Extensions**.
 - **To keep the Mac awake,** look for **Prevent automatic sleeping** in its energy or battery settings.
 - **A Mac without a display** has neither picture nor sound. An HDMI plug that stands in for a display helps.
-- **A Mac with an Intel processor** has not been tried yet. Homebrew warns that it no longer supports such a Mac, but installs the service. The Mac needs a hardware encoder for H.264, which most have since 2011.
+- **A Mac with an Intel processor** has not been tried yet. Homebrew warns that it no longer supports such a Mac, but installs the service.
 
 ## Update
 
@@ -286,4 +262,4 @@ The service and the viewer need the [same major version](https://github.com/romn
 
 ## Remove
 
-[Remove](install.md#remove) has the steps for each system. The service for a KVM is another one, so you can remove only one of them.
+[Remove](install.md#remove) has the steps for each system. The service for a JetKVM is another one, so you can remove only one of them.

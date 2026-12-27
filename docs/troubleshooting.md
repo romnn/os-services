@@ -1,13 +1,22 @@
 # Troubleshooting
 
-To find the cause of a problem:
+Start with what the viewer jetkvm-desktop shows. **Settings** is in its side window.
 
-1. Read the log of the service. See [Logs](#logs).
-2. Search this page for the error, and open it to see the fix.
+| What you see | Where to go on |
+|---|---|
+| **No machine found**, or the computer is not in the list | Give the address that [the log](#logs) names, with its port, such as `100.64.0.7:8080`. |
+| **Connecting** or **Reconnecting** | [The viewer does not get through](#the-viewer-does-not-get-through) |
+| **Connected**, but only "Waiting for a picture" | [What the log says](#what-the-log-says) |
+| **No picture** | The reason is below it, and [what the log says](#what-the-log-says) has the fix. |
+| **No signal** | The JetKVM gets no picture over HDMI. Wake the display, and check the cable. |
+| A picture, but no keyboard or mouse | **Settings** says why. On Windows, look for a program that [runs as an administrator](direct.md#what-to-know-on-windows). |
+| A picture from the JetKVM, but no clipboard or files | **OS Services** in **Settings** says **Off**, **Not connected** or **Waiting for approval**: [the service does not connect to the KVM](#the-service-does-not-connect-to-the-kvm). |
+
+For an error in a log, search this page for it, and open it to see the fix.
 
 ## Logs
 
-There are two services, the one for a [direct connection](direct.md) and the one for a KVM. Each has a log of its own:
+There are two services, the one for a [direct connection](direct.md) and the one for a JetKVM. Each has a log of its own:
 
 - **On Linux:**
 
@@ -15,18 +24,18 @@ There are two services, the one for a [direct connection](direct.md) and the one
   # For a direct connection
   journalctl --user -u ipkvm-os-services-direct
 
-  # For a KVM
+  # For a JetKVM
   journalctl --user -u ipkvm-os-services
   ```
 
-  Without systemd, the one for a KVM is the file `~/.local/state/ipkvm-os-services/service.log`.
+  Without systemd, the one for a JetKVM is the file `~/.local/state/ipkvm-os-services/service.log`.
 
-- **On macOS,** in the folder `~/Library/Logs/IP-KVM OS Services`: `direct.log` for a direct connection, and `service.log` for a KVM.
+- **On macOS,** in the folder `~/Library/Logs/IP-KVM OS Services`: `direct.log` for a direct connection, and `service.log` for a JetKVM.
 - **On Windows,** in the folder `%LOCALAPPDATA%\IP-KVM OS Services\logs`, with the same names.
 
 A service that you started in a terminal writes there.
 
-The service writes a line to its log when a session opens or closes, when video starts or stops, and when an error occurs. Behind a KVM, it also writes a line with frame counts and timings every 5 seconds during video.
+The service writes a line to its log when a session opens or closes, when video starts or stops, and when an error occurs. Behind a JetKVM, it also writes a line with frame counts and timings every 5 seconds during video.
 
 ### Restart a service
 
@@ -36,7 +45,7 @@ The service writes a line to its log when a session opens or closes, when video 
   # For a direct connection
   systemctl --user restart ipkvm-os-services-direct
 
-  # For a KVM
+  # For a JetKVM
   systemctl --user restart ipkvm-os-services
   ```
 
@@ -46,31 +55,31 @@ The service writes a line to its log when a session opens or closes, when video 
   # For a direct connection, with --terminal if you use that
   ipkvm-os-services --install-service --serve
 
-  # For a KVM
+  # For a JetKVM
   ipkvm-os-services --install-service
   ```
 
-- **On Linux without systemd,** the last command does it for a KVM. A service that you started in a terminal ends with Ctrl+C there.
+- **On Linux without systemd,** the last command does it for a JetKVM. A service that you started in a terminal ends with Ctrl+C there.
 
 In this and other commands on this page, `ipkvm-os-services` is the full path of the program on the computer. For the path on each operating system, see [Where the program is](install.md#where-the-program-is).
 
 ### Collect diagnostics on Linux
 
-On Linux, the service is a systemd user unit with the name `ipkvm-os-services`, or `ipkvm-os-services-direct` for a direct connection. A computer without systemd has no unit, and the program writes the log to a file. To find the cause of a problem, run these commands and keep their output:
+On Linux, the service is a systemd user unit with the name `ipkvm-os-services`, or `ipkvm-os-services-direct` for a direct connection: write that name in the first command then. A computer without systemd has no unit, and the program writes the log to a file. To find the cause of a problem, run these commands and keep their output:
 
 | Command | What it shows |
 |---|---|
 | `journalctl --user -u ipkvm-os-services -b --no-pager \| tail -n 300` | With systemd: the last 300 lines of the log since the computer started. |
 | `tail -n 300 ~/.local/state/ipkvm-os-services/service.log` | Without systemd: the last 300 lines of the log. |
-| `echo $XDG_SESSION_TYPE; id; ls -l /dev/dri` | The session type (Wayland or X11), the groups of your account, and the access rights of the GPU device files. |
+| `echo $XDG_SESSION_TYPE; id; ls -l /dev/dri` | The session type (Wayland or X11, but `tty` over SSH), the groups of your account, and the access rights of the GPU device files. |
 | `vainfo 2>&1 \| grep -iE 'driver\|h264\|VideoProc\|error\|not found'` | The VAAPI driver that loads, and if it has H.264 and video processing functions. Also each error of `vainfo`, and a line with `not found` if `vainfo` is not installed. |
-| `systemctl --user show-environment \| grep -E 'DISPLAY\|WAYLAND'` | With systemd: the display variables that the service gets from the user session. |
+| `systemctl --user show-environment \| grep -E 'DISPLAY\|WAYLAND\|SESSION_TYPE'` | With systemd: the variables of the desktop that the service gets from the user session, also over SSH. |
 
 To install `vainfo`, install the package `vainfo` on Debian and Ubuntu, or `libva-utils` on Fedora and Arch Linux.
 
 ## A direct connection does not work
 
-First look for these three lines in [the log](#logs) of the other computer. The last one names the display, its size and the encoder:
+[The log](#logs) of the other computer says how far the last viewer came:
 
 ```text
 direct: waiting for a viewer at 100.64.0.7:8080
@@ -78,10 +87,11 @@ direct: 100.64.0.9 connected
 direct: capturing card0-DP-1 at 2560x1440 with h264_vaapi
 ```
 
-- **If there is no log,** the service does not run. [Connect directly](direct.md) says how to start it. The service for a KVM does not take direct connections.
-- **If the first line is missing,** the log says what the service waits for.
-- **If only the first line is there,** [the viewer does not get through](#the-viewer-does-not-get-through).
-- **If the third line is missing,** the log has the reason. It is one of those below, or on Linux one of those [behind a KVM](#linux), without the words `video not available`.
+- **`waiting for a viewer`** has the address for the viewer. Without this line, the log says what the service waits for.
+- **`connected`** means that the viewer reached the service. Without this line, [it does not get through](#the-viewer-does-not-get-through).
+- **`capturing`** means that the service opened the display and the encoder. Without this line, the log has the reason. It is one of those below, or on Linux one of those [behind a KVM](#linux), without the words `video not available`.
+
+If there is no log, the service does not run, or you started it in a terminal, which then has these lines. The service for a JetKVM takes no direct connections.
 
 ### The viewer does not get through
 
@@ -113,9 +123,9 @@ direct: capturing card0-DP-1 at 2560x1440 with h264_vaapi
 <details>
 <summary><code>… disconnected: it did not connect in time</code></summary>
 
-**Cause:** The viewer reached the service with TCP, but not with UDP, which carries the picture.
+**Cause:** The connection was not ready within 10 seconds. Mostly, UDP does not get through, which carries the picture.
 
-**Fix:** Allow both, as [above](#the-viewer-does-not-get-through).
+**Fix:** Allow it beside TCP, as [above](#the-viewer-does-not-get-through).
 
 </details>
 
@@ -183,6 +193,15 @@ direct: capturing card0-DP-1 at 2560x1440 with h264_vaapi
 </details>
 
 <details>
+<summary><code>direct: Windows takes no input now, as while it asks for permission or a program that runs as an administrator is in front</code></summary>
+
+**Cause:** Windows takes no input from the service there. You still see such a program, but not the question for permission.
+
+**Fix:** Someone at the computer has to answer, or bring another window to the front. A JetKVM can do both.
+
+</details>
+
+<details>
 <summary><code>direct: macOS does not let this program … yet</code></summary>
 
 **Cause:** One of the two permissions is missing.
@@ -198,7 +217,7 @@ direct: capturing card0-DP-1 at 2560x1440 with h264_vaapi
 
 **Cause:** The KVM does not offer OS Services on this USB connection.
 
-**Fix:** Make sure that the KVM's firmware supports OS Services, and that the KVM's USB cable connects to this computer.
+**Fix:** Turn on **Settings > OS Services > Enable OS Services** on the KVM's web page. If it is on, make sure that the KVM's firmware supports OS Services, and that the KVM's USB cable connects to this computer.
 
 </details>
 
@@ -301,7 +320,7 @@ When the service sends no video, the KVM shows its HDMI capture. The clipboard, 
 <details>
 <summary><code>video not available: the installed capture helper is older than this service</code></summary>
 
-**Cause:** The KVM updated the service, and the capture helper in `/usr/local/libexec` is older than the helper of the new version. Only an administrator can replace the helper. The service does not capture with an older helper, so the KVM shows its HDMI capture. The other services work.
+**Cause:** You installed a newer version of the service, and the capture helper in `/usr/local/libexec` is older than the helper of that version. Only an administrator can replace the helper. The service does not capture with an older helper, so the KVM shows its HDMI capture. The other services work.
 
 **Fix:** In the dialog **Update the screen capture helper**, click **Update Helper** and enter an administrator password. Video starts without a new sign-in. If the dialog is closed, open **IP-KVM OS Services** from the applications menu, or sign out and sign in again: the dialog opens at each start of the service. Without a dialog program, run `sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-access`.
 

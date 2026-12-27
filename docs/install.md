@@ -1,10 +1,12 @@
 # Install IP-KVM OS Services
 
-This page is for a computer that a KVM is plugged into. To show a computer without a KVM, follow [Connect directly](direct.md). [Where the program is](#where-the-program-is), [Update](#update) and [Remove](#remove) are for both.
+This page is for a computer that a JetKVM is plugged into. To show a computer without one, follow [Connect directly](direct.md). [Where the program is](#where-the-program-is), [Update](#update) and [Remove](#remove) are for both.
 
 The service runs in the desktop session of the user who is signed in on the computer that the KVM is connected to. The operating system starts the service when that user signs in. If the service fails, it starts again after a few seconds. You change all settings in the KVM's web UI. The service has no settings of its own. When the service sends no video, the KVM shows the video from its HDMI capture, and the clipboard, the terminal and file transfer still work.
 
 ## Get the installer
+
+First turn on **Settings > OS Services > Enable OS Services** on the JetKVM's web page. Without that, the service finds no KVM.
 
 | OS | Installer |
 |---|---|
@@ -119,7 +121,7 @@ On Linux, the service turns on the accessibility support of the desktop session 
 When a KVM connects for the first time, the service shows the **Allow this KVM?** dialog with the KVM's fingerprint. The KVM's web UI shows its fingerprint in the OS Services settings.
 
 1. Compare the two fingerprints.
-2. If they are the same, click **Allow** (**Yes** on Windows). If they are different, click **Don't Allow** (**No** on Windows).
+2. If they are the same, click **Allow** (**Yes** on Windows). The settings then say **Connected**. If they are different, click **Don't Allow** (**No** on Windows).
 
 Each user of the computer allows the KVM one time.
 
@@ -138,7 +140,7 @@ Some steps in this document and in [Troubleshooting](troubleshooting.md) run the
 
 | OS | Program |
 |---|---|
-| Windows | `"$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe"` (PowerShell) |
+| Windows | `& "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe"` in PowerShell |
 | macOS | `"/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services"` |
 | Linux | `~/.local/share/ipkvm-os-services/app/AppRun` |
 
@@ -146,17 +148,17 @@ On Linux, `~/.local/share`, `~/.config` and `~/.local/state` are elsewhere if yo
 
 ## Update
 
-A KVM does not update this fork: it has the packages of [the original](https://github.com/jetkvm/os-services), which cannot [connect directly](direct.md). So install each new [release](https://github.com/romnn/os-services/releases/latest) yourself. A service that runs keeps the old version until it starts again, which these steps do.
+A JetKVM does not update this fork: it has the packages of [the original](https://github.com/jetkvm/os-services), which cannot [connect directly](direct.md). So install each new [release](https://github.com/romnn/os-services/releases/latest) yourself. A service that runs keeps the old version until it starts again, which these steps do.
 
 - **Windows:** Run the new installer over the old version. It starts the service again, and also the one for a direct connection if you use that.
 - **macOS:** Run `brew upgrade os-services`. Then open the app, or run [the command for a direct connection](direct.md#update).
 - **Linux:** Open the AppImage of the new release. For a direct connection, [start it with two options](direct.md#update). With both services, do both.
 
-If the new version carries a newer capture helper, only an administrator can install that on Linux. Behind a KVM, the service shows the dialog **Update the screen capture helper**: click **Update Helper** and enter an administrator password. Until then, the KVM shows its HDMI capture, and the other services work. See [Troubleshooting](troubleshooting.md#linux) if the dialog is closed.
+If the new version carries a newer capture helper, only an administrator can install that on Linux. Behind a JetKVM, the service shows the dialog **Update the screen capture helper**: click **Update Helper** and enter an administrator password. Until then, the KVM shows its HDMI capture, and the other services work. See [Troubleshooting](troubleshooting.md#linux) if the dialog is closed.
 
 ## Remove
 
-There are two services, the one for a KVM and the one for a [direct connection](direct.md). `--uninstall-service` removes the first, and `--uninstall-service --serve` the second. To keep one of them, run only the command for the other, and stop there.
+There are two services, the one for a JetKVM and the one for a [direct connection](direct.md). `--uninstall-service` removes the first, and `--uninstall-service --serve` the second. To keep one of them, run only the command for the other, and stop there.
 
 ### Remove on Windows
 
@@ -174,7 +176,7 @@ To remove only one service, run one of these in PowerShell instead:
 # The one for a direct connection
 & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --uninstall-service --serve
 
-# The one for a KVM
+# The one for a JetKVM
 & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --uninstall-service
 ```
 
@@ -188,7 +190,7 @@ To remove only one service, run one of these in PowerShell instead:
    # The one for a direct connection, which the app from JetKVM does not have
    "$service" --uninstall-service --serve
 
-   # The one for a KVM
+   # The one for a JetKVM
    "$service" --uninstall-service
    ```
 
@@ -220,7 +222,7 @@ rm -f ~/Library/LaunchAgents/com.jetkvm.os-services.plist
    # The one for a direct connection
    ~/.local/share/ipkvm-os-services/app/AppRun --uninstall-service --serve
 
-   # The one for a KVM
+   # The one for a JetKVM
    ~/.local/share/ipkvm-os-services/app/AppRun --uninstall-service
    ```
 
