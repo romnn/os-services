@@ -194,11 +194,22 @@ jobs:
           tools/standin/check.sh programs/ipkvm-os-services.exe programs/standin.exe "$RUNNER_TEMP/session" |
             tee results.txt
           grep -qx PASSED results.txt
+      # On ARM, a start of PowerShell takes 19 seconds, and the setup and the
+      # service start it many times.
+      - name: Install, update and remove the service with the setup
+        if: ${{ !cancelled() && matrix.arch == 'x86_64' }}
+        timeout-minutes: 15
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/windows-setup/check.ps1 \
+            dist/*-setup.exe "$RUNNER_TEMP/setup" | tr -d '\r' | tee results.txt
+          grep -qx PASSED results.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: session-windows-${{ matrix.arch }}
-          path: ${{ runner.temp }}/session
+          path: |
+            ${{ runner.temp }}/session
+            ${{ runner.temp }}/setup
 
   macos:
     # A pull request does not wait for one of GitHub's Macs with an Intel
