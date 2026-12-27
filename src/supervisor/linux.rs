@@ -48,7 +48,7 @@ const INSTALLED_HELPER_VERSION: &str = "/usr/local/libexec/drmtap-helper.version
 /// with a helper of this version or a newer one. Raise the number with each
 /// change to the helper that `packaging/libdrmtap/build.sh` builds: its
 /// commit, a patch to `helper/`, or a build option.
-const HELPER_VERSION: u32 = 2;
+const HELPER_VERSION: u32 = 3;
 /// A file capability applies to everyone who can execute the file, so the
 /// mode and group are what keep other local accounts from reading the screen.
 const CAPTURE_GROUP: &str = "ipkvm-capture";
@@ -481,7 +481,7 @@ mod tests {
     /// SHA-256 of the source that `HELPER_VERSION` stands for: the commit
     /// line of `packaging/libdrmtap/build.sh` and each patch there that
     /// changes a file under `helper/`.
-    const HELPER_SOURCE: &str = "aa59a433f5c6b5683d1d04b836e73a7323ec0e0a024d4c34fbe40fcde9a57ed9";
+    const HELPER_SOURCE: &str = "06ad2b6714b6aefc0b7d68dc0162aa25e7e1be1104fb76ce8af691adad4bce03";
 
     /// An installed helper is replaced only when the version rises, so a
     /// change to the helper's source without a new version would stay on the
