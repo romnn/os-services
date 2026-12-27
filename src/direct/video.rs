@@ -43,11 +43,21 @@ pub struct Order {
     pub keyframe: bool,
 }
 
+/// Why no display shows a picture for now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dark {
+    /// What the viewer reads in place of the picture.
+    pub reason: &'static str,
+    /// Whether what the viewer enters can bring the picture back, as a key does
+    /// that wakes the display. False also where an X server still takes it, for a
+    /// desktop that nobody sees while another user has the screen.
+    pub takes_input: bool,
+}
+
 /// What the thread hands to the network.
 pub enum Output {
-    /// No display shows a picture, as while they sleep. The viewer reads this
-    /// in its place, until one does.
-    Dark(String),
+    /// There is no picture, until a capture begins.
+    Dark(Dark),
     /// The capture gives pictures: what those that follow are. One that opens
     /// can still have none, and the viewer must not count on it.
     Began {
@@ -91,7 +101,7 @@ enum Failure {
         target_os = "macos",
         expect(dead_code, reason = "a Mac wakes it itself")
     )]
-    Dark(String),
+    Dark(Dark),
     /// The display is no longer as it was when it was opened.
     Changed(String),
     /// The computer has no encoder for the codec, but can have one for another.
@@ -115,7 +125,7 @@ pub struct Stream {
     codecs: Vec<VideoCodec>,
     orders: mpsc::Receiver<Order>,
     /// An error is the last one, and says why the capture ended.
-    output: mpsc::Sender<Result<Output, String>>,
+    pub(super) output: mpsc::Sender<Result<Output, String>>,
 }
 
 impl Video {
@@ -174,7 +184,7 @@ impl Stream {
         let Ok(mut order) = self.orders.recv() else {
             return Ok(());
         };
-        // What the viewer reads in place of the picture.
+        // Why there is no picture, as the viewer knows it.
         let mut told = None;
         // When the first picture has to be there, however often the display
         // changes before it.
@@ -196,13 +206,13 @@ impl Stream {
                     continue;
                 }
                 Err(Failure::Changed(reason)) => eprintln!("direct: the capture ended: {reason}"),
-                Err(Failure::Dark(reason)) => {
+                Err(Failure::Dark(dark)) => {
                     deadline = None;
-                    if told.as_ref() != Some(&reason) {
-                        eprintln!("direct: {reason}");
-                        let _ = self.output.send(Ok(Output::Dark(reason.clone())));
+                    if told != Some(dark) {
+                        eprintln!("direct: {}", dark.reason);
+                        let _ = self.output.send(Ok(Output::Dark(dark)));
                         let _ = waker.wake();
-                        told = Some(reason);
+                        told = Some(dark);
                     }
                 }
                 Err(Failure::NoEncoder(reason) | Failure::Fatal(reason)) => return Err(reason),
@@ -443,7 +453,7 @@ mod tests {
                     Output::Pictures(pictures) => {
                         keyframes.extend(pictures.iter().map(|picture| picture.keyframe));
                     }
-                    Output::Dark(reason) => panic!("{reason}"),
+                    Output::Dark(dark) => panic!("{dark:?}"),
                 }
             }
         }

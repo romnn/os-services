@@ -3,7 +3,7 @@
 
 use super::{
     encoder::{failed, Encoder, FRAME},
-    Capture, Failure, Picture, FPS,
+    Capture, Dark, Failure, Picture, FPS,
 };
 use crate::direct::{input, screen};
 use crate::protocol::VideoCodec;
@@ -25,8 +25,10 @@ use windows::Win32::{
     },
 };
 
-/// What the viewer reads then.
-const NONE: &str = "no display is connected";
+const NONE: Dark = Dark {
+    reason: "no display is connected",
+    takes_input: true,
+};
 
 /// The time to the next picture after one that came on time: a little less than
 /// `FRAME`, so that a display at this rate shows each of them.
@@ -63,8 +65,8 @@ impl Source {
 
 /// Opens the capture of the display to show, and its encoder.
 pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Failure> {
-    if let Some(reason) = screen::hides_the_desktop() {
-        return Err(Failure::Dark(reason.into()));
+    if let Some(dark) = screen::hides_the_desktop() {
+        return Err(Failure::Dark(dark));
     }
     let awake = Awake::new();
     let display = display()?;
@@ -86,7 +88,7 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
 /// The display to show now.
 fn display() -> Result<Display, Failure> {
     let displays = Display::all().map_err(failed)?;
-    super::choose(displays).ok_or_else(|| Failure::Dark(NONE.into()))
+    super::choose(displays).ok_or(Failure::Dark(NONE))
 }
 
 /// Whether the display at the place of `target` still has its name and its
@@ -122,7 +124,7 @@ fn changed() -> Failure {
 /// Why the display could not be opened or read.
 fn unreadable(err: io::Error, target: &Target) -> Failure {
     match screen::hides_the_desktop() {
-        Some(reason) => Failure::Dark(reason.into()),
+        Some(dark) => Failure::Dark(dark),
         None if !is_there(target) => changed(),
         None => failed(err),
     }
@@ -205,8 +207,8 @@ impl Screen {
     /// Ends the capture when the display is no longer as it was, or the desktop
     /// is hidden, and gives DXGI another try when that is due.
     fn look(&mut self) -> Result<(), Failure> {
-        if let Some(reason) = screen::hides_the_desktop() {
-            return Err(Failure::Dark(reason.into()));
+        if let Some(dark) = screen::hides_the_desktop() {
+            return Err(Failure::Dark(dark));
         }
         if !is_there(self.desktop.target()) {
             return Err(changed());

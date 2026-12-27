@@ -97,6 +97,13 @@ pub struct Control {
     pub mouse: bool,
 }
 
+impl Control {
+    pub const NONE: Self = Self {
+        keyboard: false,
+        mouse: false,
+    };
+}
+
 /// What the viewer can control from now on, or why that ended.
 type Report = Result<Control, String>;
 
@@ -179,12 +186,11 @@ impl Session {
     /// The viewer cannot control the desktop, but still sees it.
     fn refuse(&self, error: &dyn Error) {
         eprintln!("direct: the viewer cannot control the desktop: {error}");
-        let (keyboard, mouse) = (false, false);
-        self.report(Ok(Control { keyboard, mouse }));
+        self.report(Ok(Control::NONE));
     }
 
     /// Tells the network, unless the viewer is gone.
-    fn report(&self, report: Report) {
+    pub(super) fn report(&self, report: Report) {
         if self.reports.send(report).is_ok() {
             let _ = self.waker.wake();
         }
