@@ -6,7 +6,10 @@
 //! The mouse is absolute, so the desktop spreads its positions over all
 //! displays, as it does those of a KVM's mouse.
 
-use crate::direct::input::{self, key_map, Bounds, Device, Source, POINTER_RANGE};
+use crate::direct::{
+    input::{self, key_map, Bounds, Device, Source, POINTER_RANGE},
+    logind,
+};
 use crate::supervisor::linux::INPUT_ACCESS_FLAG;
 use crate::video::wayland::Place;
 use evdev::{
@@ -62,6 +65,26 @@ impl Uinput {
             place: None,
         })
     }
+
+    /// Enters these events, unless they would go to the desktop of another
+    /// user.
+    fn emit(&mut self, events: &[InputEvent]) -> io::Result<()> {
+        if logind::is_anothers() {
+            return Ok(());
+        }
+        self.device.emit(events)
+    }
+
+    /// Presses or releases a key or a button. A release always goes to the
+    /// kernel, which would else hold the key down after the switch back.
+    fn press(&mut self, key: KeyCode, down: bool) -> io::Result<()> {
+        let event = KeyEvent::new(key, down.into()).into();
+        if down {
+            self.emit(&[event])
+        } else {
+            self.device.emit(&[event])
+        }
+    }
 }
 
 impl Device for Uinput {
@@ -93,14 +116,14 @@ impl Device for Uinput {
 
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
         if let Some(key) = key(usage) {
-            self.device.emit(&[press(key, down)])?;
+            self.press(key, down)?;
         }
         Ok(())
     }
 
     fn point(&mut self, x: i32, y: i32) -> Result<(), Box<dyn Error>> {
         let moved = |axis, to| -> InputEvent { AbsoluteAxisEvent::new(axis, to).into() };
-        self.device.emit(&[
+        self.emit(&[
             // The kernel drops a position that is the mouse's last one. But
             // the pointer can be elsewhere: another mouse moved it, or the
             // desktop did not know this one yet.
@@ -112,7 +135,7 @@ impl Device for Uinput {
     }
 
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
-        Ok(self.device.emit(&[press(BUTTONS[bit], down)])?)
+        Ok(self.press(BUTTONS[bit], down)?)
     }
 
     fn turn_wheel(&mut self, up: i8, right: i8) -> Result<(), Box<dyn Error>> {
@@ -124,7 +147,7 @@ impl Device for Uinput {
         for (axis, notches) in wheels {
             let notch = RelativeAxisEvent::new(axis, notches.signum().into());
             for _ in 0..notches.unsigned_abs() {
-                self.device.emit(&[notch.into()])?;
+                self.emit(&[notch.into()])?;
             }
         }
         Ok(())
@@ -135,10 +158,6 @@ impl Device for Uinput {
 fn key(usage: u8) -> Option<KeyCode> {
     let code = key_map(usage)?.evdev;
     (code != 0).then_some(KeyCode(code))
-}
-
-fn press(key: KeyCode, down: bool) -> InputEvent {
-    KeyEvent::new(key, down.into()).into()
 }
 
 #[cfg(test)]
