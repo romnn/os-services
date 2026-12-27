@@ -1,6 +1,6 @@
-// Standin is a KVM without the hardware, for tests of the service. It plugs
-// itself into the computer it runs on, as a USB device that vhci_hcd attaches,
-// and plays the KVM's side of PROTOCOL.md with a keyboard and a mouse.
+// Standin is a KVM without the hardware, for tests of the service. It is a USB
+// device that usbip attaches to the computer it runs on, and plays the KVM's
+// side of PROTOCOL.md with a keyboard and a mouse.
 //
 // It writes the video that it gets to a file, which begins again with each
 // stream, says on its output what it gets, and takes these commands on its
@@ -15,6 +15,7 @@
 //	paste         get the clipboard
 //	run COMMAND   run it in a shell
 //	send FILE     send a file
+//	forget        let the session end, which is an error otherwise
 //
 // check.sh runs a whole session with it.
 package main
@@ -25,6 +26,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,7 +44,7 @@ func run() error {
 	if len(os.Args) != 2 {
 		return fmt.Errorf("usage: standin VIDEO, a file for the H.264 stream")
 	}
-	video, err := os.OpenFile(os.Args[1], os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	video, err := os.Create(os.Args[1])
 	if err != nil {
 		return err
 	}
@@ -50,13 +52,17 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	h, err := plugIn()
+	listener, err := net.Listen("tcp", "127.0.0.1:3240")
 	if err != nil {
 		return err
 	}
 	report("fingerprint %s", fingerprint(key))
+	h, err := plugIn(listener)
+	if err != nil {
+		return err
+	}
 	k := &kvm{host: h, key: key, video: video, reach: everywhere}
-	go func() { report("unplugged: %v", h.serve(k)) }()
+	go func() { report("error: unplugged: %v", h.serve(k)) }()
 	commands := bufio.NewScanner(os.Stdin)
 	for commands.Scan() {
 		if err := k.execute(commands.Text()); err != nil {
@@ -111,6 +117,8 @@ func (k *kvm) execute(line string) error {
 		k.file = file
 		name := filepath.Base(argument)
 		k.sendMessage(fileDrop, uint32(1), k.id, uint64(len(file)), uint16(len(name)), name)
+	case "forget":
+		k.forgotten = true
 	default:
 		return fmt.Errorf("no command %q", command)
 	}
