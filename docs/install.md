@@ -213,13 +213,6 @@ If the service cannot replace itself, for example because you do not have write 
      sudo groupdel ipkvm-input
      ```
 
-     If you [added a monitor](without-a-monitor.md#without-a-plug-on-linux), delete these two files and restart the computer:
-
-     ```sh
-     sudo rm /etc/udev/rules.d/72-ipkvm-display.rules
-     sudo rm /lib/firmware/edid/ipkvm-display.bin
-     ```
-
   If you deleted the files before step 1, the registration stays, and the desktop tries to start the service each time you sign in. Remove the registration by hand:
 
   ```sh

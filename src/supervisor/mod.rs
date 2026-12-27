@@ -20,8 +20,6 @@
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod authenticode;
 #[cfg(target_os = "linux")]
-mod display;
-#[cfg(target_os = "linux")]
 mod installed;
 #[cfg(target_os = "linux")]
 pub mod keeper;
@@ -112,13 +110,6 @@ pub enum Action {
     /// mouse input, and add the user who ran sudo to it. Needs root.
     #[cfg(target_os = "linux")]
     InstallInputAccess,
-    /// Add a monitor at the empty connector with this name, for a computer
-    /// without one. Without a name, say which ones are empty. Needs root.
-    #[cfg(target_os = "linux")]
-    InstallDisplay(Option<String>),
-    /// Take that monitor away. Needs root.
-    #[cfg(target_os = "linux")]
-    UninstallDisplay,
 }
 
 impl Action {
@@ -173,12 +164,6 @@ impl Action {
             [linux::ACCESS_FLAG] => Ok(Self::InstallAccess),
             #[cfg(target_os = "linux")]
             [linux::INPUT_ACCESS_FLAG] => Ok(Self::InstallInputAccess),
-            #[cfg(target_os = "linux")]
-            [display::INSTALL_FLAG] => Ok(Self::InstallDisplay(None)),
-            #[cfg(target_os = "linux")]
-            [display::INSTALL_FLAG, connector] => Ok(Self::InstallDisplay(Some(connector.into()))),
-            #[cfg(target_os = "linux")]
-            [display::UNINSTALL_FLAG] => Ok(Self::UninstallDisplay),
             _ => Err(USAGE.into()),
         }
     }
@@ -230,10 +215,6 @@ impl Action {
             Self::InstallAccess => linux::install_access(),
             #[cfg(target_os = "linux")]
             Self::InstallInputAccess => linux::install_input_access(),
-            #[cfg(target_os = "linux")]
-            Self::InstallDisplay(connector) => display::install(connector.as_deref()),
-            #[cfg(target_os = "linux")]
-            Self::UninstallDisplay => display::uninstall(),
         };
         match result {
             Ok(()) => 0,
@@ -1151,23 +1132,6 @@ mod tests {
         assert_eq!(
             action(&[linux::INPUT_ACCESS_FLAG]),
             Ok(Action::InstallInputAccess)
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_display_goes_to_the_connector_that_is_named() {
-        assert_eq!(
-            action(&[display::INSTALL_FLAG, "HDMI-A-1"]),
-            Ok(Action::InstallDisplay(Some("HDMI-A-1".into())))
-        );
-        assert_eq!(
-            action(&[display::INSTALL_FLAG]),
-            Ok(Action::InstallDisplay(None))
-        );
-        assert_eq!(
-            action(&[display::UNINSTALL_FLAG]),
-            Ok(Action::UninstallDisplay)
         );
     }
 }

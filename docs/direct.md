@@ -38,10 +38,6 @@ journalctl --user -u ipkvm-os-services-direct
 
 `--uninstall-service --serve` removes it. The service for a KVM is another one, so a computer can have both, and neither ends with the other. Nobody can connect before you sign in.
 
-## Without a monitor
-
-A computer without a monitor has no picture to show. [A computer without a monitor](without-a-monitor.md) says how to give it a 4K one, with a plug or with a command, and how to reach it after a restart.
-
 ## On a Mac
 
 1. Drag the app to **Applications**. You need not open it: that sets up the service for a KVM.
@@ -102,6 +98,19 @@ These are the pictures a second while the screen scrolls, measured in a virtual 
 That takes one core, and up to two on a larger screen. When the processor is too slow, there are fewer pictures, and none waits in a queue. While nothing changes on the screen, the service takes a tenth of a core, and a quarter at 3840x2160.
 
 The virtual machine needs a display that has a DRM driver: `ls /dev/dri` then shows a `card0` or `card1`. Tested are the displays virtio, with and without 3D acceleration, QXL and standard VGA of QEMU. A display larger than 3840x2160 has no video.
+
+## Without a monitor
+
+A computer without a monitor has no picture to show.
+
+- **A real computer** needs a plug that stands in for a monitor, sold as a dummy plug or display emulator. Look for one that does 3840x2160 at 60 Hz: many that say 4K do only 30 Hz. To use a real monitor again, pull the plug out. We have not tried one yet.
+- **A virtual machine** has the size of its display in its own settings.
+
+The service starts when you sign in, so nobody can connect to a computer that waits at the sign-in screen. For now, let the desktop sign you in automatically: in GNOME, that is **Settings > System > Users > Automatic Login**.
+
+**Everyone who can switch the computer on is then signed in as you**, and can open your files with a keyboard and a monitor. So do this only where you trust everyone who can reach the computer. A disk that asks for a password when the computer starts still needs someone there.
+
+A computer that sleeps cannot be reached either. In GNOME, turn off **Settings > Power > Automatic Suspend**.
 
 ## With Homebrew
 
