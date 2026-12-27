@@ -52,6 +52,8 @@ pub const GOP_FRAMES: i32 = u16::MAX as i32;
 /// How long the worker waits for a command while no capture is live, before
 /// it steps again to ping.
 const IDLE_WAIT: Duration = Duration::from_millis(50);
+/// The longest that a pull waits for a still screen to change.
+const PULL_WAIT: Duration = Duration::from_millis(100);
 /// How often a snapshot that waits for a still picture reads the scanout to
 /// see whether it changed. The pull encodes a frame each interval whether
 /// the picture changed or not, so it cannot say.
@@ -235,7 +237,7 @@ impl KmsPipeline {
         let codec = self.codec;
         let place = &mut self.place;
         let mut written = Written::default();
-        let pull = live.capture.next(self.force_idr, &mut |unit| {
+        let pull = live.capture.next(self.force_idr, PULL_WAIT, &mut |unit| {
             let started = Instant::now();
             let AccessUnit {
                 data,

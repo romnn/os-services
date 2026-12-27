@@ -250,10 +250,18 @@ impl Capture for SoftwareEncoder {
     }
 
     fn set_slot(&mut self, slot: Slot) {
-        self.pace.wait_for(slot);
+        self.pace.set_slot(slot);
     }
 
-    fn next(&mut self, force_idr: bool, callback: &mut dyn FnMut(AccessUnit<'_>)) -> Pull {
+    fn next(
+        &mut self,
+        force_idr: bool,
+        _: Duration,
+        callback: &mut dyn FnMut(AccessUnit<'_>),
+    ) -> Pull {
+        let Some((from, until)) = self.pace.window() else {
+            return Pull::Idle;
+        };
         let told = if force_idr {
             // A viewer that asks for a keyframe sees nothing until it comes.
             // It shows all changes until now, so they start no other read.
@@ -261,9 +269,13 @@ impl Capture for SoftwareEncoder {
             self.pace.restart(Instant::now());
             false
         } else {
-            let Pace { allowed, due, .. } = self.pace;
-            let told = self.scanout.change_between(allowed, due);
-            self.pace.copied(Instant::now(), told);
+            let told = self.scanout.change_between(from, until);
+            let now = Instant::now();
+            // A slot at rest can end before the next read is due.
+            if !told && now < self.pace.due && self.stillness.rests(now) {
+                return Pull::Idle;
+            }
+            self.pace.copied(now, told);
             told
         };
         let started = Instant::now();

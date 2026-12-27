@@ -14,9 +14,13 @@ pub(super) struct Pace {
     /// The earliest time that a change starts a copy. One that comes sooner
     /// after the last copy is left to the next copy, whenever that comes: a
     /// copy of its own would take the place of the one for the next refresh.
-    pub(super) allowed: Instant,
+    allowed: Instant,
     /// When the next copy starts without a change.
     pub(super) due: Instant,
+    /// The time that the KVM wants the next copy at.
+    slot: Option<Slot>,
+    /// When the frame rate allows the next copy in a slot.
+    next_slot: Instant,
 }
 
 impl Pace {
@@ -26,6 +30,8 @@ impl Pace {
             period: period(framerate),
             allowed: now,
             due: now,
+            slot: None,
+            next_slot: now,
         }
     }
 
@@ -42,6 +48,7 @@ impl Pace {
     /// Starts a new schedule: the next copy is due after a period, and a change
     /// is copied at once.
     pub(super) fn restart(&mut self, now: Instant) {
+        self.slot = None;
         self.allowed = now;
         self.due = now + self.period;
     }
@@ -52,13 +59,27 @@ impl Pace {
         self.due = self.due.max(time);
     }
 
-    /// Sleeps until `slot` begins. The next copy shows the changes until then
-    /// at once, or else waits for one until the slot ends.
-    pub(super) fn wait_for(&mut self, slot: Slot) {
+    /// The next copy waits for `slot`.
+    pub(super) fn set_slot(&mut self, slot: Slot) {
+        self.slot = Some(slot);
+    }
+
+    /// From when on a change starts the next copy, and until when to wait for
+    /// one. None for a slot that comes sooner than the frame rate allows: the
+    /// KVM can ask for more pictures than the encoder was opened for.
+    pub(super) fn window(&mut self) -> Option<(Instant, Instant)> {
+        let Some(slot) = self.slot.take() else {
+            return Some((self.allowed, self.due));
+        };
+        // The KVM moves its slots a little, so one may come early.
+        if slot.at + self.period / 4 < self.next_slot {
+            return None;
+        }
+        self.next_slot = (self.next_slot + self.period).max(slot.at);
+        // The changes before the slot count too, so it starts now.
         thread::sleep(slot.at.saturating_duration_since(Instant::now()));
         let now = Instant::now();
-        self.allowed = now;
-        self.due = now + slot.window(now);
+        Some((now, now + slot.window(now)))
     }
 
     /// Sets the times of the next copy, as one is made now, because the screen
@@ -259,11 +280,43 @@ mod tests {
         schedule.set(wanted, Instant::now());
         let slot = schedule.take(Instant::now()).unwrap();
 
-        pace.wait_for(slot);
+        pace.set_slot(slot);
+        let (from, until) = pace.window().unwrap();
 
-        // Until `allowed`, which has passed, the captures discard the changes.
-        assert!(pace.allowed >= slot.at && pace.allowed <= Instant::now());
+        // The captures discard the changes until `from`, which has passed.
+        assert!(from >= slot.at && from <= Instant::now());
         let end = slot.at + Duration::from_millis(2);
-        assert_eq!(pace.due, end.max(pace.allowed));
+        assert_eq!(until, end.max(from));
+    }
+
+    #[test]
+    fn a_fast_schedule_gets_no_more_copies_than_the_frame_rate_allows() {
+        let length = Duration::from_secs(10);
+        // Viewers at 120, 75, 60 and 50 Hz, and a capture at 60 fps.
+        for (period_us, most) in [(8_333, 600), (13_333, 600), (16_667, 600), (20_000, 500)] {
+            // The slots have passed, so no copy sleeps until they begin.
+            let start = Instant::now() - length * 2;
+            let mut pace = Pace::new(60);
+            pace.next_slot = start;
+            let mut schedule = Schedule::default();
+            let shift_us = 0;
+            schedule.set(
+                VideoSchedule {
+                    period_us,
+                    shift_us,
+                },
+                start,
+            );
+            let mut copies = 0;
+            let mut now = start;
+            while now < start + length {
+                let slot = schedule.take(now).unwrap();
+                now = slot.at;
+                pace.set_slot(slot);
+                copies += u32::from(pace.window().is_some());
+            }
+            // The first copies can come early.
+            assert!((most..=most + 2).contains(&copies), "{period_us}: {copies}");
+        }
     }
 }
