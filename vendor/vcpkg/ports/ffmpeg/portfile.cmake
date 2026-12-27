@@ -1,7 +1,7 @@
 # FFmpeg with only the hardware encoders that the service opens, as static
-# release libraries for the x64-windows-static, x64-linux and arm64-osx
-# triplets. The build steps follow vcpkg's own FFmpeg port; the component
-# list is this repository's. ../../UPSTREAM.md describes the patches.
+# release libraries for the x64-windows-static, x64-linux, arm64-linux and
+# arm64-osx triplets. The build steps follow vcpkg's own FFmpeg port; the
+# component list is this repository's. ../../UPSTREAM.md describes the patches.
 set(VCPKG_BUILD_TYPE release)
 # The triplets expect debug libraries too; the service links only release ones.
 set(VCPKG_POLICY_MISMATCHED_NUMBER_OF_BINARIES enabled)

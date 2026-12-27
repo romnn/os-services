@@ -11,5 +11,6 @@ The first release of the fork. It is based on version 0.4.8 of upstream.
 - **Starts with the desktop** after `--install-service --serve`.
 - **On Linux, the viewer stays connected while the screen sleeps,** and a key or a mouse move wakes it.
 - **Works under NVIDIA's X server,** and in a virtual machine or on a computer whose graphics card cannot encode.
+- **Builds for 64-bit ARM** on Linux. [What is known about it](docs/install.md#computers-with-an-arm-processor)
 - **Installs with Homebrew** on Linux: `brew install --cask romnn/tap/os-services`.
 - **Through a KVM too:** the video of an NVIDIA card stays at its bitrate. On Linux with several monitors, the mouse lands where it points under NVIDIA's X server, and under Wayland unless the monitor is turned.
