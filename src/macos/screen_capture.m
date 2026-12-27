@@ -199,12 +199,6 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
     }
 }
 
-// Whether this macOS has the sound for a stream.
-bool guest_sound_available(void) {
-    if (@available(macOS 13.0, *)) return true;
-    return false;
-}
-
 // Starts a stream of what all programs on the Mac play. Returns NULL and writes
 // the reason into error on failure.
 API_AVAILABLE(macos(13.0))
