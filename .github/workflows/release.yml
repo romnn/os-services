@@ -1,0 +1,42 @@
+# Releases the files for every system, and the cask for Homebrew, when a tag
+# such as 1.0.0 is pushed (.bumpversion.toml).
+name: Release
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    # The certificate that signs the app for macOS.
+    secrets: inherit
+
+  # Nothing is published unless every build succeeded.
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          # GoReleaser looks for the tag before.
+          fetch-depth: 0
+      # Each in a folder of its name, without the record that Docker's build adds.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: '{linux,macos,windows}-*'
+          path: dist
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          version: v2.20.6
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}

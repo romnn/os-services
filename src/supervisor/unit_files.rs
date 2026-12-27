@@ -192,10 +192,16 @@ fn exec_argument(program: &str) -> Result<String, &'static str> {
     Ok(exec)
 }
 
-/// The label of the agent that serves the KVM, which is also the app's bundle
-/// identifier.
+/// The label of the agent that serves the KVM. It is upstream's, so that the
+/// agent takes the place of upstream's instead of running beside it.
 #[cfg(any(target_os = "macos", test))]
 pub const LAUNCHD_LABEL: &str = "com.jetkvm.os-services";
+
+/// The app's bundle identifier, as in tauri.conf.json. macOS keeps the
+/// permissions for it together with the certificate that signed the app, so it
+/// is not upstream's, whose app has another certificate.
+#[cfg(any(target_os = "macos", test))]
+const APP_IDENTIFIER: &str = "com.romnn.os-services";
 
 /// The launchd agent that starts the service in the user's Aqua session.
 /// AssociatedBundleIdentifiers names the app, so that Login Items shows it.
@@ -217,7 +223,7 @@ pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{label}</string>
-  <key>AssociatedBundleIdentifiers</key><string>{LAUNCHD_LABEL}</string>
+  <key>AssociatedBundleIdentifiers</key><string>{APP_IDENTIFIER}</string>
   <key>ProgramArguments</key><array><string>{executable}</string>{arguments}</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -323,7 +329,7 @@ mod tests {
         let arguments = "<string>--serve</string><string>--terminal</string></array>";
         assert!(with_terminal.contains(arguments), "{with_terminal}");
         // Both belong to the app.
-        let app = "<key>AssociatedBundleIdentifiers</key><string>com.jetkvm.os-services</string>";
+        let app = "<key>AssociatedBundleIdentifiers</key><string>com.romnn.os-services</string>";
         assert!(kvm.contains(app) && direct.contains(app));
     }
 }

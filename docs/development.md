@@ -37,7 +37,7 @@ This document tells you how to build and test the service.
 | `cargo xtask build` | Builds the service in release mode. |
 | `cargo xtask test` | Runs the unit tests of the service and the Go tools. |
 | `cargo xtask lint` | Checks formatting, clippy, gofmt and go vet. |
-| `cargo xtask package` | Builds the installers for this operating system into `dist/`. |
+| `cargo xtask package` | Builds the installers for this operating system and processor into `dist/`. |
 | `cargo xtask ci` | Runs setup, lint, test and package, as the CI job does. |
 | `cargo xtask docker` | Runs `cargo xtask ci` for Linux in Docker and copies `dist/` out. |
 | `cargo xtask e2e -- <lab file>` | Builds the checkout and tests it on the computers of a lab. See [tools/e2e](../tools/e2e/README.md). |
@@ -85,6 +85,44 @@ The test also writes the time of each stage of a frame every 5 seconds, in a lin
 
 - Intel and AMD: `pace` (the wait for the next frame), `grab`, `map`, `cursor`, `compose`, `submit`, `encode` and `write`.
 - NVIDIA: `pace`, `grab`, `cursor`, `draw`, `copy` and `encode`.
+
+## Release
+
+A pushed tag such as `1.0.0` starts [release.yml](../.github/workflows/release.yml). It runs the jobs of [build.yml](../.github/workflows/build.yml) for every system, and then one job publishes all files on GitHub and the cask in `romnn/homebrew-tap`. Until the release is public, a job that fails or a file that is missing stops it. If only the cask fails after that, run the failed job again, and only that one: it replaces the files with equal ones, while a new build would change the checksums of files that are public already.
+
+### The certificate of the Mac app
+
+macOS keeps the permissions of an app for its identifier and for the certificate that signed it. So every release has the same certificate. We made it ourselves, and Apple has no part in it. Without it, a build is signed ad hoc, and macOS takes each one for another app. A release fails if any other certificate, or none, signed its app.
+
+Make it one time, and answer with a password of your choice:
+
+```sh
+cd "$(mktemp -d)"
+cat > certificate.cnf <<'EOF'
+[req]
+prompt = no
+distinguished_name = name
+x509_extensions = code_signing
+[name]
+CN = IP-KVM OS Services (romnn)
+[code_signing]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+EOF
+openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -config certificate.cnf \
+  -keyout key.pem -out certificate.pem
+openssl pkcs12 -export -inkey key.pem -in certificate.pem -out certificate.p12 \
+  -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
+base64 < certificate.p12 | gh secret set MACOS_CERTIFICATE --repo romnn/os-services
+gh secret set MACOS_CERTIFICATE_PASSWORD --repo romnn/os-services
+gh variable set MACOS_CERTIFICATE_SHA1 --repo romnn/os-services \
+  --body "$(openssl x509 -in certificate.pem -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)"
+```
+
+It is valid for 20 years. The options of `openssl pkcs12` make a file that macOS reads. The last command stores the fingerprint, which names the certificate and is no secret.
+
+Then put `certificate.p12` and its password into your password manager, and delete the folder. GitHub shows no secret again. If both copies are lost, the next release needs another certificate, and every user has to allow the app again.
 
 ## Test tools
 
