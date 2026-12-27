@@ -242,9 +242,9 @@ impl RamPipeline {
 
     /// Frames the cap drops return false.
     fn frame_rate_allows(&mut self, job: &FrameJob) -> bool {
-        let Some(cap) = self.quality.max_fps else {
-            return true;
-        };
+        // A display can give more frames than it shows pictures: on Windows, each
+        // move of the pointer is one.
+        let cap = self.quality.effective_fps();
         let now = Instant::now();
         let interval = Duration::from_nanos(1_000_000_000 / cap);
         // Frames that come at the cap's own rate are now and then a little
@@ -352,7 +352,7 @@ impl Pipeline for RamPipeline {
         self.codec = codecs.resolve(request.config.codec);
         self.dims = (request.width, request.height);
         self.drop_newest();
-        self.quality = QualityTarget::from_config(request.config);
+        self.quality = QualityTarget::from_config(request.config, request.native_fps);
         let encoder = self
             .open_encoder(self.quality)
             .map_err(|err| self.fault.record(err))?;
@@ -368,7 +368,7 @@ impl Pipeline for RamPipeline {
             bitrate: encoder.bitrate,
             layout: encoder.nv12_layout(),
         };
-        self.encoder = Some(encoder);
+        self.replace_encoder(encoder);
         Ok(configured)
     }
 
@@ -379,7 +379,7 @@ impl Pipeline for RamPipeline {
         config: VideoConfig,
         wire: &mut Wire,
     ) -> Result<bool, WorkerFailure> {
-        let quality = QualityTarget::from_config(config);
+        let quality = QualityTarget::from_config(config, self.quality.native_fps);
         let bitrate_only = self.quality.max_fps == quality.max_fps;
         let replacement = match self.encoder.as_mut() {
             Some(active) if bitrate_only => {

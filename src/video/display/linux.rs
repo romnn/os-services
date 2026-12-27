@@ -33,6 +33,7 @@ pub struct Display {
     name: String,
     width: u32,
     height: u32,
+    refresh_hz: u32,
     /// What it shows of the desktop. A fractional scale of the X screen makes
     /// it larger than the picture.
     area: Area,
@@ -91,6 +92,9 @@ impl Display {
     pub fn height(&self) -> usize {
         self.height as usize
     }
+    pub fn refresh_hz(&self) -> u32 {
+        self.refresh_hz
+    }
     pub fn origin(&self) -> (i32, i32) {
         (self.area.x, self.area.y)
     }
@@ -129,6 +133,7 @@ impl From<drm::Display> for Display {
         Self {
             width,
             height,
+            refresh_hz: connector.refresh_hz(),
             area: Area {
                 x,
                 y,
@@ -154,6 +159,7 @@ impl From<x11::Output> for Display {
             name: format!("x11-{}", output.name),
             width,
             height,
+            refresh_hz: output.shown.map_or(0, |shown| shown.refresh_hz),
             area: output.shown.map_or_else(Area::default, |shown| shown.area),
             primary: output.primary,
             online: output.shown.is_some(),
@@ -174,6 +180,7 @@ mod tests {
             name: name.into(),
             width: 1920,
             height: 1080,
+            refresh_hz: 60,
             area: Area::default(),
             primary: false,
             online,

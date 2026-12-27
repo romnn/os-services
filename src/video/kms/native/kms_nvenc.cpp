@@ -35,6 +35,8 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_cuda.h>
 #include <libavutil/opt.h>
+
+#include "../../bit_rate.h"
 }
 
 #include "kms_capture.h"
@@ -205,16 +207,6 @@ KmsOpenFailure build_cuda(NvencPipeline *self) {
   return KMS_OPENED;
 }
 
-// Gives the encoder its bitrate. A burst above it waits in a queue on the way
-// to the viewer, and the picture is late by as much, so the buffer holds the
-// bits of only two pictures.
-void set_bit_rate(NvencPipeline *self) {
-  const int64_t rate = int64_t(self->kbs) * 1000;
-  self->encoder->bit_rate = rate;
-  self->encoder->rc_max_rate = rate;
-  self->encoder->rc_buffer_size = int(rate * 2 / self->fps);
-}
-
 KmsOpenFailure build_encoder(NvencPipeline *self) {
   const AVCodec *codec =
       avcodec_find_encoder_by_name(self->encoder_name.c_str());
@@ -229,7 +221,7 @@ KmsOpenFailure build_encoder(NvencPipeline *self) {
   self->encoder->sw_pix_fmt = AV_PIX_FMT_RGB0;
   self->encoder->time_base = av_make_q(1, 1000000);
   self->encoder->framerate = av_make_q(self->fps, 1);
-  set_bit_rate(self);
+  set_bit_rate(self->encoder, self->kbs, self->fps);
   self->encoder->gop_size = self->gop;
   self->encoder->max_b_frames = 0;
   self->encoder->color_range = AVCOL_RANGE_MPEG;
@@ -421,7 +413,7 @@ static int32_t set_rate(NvencPipeline *self, int32_t framerate, int32_t kbs) {
   if (kbs <= 0 || framerate != self->fps)
     return -1;
   self->kbs = kbs;
-  set_bit_rate(self);
+  set_bit_rate(self->encoder, kbs, framerate);
   return 0;
 }
 

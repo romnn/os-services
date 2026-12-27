@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../bit_rate.h"
+
 typedef void (*ipkvm_packet_fn)(void *context, const uint8_t *data, int size, int key);
 
 typedef struct ipkvm_encoder {
@@ -40,14 +42,16 @@ static int set(void *options, const char *key, const char *value) {
 
 // The options of each vendor's encoder: rate control that follows the
 // content, no frame held back for lookahead or pipelining, and an IDR for a
-// frame of picture type I. low_power is for Quick Sync (see
+// frame of picture type I. NVENC first encodes a frame at a quarter of its
+// size, which tells it how many bits the frame needs; without that, its small
+// buffer hardly limits a burst. low_power is for Quick Sync (see
 // ipkvm_encoder_open).
 static int set_vendor_options(AVCodecContext *c, const char *name, int low_power) {
   void *options = c->priv_data;
   if (named(name, "nvenc"))
     return set(options, "delay", "0") < 0 || set(options, "zerolatency", "1") < 0 ||
                    set(options, "preset", "p1") < 0 || set(options, "tune", "ull") < 0 ||
-                   set(options, "rc", "vbr") < 0 ||
+                   set(options, "rc", "vbr") < 0 || set(options, "multipass", "qres") < 0 ||
                    set(options, "forced-idr", "1") < 0
                ? -1
                : 0;
@@ -72,14 +76,22 @@ static int set_vendor_options(AVCodecContext *c, const char *name, int low_power
   return 0;
 }
 
-// The encoders of FFmpeg's port in vendor/vcpkg apply a new bit_rate to the
-// running session.
+// The encoders of FFmpeg's port in vendor/vcpkg apply a new bitrate to the
+// running session. The buffer has to follow it, which only NVENC and AMF's
+// H.264 encoder can: the others take one when they open, and a small one would
+// soon be the wrong one.
 void ipkvm_encoder_set_bitrate(ipkvm_encoder *e, int kbps) {
-  e->codec->bit_rate = (int64_t)kbps * 1000;
+  AVCodecContext *c = e->codec;
+  if (e->amf || named(c->codec->name, "nvenc"))
+    set_bit_rate(c, kbps, c->framerate.num);
+  else
+    c->bit_rate = (int64_t)kbps * 1000;
+  if (e->amf && c->codec_id == AV_CODEC_ID_HEVC)
+    c->rc_buffer_size = 0;
   // Quick Sync takes a maximum just above the target as variable rate.
   if (e->qsv) {
-    e->codec->rc_max_rate = e->codec->bit_rate;
-    e->codec->bit_rate--;
+    c->rc_max_rate = c->bit_rate;
+    c->bit_rate--;
   }
 }
 
@@ -148,9 +160,9 @@ static ipkvm_encoder *open_encoder(const char *name, int width, int height, int 
   // Quick Sync counts its IDR interval in 16 bits.
   c->gop_size = e->qsv ? UINT16_MAX : INT_MAX;
   c->keyint_min = INT_MAX;
-  ipkvm_encoder_set_bitrate(e, kbps);
   c->time_base = av_make_q(1, 1000);
   c->framerate = av_make_q(fps, 1);
+  ipkvm_encoder_set_bitrate(e, kbps);
   c->flags |= AV_CODEC_FLAG_LOW_DELAY;
   c->slices = 1;
   c->thread_type = FF_THREAD_SLICE;

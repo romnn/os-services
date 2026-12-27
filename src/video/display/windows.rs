@@ -1,6 +1,7 @@
 //! Windows displays: the DXGI outputs attached to the desktop, named by their
 //! GDI device name (`\\.\DISPLAYn`). Without DXGI, GDI lists them.
 
+use super::select;
 use std::{io, mem, ptr};
 use winapi::{
     shared::{
@@ -118,6 +119,10 @@ impl Display {
 
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    pub fn refresh_hz(&self) -> u32 {
+        select::windows::refresh_hz(&self.name)
     }
 
     pub fn origin(&self) -> (i32, i32) {

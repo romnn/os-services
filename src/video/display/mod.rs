@@ -49,6 +49,24 @@ pub fn edid_monitor_name(edid: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(text).trim_end().to_string())
 }
 
+impl Display {
+    /// The frame rate of a stream of this display that may have up to `most`
+    /// frames a second. An encoder that is told more than it gets spends only
+    /// a part of its bitrate, because it shares that out over them.
+    pub fn shown_fps(&self, most: u64) -> u64 {
+        shown_fps(most, self.refresh_hz())
+    }
+}
+
+/// A display shows no more pictures than its refresh rate, and copies between
+/// two of them would be the same. A mode that names no rate limits nothing.
+fn shown_fps(most: u64, refresh_hz: u32) -> u64 {
+    match refresh_hz {
+        0 => most,
+        refresh_hz => most.min(refresh_hz.into()),
+    }
+}
+
 /// The online display with this name.
 pub fn find_online(name: &str) -> io::Result<Option<Display>> {
     Ok(Display::all()?
@@ -111,6 +129,14 @@ mod tests {
         let name = edid_monitor_name(&bytes(DELL)).unwrap();
         assert_eq!(name, "DELL D2721H");
         assert!(!is_jetkvm_monitor_name(&name));
+    }
+
+    #[test]
+    fn a_stream_has_no_more_frames_than_its_display() {
+        assert_eq!(shown_fps(120, 60), 60);
+        assert_eq!(shown_fps(30, 60), 30);
+        // A mode without timings names no refresh rate.
+        assert_eq!(shown_fps(120, 0), 120);
     }
 
     #[test]

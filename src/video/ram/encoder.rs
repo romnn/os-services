@@ -215,6 +215,7 @@ mod tests {
             let quality = QualityTarget {
                 kbps: Some(4000),
                 max_fps: Some(60),
+                ..QualityTarget::default()
             };
             let mut encoder =
                 VideoEncoder::new(&name, codec, 1280, 720, quality).expect("encoder opens");
@@ -244,6 +245,7 @@ mod tests {
             let quality = QualityTarget {
                 kbps: Some(4000),
                 max_fps: Some(30),
+                ..QualityTarget::default()
             };
             let mut encoder =
                 VideoEncoder::new(&name, codec, 1280, 720, quality).expect("encoder opens");
@@ -278,6 +280,7 @@ mod tests {
         let quality = QualityTarget {
             kbps: Some(8000),
             max_fps: Some(30),
+            ..QualityTarget::default()
         };
         let mut encoder =
             VideoEncoder::new(name, codec, 1280, 720, quality).expect("encoder opens");

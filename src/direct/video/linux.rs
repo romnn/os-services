@@ -45,6 +45,7 @@ impl Source {
 /// An open capture of a display, and its encoder.
 struct Screen {
     capture: Box<dyn kms::Capture>,
+    fps: i32,
     shared: bool,
 }
 
@@ -69,8 +70,16 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
         None => Failure::Dark(dark.into()),
     })?;
     let shared = is_shared(&display);
-    match display.target().open(codec, FPS, kbps, GOP_FRAMES) {
-        Ok(capture) => Ok((display, Screen { capture, shared })),
+    let fps = display.shown_fps(FPS as u64) as i32;
+    match display.target().open(codec, fps, kbps, GOP_FRAMES) {
+        Ok(capture) => {
+            let screen = Screen {
+                capture,
+                fps,
+                shared,
+            };
+            Ok((display, screen))
+        }
         Err(KmsFailure::NoScanout) => Err(Failure::Dark(ASLEEP.into())),
         Err(failure @ KmsFailure::EncoderUnavailable) => {
             Err(Failure::NoEncoder(failure.to_string()))
@@ -89,7 +98,7 @@ impl Capture for Screen {
     }
 
     fn set_rate(&mut self, kbps: i32) -> bool {
-        self.capture.set_rate(FPS, kbps)
+        self.capture.set_rate(self.fps, kbps)
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
