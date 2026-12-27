@@ -1510,6 +1510,7 @@ dependencies = [
  "arboard",
  "base64",
  "cc",
+ "clipboard-win",
  "core-foundation",
  "core-graphics",
  "ctrlc",
