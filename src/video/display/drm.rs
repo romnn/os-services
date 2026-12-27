@@ -83,6 +83,9 @@ impl Display {
     pub fn height(&self) -> usize {
         self.raw.height as usize
     }
+    pub fn refresh_hz(&self) -> u32 {
+        self.raw.refresh_hz
+    }
     pub fn origin(&self) -> (i32, i32) {
         (self.raw.x as i32, self.raw.y as i32)
     }

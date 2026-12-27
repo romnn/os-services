@@ -89,12 +89,12 @@ impl DisplaySelector {
         ))
     }
 
-    /// The selected display's current size, or None while it is offline.
-    pub fn selected_mode(&self) -> Result<Option<(usize, usize)>, Box<dyn Error>> {
+    /// The selected display as it is now, or None while it is offline.
+    pub fn selected_display(&self) -> Result<Option<Display>, Box<dyn Error>> {
         let Some(name) = &self.selected else {
             return Ok(None);
         };
-        Ok(find_online(name)?.map(|display| (display.width(), display.height())))
+        Ok(find_online(name)?)
     }
 }
 
@@ -274,6 +274,22 @@ pub(super) mod windows {
         }
         let refresh = refresh.Numerator.div_ceil(refresh.Denominator);
         Some((mode.width, mode.height, refresh))
+    }
+
+    /// The refresh rate of the display, rounded: GDI would cut 59.94 Hz to 59.
+    /// That of the fastest monitor when it shows on several, and 0 when Windows
+    /// names none.
+    pub fn refresh_hz(display_name: &str) -> u32 {
+        let paths = active_paths();
+        let shown = paths
+            .iter()
+            .filter(|path| source_name(path).as_deref() == Some(display_name));
+        let rates = shown.map(|path| path.targetInfo.refreshRate);
+        rates
+            .filter(|rate| rate.Denominator != 0)
+            .map(|rate| (rate.Numerator + rate.Denominator / 2) / rate.Denominator)
+            .max()
+            .unwrap_or(0)
     }
 
     /// The GDI device name of the path's source, which is the display's

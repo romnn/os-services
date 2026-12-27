@@ -396,7 +396,7 @@ impl Pipeline for KmsPipeline {
         self.target = Some(target);
         let default_kbps =
             |codec| crate::video::bitrate::default_kbps(codec, request.width, request.height);
-        let quality = QualityTarget::from_config(request.config);
+        let quality = QualityTarget::from_config(request.config, request.native_fps);
         self.codec = request.config.codec;
         self.default_kbps = default_kbps(self.codec);
         let mut opened = self.open_capture(quality, self.codec, wire);
@@ -427,7 +427,7 @@ impl Pipeline for KmsPipeline {
         config: VideoConfig,
         wire: &mut Wire,
     ) -> Result<bool, WorkerFailure> {
-        let quality = QualityTarget::from_config(config);
+        let quality = QualityTarget::from_config(config, self.quality.native_fps);
         if self.retarget_live(config, quality, wire)? {
             return Ok(false);
         }
@@ -716,7 +716,7 @@ mod tests {
                 true
             },
             config,
-            QualityTarget::from_config(config),
+            QualityTarget::from_config(config, 120),
             (1920, 1080),
             &mut wire,
         );
@@ -764,7 +764,7 @@ mod tests {
         let kept = pipeline.retarget(
             |_, _| false,
             config,
-            QualityTarget::from_config(config),
+            QualityTarget::from_config(config, 120),
             (1920, 1080),
             &mut wire,
         );

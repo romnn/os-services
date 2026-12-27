@@ -95,6 +95,11 @@ impl Display {
             .map_or(display.pixels_high(), |mode| mode.pixel_height()) as usize
     }
 
+    pub fn refresh_hz(&self) -> u32 {
+        let mode = CGDisplay::new(self.0).display_mode();
+        mode.map_or(0, |mode| mode.refresh_rate().round() as u32)
+    }
+
     pub fn origin(&self) -> (i32, i32) {
         let origin = CGDisplay::new(self.0).bounds().origin;
         (origin.x as i32, origin.y as i32)

@@ -79,7 +79,6 @@ impl X11Encoder {
         let shown = screen.shown();
         let (width, height) = shown.size;
         let size = fit_advertised((width as usize, height as usize));
-        let framerate = shown_fps(framerate, shown.refresh_hz);
         let mut failure = 0;
         // SAFETY: the pixmap has the size of the area and lives as long as
         // `screen`, which outlives the handle; the name is a C string.
@@ -131,15 +130,6 @@ impl X11Encoder {
     }
 }
 
-/// The frame rate of a stream: a display shows no more pictures than its
-/// refresh rate, and copies between two of them would be the same.
-fn shown_fps(wanted: i32, refresh_hz: u32) -> i32 {
-    match refresh_hz {
-        0 => wanted,
-        refresh_hz => wanted.min(refresh_hz as i32),
-    }
-}
-
 impl Capture for X11Encoder {
     fn size(&self) -> (usize, usize) {
         self.size
@@ -150,7 +140,6 @@ impl Capture for X11Encoder {
     }
 
     fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
-        let framerate = shown_fps(framerate, self.screen.shown().refresh_hz);
         // SAFETY: the handle is live until drop.
         unsafe { x11_nvenc_set_rate(self.handle, framerate, kbps) == 0 }
     }
@@ -223,18 +212,5 @@ impl Drop for X11Encoder {
         // SAFETY: the handle came from x11_nvenc_new_encoder and is used no
         // more.
         unsafe { x11_nvenc_destroy(self.handle) }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::shown_fps;
-
-    #[test]
-    fn a_stream_has_no_more_frames_than_its_display() {
-        assert_eq!(shown_fps(120, 60), 60);
-        assert_eq!(shown_fps(30, 60), 30);
-        // A mode that names no refresh rate limits nothing.
-        assert_eq!(shown_fps(120, 0), 120);
     }
 }

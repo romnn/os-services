@@ -18,7 +18,7 @@ use crate::protocol::{
     codec::Message, DisplayLayout, Transmit, VideoCodec, VideoConfig, VIDEO_SERVICE, VIDEO_STATUS,
 };
 use crate::session::worker::{FailureSlot, Wire};
-use crate::video::{display, EncoderRequest, Pipeline};
+use crate::video::{display, EncoderRequest, Pipeline, FPS};
 use std::{
     error::Error,
     fs::File,
@@ -241,6 +241,7 @@ fn capture(options: Options) -> Result<(), Box<dyn Error>> {
             display: display.name(),
             width: size.0,
             height: size.1,
+            native_fps: display.shown_fps(FPS),
             config: quality_config(options.codec, size, 0),
         },
         &mut wire,
