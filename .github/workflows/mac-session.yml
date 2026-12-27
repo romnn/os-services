@@ -11,6 +11,10 @@ on:
       - src/**/macos.rs
       - src/**/*_macos.rs
       - src/direct/**
+      - '!src/direct/**/linux.rs'
+      - '!src/direct/**/linux/**'
+      - '!src/direct/**/windows.rs'
+      - '!src/direct/**/windows/**'
       - tools/mac-session/**
       - .github/workflows/mac-session.yml
 
