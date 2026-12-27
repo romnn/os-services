@@ -8,7 +8,8 @@ use crate::protocol::{self, Fingerprint};
 use std::{
     cell::Cell,
     error::Error,
-    fs, io,
+    fs,
+    io::{self, Write as _},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -101,7 +102,12 @@ impl PinStore {
         let text: String = approved.iter().map(|pin| format!("{pin}\n")).collect();
         fs::create_dir_all(self.path.parent().expect("the store is in a folder"))?;
         let partial = self.path.with_extension(std::process::id().to_string());
-        fs::write(&partial, text)?;
+        let mut file = fs::File::create(&partial)?;
+        file.write_all(text.as_bytes())?;
+        // The new name can reach the disk before the content, and a power
+        // failure between the two would leave an empty list.
+        file.sync_all()?;
+        drop(file);
         fs::rename(partial, &self.path)
     }
 }
