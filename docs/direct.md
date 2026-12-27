@@ -111,7 +111,7 @@ You now see the desktop, and can type and click there. If not, [Troubleshooting]
 
 ### Without Homebrew
 
-Download the file that ends in `linux_amd64.AppImage`, or in `linux_arm64.AppImage` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest). They start the service at once, so decide [who can connect](#who-can-connect) first. In the folder with the file, these commands take the place of steps 1 to 3 and 5 above, which say what they allow:
+Download the file that ends in `linux_amd64.AppImage`, or in `linux_arm64.AppImage` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest). In the folder with the file, these commands take the place of steps 1 to 3 and 5 above, which say what they allow. The first two start the service if the desktop runs, so decide [who can connect](#who-can-connect) before. **With NVIDIA's own driver and X11,** stop after those two, and go on with step 6.
 
 ```sh
 # Installs it for you, and starts it now and each time you sign in
@@ -126,7 +126,7 @@ sudo usermod -aG ipkvm-capture "$USER"
 sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-input-access
 ```
 
-Then restart the computer, sign in, and go on with step 6.
+Then restart the computer, sign in there, and go on with step 6.
 
 The program is now `~/.local/share/ipkvm-os-services/app/AppRun`. Use that where this guide says `ipkvm-os-services`. You can delete the AppImage. If it did not start, see [what it needs](install.md#linux).
 

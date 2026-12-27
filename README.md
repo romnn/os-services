@@ -57,7 +57,7 @@ Not for:
 ## Connect directly
 
 > [!WARNING]
-> Once OS Services runs, every computer in your Tailscale network can see and control the other computer, without a password. To allow only your own devices, see [Who can connect](docs/direct.md#who-can-connect) first.
+> Once OS Services runs with `--serve`, every computer in your Tailscale network can see and control the other computer, without a password. To allow only your own devices, see [Who can connect](docs/direct.md#who-can-connect) first.
 
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network. On your computer, install the viewer, with `brew install romnn/tap/jetkvm-desktop` or [without Homebrew](https://github.com/romnn/jetkvm-desktop-rs#install).
 
@@ -133,7 +133,7 @@ This works with a [JetKVM](https://github.com/jetkvm/kvm) from firmware 0.5.11 o
 
 | System | Processor | Video encoder |
 | --- | --- | --- |
-| Linux | x64 or ARM | Intel, AMD or NVIDIA graphics, or else the processor |
+| Linux | x64 or ARM | Intel, AMD or NVIDIA graphics, or else the processor. NVIDIA under X11 needs NVENC |
 | macOS 12.3 or later | Apple silicon or Intel | The Mac's own, or else the processor |
 | Windows 11 | x64 or ARM | Intel, AMD or NVIDIA graphics, or else the processor |
 

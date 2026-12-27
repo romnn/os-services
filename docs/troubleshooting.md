@@ -10,7 +10,7 @@ Start with what the viewer jetkvm-desktop shows. **Settings** is in its side win
 | **No picture** | The reason is below it, and [what the log says](#what-the-log-says) has the fix. |
 | **No signal** | The JetKVM gets no picture over HDMI. Wake the display, and check the cable. |
 | A picture, but no keyboard or mouse | **Settings** says why. On Windows, look for a program that [runs as an administrator](direct.md#what-to-know-on-windows). |
-| A picture from the JetKVM, but no clipboard or files | **OS Services** in **Settings** says **Off**, **Not connected** or **Waiting for approval**: [the service does not connect to the KVM](#the-service-does-not-connect-to-the-kvm). |
+| A picture from the JetKVM, but no clipboard or files | If **OS Services** in **Settings** says **Connected**, see whether the JetKVM allows the clipboard and files. Otherwise [the service does not connect to the KVM](#the-service-does-not-connect-to-the-kvm). |
 
 For an error in a log, search this page for it, and open it to see the fix.
 
@@ -89,7 +89,7 @@ direct: capturing card0-DP-1 at 2560x1440 with h264_vaapi
 
 - **`waiting for a viewer`** has the address for the viewer. Without this line, the log says what the service waits for.
 - **`connected`** means that the viewer reached the service. Without this line, [it does not get through](#the-viewer-does-not-get-through).
-- **`capturing`** means that the service opened the display and the encoder. Without this line, the log has the reason. It is one of those below, or on Linux one of those [behind a KVM](#linux), without the words `video not available`.
+- **`capturing`** with a display and its size means that the service opened that display and the encoder. The line `capturing the sound of` is only about the sound. Without the first one, the log has the reason. It is one of those below, or on Linux one of those [behind a KVM](#linux), without the words `video not available`.
 
 If there is no log, the service does not run, or you started it in a terminal, which then has these lines. The service for a JetKVM takes no direct connections.
 
@@ -195,7 +195,7 @@ If there is no log, the service does not run, or you started it in a terminal, w
 <details>
 <summary><code>direct: Windows takes no input now, as while it asks for permission or a program that runs as an administrator is in front</code></summary>
 
-**Cause:** Windows takes no input from the service there. You still see such a program, but not the question for permission.
+**Cause:** Windows takes no input from the service there. You still see such a program. The question for permission is hidden where Windows asks it on its secure desktop, as it does by default.
 
 **Fix:** Someone at the computer has to answer, or bring another window to the front. A JetKVM can do both.
 
