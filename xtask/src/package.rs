@@ -99,7 +99,14 @@ fn tauri_bundle(formats: &[&str]) -> Result {
     }
     // Tauri sends the app to Apple whenever these are set, even to empty
     // values.
-    for name in ["APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID"] {
+    for name in [
+        "APPLE_ID",
+        "APPLE_PASSWORD",
+        "APPLE_TEAM_ID",
+        "APPLE_API_KEY",
+        "APPLE_API_ISSUER",
+        "APPLE_API_KEY_PATH",
+    ] {
         command.env_remove(name);
     }
     process::run(&mut command)
