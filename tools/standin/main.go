@@ -1,6 +1,6 @@
-// Standin is a KVM without the hardware, for tests of the service. It plugs
-// itself into the computer it runs on, as a USB device that vhci_hcd attaches,
-// and plays the KVM's side of PROTOCOL.md with a keyboard and a mouse.
+// Standin is a KVM without the hardware, for tests of the service. It is a USB
+// device that usbip attaches to the computer it runs on, and plays the KVM's
+// side of PROTOCOL.md with a keyboard and a mouse.
 //
 // It writes the video that it gets to a file, which begins again with each
 // stream, says on its output what it gets, and takes these commands on its
@@ -25,6 +25,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,7 +43,7 @@ func run() error {
 	if len(os.Args) != 2 {
 		return fmt.Errorf("usage: standin VIDEO, a file for the H.264 stream")
 	}
-	video, err := os.OpenFile(os.Args[1], os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	video, err := os.Create(os.Args[1])
 	if err != nil {
 		return err
 	}
@@ -50,11 +51,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	h, err := plugIn()
+	listener, err := net.Listen("tcp", "127.0.0.1:3240")
 	if err != nil {
 		return err
 	}
 	report("fingerprint %s", fingerprint(key))
+	h, err := plugIn(listener)
+	if err != nil {
+		return err
+	}
 	k := &kvm{host: h, key: key, video: video, reach: everywhere}
 	go func() { report("unplugged: %v", h.serve(k)) }()
 	commands := bufio.NewScanner(os.Stdin)

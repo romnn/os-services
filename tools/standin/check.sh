@@ -2,21 +2,26 @@
 # Runs a whole session of the service in its KVM mode, with the stand-in as the
 # KVM, and says whether it passed:
 #
-#   check.sh SERVICE STANDIN
+#   check.sh SERVICE STANDIN FOLDER
 #
-# Run it in the desktop of a virtual machine, as the desktop's user: it takes
-# the mouse, the keyboard and the clipboard. The desktop is sway with Xwayland,
-# or an X server with a window manager. It has exactly two displays, which are
-# neither scaled nor turned, do not overlap, and have the same names in xrandr
-# as in the kernel. SERVICE needs its --install-linux-access, and this script
-# needs sudo without a password, the kernel module vhci-hcd, ffmpeg, xterm,
-# xdotool and xrandr.
+# The new FOLDER then has the logs, and the last picture of each display. The
+# workflow Stand-in session runs it each night, on Linux in the virtual machine
+# that machine.sh makes.
+#
+# Run it only in a virtual machine, as the user of its desktop: it takes the
+# mouse, the keyboard and the clipboard. The displays are neither scaled nor
+# turned, and do not overlap. It needs ffmpeg and usbip.
+#
+# - On Linux, the desktop is sway with Xwayland, or an X server with a window
+#   manager. It has exactly two displays, with the same names in xrandr as in
+#   the kernel. SERVICE needs its --install-linux-access, and this script needs
+#   sudo without a password, xterm, xdotool and xrandr.
+# - On Windows, this runs in the Bash of Git, as an administrator, with the
+#   usbip of usbip-win2.
 set -euo pipefail
 
 service=$1 standin=$2
-work=$(mktemp -d)
-# The KVMs that the user approved stay as they are.
-export XDG_CONFIG_HOME=$work/config
+mkdir "$3"
 
 fail() {
   echo "FAILED: $1. The logs are in $work." >&2
@@ -31,7 +36,7 @@ ask() {
 
 # Waits for a line of the stand-in, whose groups are then in BASH_REMATCH.
 hear() {
-  local line deadline=$((SECONDS + 20))
+  local line deadline=$((SECONDS + 60))
   while ((SECONDS < deadline)); do
     if read -r -t 1 -u "${kvm[0]}" line && echo "$line" >> "$work/standin.log" &&
       [[ $line =~ $1 ]]; then
@@ -57,24 +62,63 @@ lands_at() {
   ask move 60 60
   ask move "$1" "$2"
   sleep 0.1
-  eval "$(xdotool getmouselocation --shell)"
+  pointer
   ((X >= left && X < left + width && Y >= top && Y < top + height &&
     (X - left - $1 * (width - 1) / 100) ** 2 <= 1 &&
     (Y - top - $2 * (height - 1) / 100) ** 2 <= 1))
 }
 
-# Whether window $id fills the display, after it was moved there. A window
-# manager can open a full-screen window on any display.
-fills_display() {
-  xdotool windowmove "$id" "$left" "$top"
-  sleep 0.1
-  eval "$(xdotool getwindowgeometry --shell "$id")"
-  # shellcheck disable=SC2153 # xdotool names the size of the window so.
-  ((X == left && Y == top && WIDTH == width && HEIGHT == height))
-}
-
-# What runs in the window on each display: it takes a left click, then a line.
-cat > "$work/window" <<'WINDOW'
+# What differs between the systems:
+#
+# - displays: says the name, the size and the place of each display
+# - attach: plugs the stand-in in
+# - pointer: sets X and Y to where the pointer is
+# - open_window COLOR FILE: fills the display with a window. It takes a left
+#   click, for which FILE.clicked appears, and then a line, for FILE.typed
+if [[ $OSTYPE == msys ]]; then
+  expected=1
+  # A path that the programs of Windows read too, and that Bash leaves as it is.
+  work=$(cygpath -m "$3")
+  export MSYS_NO_PATHCONV=1
+  /c/Windows/Microsoft.NET/Framework/v4.0.30319/csc.exe -nologo "-out:$work/window.exe" \
+    -r:System.Drawing.dll -r:System.Windows.Forms.dll "$(cygpath -w "$(dirname "$0")/window.cs")"
+  displays() { "$work/window.exe" displays; }
+  attach() { usbip attach -r 127.0.0.1 -b 1-1; }
+  pointer() { read -r X Y < <("$work/window.exe" pointer); }
+  open_window() {
+    "$work/window.exe" "$1" "$left" "$top" "$width" "$height" "$2" &
+    await test -e "$2.window"
+  }
+else
+  expected=2
+  work=$(realpath "$3")
+  # The KVMs that the user approved stay as they are.
+  export XDG_CONFIG_HOME=$work/config
+  if pgrep -x ipkvm-os-servic > /dev/null; then
+    fail "another instance of the service runs"
+  fi
+  # The service uses the kernel's names, such as card0-DP-1.
+  displays() {
+    xrandr | sed -nE 's/^(\S+) connected (primary )?([0-9]+)x([0-9]+)\+([0-9]+)\+([0-9]+) .*/\1 \3 \4 \5 \6/p' |
+      while read -r output place; do
+        connector=(/sys/class/drm/card*-"$output")
+        echo "${connector[0]##*/} $place"
+      done
+  }
+  attach() {
+    sudo modprobe vhci-hcd
+    sudo usbip attach -r 127.0.0.1 -b 1-1
+  }
+  pointer() { eval "$(xdotool getmouselocation --shell)"; }
+  # A window manager can open a full-screen window on any display.
+  fills_display() {
+    xdotool windowmove "$id" "$left" "$top"
+    sleep 0.1
+    eval "$(xdotool getwindowgeometry --shell "$id")"
+    # shellcheck disable=SC2153 # xdotool names the size of the window so.
+    ((X == left && Y == top && WIDTH == width && HEIGHT == height))
+  }
+  cat > "$work/window" <<'WINDOW'
 printf '\e[?9h'
 echo "$WINDOWID" > "$1.window"
 read -rsn 6 click
@@ -83,32 +127,33 @@ read -r line
 echo "$line" > "$1.typed"
 sleep infinity
 WINDOW
-
-# The desktop says which displays there are, and where. The service is tested.
-mapfile -t displays < <(xrandr | sed -nE \
-  's/^(\S+) connected (primary )?([0-9]+)x([0-9]+)\+([0-9]+)\+([0-9]+) .*/\1 \3 \4 \5 \6/p')
-((${#displays[@]} == 2)) || fail "this needs exactly two displays, and there are ${#displays[@]}"
-apart() {
-  (($4 + $2 <= $9 || $9 + $7 <= $4 || $5 + $3 <= ${10} || ${10} + $8 <= $5))
-}
-# shellcheck disable=SC2086 # Each display is five arguments.
-apart ${displays[0]} ${displays[1]} || fail "the two displays overlap"
-if pgrep -x ipkvm-os-servic > /dev/null; then
-  fail "another instance of the service runs"
+  open_window() {
+    if [[ -n ${SWAYSOCK:-} ]]; then swaymsg -q focus output "${name#*-}"; fi
+    xterm -fullscreen -b 0 -bw 0 -bg "$1" -e bash "$work/window" "$2" 2> /dev/null &
+    await test -s "$2.window"
+    id=$(< "$2.window")
+    await fills_display
+  }
 fi
 
-sudo modprobe vhci-hcd
-coproc kvm { exec sudo "$standin" "$work/video.h264" 2>&1; }
+# The desktop says which displays there are, and where. The service is tested.
+mapfile -t displays < <(displays)
+((${#displays[@]} == expected)) ||
+  fail "this needs $expected displays, and there are ${#displays[@]}"
+
+coproc kvm { exec "$standin" "$work/video.h264" 2>&1; }
 # Ends what runs here, and waits for it. The stand-in ends with its input.
 end() {
   # shellcheck disable=SC1083 # This closes the file whose number kvm[1] holds.
   exec {kvm[1]}>&- || true
-  jobs -p | xargs -r kill 2> /dev/null || true
+  # shellcheck disable=SC2046 # Each process is an argument.
+  kill $(jobs -p) 2> /dev/null || true
   wait
 }
 trap end EXIT
 hear '^fingerprint (.*)'
 fingerprint=${BASH_REMATCH[1]}
+attach
 "$service" --run > "$work/service.log" 2>&1 &
 hear '^session closed, reason 3$'
 "$service" --approve-kvm "$fingerprint" > /dev/null
@@ -121,33 +166,26 @@ hear '^clipboard set, status 0$'
 ask paste
 hear '^clipboard status 0 text "text for the clipboard"$'
 # shellcheck disable=SC2016 # The shell of the service does the sum.
-ask run 'echo $((6 * 7))'
-hear '^shell says .*[^0-9]42[^0-9]'
+ask run 'echo $((1234 * 5678))'
+hear '^shell says .*7006652'
 head -c 3000000 /dev/urandom > "$work/standin.bin"
 ask send "$work/standin.bin"
 hear '^file status 0 at (.*)'
 cmp "$work/standin.bin" "${BASH_REMATCH[1]}" || fail "the file is not the one that was sent"
-rm "${BASH_REMATCH[1]}"
+rm "$work/standin.bin" "${BASH_REMATCH[1]}"
 echo "ok: clipboard, shell and file"
 
 colors=(red blue)
 for i in "${!displays[@]}"; do
   read -r name width height left top <<< "${displays[i]}"
-  if [[ -n ${SWAYSOCK:-} ]]; then swaymsg -q focus output "$name"; fi
-  xterm -fullscreen -b 0 -bw 0 -bg "${colors[i]}" \
-    -e bash "$work/window" "$work/$name" 2> /dev/null &
-  await test -s "$work/$name.window" || fail "no window opened for $name"
-  id=$(< "$work/$name.window")
-  await fills_display || fail "the window does not fill $name"
+  open_window "${colors[i]}" "$work/display-$i" || fail "no window fills $name"
 done
 
 for i in "${!displays[@]}"; do
   read -r name width height left top <<< "${displays[i]}"
-  # The kernel's name, which the service uses.
-  connector=(/sys/class/drm/card*-"$name")
-  display=${connector[0]##*/}
-  [[ $offered == *"\"$display\""* ]] || fail "the service does not name $display"
-  ask show "$display"
+  # The name is in JSON there, where a backslash is two.
+  [[ $offered == *"\"${name//\\/\\\\}\""* ]] || fail "the service does not name $name"
+  ask show "$name"
   hear '^video on=1 size ([0-9]+x[0-9]+)'
   size=${BASH_REMATCH[1]}
   hear '^stream begins, flags 3$'
@@ -161,21 +199,22 @@ for i in "${!displays[@]}"; do
   done
 
   ask click
-  await test -e "$work/$name.clicked" || fail "the left click did not arrive on $name"
+  await test -e "$work/display-$i.clicked" || fail "the left click did not arrive on $name"
   ask type "typed line $i"
-  await grep -qsx "typed line $i" "$work/$name.typed" || fail "the typed line did not arrive"
+  await grep -qsx "typed line $i" "$work/display-$i.typed" || fail "the typed line did not arrive"
 
   ask pause
   hear '^video on=0 '
+  ffmpeg -v error -xerror -f h264 -i "$work/video.h264" -update 1 "$work/display-$i.png" \
+    2> "$work/ffmpeg.log" && [[ ! -s $work/ffmpeg.log ]] ||
+    fail "the video of $name does not decode: $(< "$work/ffmpeg.log")"
   # The average color of the last picture and of each of its four edges.
-  averages=$(ffmpeg -v error -xerror -f h264 -i "$work/video.h264" -filter_complex \
+  averages=$(ffmpeg -v error -i "$work/display-$i.png" -filter_complex \
     "format=rgb24,split=5[a][b][c][d][e]; [a]scale=1:1[all];
      [b]crop=4:ih:0:0,scale=1:1[left]; [c]crop=4:ih:iw-4:0,scale=1:1[right];
      [d]crop=iw:4:0:0,scale=1:1[top]; [e]crop=iw:4:0:ih-4,scale=1:1[bottom];
      [all][left][right][top][bottom]hstack=5" \
-    -f rawvideo - 2> "$work/ffmpeg.log" | tail -c 15 | od -v -An -tu1 -w3) &&
-    [[ ! -s $work/ffmpeg.log ]] ||
-    fail "the video of $name does not decode: $(< "$work/ffmpeg.log")"
+    -f rawvideo - | od -v -An -tu1 -w3)
   while read -r r g b; do
     case ${colors[i]} in
       red) ((r > 200 && g < 50 && b < 50)) ;;
@@ -189,5 +228,4 @@ done
 hear '^session closed, reason 0$'
 echo "ok: the session ends once its KVM is no longer approved"
 
-rm -rf "$work"
 echo "PASSED"

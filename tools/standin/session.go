@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"strings"
@@ -186,9 +187,13 @@ func (k *kvm) handle(id messageID, payload []byte) {
 
 	case terminalOpened:
 		report("shell opened, status %d", payload[4])
-		k.sendMessage(terminalInput, number(0), k.command+"\n")
+		k.sendMessage(terminalInput, number(0), k.command+"\r")
 	case terminalOutput:
 		report("shell says %q", payload[4:])
+		// PowerShell waits until the terminal says where its cursor is.
+		if bytes.Contains(payload, []byte("\x1b[6n")) {
+			k.sendMessage(terminalInput, number(0), "\x1b[1;1R")
+		}
 	case terminalExited:
 		report("shell ended, reason %d", payload[4])
 
@@ -236,6 +241,7 @@ func (k *kvm) picture(flags uint32, unit []byte) {
 	if k.begins {
 		k.begins = false
 		_ = k.video.Truncate(0)
+		_, _ = k.video.Seek(0, io.SeekStart)
 		report("stream begins, flags %d", flags)
 	}
 	if _, err := k.video.Write(unit); err != nil {

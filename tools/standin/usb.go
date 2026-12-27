@@ -5,10 +5,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"os"
+	"net"
 	"slices"
 	"sync"
-	"syscall"
 	"unicode/utf16"
 )
 
@@ -40,8 +39,9 @@ var mouseReport = []byte{
 	0xc0, 0xc0,
 }
 
-// USB 2.0, and the ID 1209:0001, which is free for tests.
-var device = []byte{18, 1, 0, 2, 0, 0, 0, 64, 0x09, 0x12, 0x01, 0x00, 0, 1, 0, 1, 0, 1}
+// USB 2.1, since Windows asks no older device for its BOS, and the ID 1209:0001,
+// which is free for tests.
+var device = []byte{18, 1, 0x10, 2, 0, 0, 0, 64, 0x09, 0x12, 0x01, 0x00, 0, 1, 0, 1, 0, 1}
 
 const product = "Stand-in KVM"
 
@@ -56,6 +56,30 @@ var configuration = concat(
 
 func init() {
 	binary.LittleEndian.PutUint16(configuration[2:], uint16(len(configuration)))
+}
+
+// The descriptors that make Windows use WinUSB for the interface of OS Services,
+// from Microsoft's "OS 2.0 Descriptors Specification".
+const microsoftRequest = 1
+
+var bos = concat(
+	[]byte{5, 15, 33, 0, 1, 28, 16, 5, 0},
+	[]byte{0xdf, 0x60, 0xdd, 0xd8, 0x89, 0x45, 0xc7, 0x4c, 0x9c, 0xd2, 0x65, 0x9d, 0x9e, 0x64, 0x8a, 0x9f},
+	[]byte{0, 0, 3, 6, byte(len(microsoft)), 0, microsoftRequest, 0},
+)
+
+var microsoft = concat(
+	[]byte{10, 0, 0, 0, 0, 0, 3, 6, 178, 0},
+	[]byte{8, 0, 1, 0, 0, 0, 168, 0},
+	[]byte{8, 0, 2, 0, 2, 0, 160, 0},
+	[]byte{20, 0, 3, 0}, []byte("WINUSB\x00\x00"), make([]byte, 8),
+	[]byte{132, 0, 4, 0, 7, 0, 42, 0}, wide("DeviceInterfaceGUIDs\x00"),
+	[]byte{80, 0}, wide("{8c7a2c1e-3f0b-4a57-9a4e-6d1f2b3c4d5e}\x00\x00"),
+)
+
+func wide(text string) []byte {
+	bytes, _ := binary.Append(nil, binary.LittleEndian, utf16.Encode([]rune(text)))
+	return bytes
 }
 
 func hidInterface(number byte, report []byte) []byte {
@@ -93,8 +117,17 @@ func describe(s setup) ([]byte, bool) {
 	case s.Type == 0x80 && s.Request == 6 && s.Value == 0x300: // the languages
 		return []byte{4, 3, 0x09, 0x04}, true
 	case s.Type == 0x80 && s.Request == 6 && s.Value == 0x301:
-		text, _ := binary.Append(nil, binary.LittleEndian, utf16.Encode([]rune(product)))
+		text := wide(product)
 		return append([]byte{byte(2 + len(text)), 3}, text...), true
+	case s.Type == 0x80 && s.Request == 6 && s.Value == 0xf00:
+		return bos, true
+	case s.Type == 0xc0 && s.Request == microsoftRequest && s.Index == 7:
+		return microsoft, true
+	case s.Type >= 0x80 && s.Type <= 0x82 && s.Request == 0: // the status
+		return []byte{0, 0}, true
+	// An alternate setting, or the end of a halt.
+	case s.Type == 0x01 && s.Request == 11, s.Type == 0x02 && s.Request == 1:
+		return nil, true
 	case s.Type == 0x81 && s.Request == 6 && s.Value == 0x2200 && int(s.Index) < len(report):
 		return report[s.Index], true
 	// The computer sets the configuration, and the idle rate and the lights of
@@ -105,8 +138,9 @@ func describe(s setup) ([]byte, bool) {
 	return nil, false
 }
 
-// The messages of USB/IP have 48 bytes, before any data. The kernel describes
-// them in Documentation/usb/usbip_protocol.rst.
+// The transfers of USB/IP have 48 bytes, before any data. The kernel describes
+// all messages in Documentation/usb/usbip_protocol.rst. A status is an error of
+// Linux.
 type (
 	urb struct {
 		Command, Sequence, Device, In, Endpoint uint32
@@ -128,12 +162,15 @@ const (
 	unlink    = 2
 	submitted = 3
 	unlinked  = 4
+
+	brokenPipe      = -32
+	connectionReset = -104
 )
 
-// host is the USB host of this computer, the kernel's vhci_hcd. It speaks
-// USB/IP with the device over a socket.
+// host is the USB host of this computer: vhci_hcd of Linux, or the driver of
+// usbip-win2. It speaks USB/IP with the device over a socket.
 type host struct {
-	socket *os.File
+	socket net.Conn
 	// Held while a transfer or a command is worked on, by all of the stand-in.
 	mu sync.Mutex
 	// What waits on each endpoint to the computer: reads for data, or data for
@@ -142,20 +179,48 @@ type host struct {
 	data  [4][][]byte
 }
 
-// plugIn attaches a USB device to this computer, until the program ends.
-func plugIn() (*host, error) {
-	ends, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+// The messages that attach a device, before the transfers.
+type (
+	importRequest struct {
+		Version, Code uint16
+		_             uint32
+		BusID         [32]byte
+	}
+	importReply struct {
+		Version, Code           uint16
+		_                       uint32
+		_                       [256]byte
+		BusID                   [32]byte
+		Bus, Number, Speed      uint32
+		Vendor, Product, Device uint16
+		_                       [4]uint8
+		Configurations          uint8
+		Interfaces              uint8
+	}
+)
+
+// plugIn waits until "usbip attach -r 127.0.0.1 -b 1-1" attaches the device to
+// this computer.
+func plugIn(listener net.Listener) (*host, error) {
+	socket, err := listener.Accept()
 	if err != nil {
 		return nil, err
 	}
-	defer syscall.Close(ends[1])
-	// The port 0, a device ID of our own choice, and high speed.
-	attach := fmt.Sprintf("0 %d 1 3", ends[1])
-	err = os.WriteFile("/sys/devices/platform/vhci_hcd.0/attach", []byte(attach), 0)
-	if err != nil {
-		return nil, fmt.Errorf("%w (this needs root and the module vhci-hcd)", err)
+	_ = listener.Close()
+	const importDevice, answer, highSpeed = 0x8003, 3, 3
+	var request importRequest
+	if err := binary.Read(socket, binary.BigEndian, &request); err != nil {
+		return nil, err
 	}
-	return &host{socket: os.NewFile(uintptr(ends[0]), "vhci_hcd")}, nil
+	if request.Code != importDevice {
+		return nil, fmt.Errorf("usbip asks for %#x and not for the device", request.Code)
+	}
+	reply := importReply{
+		Version: request.Version, Code: answer, BusID: request.BusID,
+		Bus: 1, Number: 1, Speed: highSpeed,
+		Vendor: 0x1209, Product: 1, Device: 0x100, Configurations: 1, Interfaces: 3,
+	}
+	return &host{socket: socket}, binary.Write(socket, binary.BigEndian, reply)
 }
 
 // serve answers the transfers of the host as this KVM, until the socket closes.
@@ -189,7 +254,7 @@ func (h *host) handle(k *kvm, u urb, written []byte) {
 		if answer, known := k.control(s); known {
 			h.finish(u, 0, answer[:min(len(answer), int(u.Length))])
 		} else {
-			h.finish(u, -int32(syscall.EPIPE), nil)
+			h.finish(u, brokenPipe, nil)
 		}
 	case u.In == 0:
 		k.receive(written)
@@ -246,7 +311,7 @@ func (h *host) unlink(u urb) {
 		waits := func(read urb) bool { return read.Sequence == u.Flags }
 		if i := slices.IndexFunc(reads, waits); i >= 0 {
 			h.reads[endpoint] = slices.Delete(reads, i, i+1)
-			status = -int32(syscall.ECONNRESET)
+			status = connectionReset
 		}
 	}
 	h.write(urbResult{Command: unlinked, Sequence: u.Sequence, Status: status}, nil)
