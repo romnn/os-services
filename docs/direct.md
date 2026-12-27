@@ -206,7 +206,7 @@ Text that you copy on one computer can be pasted on the other. The viewer asks f
 
 ## Files
 
-A file that you drop on the viewer's window is saved in your Downloads folder on the computer, or in the home folder if there is none. A file with the same name stays, and the new one gets another name. Until it is complete, it is called `IP-KVM OS Services.part`.
+A file that you drop on the viewer's window is saved in your Downloads folder on the computer, or in the home folder if there is none. A file with the same name stays, and the new one gets another name. Until it is complete, it has a name that starts with `IP-KVM OS Services` and ends with `.part`.
 
 ## Terminal
 

@@ -8,14 +8,10 @@ use super::credit::{Credit, WINDOW};
 use crate::protocol::{DroppedFile, FileCapabilities, FileRecord, FileReply, FileStatus};
 use std::{
     collections::VecDeque,
-    fs::{self, File, OpenOptions},
-    io::Write,
+    io::{self, Write},
     path::{Component, Path, PathBuf},
 };
-
-/// What a file is called until it is complete. It stays when the service is
-/// killed, and then tells who left it there.
-const PARTIAL_NAME: &str = "IP-KVM OS Services.part";
+use tempfile::NamedTempFile;
 
 pub fn capabilities(allowed: bool) -> FileCapabilities {
     FileCapabilities {
@@ -28,8 +24,7 @@ struct Active {
     id: u32,
     name: String,
     size: u64,
-    file: File,
-    partial: PathBuf,
+    file: NamedTempFile,
     received: u64,
     credit: Credit,
 }
@@ -120,17 +115,17 @@ impl Files {
                     if !storable(&next.name) {
                         return Err("this computer cannot store a file with that name".into());
                     }
-                    create_unique(dir, PARTIAL_NAME)
+                    create(dir).map_err(|err| err.to_string())
                 });
-            let (file, partial) = match created {
-                Ok(created) => created,
+            let file = match created {
+                Ok(file) => file,
                 Err(err) => {
                     eprintln!("ipkvm-os-services: could not create {}: {err}", next.name);
                     self.done(next.transfer_id, Err(FileStatus::Failed));
                     continue;
                 }
             };
-            mark_as_received(&partial);
+            mark_as_received(file.path());
             (self.reply)(FileReply::Ready {
                 transfer_id: next.transfer_id,
                 credit: WINDOW,
@@ -140,7 +135,6 @@ impl Files {
                 name: next.name,
                 size: next.size,
                 file,
-                partial,
                 received: 0,
                 credit: Credit::new(),
             };
@@ -199,39 +193,17 @@ impl Files {
         }
     }
 
-    /// Gives a complete file its name, deletes one that is not, and reports
-    /// it.
+    /// Saves a complete file, deletes one that is not, and reports it.
     fn end(&self, active: Active, status: FileStatus) {
-        let Active {
-            id,
-            name,
-            file,
-            partial,
-            ..
-        } = active;
-        drop(file);
+        let Active { id, name, file, .. } = active;
         let saved = match status {
-            FileStatus::Ok => save(&partial, &name).map_err(|err| {
+            FileStatus::Ok => save(file, &name).map_err(|err| {
                 eprintln!("ipkvm-os-services: could not save {name}: {err}");
                 FileStatus::Failed
             }),
             status => Err(status),
         };
-        if saved.is_err() {
-            let _ = fs::remove_file(partial);
-        }
         self.done(id, saved);
-    }
-}
-
-impl Drop for Files {
-    /// The session ended: nothing more arrives, and nothing partial stays
-    /// behind.
-    fn drop(&mut self) {
-        if let Some(active) = self.active.take() {
-            drop(active.file);
-            let _ = fs::remove_file(active.partial);
-        }
     }
 }
 
@@ -255,7 +227,7 @@ fn mark_as_received(path: &Path) {
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
     // Zone 3 is the Internet zone.
-    let _ = fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
 }
 
 #[cfg(target_os = "macos")]
@@ -303,9 +275,9 @@ fn storable(name: &str) -> bool {
         && (!cfg!(windows) || storable_on_windows(name))
 }
 
-/// Windows reads a colon as a drive or as a stream of another file, drops
-/// trailing dots and spaces, and opens a device for a reserved name, with
-/// or without an extension.
+/// Windows reads a colon as a drive or as a stream of another file, stores
+/// some characters in no name, drops trailing dots and spaces, and opens a
+/// device for a reserved name, with or without an extension.
 fn storable_on_windows(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let stem = stem.to_ascii_uppercase();
@@ -318,26 +290,24 @@ fn storable_on_windows(name: &str) -> bool {
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) || port("COM")
         || port("LPT");
-    !name.contains(':') && !name.ends_with(['.', ' ']) && !device
+    let refused = |c| c < ' ' || r#"<>:"|?*"#.contains(c);
+    !name.contains(refused) && !name.ends_with(['.', ' ']) && !device
 }
 
-/// Gives the file at `partial` its name in the same folder, or the first
+/// Creates a file for what arrives. It is deleted unless it is saved.
+fn create(dir: &Path) -> io::Result<NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    // It stays when the service is killed, and then tells who left it there.
+    builder.prefix("IP-KVM OS Services ").suffix(".part");
+    // As for any new file, the user's umask says who may read it.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    builder.tempfile_in(dir)
+}
+
+/// Gives a complete file its name in the same folder, or the first
 /// "name (n)" that does not exist yet.
-fn save(partial: &Path, name: &str) -> Result<PathBuf, String> {
-    let dir = partial.parent().ok_or("the file is in no folder")?;
-    // A rename replaces what has the name. So the name is taken with an empty
-    // file first, and the rename replaces that one.
-    let (taken, path) = create_unique(dir, name)?;
-    drop(taken);
-    fs::rename(partial, &path).map_err(|err| {
-        let _ = fs::remove_file(&path);
-        err.to_string()
-    })?;
-    Ok(path)
-}
-
-/// Creates `name` in `dir`, or the first "name (n)" that does not exist yet.
-fn create_unique(dir: &Path, name: &str) -> Result<(File, PathBuf), String> {
+fn save(mut file: NamedTempFile, name: &str) -> Result<PathBuf, String> {
     let (stem, extension) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
         _ => (name, None),
@@ -348,11 +318,11 @@ fn create_unique(dir: &Path, name: &str) -> Result<(File, PathBuf), String> {
             (n, Some(ext)) => format!("{stem} ({}).{ext}", n + 1),
             (n, None) => format!("{stem} ({})", n + 1),
         };
-        let path = dir.join(candidate);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((file, path)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(format!("{}: {err}", path.display())),
+        let path = file.path().with_file_name(candidate);
+        match file.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(taken) if taken.error.kind() == io::ErrorKind::AlreadyExists => file = taken.file,
+            Err(err) => return Err(format!("{}: {}", path.display(), err.error)),
         }
     }
     Err(format!("too many files named {name}"))
@@ -362,7 +332,10 @@ fn create_unique(dir: &Path, name: &str) -> Result<(File, PathBuf), String> {
 mod tests {
     use super::*;
     use crate::services::credit::STEP as CREDIT_STEP;
-    use std::sync::{Arc, Mutex};
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
 
     type Replies = Arc<Mutex<Vec<FileReply>>>;
 
@@ -378,11 +351,19 @@ mod tests {
         (files, replies, dir)
     }
 
-    /// The names of the files in the folder, sorted.
+    /// The names of the files in the folder, sorted, and "partial" for one
+    /// that is not complete.
     fn names_in(dir: &Path) -> Vec<String> {
-        let entries = fs::read_dir(dir).unwrap();
-        let name = |entry: fs::DirEntry| entry.file_name().into_string().unwrap();
-        let mut names: Vec<_> = entries.map(|entry| name(entry.unwrap())).collect();
+        let name = |entry: io::Result<fs::DirEntry>| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let partial = name.starts_with("IP-KVM OS Services ") && name.ends_with(".part");
+            if partial {
+                "partial".into()
+            } else {
+                name
+            }
+        };
+        let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(name).collect();
         names.sort();
         names
     }
@@ -500,16 +481,16 @@ mod tests {
     #[test]
     fn unique_names_step_past_existing_files() {
         let (_, _, dir) = files_in_temp_dir("unique");
-        let (_, first) = create_unique(&dir, "report.pdf").unwrap();
-        let (_, second) = create_unique(&dir, "report.pdf").unwrap();
-        let (_, third) = create_unique(&dir, "report.pdf").unwrap();
-        assert_eq!(first.file_name().unwrap(), "report.pdf");
-        assert_eq!(second.file_name().unwrap(), "report (2).pdf");
-        assert_eq!(third.file_name().unwrap(), "report (3).pdf");
-        let (_, dotfile) = create_unique(&dir, ".env").unwrap();
-        let (_, dotfile2) = create_unique(&dir, ".env").unwrap();
-        assert_eq!(dotfile.file_name().unwrap(), ".env");
-        assert_eq!(dotfile2.file_name().unwrap(), ".env (2)");
+        for (name, stored) in [
+            ("report.pdf", "report.pdf"),
+            ("report.pdf", "report (2).pdf"),
+            ("report.pdf", "report (3).pdf"),
+            (".env", ".env"),
+            (".env", ".env (2)"),
+        ] {
+            let path = save(create(&dir).unwrap(), name).unwrap();
+            assert_eq!(path, dir.join(stored));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -592,6 +573,13 @@ mod tests {
             "C:escape.txt",
             "victim.txt:hidden",
             "victim.txt::$DATA",
+            "report?.pdf",
+            "*.txt",
+            "a<b",
+            "a>b",
+            "a|b",
+            "a\"b",
+            "a\tb",
             "NUL",
             "nul.txt",
             "Con",
@@ -747,7 +735,7 @@ mod tests {
         // Cancelling the active transfer deletes its partial file and opens
         // the next; cancelling a queued transfer only reports it.
         files.handle(FileRecord::Cancel { transfer_id: 1 });
-        assert_eq!(names_in(&dir), [PARTIAL_NAME]);
+        assert_eq!(names_in(&dir), ["partial"]);
         files.handle(FileRecord::Cancel { transfer_id: 3 });
         let ended = take(&replies);
         assert!(matches!(
@@ -788,7 +776,7 @@ mod tests {
             files: vec![dropped(1, 8, "a.bin")],
         });
         files.handle(chunk(1, 0, b"some"));
-        assert_eq!(names_in(&dir), [PARTIAL_NAME]);
+        assert_eq!(names_in(&dir), ["partial"]);
         // Somebody else takes the name meanwhile.
         fs::write(dir.join("a.bin"), b"another").unwrap();
         take(&replies);
@@ -807,13 +795,25 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn others_may_read_a_received_file_as_any_new_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut files, replies, dir) = files_in_temp_dir("mode");
+        assert!(drop_stores(&mut files, &replies, "received.txt"));
+        fs::write(dir.join("own.txt"), b"").unwrap();
+        let mode = |name| fs::metadata(dir.join(name)).unwrap().permissions().mode();
+        assert_eq!(mode("received.txt"), mode("own.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn dropping_the_session_removes_the_partial_file() {
         let (mut files, _, dir) = files_in_temp_dir("session");
         files.handle(FileRecord::Drop {
             files: vec![dropped(1, 8, "a.bin")],
         });
-        assert_eq!(names_in(&dir), [PARTIAL_NAME]);
+        assert_eq!(names_in(&dir), ["partial"]);
         drop(files);
         assert!(names_in(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
