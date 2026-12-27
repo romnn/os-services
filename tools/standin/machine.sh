@@ -37,9 +37,10 @@ mount -t 9p shared /shared
 exec > /shared/setup.log 2>&1
 set -eux
 export DEBIAN_FRONTEND=noninteractive
+echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/retries
 apt-get -qq update
 apt-get -qq install --no-install-recommends dbus-user-session ffmpeg \
-  libegl1 libgles2 libva-drm2 libva2 sway usbip x11-xserver-utils xdotool xterm xwayland
+  libegl1 libgles2 libva-drm2 libva2 sway usbip wl-clipboard x11-xserver-utils xdotool xterm xwayland
 useradd --create-home --shell /bin/bash test
 echo 'test ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/test
 cd /opt
@@ -47,7 +48,7 @@ cd /opt
 chmod -R a+rX squashfs-root
 SUDO_UID=$(id -u test) squashfs-root/AppRun --install-linux-access
 # QEMU gives the first display a window, and leaves the second one unplugged.
-echo on > /sys/class/drm/card0-Virtual-2/status
+echo on | tee /sys/class/drm/card*-Virtual-2/status
 # The desktop takes the terminal of the login prompt.
 systemctl stop getty@tty1
 systemd-run --wait --property=User=test --property=PAMName=login \
@@ -57,15 +58,16 @@ systemd-run --wait --property=User=test --property=PAMName=login \
 cp -R /tmp/results.txt /tmp/session /shared/
 SETUP
 
-curl -fsSLo "$work/disk.qcow2" "$image"
+curl -fsSL --retry 5 --max-time 600 -o "$work/disk.qcow2" "$image"
 echo "$checksum  $work/disk.qcow2" | sha256sum --check --quiet
 qemu-img resize -q "$work/disk.qcow2" 8G
-timeout 1200 qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 4G -nodefaults -display none \
+ended=0
+timeout --kill-after=10 1200 qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 4G -nodefaults -display none \
   -drive "file=$work/disk.qcow2,if=virtio,cache=unsafe" \
   -drive "file.driver=vvfat,file.dir=$work/seed,file.label=cidata,format=raw,if=virtio,read-only=on" \
   -virtfs "local,path=$work/shared,mount_tag=shared,security_model=mapped-xattr" \
   -device virtio-vga,max_outputs=2 -nic user,model=virtio-net-pci,ipv6=off -device virtio-rng-pci \
-  -serial "file:$folder/machine.log" || true
-cp -R "$work/shared/setup.log" "$work/shared/results.txt" "$work/shared/session/." "$folder"
-cat "$folder/results.txt"
-grep -qx PASSED "$folder/results.txt"
+  -serial "file:$folder/machine.log" || ended=$?
+cp -R "$work/shared/setup.log" "$work/shared/results.txt" "$work/shared/session/." "$folder" || true
+cat "$folder/results.txt" || tail -n 30 "$folder/setup.log"
+((ended == 0)) && grep -qx PASSED "$folder/results.txt"

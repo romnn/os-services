@@ -80,16 +80,20 @@ type kvm struct {
 	// The last ID of a request, a shell or a file.
 	id uint32
 
-	// The display that the user picked.
+	// The display that the user picked, and whether its video shall play.
 	display string
+	playing bool
 	// Whether the next picture is the first of a stream.
 	begins bool
 	reach  reach
 	// Where the mouse is.
 	x, y uint16
 
-	// What the next shell runs.
+	// What the next shell runs, what it said, and how often it asked for the
+	// place of the cursor.
 	command string
+	output  []byte
+	asked   int
 	// The file on its way, and how much of it was sent and may be sent.
 	file         []byte
 	sent, credit uint64
@@ -121,6 +125,9 @@ func (k *kvm) control(s setup) ([]byte, bool) {
 	case s.Value != protocolMajor:
 		return nil, false
 	case s.Request == resetSession:
+		if k.active {
+			report("error: the session began again without an end")
+		}
 		_, _ = rand.Read(k.token[:])
 		k.active, k.received, k.host.data[services] = false, nil, nil
 	case s.Request == sessionState && k.active:
@@ -168,12 +175,17 @@ func (k *kvm) handle(id messageID, payload []byte) {
 
 	case videoCapabilities:
 		report("video offered, codecs %d", number(0))
+		// The computer begins the session again without an answer.
 		if number(0) != 0 {
-			k.turnVideo(true)
+			k.turnVideo(k.playing)
 		}
 	case videoStatus:
 		k.begins = payload[3] == 1
-		report("video on=%d size %dx%d error %d", payload[0], number(4), number(8), number(28))
+		on, failure := payload[0] == 1, number(28)
+		report("video on=%t size %dx%d", on, number(4), number(8))
+		if failure != 0 || k.playing && !on {
+			report("error: the video ended, or did not begin: %d", failure)
+		}
 	case videoFrame:
 		k.picture(number(8), payload[12:])
 
@@ -188,10 +200,13 @@ func (k *kvm) handle(id messageID, payload []byte) {
 	case terminalOpened:
 		report("shell opened, status %d", payload[4])
 		k.sendMessage(terminalInput, number(0), k.command+"\r")
+		k.output, k.asked = nil, 0
 	case terminalOutput:
-		report("shell says %q", payload[4:])
+		// A message can end anywhere in the output.
+		k.output = append(k.output, payload[4:]...)
+		report("shell said %q", k.output)
 		// PowerShell waits until the terminal says where its cursor is.
-		if bytes.Contains(payload, []byte("\x1b[6n")) {
+		for ; k.asked < bytes.Count(k.output, []byte("\x1b[6n")); k.asked++ {
 			k.sendMessage(terminalInput, number(0), "\x1b[1;1R")
 		}
 	case terminalExited:
@@ -233,6 +248,7 @@ func (k *kvm) sendSettings() {
 // turnVideo asks for H.264 at the bitrate and the frame rate of the computer's
 // choice, from a display of 1920x1080 beside its other ones.
 func (k *kvm) turnVideo(on bool) {
+	k.playing = on
 	const extend, h264 = uint8(1), uint8(0)
 	k.sendMessage(videoConfig, on, extend, h264, uint8(0), []uint32{1920, 1080, 0, 0})
 }
