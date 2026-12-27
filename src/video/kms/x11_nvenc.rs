@@ -156,7 +156,7 @@ impl Capture for X11Encoder {
     }
 
     fn set_slot(&mut self, slot: Slot) {
-        self.pace.wait_for(slot);
+        self.pace.set_slot(slot);
     }
 
     fn next(
@@ -165,7 +165,10 @@ impl Capture for X11Encoder {
         _: Duration,
         callback: &mut dyn FnMut(AccessUnit<'_>),
     ) -> Pull {
-        match self.screen.change_between(self.pace.allowed, self.pace.due) {
+        let Some((from, until)) = self.pace.window() else {
+            return Pull::Idle;
+        };
+        match self.screen.change_between(from, until) {
             Ok(changed) => self.pace.copied(Instant::now(), changed),
             Err(error) => {
                 eprintln!("the X screen could not be watched: {error}");
