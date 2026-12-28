@@ -3,8 +3,10 @@
 //   desktop.exe PROGRAM ARGUMENT...
 //
 // What the program starts is on that desktop too, and its input and its picture
-// are those of the computer. A window that anything else opens, such as a page or
-// a notification of Windows, is on the desktop of the user, and covers nothing here.
+// are those of the computer. A window on the desktop of the user, such as a page
+// or a notification of Windows, covers nothing here.
+//
+// No argument may hold a quote or end in a backslash.
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -34,21 +36,22 @@ static class Program {
   static extern bool CreateProcess(string program, StringBuilder line, IntPtr process, IntPtr thread, bool inherit,
     uint flags, IntPtr environment, string folder, ref Startup startup, out Started started);
   [DllImport("kernel32")] static extern IntPtr GetStdHandle(int which);
-  [DllImport("kernel32")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+  [DllImport("kernel32", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
   [DllImport("kernel32", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out int code);
 
   static int Main(string[] args) {
-    const uint switchDesktop = 0x100, all = 0x10000000, noWindow = 0x08000000, forever = 0xFFFFFFFF;
-    const int useHandles = 0x100;
-    IntPtr before = OpenInputDesktop(0, false, switchDesktop);
+    const uint DESKTOP_SWITCHDESKTOP = 0x100, GENERIC_ALL = 0x10000000;
+    const uint CREATE_NO_WINDOW = 0x08000000, INFINITE = 0xFFFFFFFF, WAIT_OBJECT_0 = 0;
+    const int STARTF_USESTDHANDLES = 0x100;
+    IntPtr before = OpenInputDesktop(0, false, DESKTOP_SWITCHDESKTOP);
     Check(before != IntPtr.Zero);
-    IntPtr own = CreateDesktop("standin", IntPtr.Zero, IntPtr.Zero, 0, all, IntPtr.Zero);
+    IntPtr own = CreateDesktop("standin", IntPtr.Zero, IntPtr.Zero, 0, GENERIC_ALL, IntPtr.Zero);
     Check(own != IntPtr.Zero);
 
     Startup startup = new Startup {
       Size = Marshal.SizeOf(typeof(Startup)),
       Desktop = "WinSta0\\standin",
-      Flags = useHandles,
+      Flags = STARTF_USESTDHANDLES,
       Input = GetStdHandle(-10),
       Output = GetStdHandle(-11),
       Error = GetStdHandle(-12),
@@ -58,14 +61,14 @@ static class Program {
     Check(SwitchDesktop(own));
     try {
       // The console of this program is on the other desktop, so the new one gets its
-      // own, without a window.
-      Check(CreateProcess(null, line, IntPtr.Zero, IntPtr.Zero, true, noWindow, IntPtr.Zero, null, ref startup, out started));
-      WaitForSingleObject(started.Process, forever);
+      // own, without a window. It still reads and writes where this one does.
+      Check(CreateProcess(null, line, IntPtr.Zero, IntPtr.Zero, true, CREATE_NO_WINDOW, IntPtr.Zero, null, ref startup, out started));
+      Check(WaitForSingleObject(started.Process, INFINITE) == WAIT_OBJECT_0);
       int code;
       Check(GetExitCodeProcess(started.Process, out code));
       return code;
     } finally {
-      SwitchDesktop(before);
+      Check(SwitchDesktop(before));
     }
   }
 

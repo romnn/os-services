@@ -191,7 +191,7 @@ jobs:
         run: powercfg /change monitor-timeout-ac 0
       # The session has a desktop of its own, as GitHub's computers show windows on the
       # one of the user: a page about privacy from before the job, and consoles.
-      # Where Bash ends early, it says 0, so only the last line counts.
+      # Where Bash ends early, it says 0, so the line PASSED counts too.
       - name: Run the session
         timeout-minutes: 15
         run: |
