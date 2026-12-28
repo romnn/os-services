@@ -44,11 +44,14 @@ static void set_error(char *error, size_t length, NSString *text) {
     return self;
 }
 
+// Nothing comes after the end, also from a stream that goes on.
 - (void)keep:(id)buffer atMost:(NSUInteger)most {
     [condition lock];
-    if (captured.count == most) [captured removeObjectAtIndex:0];
-    [captured addObject:buffer];
-    [condition signal];
+    if (stopReason == nil) {
+        if (captured.count == most) [captured removeObjectAtIndex:0];
+        [captured addObject:buffer];
+        [condition signal];
+    }
     [condition unlock];
 }
 
