@@ -16,10 +16,12 @@ than it needs. What this Mac cannot do is not tested, and the line says why.
 """
 
 import json
+import os
 import re
 import string
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -28,6 +30,9 @@ from pathlib import Path
 
 SERVICE, EXAMPLES, MAC, FOLDER = (Path(argument).resolve() for argument in sys.argv[1:])
 ADDRESS = "127.0.0.1:8080"
+# The service has a home folder of its own, and leaves the user's settings alone.
+HOMES = Path(tempfile.mkdtemp())
+HOME = HOMES / "service"
 LIMIT = 120
 # What macOS calls the reason that the display stays on for a viewer.
 ACTIVITY = "IP-KVM OS Services shows the screen"
@@ -259,8 +264,26 @@ CHECKS = {
 }
 
 
+def make_key(home):
+    """Makes the key of whoever has this home folder, and returns its public half."""
+    home.mkdir()
+    return run("/usr/bin/env", f"HOME={home}", SERVICE, "--print-key").strip()
+
+
+def introduce():
+    """Lets the service and the viewer's client know each other's key."""
+    viewer = HOMES / "viewer"
+    # The key file of a viewer is like the one of the service.
+    os.environ["VIEWER_KEY"] = str(viewer / "Library/Application Support/ipkvm-os-services/key")
+    key = make_key(viewer)
+    os.environ["COMPUTER_KEY"] = make_key(HOME)
+    settings = HOME / ".config/ipkvm-os-services/config.toml"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(f'allow-terminal = true\n\n[viewers]\nsession = "{key}"\n')
+
+
 def start_service():
-    program = Program("service", SERVICE, "--serve", ADDRESS, "--terminal")
+    program = Program("service", "/usr/bin/env", f"HOME={HOME}", SERVICE, "--serve", ADDRESS)
     program.says("waiting for a viewer at")
     return program
 
@@ -290,6 +313,7 @@ def check(name, test):
 
 
 FOLDER.mkdir(parents=True, exist_ok=True)
+introduce()
 here = json.loads(run(MAC, "facts"))
 service = start_service()
 window = Program("window", MAC, "window")

@@ -56,7 +56,12 @@ mio = { version = "1", features = ["net", "os-poll"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 if-addrs = "0.15"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-base64 = "0.22"
+# How the service and a viewer know each other, with both roles.
+jetkvm-desktop-pairing = { git = "https://github.com/romnn/jetkvm-desktop-rs", rev = "0cf7b294a25d2d5d6ea731358066afae2fd93463" }
+# The settings of the user, and the list of the viewers that a code let in.
+toml = { version = "1.2", default-features = false, features = ["display", "parse", "serde", "std"] }
+# What this computer is called.
+gethostname = "1.1"
 # The codes of the kernel, of X and of macOS for USB key usages.
 keycode = "1.0"
 # The sound for a viewer: a port of libopus. It is Rust alone, so the program
@@ -150,6 +155,9 @@ x11rb = { version = "0.13", features = ["damage", "randr", "sync", "xfixes", "xt
 wl-clipboard-rs = "0.9"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+
+[dev-dependencies]
+base64 = "0.22"
 
 # nusb 0.2.7 with two changes: on Linux it reaps the transfers that complete
 # after the kernel reports the device as disconnected, and on Windows it
