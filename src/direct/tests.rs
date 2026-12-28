@@ -993,7 +993,18 @@ fn with_networks(
     let house = Arc::new(House::in_folder(folder.path()));
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
-    let (mut doors, arrivals) = doors(&house, &waker, &poll, finds(&[HERE]));
+    // Windows keeps ranges of ports to itself, and other ones at the other address.
+    let mut free_at_both = None;
+    until(|| {
+        let (doors, arrivals) = doors(&house, &waker, &poll, finds(&[HERE]));
+        let other = &finds(&[OTHER]).places[0];
+        let is_free = |kind| access::bind(other, doors.port, kind).is_ok();
+        if is_free(Type::STREAM) && is_free(Type::DGRAM) {
+            free_at_both = Some((doors, arrivals));
+        }
+        free_at_both.is_some()
+    });
+    let (mut doors, arrivals) = free_at_both.unwrap();
     let address = doors.open[0].listener.local_addr().unwrap();
     let packets = doors.open[0].address;
     let shutdown = AtomicBool::new(false);
