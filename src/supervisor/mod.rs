@@ -34,7 +34,11 @@ pub mod update;
 #[cfg(windows)]
 pub mod windows;
 
-use crate::{approval::PinStore, direct::pairing::commands, protocol::Fingerprint};
+use crate::{
+    approval::PinStore,
+    direct::pairing::commands::{self, AfterSetup},
+    protocol::Fingerprint,
+};
 use std::{
     error::Error,
     ffi::OsString,
@@ -287,7 +291,10 @@ fn install_direct_service() -> Result<(), Box<dyn Error>> {
     refuse_root("install the service")?;
     let DirectService { program, runs } = platform::install_direct()?;
     let pair = command(std::env::args_os().next(), &program, "--pair");
-    show(&commands::after_setup(runs, &pair)?);
+    match commands::after_setup(runs, &pair)? {
+        AfterSetup::Code(text) => show(&text),
+        AfterSetup::Hint(text) => println!("{text}"),
+    }
     Ok(())
 }
 
@@ -892,7 +899,9 @@ mod platform {
     }
 
     pub fn tell_user(text: &str, error: bool) {
-        use winapi::um::winuser::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
+        use winapi::um::winuser::{
+            MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
+        };
         let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
         let icon = if error {
             MB_ICONERROR
@@ -904,7 +913,9 @@ mod platform {
                 std::ptr::null_mut(),
                 wide(text).as_ptr(),
                 wide("IP-KVM OS Services").as_ptr(),
-                MB_OK | icon,
+                // While somebody types in another window, it stays behind that one, and
+                // its button in the taskbar flashes.
+                MB_OK | icon | MB_SETFOREGROUND,
             );
         }
     }
@@ -1118,7 +1129,7 @@ fn log_of(service: Service) -> Result<std::path::PathBuf, Box<dyn Error>> {
 fn log_path() -> Result<std::path::PathBuf, Box<dyn Error>> {
     Ok(dirs::data_local_dir()
         .ok_or("no local data directory")?
-        .join("IP-KVM OS Services/logs/service.log"))
+        .join(r"IP-KVM OS Services\logs\service.log"))
 }
 
 #[cfg(target_os = "macos")]
