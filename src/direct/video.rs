@@ -168,6 +168,8 @@ impl Video {
 /// Serves the streams one after the other. `waker` tells the network of
 /// what there is for the viewer, and of the end of a stream.
 pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
+    #[cfg(windows)]
+    crate::session::raise_thread_priority();
     for stream in streams {
         if let Err(error) = stream.serve(waker) {
             let _ = stream.output.send(Err(error));
