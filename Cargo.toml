@@ -10,7 +10,7 @@ too_many_lines = "warn"
 
 [package]
 name = "ipkvm-os-services"
-version = "0.4.8"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 build = "build.rs"
