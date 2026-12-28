@@ -145,9 +145,8 @@ jobs:
     needs: windows
     if: github.ref_type != 'tag'
     # On ARM, the session runs only when someone starts this workflow by hand.
-    # GitHub's computers with an ARM processor break it in two ways that are not the
-    # service's: a notification or a console opens over the window of the test, and
-    # the Bash of Git ends early without an error.
+    # GitHub's computers with an ARM processor break it in a way that is not the
+    # service's: the Bash of Git ends early without an error.
     strategy:
       fail-fast: false
       matrix:
@@ -188,17 +187,18 @@ jobs:
           pnputil /add-driver usbip2_filter.inf
           ./devnode.exe install usbip2_ude.inf 'ROOT\USBIP_WIN2\UDE'
           cygpath -w "$PWD" >> "$GITHUB_PATH"
-      - name: Keep the display on, and ask no new user about privacy
-        run: |
-          powercfg /change monitor-timeout-ac 0
-          reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE' /v DisablePrivacyExperience /t REG_DWORD /d 1 /f
+      - name: Keep the display on
+        run: powercfg /change monitor-timeout-ac 0
+      # The session has a desktop of its own, as GitHub's computers show windows on the
+      # one of the user: a page about privacy from before the job, and consoles.
       # Where Bash ends early, it says 0, so only the last line counts.
       - name: Run the session
         timeout-minutes: 15
         run: |
           (cd tools && go build -o ../programs/standin.exe ./standin)
-          tools/standin/check.sh programs/ipkvm-os-services.exe programs/standin.exe "$RUNNER_TEMP/session" |
-            tee results.txt
+          /c/Windows/Microsoft.NET/Framework/v4.0.30319/csc.exe -nologo -out:programs/desktop.exe 'tools\standin\desktop.cs'
+          programs/desktop.exe "$(cygpath -w /usr/bin/bash.exe)" tools/standin/check.sh \
+            programs/ipkvm-os-services.exe programs/standin.exe "$RUNNER_TEMP/session" | tee results.txt
           grep -qx PASSED results.txt
       # On ARM, a start of PowerShell takes 19 seconds, and the setup and the
       # service start it many times.
