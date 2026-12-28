@@ -97,7 +97,10 @@ impl Store {
         }
         let pair = KeyPair::generate();
         match self.fresh_file(&pair.to_text())?.persist_noclobber(path) {
-            Ok(_) => self.keep_new_names().map(|()| pair),
+            Ok(_) => {
+                self.keep_new_names();
+                Ok(pair)
+            }
             // Another process was faster, and its key counts.
             Err(failed) if failed.error.kind() == io::ErrorKind::AlreadyExists => read_key(path),
             Err(failed) => Err(failed.error),
@@ -151,15 +154,11 @@ impl Store {
         })
     }
 
-    /// Removes a viewer that a code paired; false when there is none with this key.
-    pub fn remove(&self, key: &PublicKey) -> Result<bool, String> {
+    /// Removes a viewer that a code paired.
+    pub fn remove(&self, key: &PublicKey) -> Result<(), String> {
         let mut list = self.lock_paired()?;
-        let Some(at) = list.paired.iter().position(|viewer| viewer.key == *key) else {
-            return Ok(false);
-        };
-        list.paired.remove(at);
-        list.save()?;
-        Ok(true)
+        list.paired.retain(|viewer| viewer.key != *key);
+        list.save()
     }
 
     /// The list of the paired viewers, which no other process changes meanwhile. One
@@ -219,7 +218,8 @@ impl Store {
         // Windows lets the standard library replace a file that a process reads
         // at this moment, and not the function of `tempfile`.
         fs::rename(self.fresh_file(text)?.into_temp_path(), path)?;
-        self.keep_new_names()
+        self.keep_new_names();
+        Ok(())
     }
 
     /// A file with `text` that only the user can read, which is gone when it gets
@@ -234,17 +234,17 @@ impl Store {
         Ok(file)
     }
 
-    /// Has the disk keep the new names in the folder through a power failure.
+    /// Has the disk keep the new names in the folder through a power failure. They
+    /// count already, and some file systems cannot do this for a folder, so an error
+    /// says nothing about whether the file is saved.
     #[cfg(unix)]
-    fn keep_new_names(&self) -> io::Result<()> {
-        fs::File::open(&self.folder)?.sync_all()
+    fn keep_new_names(&self) {
+        let _ = fs::File::open(&self.folder).and_then(|folder| folder.sync_all());
     }
 
     /// Windows has no such call. NTFS writes a new name to its own log.
     #[cfg(windows)]
-    fn keep_new_names(&self) -> io::Result<()> {
-        Ok(())
-    }
+    fn keep_new_names(&self) {}
 }
 
 /// Makes the program's own folder, for its user alone from the first moment. One

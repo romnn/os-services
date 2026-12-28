@@ -245,20 +245,20 @@ fn serve(
     let (inputs, sessions) = mpsc::channel();
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
-    let (watches, guests) = mpsc::channel();
+    let (seats, taken) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(|| keep_open(address, &packets, house, &viewers, &waker, shutdown));
         scope.spawn(|| video::run(wanted, &waker));
         scope.spawn(|| input::run(sessions));
         scope.spawn(|| clipboard::run(shared, &waker));
         scope.spawn(|| files::run(received, &waker));
-        scope.spawn(|| watch::run(guests, &house.store, &waker));
+        scope.spawn(|| watch::run(taken, &house.store, &waker));
         let threads = Threads {
             streams,
             inputs,
             clipboards,
             files,
-            watches,
+            seats,
             sounds: sound::start(scope, &waker),
             microphones: microphone::start(scope, &waker),
             terminal,

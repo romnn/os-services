@@ -117,8 +117,8 @@ impl Known {
         self.settings.as_ref().or(self.paired.as_ref())
     }
 
-    /// The viewer that is connected, with the lists that still have it, or None when
-    /// it has to go. A list that cannot be read keeps whom it had `before`, so that
+    /// The viewer that is connected, as the lists have it now, or None when it has to
+    /// go. A list that cannot be read keeps whom it had `before`, so that
     /// nobody who edits the settings through the viewer is shut out by a mistake.
     fn still(&self, before: Guest) -> Option<Guest> {
         let now = self.guest(&before.key);
@@ -130,10 +130,11 @@ impl Known {
             Some(_) => before.paired,
             None => now.is_some_and(|guest| guest.paired),
         };
-        (declared.is_some() || paired).then_some(Guest {
+        (declared.is_some() || paired).then(|| Guest {
+            key: before.key,
+            name: now.map_or(before.name, |guest| guest.name.clone()),
             declared,
             paired,
-            ..before
         })
     }
 }

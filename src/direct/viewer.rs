@@ -8,10 +8,7 @@ use super::{
     input::{self, Control, Input},
     microphone::{self, Answer, Microphone, Microphones},
     newcomer::{Arrival, Caller, Connection},
-    pairing::{
-        watch::{self, Watch},
-        Guest,
-    },
+    pairing::watch::Seat,
     shells::Shells,
     signaling::{self, End},
     sound::{Sound, Sounds},
@@ -29,7 +26,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Weak,
     },
     thread,
     time::{Duration, Instant},
@@ -106,7 +103,7 @@ pub struct Threads {
     pub inputs: mpsc::Sender<input::Session>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
-    pub watches: mpsc::Sender<watch::Session>,
+    pub seats: mpsc::Sender<Weak<Seat>>,
     /// None on a system whose sound the service cannot capture.
     pub sounds: Option<Sounds>,
     /// None on a system where the service cannot add a microphone.
@@ -127,9 +124,7 @@ pub enum Outgoing {
 pub struct Viewer<'a> {
     connection: Connection,
     /// Who it is.
-    guest: Guest,
-    /// Tells when it is no longer known.
-    watch: Watch,
+    seat: Arc<Seat>,
     /// Where it came in, and its packets do.
     door: Arc<Door>,
     datagram: Box<[u8]>,
@@ -233,14 +228,12 @@ impl<'a> Viewer<'a> {
             door,
             admission: _until_the_offer_is_answered,
         } = arrival;
-        let other = connected.filter(|viewer| !offer.may_replace(&viewer.guest.key));
-        if let Some(Self { guest: other, .. }) = other {
-            let (peer, name) = (connection.peer, &guest.name);
-            eprintln!(
-                "direct: {name} at {peer} leaves the place to {}",
-                other.name
-            );
-            let occupied = offer.occupied(other.name.clone(), other.key);
+        let peer = connection.peer;
+        let connected = connected.and_then(|viewer| viewer.seat.guest().clone());
+        if let Some(other) = connected.filter(|other| !offer.may_replace(&other.key)) {
+            let (name, other_name) = (&guest.name, &other.name);
+            eprintln!("direct: {name} at {peer} leaves the place to {other_name}");
+            let occupied = offer.occupied(other.name, other.key);
             // Whoever left reads no more.
             let _ = connection.socket.send(Message::text(occupied));
             connection.end(signaling::answered());
@@ -250,30 +243,28 @@ impl<'a> Viewer<'a> {
             connection.refuse(&*Box::<dyn Error>::from(CLOSED));
             return None;
         };
-        // Somebody can have removed it since its offer was checked. The first look
-        // finds that.
-        let (watch, session) = Watch::new(guest.clone());
-        let mut viewer = Self::new(connection, guest, watch, door, threads);
-        let watched = threads.watches.send(session).map_err(Into::into);
-        if let Err(error) = watched.and_then(|()| viewer.accept(offer)) {
+        let name = guest.name.clone();
+        let seat = Arc::new(Seat::new(guest));
+        let watched = Arc::downgrade(&seat);
+        let mut viewer = Self::new(connection, seat, door, threads);
+        // The one before is watched until this one has the place. Somebody can have
+        // removed this one since its offer was checked, which the first look finds.
+        let accepted = viewer
+            .accept(offer)
+            .and_then(|()| Ok(threads.seats.send(watched)?));
+        if let Err(error) = accepted {
             viewer.connection.refuse(&*error);
             return None;
         }
+        eprintln!("direct: {peer} connected as {name}");
         Some(viewer)
     }
 
-    fn new(
-        connection: Connection,
-        guest: Guest,
-        watch: Watch,
-        door: Arc<Door>,
-        threads: &'a Threads,
-    ) -> Self {
+    fn new(connection: Connection, seat: Arc<Seat>, door: Arc<Door>, threads: &'a Threads) -> Self {
         let now = Instant::now();
         Self {
             connection,
-            guest,
-            watch,
+            seat,
             door,
             datagram: vec![0; DATAGRAM].into(),
             threads,
@@ -340,15 +331,15 @@ impl<'a> Viewer<'a> {
         shutdown: &AtomicBool,
     ) -> Option<Self> {
         let peer = self.connection.peer;
-        eprintln!("direct: {peer} connected as {}", self.guest.name);
         let (next, reason) = match self.serve(poll, arrivals, shutdown) {
             Ok(Some(next)) => (Some(next), End::TakenOver.into()),
             Ok(None) => (None, "the service stops".into()),
             Err(error) => (None, error),
         };
         eprintln!("direct: {peer} disconnected: {reason}");
-        if let Some(next) = &next {
-            self.say_who_takes_over(&next.guest.name);
+        let by = next.as_ref().and_then(|next| next.seat.guest().clone());
+        if let Some(by) = by {
+            self.say_who_takes_over(&by.name);
         }
         self.connection.end(signaling::end(&*reason));
         next
@@ -398,7 +389,7 @@ impl<'a> Viewer<'a> {
             if successor.is_some() {
                 return Ok(successor);
             }
-            if self.watch.is_removed() {
+            if self.seat.guest().is_none() {
                 return Err(End::NotKnown.into());
             }
             if matches!(self.phase, Phase::Setup { until } if Instant::now() >= until) {

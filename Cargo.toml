@@ -57,7 +57,7 @@ socket2 = { version = "0.6.7", features = ["all"] }
 if-addrs = "0.15"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # How the service and a viewer know each other, with both roles.
-jetkvm-desktop-pairing = { git = "https://github.com/romnn/jetkvm-desktop-rs", rev = "26985809ba0147d84e364abaad9f57aeb8ebebe8" }
+jetkvm-desktop-pairing = { git = "https://github.com/romnn/jetkvm-desktop-rs", rev = "0cf7b294a25d2d5d6ea731358066afae2fd93463" }
 # The settings of the user, and the list of the viewers that a code let in.
 toml = { version = "1.2", default-features = false, features = ["display", "parse", "serde", "std"] }
 # What this computer is called.

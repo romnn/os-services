@@ -122,13 +122,13 @@ fn serve_arrivals<'scope>(
     let (inputs, entered) = mpsc::channel();
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
-    let (watches, guests) = mpsc::channel();
+    let (seats, taken) = mpsc::channel();
     let threads = Threads {
         streams,
         inputs,
         clipboards,
         files,
-        watches,
+        seats,
         sounds: None,
         microphones: Some(Microphones {
             // Its thread is gone.
@@ -138,7 +138,7 @@ fn serve_arrivals<'scope>(
         terminal: false,
         waker: waker.clone(),
     };
-    scope.spawn(|| watch::run(guests, store, waker));
+    scope.spawn(move || watch::run(taken, store, waker));
     scope.spawn(move || serve_viewers(&mut poll, &arrivals, &threads, shutdown));
     Unheard {
         streams: wanted,
@@ -501,6 +501,28 @@ fn another_viewer_takes_over_only_from_the_one_it_names() {
     });
 }
 
+/// Whoever is asked whether to take over reads the name that the lists have now.
+#[test]
+fn a_connected_viewer_can_get_another_name() {
+    with_service(|service| {
+        let [renamed, tablet] = [(); 2].map(|()| KeyPair::generate());
+        let settings = |name: &str| {
+            let (key, other) = (renamed.public(), tablet.public());
+            let lines = format!("[viewers]\n{name} = \"{key}\"\ntablet = \"{other}\"\n");
+            fs::write(&service.store.settings, lines).unwrap();
+        };
+        settings("laptop");
+        let mut served = Client::connect(service, &renamed);
+        settings("desk");
+        // The service looks at least once meanwhile.
+        let since = Instant::now();
+        served.wait_until(|_| since.elapsed() > Duration::from_secs(2));
+        let mut asks = Peer::new().arrive(service, &tablet, None);
+        assert_eq!(asks.take_answer().unwrap().name().as_str(), "desk");
+        assert!(served.is_served());
+    });
+}
+
 #[test]
 fn a_viewer_that_is_not_known_changes_nothing_and_learns_nothing() {
     with_service(|service| {
@@ -590,6 +612,23 @@ fn a_viewer_that_is_removed_is_disconnected() {
         while shows_something() {
             assert!(Instant::now() < until, "the capture goes on");
         }
+    });
+}
+
+/// One whose offer does not work changes nothing for the viewer before it.
+#[test]
+fn a_viewer_that_stays_can_still_be_removed() {
+    with_service(|service| {
+        let [laptop, tablet] = ["laptop", "tablet"].map(|name| service.knows(name));
+        let mut served = Client::connect(service, &laptop);
+        let laptop_is_there = Peer::new().arrive(service, &tablet, None).take_answer();
+        let other_codecs = RtcConfig::new().clear_codecs().enable_vp8(true);
+        let unfit = Peer::with(other_codecs, Some(MediaKind::Video));
+        let mut unfit = unfit.arrive(service, &tablet, laptop_is_there.as_ref());
+        assert_eq!(end(&mut unfit.socket).0, REFUSED);
+        assert!(served.is_served());
+        forget_all(&service.store);
+        assert_eq!(end(&mut served.socket).0, NOT_KNOWN);
     });
 }
 
