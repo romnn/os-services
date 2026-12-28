@@ -123,6 +123,7 @@ impl Capture for Screen {
                 data: unit.data.to_vec(),
                 keyframe: unit.keyframe,
                 captured_us: unit.captured_us,
+                shown_us: Some(unit.captured_us),
             });
         });
         // Asked after the capture, since the screen can change hands at any time,

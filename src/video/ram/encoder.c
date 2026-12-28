@@ -14,7 +14,8 @@
 
 #include "../bit_rate.h"
 
-typedef void (*ipkvm_packet_fn)(void *context, const uint8_t *data, int size, int key);
+typedef void (*ipkvm_packet_fn)(void *context, const uint8_t *data, int size, int key,
+                                int64_t pts);
 
 typedef struct ipkvm_encoder {
   AVCodecContext *codec;
@@ -260,7 +261,8 @@ int ipkvm_encoder_encode(ipkvm_encoder *e, const uint8_t *nv12, int length, int6
     if (ret < 0)
       return ret;
     done |= e->packet->pts == pts;
-    packet(context, e->packet->data, e->packet->size, e->packet->flags & AV_PKT_FLAG_KEY);
+    packet(context, e->packet->data, e->packet->size, e->packet->flags & AV_PKT_FLAG_KEY,
+           e->packet->pts);
     av_packet_unref(e->packet);
   }
 }

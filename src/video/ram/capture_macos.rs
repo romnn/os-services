@@ -6,11 +6,8 @@ use crate::macos::screen_capture::{Frame, Next, ScreenCapture};
 use crate::protocol::VideoSchedule;
 use crate::session::worker::Worker;
 use crate::video::{
-    clock::{now_us, us_of},
-    display::Display,
-    nv12::Nv12Layout,
-    schedule::Schedule,
-    Captured, Configured, FPS, FRAME_INTERVAL,
+    clock::now_us, display::Display, nv12::Nv12Layout, schedule::Schedule, Captured, Configured,
+    FPS, FRAME_INTERVAL,
 };
 use std::{
     error::Error,
@@ -113,12 +110,10 @@ impl Source {
         let window = self.schedule.wait().unwrap_or(FRAME_INTERVAL);
         let started = Instant::now();
         let frame = capture.next(window);
-        let capture_us = now_us();
-        let capture_wait = started.elapsed();
+        let (capture_us, capture_wait) = self.clock.pass(started);
         match frame {
             Next::Frame(frame) => {
-                let shown_us = us_of(frame.shown);
-                self.submit(worker, &frame, Sent::Fresh, shown_us, capture_wait)?;
+                self.submit(worker, &frame, Sent::Fresh, capture_us, capture_wait)?;
                 self.last = Some(frame);
                 Ok(Captured::Frame)
             }
@@ -167,6 +162,10 @@ impl Source {
         worker.submit(FrameJob {
             nv12: Some(nv12),
             capture_us,
+            shown_us: match sent {
+                Sent::Fresh => frame.shown_us,
+                Sent::Again { .. } => Some(now_us()),
+            },
             capture_wait,
             convert: started.elapsed(),
             fresh: sent == Sent::Fresh,

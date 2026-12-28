@@ -10,7 +10,7 @@ struct RawEncoder {
     _private: [u8; 0],
 }
 
-type PacketFn = extern "C" fn(*mut c_void, *const u8, c_int, c_int);
+type PacketFn = extern "C" fn(*mut c_void, *const u8, c_int, c_int, i64);
 
 extern "C" {
     fn ipkvm_encoder_open(
@@ -40,6 +40,15 @@ extern "C" {
 pub struct Packet {
     pub data: Vec<u8>,
     pub key: bool,
+    /// When the screen showed its frame, on the clock of `video::clock`, if that
+    /// is known.
+    pub shown_us: Option<u64>,
+}
+
+/// A frame that the encoder has not given back yet.
+struct InFlight {
+    pts_ms: i64,
+    shown_us: Option<u64>,
 }
 
 /// An open hardware encoder for NV12 frames of one size.
@@ -47,6 +56,9 @@ pub struct Codec {
     raw: *mut RawEncoder,
     /// The NV12 layout that `encode` reads.
     pub layout: Nv12Layout,
+    /// VideoToolbox gives a frame back once it is ready, and AMF can need more
+    /// than the time that it gets, so a frame can come back with a later one.
+    in_flight: Vec<InFlight>,
 }
 
 impl Codec {
@@ -75,19 +87,43 @@ impl Codec {
                 uv_offset: uv_offset as usize,
                 uv_stride: uv_stride as usize,
             },
+            in_flight: Vec::new(),
         })
     }
 
     /// Encodes one NV12 frame and returns the packets the encoder has ready.
-    pub fn encode(&mut self, nv12: &[u8], pts_ms: i64) -> Result<Vec<Packet>, i32> {
-        extern "C" fn collect(context: *mut c_void, data: *const u8, size: c_int, key: c_int) {
-            let packets = unsafe { &mut *(context as *mut Vec<Packet>) };
+    pub fn encode(
+        &mut self,
+        nv12: &[u8],
+        pts_ms: i64,
+        shown_us: Option<u64>,
+    ) -> Result<Vec<Packet>, i32> {
+        struct Output<'a> {
+            in_flight: &'a mut Vec<InFlight>,
+            packets: Vec<Packet>,
+        }
+        extern "C" fn collect(
+            context: *mut c_void,
+            data: *const u8,
+            size: c_int,
+            key: c_int,
+            pts_ms: i64,
+        ) {
+            let Output { in_flight, packets } = unsafe { &mut *(context as *mut Output) };
+            // The frames before this one are those that the encoder dropped.
+            let place = in_flight.iter().position(|frame| frame.pts_ms == pts_ms);
+            let frame = place.and_then(|place| in_flight.drain(..=place).next_back());
             packets.push(Packet {
                 data: unsafe { slice::from_raw_parts(data, size as usize) }.to_vec(),
                 key: key != 0,
+                shown_us: frame.and_then(|frame| frame.shown_us),
             });
         }
-        let mut packets = Vec::new();
+        self.in_flight.push(InFlight { pts_ms, shown_us });
+        let mut output = Output {
+            in_flight: &mut self.in_flight,
+            packets: Vec::new(),
+        };
         let result = unsafe {
             ipkvm_encoder_encode(
                 self.raw,
@@ -95,13 +131,13 @@ impl Codec {
                 nv12.len() as c_int,
                 pts_ms,
                 collect,
-                &mut packets as *mut Vec<Packet> as *mut c_void,
+                &mut output as *mut Output as *mut c_void,
             )
         };
         if result < 0 {
             return Err(result);
         }
-        Ok(packets)
+        Ok(output.packets)
     }
 
     pub fn set_bitrate(&mut self, kbps: u32) {
@@ -195,7 +231,7 @@ fn encodes_a_keyframe(name: &str) -> bool {
     };
     let frame = vec![0; codec.layout.buffer_len()];
     let started = Instant::now();
-    let packets = codec.encode(&frame, 0);
+    let packets = codec.encode(&frame, 0, None);
     started.elapsed() < Duration::from_secs(1)
         && packets.is_ok_and(|packets| packets.len() == 1 && packets[0].key)
 }

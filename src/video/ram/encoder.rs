@@ -123,6 +123,9 @@ pub struct AccessUnit {
     pub data: Vec<u8>,
     pub idr: bool,
     pub has_parameter_sets: bool,
+    /// When the screen showed it, on the clock of `video::clock`, if that is
+    /// known.
+    pub shown_us: Option<u64>,
 }
 
 pub struct VideoEncoder {
@@ -207,21 +210,24 @@ impl VideoEncoder {
     }
 
     /// Encodes a frame, or without one the last one again, which an encoder can
-    /// decline.
+    /// decline. The screen showed it at `shown_us`, if that is known.
     pub fn encode(
         &mut self,
         yuv: Option<&[u8]>,
         pts_ms: i64,
+        shown_us: Option<u64>,
     ) -> Result<Vec<Packet>, Box<dyn Error>> {
         let started = Instant::now();
         let packets = match (&mut self.inner, yuv) {
-            (Inner::Hardware(codec), Some(yuv)) => codec.encode(yuv, pts_ms).map_err(|code| {
-                hardware_failed();
-                format!("hardware video encode failed: {code}")
-            })?,
+            (Inner::Hardware(codec), Some(yuv)) => {
+                codec.encode(yuv, pts_ms, shown_us).map_err(|code| {
+                    hardware_failed();
+                    format!("hardware video encode failed: {code}")
+                })?
+            }
             (Inner::Hardware(_), None) => Vec::new(),
             (Inner::Software(codec), yuv) => codec
-                .encode(yuv)
+                .encode(yuv, shown_us)
                 .map_err(|code| format!("OpenH264 could not encode: {code}"))?,
         };
         self.last_encode = started.elapsed();
@@ -241,7 +247,7 @@ impl VideoEncoder {
         let (mut bytes, mut keyframe) = (0, false);
         for packet in packets {
             let unit = self.unit(packet).map_err(|reason| wire.fail(reason))?;
-            let marked = message::mark(self.codec, &unit.data, Reach::ALL, capture_us);
+            let marked = message::mark(self.codec, &unit.data, Reach::ALL, unit.shown_us);
             let data = marked.unwrap_or(unit.data);
             wire.write_access_unit(&data, capture_us, unit.idr, unit.has_parameter_sets)?;
             bytes += data.len();
@@ -272,6 +278,7 @@ impl VideoEncoder {
             data,
             idr,
             has_parameter_sets: has_parameter_sets || idr,
+            shown_us: packet.shown_us,
         })
     }
 }
@@ -303,7 +310,9 @@ mod tests {
             let mut pixels = vec![128; encoder.nv12_layout().buffer_len()];
             for pts in [0, 17, 34, 51, 2000, 2017] {
                 pixels[..1280].fill((pts % 200 + 16) as u8);
-                let packets = encoder.encode(Some(&pixels), pts).expect("frame encodes");
+                let packets = encoder
+                    .encode(Some(&pixels), pts, None)
+                    .expect("frame encodes");
                 // One packet for each frame, from the first on, so the
                 // encoder holds no frame back.
                 assert_eq!(packets.len(), 1, "{name} withheld frame {pts}");
@@ -342,7 +351,7 @@ mod tests {
                     }
                     pixels[..1280].fill((frame % 200 + 16) as u8);
                     let packets = encoder
-                        .encode(Some(&pixels), frame * 33)
+                        .encode(Some(&pixels), frame * 33, None)
                         .expect("frame encodes");
                     packets
                         .into_iter()
@@ -381,7 +390,7 @@ mod tests {
                     *byte = 112 + (state as u8 & 31);
                 }
                 let packets = encoder
-                    .encode(Some(&pixels), frame * 33)
+                    .encode(Some(&pixels), frame * 33, None)
                     .expect("frame encodes");
                 packets.iter().map(|packet| packet.data.len()).sum()
             })

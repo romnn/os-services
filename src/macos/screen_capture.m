@@ -6,6 +6,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <mach/mach_time.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -269,11 +270,15 @@ int32_t guest_capture_copy(void *frame, uint8_t *dst, size_t dst_length, size_t 
     return 0;
 }
 
-// The seconds since the display showed a frame from guest_capture_next, which
-// ScreenCaptureKit stamps on the clock of the host.
-double guest_capture_age(void *frame) {
-    CMTime shown = CMSampleBufferGetPresentationTimeStamp((CMSampleBufferRef)frame);
-    return CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), shown));
+// When the display showed a frame from guest_capture_next, in microseconds of
+// mach_absolute_time, or 0 if ScreenCaptureKit does not say.
+uint64_t guest_capture_shown_us(void *frame) {
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray((CMSampleBufferRef)frame, false);
+    NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+    NSNumber *shown = info[SCStreamFrameInfoDisplayTime];
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    return shown.unsignedLongLongValue * base.numer / base.denom / NSEC_PER_USEC;
 }
 
 // Points samples to the sound in a buffer from guest_capture_next, where it

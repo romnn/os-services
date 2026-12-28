@@ -22,6 +22,7 @@ pub use capture::Source;
 pub use encoder::{probe, EncoderCodecs, VideoEncoder};
 
 use super::{
+    clock::now_us,
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
     within_idr_holdoff, Configured, EncoderRequest, Pipeline, QualityTarget, FIRST_FRAME_TIMEOUT,
@@ -50,9 +51,10 @@ pub struct FrameJob {
     /// The captured frame, converted and ready to encode. None when nothing
     /// changed since the last one.
     pub nv12: Option<Vec<u8>>,
-    /// When the screen showed it, on the clock of `video::clock`; for a repeat,
-    /// when the screen was found to show it still.
     pub capture_us: u64,
+    /// When the screen showed it, on the clock of `video::clock`, if that is
+    /// known. For a repeat, that is when it was found to show it still.
+    pub shown_us: Option<u64>,
     pub capture_wait: Duration,
     pub convert: Duration,
     /// False when the frame repeats the last capture: with the pointer
@@ -69,6 +71,7 @@ impl FrameJob {
         Self {
             nv12: None,
             capture_us,
+            shown_us: Some(now_us()),
             capture_wait,
             convert: Duration::ZERO,
             fresh: false,
@@ -77,8 +80,11 @@ impl FrameJob {
     }
 }
 
-/// The first-frame deadline of a capture, and when its last frame went.
+/// Capture timestamps and the first-frame deadline of a capture.
 struct FrameClock {
+    /// Timestamps count from here across every reconfigure, so the
+    /// encoder's pts never runs backwards.
+    epoch: Instant,
     first_frame_deadline: Instant,
     /// When a frame last went to the worker.
     last_sent: Instant,
@@ -88,6 +94,7 @@ impl FrameClock {
     fn new() -> Self {
         let now = Instant::now();
         Self {
+            epoch: now,
             first_frame_deadline: now + FIRST_FRAME_TIMEOUT,
             last_sent: now,
         }
@@ -104,9 +111,16 @@ impl FrameClock {
         self.last_sent.elapsed() >= IDLE_REPEAT
     }
 
-    /// A new capture: the first frame is awaited again.
+    /// A new capture epoch: the first frame is awaited again.
     fn restart(&mut self) {
         self.first_frame_deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    }
+
+    /// The capture time of a pass that started at `started`, in
+    /// microseconds since the epoch, and how long the pass waited.
+    fn pass(&self, started: Instant) -> (u64, Duration) {
+        let now = Instant::now();
+        ((now - self.epoch).as_micros() as u64, now - started)
     }
 
     /// Fails a capture that has produced no frame by its deadline.
@@ -210,8 +224,6 @@ pub struct RamPipeline {
     /// When the frame-rate cap next lets a frame through.
     next_emit: Option<Instant>,
     last_idr: Option<Instant>,
-    /// The capture time of the last frame that was encoded.
-    last_us: u64,
     stages: StageWindow,
     /// The newest frame of the stream, kept for a snapshot.
     newest: Option<FrameJob>,
@@ -232,7 +244,6 @@ impl RamPipeline {
             codec: VideoCodec::H264,
             next_emit: None,
             last_idr: None,
-            last_us: 0,
             stages: StageWindow::new(),
             newest: None,
             due: None,
@@ -281,10 +292,8 @@ impl RamPipeline {
             active.request_keyframe();
         }
         let started = Instant::now();
-        // A repeat can be later than the frame after it, and the encoders take no
-        // two frames with the same time, which is in milliseconds.
-        self.last_us = job.capture_us.max(self.last_us + 1_000);
-        let packets = match active.encode(job.nv12.as_deref(), (self.last_us / 1_000) as i64) {
+        let pts_ms = (job.capture_us / 1_000) as i64;
+        let packets = match active.encode(job.nv12.as_deref(), pts_ms, job.shown_us) {
             Ok(packets) => packets,
             Err(err) => {
                 // The encoder failed, not the wire: video ends, the session
@@ -295,7 +304,7 @@ impl RamPipeline {
             }
         };
         let write_started = Instant::now();
-        let Ok((bytes, keyframe)) = active.write(packets, wire, self.last_us) else {
+        let Ok((bytes, keyframe)) = active.write(packets, wire, job.capture_us) else {
             return;
         };
         if bytes == 0 {
@@ -586,16 +595,16 @@ mod tests {
         // The capture takes its time until the first frame. A pass that the
         // encoder declines uses up no turn.
         thread::sleep(interval / 2);
-        assert_eq!(take(FrameJob::idle(1_000, Duration::ZERO)), None);
-        assert_eq!(take(frame(2_000)), Some(2_000));
-        assert_eq!(take(frame(3_000)), None);
+        assert_eq!(take(FrameJob::idle(1, Duration::ZERO)), None);
+        assert_eq!(take(frame(2)), Some(2));
+        assert_eq!(take(frame(3)), None);
         let stopped = Instant::now();
-        assert_eq!(take(frame(4_000)), None);
-        assert_eq!(take(FrameJob::idle(5_000, Duration::ZERO)), None);
+        assert_eq!(take(frame(4)), None);
+        assert_eq!(take(FrameJob::idle(5, Duration::ZERO)), None);
         while stopped.elapsed() < 2 * interval {
             pipeline.step(&mut wire, false);
             if let Ok(last) = on_the_wire.try_recv() {
-                assert_eq!(last, 4_000);
+                assert_eq!(last, 4);
                 assert!(stopped.elapsed() >= interval);
                 // That it was late does not make the ones after it wait.
                 assert!(pipeline.next_emit.unwrap() < stopped + 2 * interval);

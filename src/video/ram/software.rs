@@ -40,8 +40,13 @@ impl SoftwareCodec {
     }
 
     /// Encodes one frame, or the last one again. That can give no packet, and
-    /// does so before the first frame. An error is OpenH264's.
-    pub fn encode(&mut self, nv12: Option<&[u8]>) -> Result<Vec<Packet>, i32> {
+    /// does so before the first frame. The packet keeps `shown_us`. An error is
+    /// OpenH264's.
+    pub fn encode(
+        &mut self,
+        nv12: Option<&[u8]>,
+        shown_us: Option<u64>,
+    ) -> Result<Vec<Packet>, i32> {
         let layout = self.layout;
         // An idle desktop sends the same frame again too.
         let new = nv12.filter(|&nv12| nv12 != self.last);
@@ -73,6 +78,7 @@ impl SoftwareCodec {
         let packet = encoded.map(|encoded| Packet {
             data: encoded.data.to_vec(),
             key: encoded.keyframe,
+            shown_us,
         });
         Ok(packet.into_iter().collect())
     }
@@ -117,18 +123,18 @@ mod tests {
             }
         }
         let mut openh264 = OpenH264::new(SIZE, 60, 2_000).unwrap();
-        assert!(software.encode(None).unwrap().is_empty());
+        assert!(software.encode(None, None).unwrap().is_empty());
         // From the second picture on, OpenH264 divides the work by the time that
         // each part took, so no two streams are the same.
-        let packets = software.encode(Some(&nv12)).unwrap();
+        let packets = software.encode(Some(&nv12), None).unwrap();
         let expected = openh264.encode(&planes.to_fixed(), false, false, Instant::now());
         let expected = expected.unwrap().unwrap();
         assert!(packets[0].data == expected.data && packets[0].key);
-        assert!(software.encode(None).unwrap().is_empty());
+        assert!(software.encode(None, None).unwrap().is_empty());
         software.request_keyframe();
-        assert!(software.encode(None).unwrap()[0].key);
+        assert!(software.encode(None, None).unwrap()[0].key);
         // The pointer moved.
         nv12[0] ^= 1;
-        assert!(!software.encode(Some(&nv12)).unwrap()[0].key);
+        assert!(!software.encode(Some(&nv12), None).unwrap()[0].key);
     }
 }

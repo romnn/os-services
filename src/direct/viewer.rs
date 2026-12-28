@@ -964,11 +964,9 @@ impl<'a> Viewer<'a> {
         let (writer, (codec, payload)) = writer
             .zip(self.format)
             .ok_or("the viewer takes no more video")?;
-        let Picture {
-            data, captured_us, ..
-        } = picture;
+        let Picture { data, shown_us, .. } = picture;
         // The input of this viewer needs no reach: it names a place on the display.
-        let marked = message::mark(codec, &data, Reach::ALL, captured_us);
+        let marked = message::mark(codec, &data, Reach::ALL, shown_us);
         writer.write(payload, Instant::now(), time, marked.unwrap_or(data))?;
         self.drain()?;
         Ok(())

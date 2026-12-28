@@ -2,12 +2,12 @@
 //! display, as NV12 frames at the configured size with the pointer drawn in,
 //! and the sound of the whole Mac.
 
-use crate::video::nv12::Nv12Layout;
+use crate::video::{clock::now_us, nv12::Nv12Layout};
 use std::{
     ffi::{c_char, c_void, CStr},
     io, ptr, slice,
     sync::mpsc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 extern "C" {
@@ -37,7 +37,7 @@ extern "C" {
         uv_offset: usize,
         uv_stride: usize,
     ) -> i32;
-    fn guest_capture_age(frame: *mut c_void) -> f64;
+    fn guest_capture_shown_us(frame: *mut c_void) -> u64;
     fn guest_sound_samples(
         sound: *mut c_void,
         samples: *mut *const f32,
@@ -134,16 +134,16 @@ impl Drop for Captured {
 /// A stream of one display.
 pub struct ScreenCapture {
     stream: Stream,
-    started: Instant,
+    started_us: u64,
 }
 
 impl ScreenCapture {
     pub fn start(display_id: u32, width: usize, height: usize, fps: u64) -> io::Result<Self> {
-        let started = Instant::now();
+        let started_us = now_us();
         let stream = Stream::start(|error, error_length| unsafe {
             guest_capture_start(display_id, width, height, fps as i32, error, error_length)
         })?;
-        Ok(Self { stream, started })
+        Ok(Self { stream, started_us })
     }
 
     /// Consume the handle once. The stop may complete in a later USB session.
@@ -156,14 +156,11 @@ impl ScreenCapture {
         match self.stream.next(timeout) {
             Ok(Some(captured)) => {
                 // SAFETY: this only reads the frame, which `captured` keeps.
-                let age = unsafe { guest_capture_age(captured.buffer) };
-                let shown = Instant::now() - Duration::from_secs_f64(age.max(0.0));
-                Next::Frame(Frame {
-                    // The first one can be of a screen that has stood still for
-                    // long, and counts from the start.
-                    shown: shown.max(self.started),
-                    captured,
-                })
+                let shown_us = unsafe { guest_capture_shown_us(captured.buffer) };
+                // The first one can be of a screen that has stood still for long,
+                // and counts from the start.
+                let shown_us = (shown_us > 0).then_some(shown_us.max(self.started_us));
+                Next::Frame(Frame { captured, shown_us })
             }
             Ok(None) => Next::Idle,
             Err(reason) => Next::Stopped(reason),
@@ -184,8 +181,9 @@ pub enum Next {
 /// A captured frame, which is a sample buffer.
 pub struct Frame {
     captured: Captured,
-    /// When the display showed it.
-    pub shown: Instant,
+    /// When the display showed it, on the clock of `video::clock`, if
+    /// ScreenCaptureKit says so.
+    pub shown_us: Option<u64>,
 }
 
 impl Frame {

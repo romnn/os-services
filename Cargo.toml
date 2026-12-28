@@ -73,7 +73,7 @@ opus-rs = "0.1"
 str0m = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351", default-features = false, features = ["wincrypto"] }
 # The sound that the computer plays.
 wasapi = "0.28"
-winapi = { version = "0.3", features = ["accctrl", "aclapi", "consoleapi", "d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgiformat", "dxgitype", "handleapi", "jobapi2", "libloaderapi", "processenv", "processthreadsapi", "profileapi", "sddl", "securitybaseapi", "softpub", "synchapi", "timeapi", "unknwnbase", "winbase", "wincon", "wincrypt", "winerror", "wingdi", "wintrust", "winuser"] }
+winapi = { version = "0.3", features = ["accctrl", "aclapi", "consoleapi", "d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgiformat", "dxgitype", "handleapi", "jobapi2", "libloaderapi", "processenv", "processthreadsapi", "sddl", "securitybaseapi", "softpub", "synchapi", "timeapi", "unknwnbase", "winbase", "wincon", "wincrypt", "winerror", "wingdi", "wintrust", "winuser"] }
 
 # The clipboard, held open from the check for a secret until the text is read.
 # arboard uses the same crate, and closes the clipboard after each call.
@@ -94,12 +94,12 @@ features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Ole",
+    "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
     "Win32_System_Variant",
-    "Win32_System_WindowsProgramming",
     "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

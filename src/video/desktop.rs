@@ -35,9 +35,9 @@ pub struct Target {
 
 /// What one read of a display got.
 pub enum Grab {
-    /// A new picture is in the NV12 buffer. The screen showed it at `shown`, and
-    /// converting it took `convert`.
-    Frame { shown: Instant, convert: Duration },
+    /// A new picture is in the NV12 buffer. The screen showed it at `shown_us` on
+    /// the clock of `video::clock`, and converting it took `convert`.
+    Frame { shown_us: u64, convert: Duration },
     /// The desktop did not change.
     Unchanged,
     /// The desktop no longer has the size of the display.
@@ -153,7 +153,7 @@ pub enum Pass<'a> {
     /// A new picture of the desktop, with the times of its `Grab::Frame`.
     Fresh {
         frame: Frame<'a>,
-        shown: Instant,
+        shown_us: u64,
         convert: Duration,
     },
     /// The desktop did not change.
@@ -274,7 +274,7 @@ impl<M: Monitor> Desktop<M> {
         let pointer_in_frame =
             matches!(&self.capture, Capture::Dxgi(dxgi) if dxgi.pointer_in_frame());
         match grab {
-            Grab::Frame { shown, convert } => {
+            Grab::Frame { shown_us, convert } => {
                 let pixels = self.last.get_or_insert_default();
                 mem::swap(&mut pixels.nv12, &mut self.scratch);
                 pixels.pointer_in_frame = pointer_in_frame;
@@ -285,7 +285,7 @@ impl<M: Monitor> Desktop<M> {
                 };
                 Ok(Pass::Fresh {
                     frame,
-                    shown,
+                    shown_us,
                     convert,
                 })
             }
@@ -410,7 +410,7 @@ mod tests {
                     Answer::Picture(shade) => {
                         nv12.fill(shade);
                         Ok(Grab::Frame {
-                            shown: Instant::now(),
+                            shown_us: shade.into(),
                             convert: Duration::ZERO,
                         })
                     }
@@ -513,12 +513,13 @@ mod tests {
         let got = match desktop.next(deadline)? {
             Pass::Fresh {
                 frame,
-                shown,
+                shown_us,
                 convert,
             } => {
-                assert!(shown <= Instant::now());
                 assert_eq!(convert, Duration::ZERO);
-                Got::Fresh(shade(&frame, &target))
+                let shade = shade(&frame, &target);
+                assert_eq!(shown_us, u64::from(shade));
+                Got::Fresh(shade)
             }
             Pass::Unchanged(frame) => Got::Unchanged(frame.map(|frame| shade(&frame, &target))),
             Pass::Changed => Got::Changed,

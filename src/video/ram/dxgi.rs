@@ -8,6 +8,7 @@
 
 use super::cursor::Surface;
 use crate::video::{
+    clock::{now_us, us_of},
     desktop::{self, Grab, Grabber, Monitor, Target},
     display::{Com, Display, Output},
     nv12::{
@@ -52,7 +53,6 @@ use winapi::{
             D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
         },
         d3dcommon::D3D_DRIVER_TYPE_UNKNOWN,
-        profileapi::{QueryPerformanceCounter, QueryPerformanceFrequency},
         unknwnbase::IUnknown,
         wingdi::{BitBlt, CreateDCW, DeleteDC, GdiFlush, CAPTUREBLT, SRCCOPY},
     },
@@ -127,13 +127,12 @@ pub struct Duplication {
     bgra_readback: Option<Com<ID3D11Texture2D>>,
     /// When the next frame is due.
     due: Instant,
-    /// When the screen showed the newest desktop image. The first one can be of a
-    /// screen that has stood still for long, and counts from the start.
-    shown: Instant,
-    /// A copy of the newest desktop image that came before `due`, and
-    /// whether it is still to be delivered.
+    /// A copy of the newest desktop image that came before `due`, when the
+    /// screen showed it, and whether it is still to be delivered.
     early: Option<Com<ID3D11Texture2D>>,
+    early_shown_us: u64,
     early_waits: bool,
+    opened_us: u64,
     pointer_in_frame: bool,
 }
 
@@ -183,9 +182,10 @@ impl Duplication {
             nv12_readback: None,
             bgra_readback: None,
             due: Instant::now(),
-            shown: Instant::now(),
             early: None,
+            early_shown_us: 0,
             early_waits: false,
+            opened_us: now_us(),
             pointer_in_frame: false,
         })
     }
@@ -219,7 +219,7 @@ impl Duplication {
             match acquired {
                 DXGI_ERROR_WAIT_TIMEOUT if self.early_waits => {
                     let early = self.early.clone().expect("an early image waits");
-                    return self.deliver(&early, layout, nv12);
+                    return self.deliver(&early, self.early_shown_us, layout, nv12);
                 }
                 DXGI_ERROR_WAIT_TIMEOUT => return Ok(Grab::Unchanged),
                 result => check(result)?,
@@ -249,16 +249,18 @@ impl Duplication {
         if unsafe { *info.LastPresentTime.QuadPart() } == 0 {
             return Ok((!self.early_waits).then_some(Grab::Unchanged));
         }
-        let presented = instant_of(unsafe { *info.LastPresentTime.QuadPart() });
-        self.shown = self.shown.max(presented);
+        // The first image can be of a screen that has stood still for long, and
+        // counts from the start.
+        let shown_us = us_of(unsafe { *info.LastPresentTime.QuadPart() }).max(self.opened_us);
         let texture: Com<ID3D11Texture2D> = resource
             .and_then(|resource| resource.cast())
             .ok_or_else(|| io::Error::other("the desktop frame is not a texture"))?;
         if Instant::now() < self.due {
             self.keep_early(&texture)?;
+            self.early_shown_us = shown_us;
             return Ok(None);
         }
-        self.deliver(&texture, layout, nv12).map(Some)
+        self.deliver(&texture, shown_us, layout, nv12).map(Some)
     }
 
     fn keep_early(&mut self, texture: &Com<ID3D11Texture2D>) -> io::Result<()> {
@@ -292,6 +294,7 @@ impl Duplication {
     fn deliver(
         &mut self,
         texture: &Com<ID3D11Texture2D>,
+        shown_us: u64,
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
     ) -> io::Result<Grab> {
@@ -320,7 +323,7 @@ impl Duplication {
             self.convert_on_cpu(texture, &desc, layout, nv12)?;
         }
         Ok(Grab::Frame {
-            shown: self.shown,
+            shown_us,
             convert: started.elapsed(),
         })
     }
@@ -408,18 +411,6 @@ impl Grabber for Duplication {
 
 /// The highest priority of IDXGIDevice::SetGPUThreadPriority.
 const GPU_THREAD_PRIORITY_MAX: i32 = 7;
-
-/// The moment of a value of the performance counter, in which DXGI gives times.
-fn instant_of(counter: i64) -> Instant {
-    let (mut now, mut a_second) = unsafe { mem::zeroed() };
-    let (now, a_second) = unsafe {
-        QueryPerformanceCounter(&mut now);
-        QueryPerformanceFrequency(&mut a_second);
-        (*now.QuadPart(), *a_second.QuadPart())
-    };
-    let age = (now - counter).max(0) as f64 / a_second as f64;
-    Instant::now() - Duration::from_secs_f64(age)
-}
 
 /// A device on the display's adapter, with video support when the driver
 /// offers it.
@@ -795,6 +786,7 @@ impl Grabber for Gdi {
         nv12: &mut Vec<u8>,
     ) -> io::Result<Grab> {
         let started = Instant::now();
+        let shown_us = now_us();
         let (width, height) = self.size;
         let copied = unsafe {
             BitBlt(
@@ -825,7 +817,7 @@ impl Grabber for Gdi {
         nv12.resize(layout.buffer_len(), 0);
         bgra_to_nv12(&self.last, stride, nv12, layout, Rect::whole(layout));
         Ok(Grab::Frame {
-            shown: started,
+            shown_us,
             convert: converted.elapsed(),
         })
     }

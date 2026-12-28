@@ -246,7 +246,7 @@ impl KmsPipeline {
                 reach,
             } = unit;
             let reach = reach.or_else(|| place.as_mut()?.reach());
-            let marked = message::mark(codec, data, reach.unwrap_or(Reach::ALL), captured_us);
+            let marked = message::mark(codec, data, reach.unwrap_or(Reach::ALL), Some(captured_us));
             let data = marked.as_deref().unwrap_or(data);
             let parameter_sets = unit_has_parameter_sets(codec, data);
             match wire.write_access_unit(data, captured_us, keyframe, parameter_sets) {

@@ -8,7 +8,7 @@ use super::{
 use crate::direct::{input, screen};
 use crate::protocol::VideoCodec;
 use crate::video::{
-    clock::{now_us, us_of},
+    clock::now_us,
     desktop::{Monitor, Pass, Target},
     display::Display,
     ram::{cursor::CursorCompositor, dxgi::Desktop},
@@ -169,8 +169,10 @@ impl Capture for Screen {
         self.desktop.frame_due();
         // Longer, and the order for a keyframe would wait too.
         let deadline = deadline.min(Instant::now() + self.encoder.due_in(keyframe));
-        let (fresh, captured_us, frame) = match self.desktop.next(deadline) {
-            Ok(Pass::Fresh { frame, shown, .. }) => (true, us_of(shown), Some(frame)),
+        let (fresh, shown_us, frame) = match self.desktop.next(deadline) {
+            Ok(Pass::Fresh {
+                frame, shown_us, ..
+            }) => (true, shown_us, Some(frame)),
             // The screen shows the last one still.
             Ok(Pass::Unchanged(frame)) => (false, now_us(), frame),
             Ok(Pass::Changed) => return Err(changed()),
@@ -191,11 +193,12 @@ impl Capture for Screen {
         // moved.
         let encoder = &mut self.encoder;
         let drawn = frame.draw(&mut self.cursor, from_pixels, |picture| {
-            encoder.encode(Some(picture), captured_us, keyframe, pictures)
+            encoder.encode(Some(picture), Some(shown_us), keyframe, pictures)
         });
         let mut encoded = drawn.map_err(failed)?.transpose()?.is_some();
         if !encoded && still_due {
-            self.encoder.encode(None, captured_us, keyframe, pictures)?;
+            self.encoder
+                .encode(None, Some(shown_us), keyframe, pictures)?;
             encoded = true;
         }
         if encoded {
