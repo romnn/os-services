@@ -39,6 +39,7 @@ mod viewer;
 
 #[cfg(windows)]
 use crate::supervisor::Service;
+use access::{Look, Place};
 use jetkvm_desktop_pairing::{KeyPair, Name};
 use mio::{
     net::{TcpListener, UdpSocket},
@@ -56,7 +57,7 @@ use std::{
         mpsc, Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use viewer::{Threads, Viewer};
 
@@ -105,12 +106,12 @@ pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     let port = address.map_or(PORT, |address| address.port());
-    let places = || match address {
-        Some(address) => vec![access::place_at(address.ip())],
-        None => access::places(settings.reachable_from_local_network),
+    let look = || match address {
+        Some(address) => access::look_at(address.ip()),
+        None => access::look(settings.reachable_from_local_network),
     };
     let house = Arc::new(house);
-    serve(places, port, &house, settings.allow_terminal, &shutdown)
+    serve(look, port, &house, settings.allow_terminal, &shutdown)
 }
 
 /// Tries again and again until it works, and says each reason once. None after
@@ -174,7 +175,7 @@ impl House {
 
 /// Where viewers get in.
 struct Door {
-    place: access::Place,
+    place: Place,
     listener: TcpListener,
     udp: UdpSocket,
     /// Where packets arrive.
@@ -185,51 +186,16 @@ struct Door {
 }
 
 impl Door {
-    /// Opens one, and returns with it what tells that a connection waits there.
-    /// `packets` hears of its packets.
-    fn open(place: access::Place, port: u16, packets: &Registry) -> io::Result<(Self, Poll)> {
-        let address = SocketAddr::new(place.ip, port);
-        let refused = |error| io::Error::other(format!("cannot listen at {address}: {error}"));
-        let listener = access::bind(&place, port, Type::STREAM).map_err(refused)?;
-        listener.listen(BACKLOG)?;
-        listener.set_nonblocking(true)?;
-        let mut listener = TcpListener::from_std(listener.into());
-        let udp = access::bind(&place, port, Type::DGRAM).map_err(refused)?;
-        udp.set_nonblocking(true)?;
-        let mut udp = UdpSocket::from_std(udp.into());
-        packets.register(&mut udp, PACKETS, Interest::READABLE)?;
-        let callers = Poll::new()?;
-        let registry = callers.registry();
-        registry.register(&mut listener, CALLERS, Interest::READABLE)?;
-        eprintln!("direct: waiting for a viewer at {address}");
-        let door = Self {
-            place,
-            listener,
-            address: udp.local_addr()?,
-            udp,
-            closed: AtomicBool::new(false),
-        };
-        Ok((door, callers))
-    }
-
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
-}
-
-/// What all doors need to pass on those who come in.
-struct Hall<'a> {
-    house: &'a Arc<House>,
-    viewers: mpsc::SyncSender<Arrival>,
-    waker: &'a Arc<Waker>,
-    shutdown: &'a AtomicBool,
 }
 
 /// Serves one viewer after another until `shutdown`, wherever they get in. The
 /// viewer that has the place keeps it until it leaves, or until another one takes
 /// over that says so (see `Viewer::admit`).
 fn serve(
-    places: impl Fn() -> Vec<io::Result<access::Place>> + Send,
+    look: impl Fn() -> io::Result<Look> + Send,
     port: u16,
     house: &Arc<House>,
     terminal: bool,
@@ -246,14 +212,17 @@ fn serve(
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
     let (seats, taken) = mpsc::channel();
-    let hall = Hall {
-        house,
+    let mut doors = Doors {
+        port,
+        open: Vec::new(),
+        callers: Poll::new()?,
+        packets,
+        house: house.clone(),
         viewers,
-        waker: &waker,
-        shutdown,
+        waker: waker.clone(),
     };
     thread::scope(|scope| {
-        scope.spawn(|| keep_open(scope, places, port, &packets, &hall));
+        scope.spawn(move || doors.keep(look, shutdown));
         scope.spawn(|| video::run(wanted, &waker));
         scope.spawn(|| input::run(sessions));
         scope.spawn(|| clipboard::run(shared, &waker));
@@ -293,78 +262,133 @@ fn serve_viewers(
     }
 }
 
-/// Keeps a door open at each of the `places` as they come and go, until `shutdown`.
-/// Whoever is connected through a door that stays notices nothing of the others.
-fn keep_open<'scope>(
-    scope: &'scope thread::Scope<'scope, '_>,
-    places: impl Fn() -> Vec<io::Result<access::Place>>,
+/// The doors that are open, and what they need to pass on those who come in. One
+/// thread has them all, so that it alone counts who waits.
+struct Doors {
     port: u16,
-    packets: &Registry,
-    hall: &'scope Hall<'_>,
-) {
-    let mut doors: Vec<Arc<Door>> = Vec::new();
-    let mut told = Vec::new();
-    while !hall.shutdown.load(Ordering::Relaxed) {
-        let mut reasons = Vec::new();
-        let mut there = Vec::new();
-        for place in places() {
-            match place {
-                Ok(place) => there.push(place),
-                Err(error) => reasons.push(error.to_string()),
-            }
-        }
-        // A socket stays bound to the interface and the address it had.
-        doors.retain(|door| {
-            let stays = there.contains(&door.place);
-            door.closed.store(!stays, Ordering::Relaxed);
-            stays
-        });
-        there.retain(|place| doors.iter().all(|door| door.place != *place));
-        for place in there {
-            match Door::open(place, port, packets) {
-                Ok((door, callers)) => {
-                    let door = Arc::new(door);
-                    doors.push(door.clone());
-                    scope.spawn(move || accept(&door, callers, hall));
-                }
-                Err(error) => reasons.push(error.to_string()),
-            }
-        }
-        // Says each reason once, for as long as it lasts.
-        for reason in reasons.iter().filter(|reason| !told.contains(*reason)) {
-            eprintln!("direct: {reason}");
-        }
-        told = reasons;
-        thread::sleep(SHUTDOWN_POLL);
-    }
+    open: Vec<Arc<Door>>,
+    /// Tells that a connection waits at one of them.
+    callers: Poll,
+    /// Hears of the packets of all of them.
+    packets: Registry,
+    house: Arc<House>,
+    viewers: mpsc::SyncSender<Arrival>,
+    waker: Arc<Waker>,
 }
 
-/// Takes connections and hands over those that become a viewer's, until
-/// `shutdown` or until the door is closed. Each has a thread of its own until
-/// then, or one that says nothing, as a browser opens ahead of time, would hold
-/// up the viewers after it.
-fn accept(door: &Arc<Door>, mut callers: Poll, hall: &Hall) {
-    use io::ErrorKind::{Interrupted, WouldBlock};
-    let house = hall.house;
-    while !hall.shutdown.load(Ordering::Relaxed) && !door.is_closed() {
-        let stream = match next_connection(&door.listener, &mut callers) {
-            Ok(stream) => stream,
-            Err(error) if matches!(error.kind(), Interrupted | WouldBlock) => continue,
-            Err(error) => {
-                // The connection still waits, as when no more files can be
-                // open, so the next try would fail at once.
-                eprintln!("direct: cannot take a connection: {error}");
-                thread::sleep(RETRY);
-                continue;
+impl Doors {
+    /// Opens and closes them as the networks come and go, and takes the connections,
+    /// until `shutdown`. Whoever is connected through a door that stays notices
+    /// nothing of the others.
+    fn keep(&mut self, look: impl Fn() -> io::Result<Look>, shutdown: &AtomicBool) {
+        let mut told = Vec::new();
+        while !shutdown.load(Ordering::Relaxed) {
+            // Nobody knows more than before after a look that failed.
+            let reasons = match look() {
+                Ok(look) => self.follow(look),
+                Err(error) => vec![format!("cannot look at the networks: {error}")],
+            };
+            // Says each reason once, for as long as it lasts.
+            for reason in reasons.iter().filter(|reason| !told.contains(*reason)) {
+                eprintln!("direct: {reason}");
             }
-        };
-        // The one of the house counts for none.
-        if Arc::strong_count(&house.admission) > MOST_NEWCOMERS {
-            eprintln!("direct: refused a connection: {MOST_NEWCOMERS} others wait already");
-            continue;
+            told = reasons;
+            self.take_connections(Instant::now() + SHUTDOWN_POLL);
         }
-        let (viewers, waker) = (hall.viewers.clone(), hall.waker.clone());
-        let house = house.clone();
+    }
+
+    /// Has a door at each place that this look found, and returns why there is none
+    /// where one is wanted.
+    fn follow(&mut self, look: Look) -> Vec<String> {
+        // A socket stays bound to the interface and the address it had.
+        self.open.retain(|door| {
+            let is_gone = look.is_gone(&door.place);
+            door.closed.store(is_gone, Ordering::Relaxed);
+            !is_gone
+        });
+        let waiting = look
+            .missing
+            .iter()
+            .map(|what| format!("waiting for {what}"));
+        let mut reasons: Vec<_> = waiting.collect();
+        if let Some(error) = look.local_failed {
+            reasons.push(format!("cannot look at the local network: {error}"));
+        }
+        for place in look.places {
+            if self.open.iter().all(|door| door.place != place) {
+                match self.open_at(place) {
+                    Ok(door) => self.open.push(Arc::new(door)),
+                    Err(error) => reasons.push(error.to_string()),
+                }
+            }
+        }
+        reasons
+    }
+
+    fn open_at(&self, place: Place) -> io::Result<Door> {
+        let address = SocketAddr::new(place.ip, self.port);
+        let refused = |error| io::Error::other(format!("cannot listen at {address}: {error}"));
+        let listener = access::bind(&place, self.port, Type::STREAM).map_err(refused)?;
+        listener.listen(BACKLOG)?;
+        listener.set_nonblocking(true)?;
+        let mut listener = TcpListener::from_std(listener.into());
+        let registry = self.callers.registry();
+        registry.register(&mut listener, CALLERS, Interest::READABLE)?;
+        let udp = access::bind(&place, self.port, Type::DGRAM).map_err(refused)?;
+        udp.set_nonblocking(true)?;
+        let mut udp = UdpSocket::from_std(udp.into());
+        self.packets
+            .register(&mut udp, PACKETS, Interest::READABLE)?;
+        eprintln!("direct: waiting for a viewer at {address}");
+        Ok(Door {
+            place,
+            listener,
+            address: udp.local_addr()?,
+            udp,
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// Takes one connection after another, from each door in turn, until it is time
+    /// to look at the networks again.
+    fn take_connections(&mut self, until: Instant) {
+        use io::ErrorKind::{Interrupted, WouldBlock};
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            let mut is_quiet = true;
+            for door in &self.open {
+                match door.listener.accept() {
+                    Ok((stream, _)) => {
+                        is_quiet = false;
+                        self.welcome(stream.into(), door);
+                    }
+                    Err(error) if matches!(error.kind(), Interrupted | WouldBlock) => {}
+                    Err(error) => {
+                        // The connection still waits, as when no more files can be
+                        // open, so the next try would fail at once.
+                        eprintln!("direct: cannot take a connection: {error}");
+                        thread::sleep(RETRY);
+                    }
+                }
+            }
+            if is_quiet {
+                // It tells only of what comes after a look that found nothing.
+                let mut events = Events::with_capacity(1);
+                let _ = self.callers.poll(&mut events, Some(left));
+            }
+        }
+    }
+
+    /// Has a thread greet whoever this is, and hands it over if it becomes a viewer.
+    /// Without one of its own, a connection that says nothing, as a browser opens
+    /// ahead of time, would hold up the viewers after it.
+    fn welcome(&self, stream: TcpStream, door: &Arc<Door>) {
+        // The one of the house counts for none.
+        if Arc::strong_count(&self.house.admission) > MOST_NEWCOMERS {
+            eprintln!("direct: refused a connection: {MOST_NEWCOMERS} others wait already");
+            return;
+        }
+        let house = self.house.clone();
+        let (viewers, waker) = (self.viewers.clone(), self.waker.clone());
         let admission = house.admission.clone();
         // Whoever has not made an offer yet does not keep a closed door's port.
         let way_in = Arc::downgrade(door);
@@ -387,21 +411,8 @@ fn accept(door: &Arc<Door>, mut callers: Poll, hall: &Hall) {
     }
 }
 
-/// Waits for the next connection, until it is time to look for a shutdown.
-fn next_connection(listener: &TcpListener, callers: &mut Poll) -> io::Result<TcpStream> {
-    // `callers` tells only of what comes after a look that found nothing.
-    let (stream, _) = match listener.accept() {
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            callers.poll(&mut Events::with_capacity(1), Some(SHUTDOWN_POLL))?;
-            listener.accept()?
-        }
-        accepted => accepted?,
-    };
-    Ok(stream.into())
-}
-
 /// Passes on a connection from a computer that may connect, and its address.
-fn admit(stream: TcpStream, place: &access::Place) -> Result<(Line, IpAddr), Box<dyn Error>> {
+fn admit(stream: TcpStream, place: &Place) -> Result<(Line, IpAddr), Box<dyn Error>> {
     let peer = stream.peer_addr()?.ip();
     if !place.takes(peer)? {
         return Err(format!("{peer} is not another computer of that network").into());

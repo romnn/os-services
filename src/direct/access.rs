@@ -112,62 +112,83 @@ fn in_one_subnet(own: IpAddr, peer: IpAddr, prefix: u8) -> bool {
     differ.leading_zeros() >= u32::from(prefix)
 }
 
-/// The place at this one address, which [`may_listen_on`] allows.
-pub fn place_at(ip: IpAddr) -> io::Result<Place> {
-    if ip.is_loopback() {
+/// What one look at the networks of this computer found. A look that failed is none,
+/// and says nothing about whether a network is there.
+#[derive(Debug, Default)]
+pub struct Look {
+    pub places: Vec<Place>,
+    /// Why the local network could not be looked at, if that is so.
+    pub local_failed: Option<io::Error>,
+    /// The networks that are wanted and not there.
+    pub missing: Vec<&'static str>,
+}
+
+const TAILSCALE: &str = "Tailscale";
+const LOCAL: &str = "the local network";
+
+impl Look {
+    /// Whether nobody gets to this place any more.
+    pub fn is_gone(&self, place: &Place) -> bool {
+        let unknown = self.local_failed.is_some() && matches!(place.network, Network::Local { .. });
+        !unknown && !self.places.contains(place)
+    }
+
+    fn new(tailnet: Option<Place>, local: Option<io::Result<Vec<Place>>>) -> Self {
+        let mut look = Self::default();
+        match local {
+            None => {}
+            Some(Ok(places)) if places.is_empty() => look.missing.push(LOCAL),
+            Some(Ok(places)) => look.places = places,
+            Some(Err(error)) => look.local_failed = Some(error),
+        }
+        // Whoever connects from the local network may have no Tailscale, and it is
+        // no fault then that it is missing.
+        if tailnet.is_none() && look.places.is_empty() {
+            look.missing.push(TAILSCALE);
+        }
+        look.places.extend(tailnet);
+        look
+    }
+}
+
+/// Looks for this one address, which [`may_listen_on`] allows.
+pub fn look_at(ip: IpAddr) -> io::Result<Look> {
+    let place = if ip.is_loopback() {
         let network = Network::Loopback;
-        return Ok(Place { ip, network });
-    }
-    in_the_tailnet(&get_if_addrs()?, |own| own == ip)
+        Some(Place { ip, network })
+    } else {
+        in_the_tailnet(&get_if_addrs()?, |own| own == ip)
+    };
+    Ok(Look::new(place, None))
 }
 
-/// The place in the tailnet, and those in the `local_network` if the user wants
-/// them. For what is not there, it says why. None of them depends on another one.
-pub fn places(local_network: bool) -> Vec<io::Result<Place>> {
-    let addresses = match get_if_addrs() {
-        Ok(addresses) => addresses,
-        Err(error) => return vec![Err(error)],
-    };
-    let tailnet = in_the_tailnet(&addresses, |_| true);
-    if !local_network {
-        return vec![tailnet];
-    }
-    let local = match platform::default_routes() {
-        Ok(has_one) => in_local_networks(&addresses, has_one),
-        Err(error) => vec![Err(error)],
-    };
-    in_both(tailnet, local)
-}
-
-/// Whoever connects from the local network may have no Tailscale, and it is no
-/// fault then that it is missing.
-fn in_both(tailnet: io::Result<Place>, local: Vec<io::Result<Place>>) -> Vec<io::Result<Place>> {
-    let mut places = local;
-    if tailnet.is_ok() || places.iter().all(Result::is_err) {
-        places.push(tailnet);
-    }
-    places
+/// Looks for the place in the tailnet, and for those in the `local_network` if the
+/// user wants them.
+pub fn look(local_network: bool) -> io::Result<Look> {
+    let addresses = get_if_addrs()?;
+    let local = local_network.then(|| {
+        let has_default_route = platform::default_routes()?;
+        Ok(in_local_networks(&addresses, has_default_route))
+    });
+    Ok(Look::new(in_the_tailnet(&addresses, |_| true), local))
 }
 
 fn in_the_tailnet(
     addresses: &[if_addrs::Interface],
     is_wanted: impl Fn(IpAddr) -> bool,
-) -> io::Result<Place> {
-    let waiting = || io::Error::other("waiting for Tailscale");
+) -> Option<Place> {
     // The system's list has an entry for each address of an interface.
-    let tailscale = addresses.iter().find(|own| platform::is_tailscale(own));
-    let name = &tailscale.ok_or_else(waiting)?.name;
+    let tailscale = addresses.iter().find(|own| platform::is_tailscale(own))?;
     let own = addresses
         .iter()
-        .filter(|own| own.name == *name && in_tailnet(own.ip()) && is_wanted(own.ip()))
+        .filter(|own| own.name == tailscale.name && in_tailnet(own.ip()) && is_wanted(own.ip()))
         // People know the IPv4 address.
-        .min_by_key(|own| own.ip().is_ipv6())
-        .ok_or_else(waiting)?;
+        .min_by_key(|own| own.ip().is_ipv6())?;
     let interface = Interface {
-        name: name.clone(),
-        number: own.index.ok_or_else(waiting)?,
+        name: own.name.clone(),
+        number: own.index?,
     };
-    Ok(Place {
+    Some(Place {
         ip: own.ip(),
         network: Network::Tailnet(interface),
     })
@@ -179,7 +200,7 @@ fn in_the_tailnet(
 fn in_local_networks(
     addresses: &[if_addrs::Interface],
     has_default_route: impl Fn(&if_addrs::Interface) -> bool,
-) -> Vec<io::Result<Place>> {
+) -> Vec<Place> {
     let places = addresses.iter().filter_map(|own| match own.addr {
         IfAddr::V4(Ifv4Addr { ip, prefixlen, .. })
             if ip.is_private()
@@ -188,18 +209,14 @@ fn in_local_networks(
                 && !own.is_p2p()
                 && has_default_route(own) =>
         {
-            Some(Ok(Place {
+            Some(Place {
                 ip: ip.into(),
                 network: Network::Local { prefix: prefixlen },
-            }))
+            })
         }
         _ => None,
     });
-    let places: Vec<_> = places.collect();
-    if places.is_empty() {
-        return vec![Err(io::Error::other("waiting for the local network"))];
-    }
-    places
+    places.collect()
 }
 
 /// Binds a socket for the place.
@@ -272,10 +289,12 @@ mod tests {
     #[test]
     fn every_loopback_address_is_there() {
         for there in ["127.0.0.1", "127.0.0.2", "::1"] {
-            assert_eq!(place_at(ip(there)).unwrap().ip, ip(there));
+            assert_eq!(look_at(ip(there)).unwrap().places[0].ip, ip(there));
         }
         // An address that no tailnet gives to this computer.
-        assert!(place_at(ip("100.127.255.254")).is_err());
+        let look = look_at(ip("100.127.255.254")).unwrap();
+        assert!(look.places.is_empty());
+        assert_eq!(look.missing, [TAILSCALE]);
     }
 
     fn at(address: &str, network: Network) -> Place {
@@ -284,11 +303,14 @@ mod tests {
     }
 
     #[test]
-    fn takes_only_other_computers_of_the_network() {
-        let here = place_at(ip("127.0.0.1")).unwrap();
+    fn a_loopback_address_is_for_this_computer_alone() {
+        let here = at("127.0.0.1", Network::Loopback);
         assert!(here.takes(ip("127.0.0.1")).unwrap());
         assert!(!here.takes(ip("192.168.1.2")).unwrap());
+    }
 
+    #[test]
+    fn a_subnet_is_as_large_as_its_prefix_says() {
         for (prefix, inside, outside) in [
             (
                 23,
@@ -306,32 +328,30 @@ mod tests {
                 ["192.168.4.128", "192.168.5.1"],
             ),
         ] {
-            let place = at("192.168.4.20", Network::Local { prefix });
+            let is_inside = |peer| in_one_subnet(ip("192.168.4.20"), ip(peer), prefix);
             for peer in inside {
-                assert!(place.takes(ip(peer)).unwrap(), "{peer} in /{prefix}");
-                let mapped = format!("::ffff:{peer}");
-                assert!(place.takes(ip(&mapped)).unwrap(), "{mapped} in /{prefix}");
+                assert!(is_inside(peer), "{peer} in /{prefix}");
             }
             // The last ones are a container, the tailnet, and the internet.
-            for peer in outside.into_iter().chain([
-                "172.17.0.2",
-                "100.64.0.2",
-                "203.0.113.7",
-                "fe80::1",
-                "127.0.0.1",
-            ]) {
-                assert!(!place.takes(ip(peer)).unwrap(), "{peer} in /{prefix}");
+            let elsewhere = ["172.17.0.2", "100.64.0.2", "203.0.113.7", "fe80::1"];
+            for peer in outside.into_iter().chain(elsewhere) {
+                assert!(!is_inside(peer), "{peer} in /{prefix}");
             }
         }
     }
 
+    /// None of these belongs to anybody, this computer included.
+    #[test]
+    fn takes_only_callers_from_the_subnet() {
+        let place = at("192.0.2.20", Network::Local { prefix: 24 });
+        assert!(place.takes(ip("192.0.2.9")).unwrap());
+        assert!(place.takes(ip("::ffff:192.0.2.9")).unwrap());
+        assert!(!place.takes(ip("198.51.100.9")).unwrap());
+    }
+
     #[test]
     fn takes_only_the_tailnet_at_its_address() {
-        let interface = Interface {
-            name: "tailscale0".into(),
-            number: 1,
-        };
-        let place = at("100.64.0.1", Network::Tailnet(interface));
+        let place = tailnet();
         for peer in ["192.168.1.2", "100.128.0.1", "203.0.113.7", "127.0.0.1"] {
             assert!(!place.takes(ip(peer)).unwrap(), "{peer}");
         }
@@ -392,7 +412,6 @@ mod tests {
             unplugged,
         ];
         let places = in_local_networks(&addresses, |own| own.name != "docker");
-        let places: Vec<_> = places.into_iter().map(Result::unwrap).collect();
         let local = |address, prefix| at(address, Network::Local { prefix });
         assert_eq!(
             places,
@@ -402,26 +421,43 @@ mod tests {
                 local("10.1.2.3", 8)
             ]
         );
-        let [Err(waiting)] = &in_local_networks(&addresses, |_| false)[..] else {
-            panic!("a place without a router");
+        assert!(in_local_networks(&addresses, |_| false).is_empty());
+    }
+
+    fn local() -> Place {
+        at("192.168.4.20", Network::Local { prefix: 24 })
+    }
+
+    fn tailnet() -> Place {
+        let interface = Interface {
+            name: "tailscale0".into(),
+            number: 1,
         };
-        assert_eq!(waiting.to_string(), "waiting for the local network");
+        at("100.64.0.1", Network::Tailnet(interface))
     }
 
     #[test]
     fn tailscale_is_not_missed_where_the_local_network_is() {
-        let local = || Ok(at("192.168.4.20", Network::Local { prefix: 24 }));
-        let tailnet = || place_at(ip("127.0.0.1"));
-        let missing = || Err(io::Error::other("missing"));
-        for (places, there, reasons) in [
-            (in_both(missing(), vec![local()]), 1, 0),
-            (in_both(tailnet(), vec![local()]), 2, 0),
-            (in_both(tailnet(), vec![missing()]), 1, 1),
-            (in_both(missing(), vec![missing()]), 0, 2),
+        for (tailnet, local, missing) in [
+            (None, Some(vec![local()]), &[][..]),
+            (Some(tailnet()), Some(vec![local()]), &[]),
+            (Some(tailnet()), Some(vec![]), &[LOCAL]),
+            (None, Some(vec![]), &[LOCAL, TAILSCALE]),
+            (None, None, &[TAILSCALE]),
         ] {
-            assert_eq!(places.iter().flatten().count(), there, "{places:?}");
-            assert_eq!(places.len() - there, reasons, "{places:?}");
+            assert_eq!(Look::new(tailnet, local.map(Ok)).missing, missing);
         }
+    }
+
+    #[test]
+    fn a_place_is_gone_only_when_somebody_could_look() {
+        let failed = || Some(Err(io::Error::other("no memory")));
+        let look = Look::new(None, failed());
+        assert!(!look.is_gone(&local()));
+        assert!(look.is_gone(&tailnet()));
+        assert!(!Look::new(Some(tailnet()), failed()).is_gone(&tailnet()));
+        assert!(Look::new(Some(tailnet()), Some(Ok(vec![]))).is_gone(&local()));
+        assert!(!Look::new(None, Some(Ok(vec![local()]))).is_gone(&local()));
     }
 
     /// The system's own answer: a loopback interface leads to no router.

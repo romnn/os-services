@@ -3,12 +3,14 @@
 //! it. With userspace networking there is none, and the service waits for one.
 
 use super::{in_tailnet, Interface};
-use socket2::{Domain, Socket, Type};
-use std::{
-    io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    num::NonZeroU32,
+use core_foundation::{
+    base::{CFType, TCFType as _},
+    dictionary::CFDictionary,
+    string::CFString,
 };
+use socket2::Socket;
+use std::{io, net::IpAddr, num::NonZeroU32};
+use system_configuration::dynamic_store::SCDynamicStoreBuilder;
 
 /// Whether this address is one that tells Tailscale's interface.
 pub fn is_tailscale(own: &if_addrs::Interface) -> bool {
@@ -35,24 +37,44 @@ pub fn keep_to(socket: &Socket, interface: &Interface, ip: IpAddr) -> io::Result
     }
 }
 
-/// Tells whether an interface has a default route.
+/// Tells whether an interface has a default route. macOS also makes one for those of
+/// virtual machines, which leads nowhere, so what counts is that the network has a
+/// router.
 pub fn default_routes() -> io::Result<impl Fn(&if_addrs::Interface) -> bool> {
-    Ok(|own: &if_addrs::Interface| leads_out(own).is_ok())
+    let unknown = || io::Error::other("macOS does not say which networks have a router");
+    let interfaces = with_a_router().ok_or_else(unknown)?;
+    Ok(move |own: &if_addrs::Interface| interfaces.contains(&own.name))
 }
 
-/// Fails when nothing leads through this interface to an address elsewhere. That one
-/// belongs to nobody, and connecting a UDP socket sends nothing.
-fn leads_out(own: &if_addrs::Interface) -> io::Result<()> {
-    let elsewhere = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 9));
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
-    socket.bind_device_by_index_v4(own.index.and_then(NonZeroU32::new))?;
-    socket.connect(&elsewhere.into())
+/// The names of the interfaces of all networks that have a router now.
+fn with_a_router() -> Option<Vec<String>> {
+    let store = SCDynamicStoreBuilder::<()>::new("ipkvm-os-services").build()?;
+    let networks = store.get_keys("State:/Network/Service/.*/IPv4")?;
+    let interface = |network: &CFString| {
+        // It can have gone since the look at the keys.
+        let network = store.get(network.clone())?;
+        let network: CFDictionary = network.downcast_into()?;
+        text(&network, "Router")?;
+        text(&network, "InterfaceName")
+    };
+    Some(networks.iter().filter_map(|key| interface(&key)).collect())
+}
+
+fn text(dictionary: &CFDictionary, name: &'static str) -> Option<String> {
+    let name = CFString::from_static_string(name);
+    let value = dictionary.find(name.as_CFTypeRef())?;
+    // SAFETY: the values of a property list are objects of Core Foundation, and the
+    // dictionary holds this one until the wrapper does too.
+    let value = unsafe { CFType::wrap_under_get_rule(*value) };
+    Some(value.downcast::<CFString>()?.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use if_addrs::get_if_addrs;
+    use socket2::{Domain, Type};
+    use std::net::SocketAddr;
 
     #[test]
     fn only_the_interface_of_tailscale_counts() {

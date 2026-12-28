@@ -17,18 +17,19 @@ pub fn keep_to(socket: &Socket, interface: &Interface, _ip: IpAddr) -> io::Resul
 /// Tells whether an interface has a default route. The main table has those of the
 /// networks, whatever a VPN sets in a table of its own.
 pub fn default_routes() -> io::Result<impl Fn(&if_addrs::Interface) -> bool> {
-    let table = fs::read_to_string("/proc/net/route")?;
-    Ok(move |own: &if_addrs::Interface| has_default_route(&table, &own.name))
+    let interfaces = with_a_default_route(&fs::read_to_string("/proc/net/route")?);
+    Ok(move |own: &if_addrs::Interface| interfaces.contains(&own.name))
 }
 
 /// A line has the interface, the destination and, as the eighth field, its mask.
-fn has_default_route(table: &str, interface: &str) -> bool {
-    table.lines().any(|line| {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        fields.first() == Some(&interface)
-            && fields.get(1) == Some(&"00000000")
-            && fields.get(7) == Some(&"00000000")
-    })
+fn with_a_default_route(table: &str) -> Vec<String> {
+    let interface = |line: &str| {
+        let mut fields = line.split_whitespace();
+        let (interface, destination) = (fields.next()?, fields.next()?);
+        let is_default = destination == "00000000" && fields.nth(5)? == "00000000";
+        is_default.then(|| interface.to_owned())
+    };
+    table.lines().filter_map(interface).collect()
 }
 
 #[cfg(test)]
@@ -45,15 +46,7 @@ eth0\t0004A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
 tun0\t00000000\t0100080A\t0003\t0\t0\t0\t00000080\t0\t0\t0
 docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
 ";
-        for (interface, has_one) in [
-            ("eth0", true),
-            ("wlan0", true),
-            // Half of the internet, as some VPNs have it.
-            ("tun0", false),
-            ("docker0", false),
-            ("eth", false),
-        ] {
-            assert_eq!(has_default_route(table, interface), has_one, "{interface}");
-        }
+        // `tun0` has half of the internet, as some VPNs do it.
+        assert_eq!(with_a_default_route(table), ["eth0", "wlan0"]);
     }
 }

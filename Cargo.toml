@@ -142,6 +142,8 @@ core-graphics = { version = "0.25", features = ["highsierra"] }
 # framework.
 core-foundation = "0.10"
 security-framework = "3"
+# Which networks have a router.
+system-configuration = "0.8"
 objc2 = { version = "0.6.4", default-features = false, features = ["std"] }
 # How the user set the keyboard and the mouse, for a viewer's input. arboard
 # uses the same crate.

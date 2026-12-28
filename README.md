@@ -20,7 +20,7 @@ IP-KVM OS Services is a small program for a computer with Linux, macOS or Window
 
 There are two ways to use it, and you need only one:
 
-- **Directly, over [Tailscale](https://tailscale.com).** You need no other device: [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) on your computer shows the other one. This is what this fork adds to [the original](https://github.com/jetkvm/os-services).
+- **Directly, over [Tailscale](https://tailscale.com).** You need no other device: [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) on your computer shows the other one. At home, it also [works without Tailscale](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/local-network/). This is what this fork adds to [the original](https://github.com/jetkvm/os-services).
 - **Behind a [JetKVM](https://jetkvm.com),** a small device that is plugged into the computer. The program gives it what its hardware cannot: the picture in up to 3840x2160, a shared clipboard, files, a terminal, and the windows and controls on the screen as text.
 
 <p align="center">
@@ -56,7 +56,7 @@ Not for:
 
 ## Connect directly
 
-OS Services lets in only the viewers that you paired with it, each of them once, with a code. Whoever is in can do nearly all that you can do at that computer, so pair only your own devices. [Who can connect](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/) has the details.
+OS Services lets in only the viewers that you paired with it, each of them once, with a code. Whoever is in can do nearly all that you can do at that computer, so pair only devices of people whom you would let sit at it. [Who can connect](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/) has the details.
 
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network. On your computer, install the viewer, with `brew install romnn/tap/jetkvm-desktop` or [without Homebrew](https://romnn.github.io/jetkvm-desktop-rs/docs/getting-started/install/).
 
@@ -111,7 +111,7 @@ OS Services lets in only the viewers that you paired with it, each of them once,
 
    Tailscale's app shows the name, and `tailscale status` lists it. Without a name, the viewer lists what it finds in your networks: choose the other computer under **Found**.
 
-On the other computer, `ipkvm-os-services --list-viewers` shows who may connect, and `--forget-viewer` with a name removes one.
+[See and remove viewers](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/#see-and-remove-viewers) shows who may connect, and how to take that back.
 
 [Connect directly](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/) has the details, and [Troubleshooting](https://romnn.github.io/jetkvm-desktop-rs/docs/help/troubleshooting/) what to do if there is no picture.
 

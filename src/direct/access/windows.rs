@@ -105,7 +105,7 @@ fn ignore_lost_peers(socket: &Socket) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::direct::access::{bind, place_at};
+    use crate::direct::access::{bind, look_at};
     use if_addrs::get_if_addrs;
     use std::{net::UdpSocket, time::Duration};
 
@@ -125,7 +125,10 @@ mod tests {
 
     #[test]
     fn nobody_else_gets_the_port() {
-        let here = place_at("127.0.0.1".parse().unwrap()).unwrap();
+        let here = look_at("127.0.0.1".parse().unwrap())
+            .unwrap()
+            .places
+            .remove(0);
         for kind in [Type::STREAM, Type::DGRAM] {
             let first = bind(&here, 0, kind).unwrap();
             let address = first.local_addr().unwrap();
@@ -137,7 +140,10 @@ mod tests {
 
     #[test]
     fn a_peer_that_left_does_not_end_the_receiving() {
-        let here = place_at("127.0.0.1".parse().unwrap()).unwrap();
+        let here = look_at("127.0.0.1".parse().unwrap())
+            .unwrap()
+            .places
+            .remove(0);
         let socket = UdpSocket::from(bind(&here, 0, Type::DGRAM).unwrap());
         let patience = Some(Duration::from_secs(5));
         socket.set_read_timeout(patience).unwrap();
