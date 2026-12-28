@@ -1021,7 +1021,7 @@ fn is_open(address: SocketAddr) -> bool {
     TcpStream::connect(address).is_ok()
 }
 
-fn until(is_so: impl Fn() -> bool) {
+fn until(mut is_so: impl FnMut() -> bool) {
     let until = Instant::now() + PATIENCE;
     while !is_so() {
         assert!(Instant::now() < until, "it does not come to that");
@@ -1121,8 +1121,13 @@ fn nobody_gets_in_from_an_address_that_is_not_taken() {
 fn too_many_in_one_network_leave_room_in_another_one() {
     with_networks(&[HERE, OTHER], |service, _| {
         let other = SocketAddr::new(OTHER.parse().unwrap(), service.address.port());
-        until(|| is_open(other));
-        let _waiting: Vec<_> = (0..MOST_NEWCOMERS).map(|_| open(other)).collect();
+        // The connection that finds the door open is the first of those that wait.
+        let mut first = None;
+        until(|| {
+            first = TcpStream::connect(other).ok();
+            first.is_some()
+        });
+        let _others: Vec<_> = (1..MOST_NEWCOMERS).map(|_| open(other)).collect();
         assert!(upgrade(other).is_none());
         let laptop = service.knows("laptop");
         assert!(Client::connect(service, &laptop).is_served());

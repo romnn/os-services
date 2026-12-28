@@ -356,17 +356,18 @@ mod tests {
         assert!(!place.takes(ip("198.51.100.9")).unwrap());
     }
 
-    /// The first ones belong to nobody, this computer included.
     #[test]
     fn takes_only_the_tailnet_at_its_address() {
-        for peer in ["192.0.2.9", "::ffff:192.0.2.9", "2001:db8::9"] {
-            assert!(!tailnet().takes(ip(peer)).unwrap(), "{peer}");
-        }
+        // Windows looks for the way to it, which every computer has. It is not the
+        // address of an interface, so only its network speaks against it.
+        assert!(!tailnet().takes(ip("127.0.0.2")).unwrap());
         for (peer, is_in) in [
             ("100.64.0.2", true),
             ("fd7a:115c:a1e0::2", true),
             ("100.128.0.1", false),
             ("192.168.1.2", false),
+            ("::ffff:192.0.2.9", false),
+            ("2001:db8::9", false),
         ] {
             assert_eq!(in_tailnet(ip(peer)), is_in, "{peer}");
         }
