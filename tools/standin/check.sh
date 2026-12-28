@@ -225,6 +225,7 @@ end() {
     "$service" --stop || true
     cp -R "$LOCALAPPDATA/IP-KVM OS Services/logs" "$work" || true
   fi
+  rm -f "$settings"
   # shellcheck disable=SC2046 # Each process is an argument.
   kill $(jobs -p) 2> /dev/null || true
   await ended && return
@@ -246,7 +247,7 @@ attach
 hear '^session closed, reason 3$'
 step
 "$service" --approve-kvm "$fingerprint" > /dev/null
-hear '^info .*'
+hear '^shell offered, flags 0$'
 ask run true
 hear '^shell opened, status 1$'
 forget
@@ -258,6 +259,7 @@ echo 'allow-terminal = true' > "$settings"
 "$service" --approve-kvm "$fingerprint" > /dev/null
 hear '^info .*'
 offered=${BASH_REMATCH[0]}
+hear '^shell offered, flags 1$'
 # The KVM turns the video on only after the computer turned it off.
 hear '^video on=false '
 echo "ok: the session opens once its KVM is approved"

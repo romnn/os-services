@@ -44,11 +44,12 @@ var (
 	clipboardStatus       = messageID{2, 5}
 	clipboardConfig       = messageID{2, 7}
 
-	terminalOpen   = messageID{3, 2}
-	terminalOpened = messageID{3, 3}
-	terminalInput  = messageID{3, 4}
-	terminalOutput = messageID{3, 5}
-	terminalExited = messageID{3, 8}
+	terminalCapabilities = messageID{3, 1}
+	terminalOpen         = messageID{3, 2}
+	terminalOpened       = messageID{3, 3}
+	terminalInput        = messageID{3, 4}
+	terminalOutput       = messageID{3, 5}
+	terminalExited       = messageID{3, 8}
 
 	fileDrop   = messageID{4, 2}
 	fileReady  = messageID{4, 3}
@@ -205,6 +206,8 @@ func (k *kvm) handle(id messageID, payload []byte) {
 	case clipboardContent:
 		report("clipboard status %d text %q", payload[4], payload[8:])
 
+	case terminalCapabilities:
+		report("shell offered, flags %d", number(0))
 	case terminalOpened:
 		report("shell opened, status %d", payload[4])
 		k.sendMessage(terminalInput, number(0), k.command+"\r")
