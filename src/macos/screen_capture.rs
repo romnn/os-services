@@ -2,7 +2,7 @@
 //! display, as NV12 frames at the configured size with the pointer drawn in,
 //! and the sound of the whole Mac.
 
-use crate::video::nv12::Nv12Layout;
+use crate::video::{clock::now_us, nv12::Nv12Layout};
 use std::{
     ffi::{c_char, c_void, CStr},
     io, ptr, slice,
@@ -37,6 +37,7 @@ extern "C" {
         uv_offset: usize,
         uv_stride: usize,
     ) -> i32;
+    fn guest_capture_shown_us(frame: *mut c_void) -> u64;
     fn guest_sound_samples(
         sound: *mut c_void,
         samples: *mut *const f32,
@@ -131,25 +132,36 @@ impl Drop for Captured {
 }
 
 /// A stream of one display.
-pub struct ScreenCapture(Stream);
+pub struct ScreenCapture {
+    stream: Stream,
+    started_us: u64,
+}
 
 impl ScreenCapture {
     pub fn start(display_id: u32, width: usize, height: usize, fps: u64) -> io::Result<Self> {
-        Stream::start(|error, error_length| unsafe {
+        let started_us = now_us();
+        let stream = Stream::start(|error, error_length| unsafe {
             guest_capture_start(display_id, width, height, fps as i32, error, error_length)
-        })
-        .map(Self)
+        })?;
+        Ok(Self { stream, started_us })
     }
 
     /// Consume the handle once. The stop may complete in a later USB session.
     pub fn stop(mut self) -> mpsc::Receiver<bool> {
-        self.0.begin_stop()
+        self.stream.begin_stop()
     }
 
     /// The newest frame, waiting up to `timeout` for one.
     pub fn next(&mut self, timeout: Duration) -> Next {
-        match self.0.next(timeout) {
-            Ok(Some(frame)) => Next::Frame(Frame(frame)),
+        match self.stream.next(timeout) {
+            Ok(Some(captured)) => {
+                // SAFETY: this only reads the frame, which `captured` keeps.
+                let shown_us = unsafe { guest_capture_shown_us(captured.buffer) };
+                // The first one can be of a screen that has stood still for long,
+                // and counts from the start.
+                let shown_us = (shown_us > 0).then_some(shown_us.max(self.started_us));
+                Next::Frame(Frame { captured, shown_us })
+            }
             Ok(None) => Next::Idle,
             Err(reason) => Next::Stopped(reason),
         }
@@ -166,8 +178,13 @@ pub enum Next {
     Stopped(String),
 }
 
-/// A captured frame, which is a pixel buffer.
-pub struct Frame(Captured);
+/// A captured frame, which is a sample buffer.
+pub struct Frame {
+    captured: Captured,
+    /// When the display showed it, on the clock of `video::clock`, if
+    /// ScreenCaptureKit says so.
+    pub shown_us: Option<u64>,
+}
 
 impl Frame {
     /// Writes the frame into `nv12` with `layout`.
@@ -175,7 +192,7 @@ impl Frame {
         nv12.resize(layout.buffer_len(), 0);
         let copied = unsafe {
             guest_capture_copy(
-                self.0.buffer,
+                self.captured.buffer,
                 nv12.as_mut_ptr(),
                 nv12.len(),
                 layout.width,

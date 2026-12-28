@@ -6,6 +6,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <mach/mach_time.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -64,8 +65,7 @@ static void set_error(char *error, size_t length, NSString *text) {
     NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
     NSNumber *status = info[SCStreamFrameInfoStatus];
     if (status == nil || status.integerValue != SCFrameStatusComplete) return;
-    CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (pixels) [self keep:(__bridge id)pixels atMost:1];
+    if (CMSampleBufferGetImageBuffer(sampleBuffer)) [self keep:(__bridge id)sampleBuffer atMost:1];
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
@@ -220,9 +220,8 @@ void *guest_sound_start(char *error, size_t error_length) {
 }
 
 // The newest complete frame, or the next buffer of the sound, waiting up to
-// timeout_ms for one. Returns a retained pixel buffer or sample buffer, or
-// NULL when nothing arrived; then *stopped is 1 and error holds the reason if
-// the stream ended.
+// timeout_ms for one. Returns a retained sample buffer, or NULL when nothing
+// arrived; then *stopped is 1 and error holds the reason if the stream ended.
 void *guest_capture_next(void *handle, int32_t timeout_ms, int32_t *stopped, char *error,
                          size_t error_length) {
     @autoreleasepool {
@@ -246,7 +245,7 @@ void *guest_capture_next(void *handle, int32_t timeout_ms, int32_t *stopped, cha
 // plane layout. Returns 0, or -1 when the frame is not width x height NV12.
 int32_t guest_capture_copy(void *frame, uint8_t *dst, size_t dst_length, size_t width,
                            size_t height, size_t y_stride, size_t uv_offset, size_t uv_stride) {
-    CVPixelBufferRef pixels = (CVPixelBufferRef)frame;
+    CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer((CMSampleBufferRef)frame);
     if (CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
         CVPixelBufferGetPlaneCount(pixels) != 2 ||
         CVPixelBufferGetWidthOfPlane(pixels, 0) < width ||
@@ -269,6 +268,17 @@ int32_t guest_capture_copy(void *frame, uint8_t *dst, size_t dst_length, size_t 
     }
     CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
     return 0;
+}
+
+// When the display showed a frame from guest_capture_next, in microseconds of
+// mach_absolute_time, or 0 if ScreenCaptureKit does not say.
+uint64_t guest_capture_shown_us(void *frame) {
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray((CMSampleBufferRef)frame, false);
+    NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+    NSNumber *shown = info[SCStreamFrameInfoDisplayTime];
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    return shown.unsignedLongLongValue * base.numer / base.denom / NSEC_PER_USEC;
 }
 
 // Points samples to the sound in a buffer from guest_capture_next, where it

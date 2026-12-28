@@ -85,6 +85,7 @@ impl Encoder {
     pub fn encode(
         &mut self,
         nv12: Option<&[u8]>,
+        shown_us: Option<u64>,
         keyframe: bool,
         pictures: &mut Vec<Picture>,
     ) -> Result<(), Failure> {
@@ -94,13 +95,15 @@ impl Encoder {
         // The encoders take no two pictures with the same time, which is in
         // milliseconds.
         self.last_us = now_us().max(self.last_us + 1_000);
-        let encoded = self.encoder.encode(nv12, self.last_us as i64 / 1_000);
+        let pts_ms = self.last_us as i64 / 1_000;
+        let encoded = self.encoder.encode(nv12, pts_ms);
         for packet in encoded.map_err(failed)? {
             let unit = self.encoder.unit(packet).map_err(failed)?;
             pictures.push(Picture {
                 data: unit.data,
                 keyframe: unit.idr,
                 captured_us: self.last_us,
+                shown_us,
             });
         }
         Ok(())

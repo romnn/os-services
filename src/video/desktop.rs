@@ -35,8 +35,9 @@ pub struct Target {
 
 /// What one read of a display got.
 pub enum Grab {
-    /// A new picture is in the NV12 buffer; converting it took `convert`.
-    Frame { convert: Duration },
+    /// A new picture is in the NV12 buffer. The screen showed it at `shown_us` on
+    /// the clock of `video::clock`, and converting it took `convert`.
+    Frame { shown_us: u64, convert: Duration },
     /// The desktop did not change.
     Unchanged,
     /// The desktop no longer has the size of the display.
@@ -149,8 +150,12 @@ impl Frame<'_> {
 
 /// What one pass of a capture got.
 pub enum Pass<'a> {
-    /// A new picture of the desktop.
-    Fresh { frame: Frame<'a>, convert: Duration },
+    /// A new picture of the desktop, with the times of its `Grab::Frame`.
+    Fresh {
+        frame: Frame<'a>,
+        shown_us: u64,
+        convert: Duration,
+    },
     /// The desktop did not change.
     /// None before the first picture.
     Unchanged(Option<Frame<'a>>),
@@ -269,7 +274,7 @@ impl<M: Monitor> Desktop<M> {
         let pointer_in_frame =
             matches!(&self.capture, Capture::Dxgi(dxgi) if dxgi.pointer_in_frame());
         match grab {
-            Grab::Frame { convert } => {
+            Grab::Frame { shown_us, convert } => {
                 let pixels = self.last.get_or_insert_default();
                 mem::swap(&mut pixels.nv12, &mut self.scratch);
                 pixels.pointer_in_frame = pointer_in_frame;
@@ -278,7 +283,11 @@ impl<M: Monitor> Desktop<M> {
                     layout: self.layout,
                     pixels,
                 };
-                Ok(Pass::Fresh { frame, convert })
+                Ok(Pass::Fresh {
+                    frame,
+                    shown_us,
+                    convert,
+                })
             }
             Grab::Unchanged => {
                 let (target, layout) = (&self.target, self.layout);
@@ -400,8 +409,10 @@ mod tests {
                 match answers.pop_front().expect("an answer for each read") {
                     Answer::Picture(shade) => {
                         nv12.fill(shade);
-                        let convert = Duration::ZERO;
-                        Ok(Grab::Frame { convert })
+                        Ok(Grab::Frame {
+                            shown_us: shade.into(),
+                            convert: Duration::ZERO,
+                        })
                     }
                     Answer::Unchanged => Ok(Grab::Unchanged),
                     Answer::Resized => Ok(Grab::Resized),
@@ -500,9 +511,15 @@ mod tests {
         });
         let target = desktop.target.clone();
         let got = match desktop.next(deadline)? {
-            Pass::Fresh { frame, convert } => {
+            Pass::Fresh {
+                frame,
+                shown_us,
+                convert,
+            } => {
                 assert_eq!(convert, Duration::ZERO);
-                Got::Fresh(shade(&frame, &target))
+                let shade = shade(&frame, &target);
+                assert_eq!(shown_us, u64::from(shade));
+                Got::Fresh(shade)
             }
             Pass::Unchanged(frame) => Got::Unchanged(frame.map(|frame| shade(&frame, &target))),
             Pass::Changed => Got::Changed,

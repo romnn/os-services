@@ -146,8 +146,13 @@ impl Source {
         let (capture_us, capture_wait) = frames.clock.pass(started);
         let idle = FrameJob::idle(capture_us, capture_wait);
         match pass {
-            Pass::Fresh { mut frame, convert } => {
+            Pass::Fresh {
+                mut frame,
+                shown_us,
+                convert,
+            } => {
                 worker.submit(FrameJob {
+                    shown_us: Some(shown_us),
                     nv12: Some(frames.fresh_frame(&mut frame, worker)?),
                     capture_wait: capture_wait.saturating_sub(convert),
                     convert,

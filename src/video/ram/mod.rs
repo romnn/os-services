@@ -22,6 +22,7 @@ pub use capture::Source;
 pub use encoder::{probe, EncoderCodecs, VideoEncoder};
 
 use super::{
+    clock::now_us,
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
     within_idr_holdoff, Configured, EncoderRequest, Pipeline, QualityTarget, FIRST_FRAME_TIMEOUT,
@@ -51,6 +52,9 @@ pub struct FrameJob {
     /// changed since the last one.
     pub nv12: Option<Vec<u8>>,
     pub capture_us: u64,
+    /// When the screen showed it, on the clock of `video::clock`, if that is
+    /// known. For a repeat, that is when it was found to show it still.
+    pub shown_us: Option<u64>,
     pub capture_wait: Duration,
     pub convert: Duration,
     /// False when the frame repeats the last capture: with the pointer
@@ -67,6 +71,7 @@ impl FrameJob {
         Self {
             nv12: None,
             capture_us,
+            shown_us: Some(now_us()),
             capture_wait,
             convert: Duration::ZERO,
             fresh: false,
@@ -287,7 +292,8 @@ impl RamPipeline {
             active.request_keyframe();
         }
         let started = Instant::now();
-        let packets = match active.encode(job.nv12.as_deref(), (job.capture_us / 1_000) as i64) {
+        let pts_ms = (job.capture_us / 1_000) as i64;
+        let packets = match active.encode(job.nv12.as_deref(), pts_ms) {
             Ok(packets) => packets,
             Err(err) => {
                 // The encoder failed, not the wire: video ends, the session
@@ -298,7 +304,8 @@ impl RamPipeline {
             }
         };
         let write_started = Instant::now();
-        let Ok((bytes, keyframe)) = active.write(packets, wire, job.capture_us) else {
+        let written = active.write(packets, wire, job.capture_us, job.shown_us);
+        let Ok((bytes, keyframe)) = written else {
             return;
         };
         if bytes == 0 {

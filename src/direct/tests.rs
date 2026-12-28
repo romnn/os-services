@@ -2,6 +2,7 @@
 //! control it do not run, so nothing of the computer is read or changed.
 
 use super::{microphone::Microphones, video::Stream, *};
+use crate::video::clock::now_us;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use jetkvm_desktop_pairing::{
     viewer::{self, Introduction, Occupied, Place, Proof},
@@ -332,6 +333,7 @@ impl Peer {
             waits: Some((sent, self.pending)),
             channels: HashMap::new(),
             told: Vec::new(),
+            pictures: Vec::new(),
         }
     }
 }
@@ -347,6 +349,7 @@ struct Client {
     channels: HashMap<String, ChannelId>,
     /// What it was told on the channel for calls.
     told: Vec<Value>,
+    pictures: Vec<Vec<u8>>,
 }
 
 impl Client {
@@ -392,6 +395,7 @@ impl Client {
                 {
                     self.told.push(serde_json::from_slice(&data.data).unwrap());
                 }
+                Output::Event(Event::MediaData(media)) => self.pictures.push(media.data.to_vec()),
                 Output::Event(_) => {}
             }
         };
@@ -1301,6 +1305,51 @@ fn a_viewer_learns_whether_its_input_can_bring_the_picture_back() {
         hears(json!("locked"), false, false);
         has_a_picture();
         hears(Value::Null, true, false);
+    });
+}
+
+/// The whole message, as the viewer has it after RTP, in front of the picture as it
+/// was.
+#[test]
+fn a_viewer_learns_how_long_a_picture_took() {
+    use crate::protocol::VideoCodec::{H264, H265};
+    const HEADS: [&str; 2] = ["0000000106051a", "000000014e01051a"];
+    const UUID: &str = "6b1e0f5d52a74c399d842fc671e83a95";
+    const EVERY_POSITION: &str = "8000ffff8000ffff";
+
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let capture = service.threads.streams.try_recv().unwrap();
+        let slices = [&[0, 0, 0, 1, 0x65, 0x88][..], &[0, 0, 0, 1, 0x26, 1, 0xaf]];
+        for ((codec, head), slice) in [H264, H265].into_iter().zip(HEADS).zip(slices) {
+            let began = video::Output::Began {
+                codec,
+                width: 1920,
+                height: 1080,
+                source: video::Source::numbered(1),
+            };
+            capture.output.send(Ok(began)).unwrap();
+            let shown_us = now_us() - 40_000;
+            let picture = video::Picture {
+                data: slice.to_vec(),
+                keyframe: true,
+                captured_us: now_us(),
+                shown_us: Some(shown_us),
+            };
+            let pictures = video::Output::Pictures(vec![picture]);
+            capture.output.send(Ok(pictures)).unwrap();
+            client.wait_until(|client| !client.pictures.is_empty());
+
+            let unit = client.pictures.remove(0);
+            let message = unit.strip_suffix(slice).expect("the picture as it was");
+            let (known, [high, low, 0x80]) = message.split_last_chunk().unwrap() else {
+                panic!("{message:?}");
+            };
+            let known: String = known.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(known, format!("{head}{UUID}{EVERY_POSITION}"));
+            let took_us = u64::from(u16::from_be_bytes([*high, *low]) & 0x7fff) * 100;
+            assert!((40_000..=now_us() - shown_us + 100).contains(&took_us));
+        }
     });
 }
 

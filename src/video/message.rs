@@ -1,0 +1,141 @@
+//! What a viewer learns with each picture, inside the video, so that a KVM
+//! passes it on without knowing it: which positions of the mouse reach the
+//! display, and how long the picture took here. PROTOCOL.md describes the
+//! message.
+
+use super::{annex_b::before_picture, clock::now_us};
+use crate::protocol::VideoCodec;
+
+/// Tells the message from other user data. Its value is random.
+const UUID: [u8; 16] = [
+    0x6b, 0x1e, 0x0f, 0x5d, 0x52, 0xa7, 0x4c, 0x39, 0x9d, 0x84, 0x2f, 0xc6, 0x71, 0xe8, 0x3a, 0x95,
+];
+/// The largest value of a field.
+const MOST: u16 = 0x7fff;
+
+/// The first and the last position of the KVM's mouse that reach the display,
+/// from left to right and from top to bottom.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Reach {
+    pub x: (u16, u16),
+    pub y: (u16, u16),
+}
+
+impl Reach {
+    /// Every position, for a display that is the whole desktop.
+    pub const ALL: Self = Self {
+        x: (0, MOST),
+        y: (0, MOST),
+    };
+}
+
+/// `unit` with the message in front of its picture, which the screen showed at
+/// `shown_us` on the clock of `video::clock` and which is sent now. None for one
+/// that has no picture.
+pub fn mark(
+    codec: VideoCodec,
+    unit: &[u8],
+    reach: Reach,
+    shown_us: Option<u64>,
+) -> Option<Vec<u8>> {
+    // For a moment that lies ahead, the time is unknown, and not zero.
+    let took_us = shown_us.and_then(|shown| now_us().checked_sub(shown));
+    insert(codec, unit, reach, took_us)
+}
+
+fn insert(codec: VideoCodec, unit: &[u8], reach: Reach, took_us: Option<u64>) -> Option<Vec<u8>> {
+    const USER_DATA_UNREGISTERED: u8 = 5;
+    // The encoder's own units before the picture stay the first ones: a
+    // delimiter and a buffering period have to be.
+    let (head, picture) = unit.split_at(before_picture(codec, unit)?);
+    let start = &[0, 0, 0, 1];
+    let header: &[u8] = match codec {
+        VideoCodec::H264 => &[0x06],
+        // A prefix SEI message of layer 0 and the lowest sub-layer.
+        VideoCodec::H265 => &[0x4e, 0x01],
+    };
+    let Reach { x, y } = reach;
+    let mut fields = vec![x.0, x.1, y.0, y.1];
+    // In tenths of a millisecond.
+    fields.extend(took_us.map(|took| ((took + 50) / 100).min(MOST.into()) as u16));
+    // The highest bit of each field is set, so that no two zero bytes follow
+    // each other, which would need emulation prevention.
+    let fields = fields.iter().map(|field| (field | 0x8000).to_be_bytes());
+    let fields: Vec<u8> = fields.flatten().collect();
+    let payload = &[USER_DATA_UNREGISTERED, (UUID.len() + fields.len()) as u8];
+    // Its stop bit ends the message.
+    let stop = &[0x80];
+    let parts = [head, start, header, payload, &UUID, &fields, stop, picture];
+    Some(parts.concat())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_message_comes_right_before_the_picture() {
+        let reach = Reach {
+            x: (0, 16383),
+            y: (0, 32767),
+        };
+        // The positions, then 7.4 ms.
+        let fields = [
+            0x80, 0x00, 0xbf, 0xff, 0x80, 0x00, 0xff, 0xff, 0x80, 74, 0x80,
+        ];
+        // A delimiter, a buffering period and a slice of H.264.
+        let head = [0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x06, 0x00, 0x01, 0x80];
+        let slice = [0, 0, 1, 0x65, 0x88];
+        let unit = [&head[..], &slice].concat();
+        let marked = insert(VideoCodec::H264, &unit, reach, Some(7_380));
+        let message = [&[0, 0, 0, 1, 0x06, 5, 26][..], &UUID, &fields].concat();
+        assert_eq!(marked, Some([&head[..], &message, &slice].concat()));
+
+        let slice = [0, 0, 0, 1, 0x26, 0x01, 0xaf];
+        let marked = insert(VideoCodec::H265, &slice, reach, None);
+        let head = [0, 0, 0, 1, 0x4e, 0x01, 5, 24];
+        let message = [&head[..], &UUID, &fields[..8], &[0x80]].concat();
+        assert_eq!(marked, Some([&message[..], &slice].concat()));
+
+        // Parameter sets alone.
+        let sets = [0, 0, 1, 0x67, 0x42];
+        assert_eq!(insert(VideoCodec::H264, &sets, reach, None), None);
+    }
+
+    /// A time that no field holds must not read as a short one.
+    #[test]
+    fn a_long_time_stays_a_long_one() {
+        for (took_us, field) in [
+            (0, [0x80, 0]),
+            (3_276_700, [0xff, 0xff]),
+            (u64::MAX / 2, [0xff, 0xff]),
+        ] {
+            let slice = [0, 0, 1, 0x65, 0x88];
+            let marked = insert(VideoCodec::H264, &slice, Reach::ALL, Some(took_us)).unwrap();
+            let (message, _) = marked.split_at(marked.len() - slice.len());
+            assert!(message.ends_with(&[field[0], field[1], 0x80]), "{took_us}");
+        }
+    }
+
+    /// The units that OpenH264 writes, with the message where a decoder takes it.
+    #[test]
+    fn the_message_fits_among_the_units_of_an_encoder() {
+        use crate::video::openh264::OpenH264;
+        use std::time::Instant;
+        use yuv::{YuvChromaSubsampling, YuvPlanarImageMut};
+
+        let mut encoder = OpenH264::new((320, 240), 60, 2_000).unwrap();
+        let picture = YuvPlanarImageMut::alloc(320, 240, YuvChromaSubsampling::Yuv420);
+        let picture = picture.to_fixed();
+        for (keyframe, kinds) in [(true, &[7, 8, 6, 5][..]), (false, &[6, 1])] {
+            let encoded = encoder.encode(&picture, false, keyframe, Instant::now());
+            let unit = encoded.unwrap().unwrap().data;
+            let marked = insert(VideoCodec::H264, unit, Reach::ALL, Some(5_000)).unwrap();
+            let starts = marked.windows(4).filter(|bytes| bytes[..3] == [0, 0, 1]);
+            let mut found: Vec<_> = starts.map(|bytes| bytes[3] & 0x1f).collect();
+            // One picture can have several slices.
+            found.dedup();
+            assert_eq!(found, kinds);
+        }
+    }
+}

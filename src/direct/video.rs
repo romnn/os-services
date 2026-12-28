@@ -77,6 +77,10 @@ pub struct Picture {
     pub data: Vec<u8>,
     pub keyframe: bool,
     pub captured_us: u64,
+    /// When the screen showed it, on the clock of `video::clock`: as the system
+    /// tells where it hands pictures over, and otherwise when the capture began to
+    /// read the screen. None for a picture that the system leaves out.
+    pub shown_us: Option<u64>,
 }
 
 /// An open capture of one display, and its encoder.
@@ -390,6 +394,7 @@ mod tests {
             data: vec![0],
             keyframe,
             captured_us: 0,
+            shown_us: None,
         }
     }
 
