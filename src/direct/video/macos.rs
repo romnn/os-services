@@ -1,6 +1,6 @@
 //! The picture of a Mac, through the capture and the encoder for a KVM:
-//! ScreenCaptureKit hands over each change of the screen with the pointer in
-//! it, and VideoToolbox encodes the newest.
+//! ScreenCaptureKit hands over each change of the screen, with the pointer in it
+//! unless the viewer draws that, and VideoToolbox encodes the newest.
 
 use super::{
     encoder::{failed, Encoder, REPEAT},
@@ -110,6 +110,10 @@ impl Capture for Screen {
     fn set_rate(&mut self, kbps: i32) -> bool {
         self.encoder.set_rate(kbps);
         true
+    }
+
+    fn draw_pointer(&mut self, drawn: bool) {
+        self.screen.draw_pointer(drawn);
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {

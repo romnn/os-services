@@ -2,10 +2,15 @@
 //
 //	mac facts               the size of the screen, and what macOS lets a program do
 //	mac window              shows a window in the middle of the screen that is red and
-//	                        blue in turn, and says what the keyboard and the mouse do
+//	                        blue in turn, and says what the keyboard and the mouse do;
+//	                        its standard input changes the pointer over it, and
+//	                        holds the color still
 //	mac pointer             where the pointer is, from 0 to 1 in both directions
-//	mac pictures file png   says the size of each picture of an H.265 stream and its
-//	                        color in the window, and saves the last one
+//	mac pictures file place png
+//	                        says the size of each picture of an H.265 stream and its
+//	                        color at this place, from 0 to 1 in both directions, and
+//	                        saves the last one
+//	mac shape png           the colors of the upper and the lower half of an image
 //	mac lock                locks the screen
 import AppKit
 import VideoToolbox
@@ -22,6 +27,7 @@ func facts() throws {
     guard let mode = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { throw Failure(text: "no display is on") }
     let facts: [String: Any] = [
         "size": "\(mode.pixelWidth)x\(mode.pixelHeight)",
+        "scale": Double(mode.pixelWidth) / Double(mode.width),
         "record the screen": CGPreflightScreenCaptureAccess(),
         "use the keyboard and the mouse": CGPreflightPostEventAccess(),
     ]
@@ -33,6 +39,40 @@ final class Window: NSWindow, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) { say("not focused") }
 }
 
+// Content is what the window has in it, and the pointer over it.
+final class Content: NSView {
+    var pointer = NSCursor.arrow
+    var isStill = false
+    override func resetCursorRects() { addCursorRect(bounds, cursor: pointer) }
+
+    // take does what a line of the standard input says.
+    func take(_ line: String) {
+        switch line {
+        case "own pointer": pointer = flag()
+        case "arrow": pointer = .arrow
+        case "hide the pointer": NSCursor.hide()
+        case "show the pointer": NSCursor.unhide()
+        case "still": isStill = true
+        case "blink": isStill = false
+        default: say("no such line: \(line)")
+        }
+        window?.invalidateCursorRects(for: self)
+    }
+}
+
+// flag is a pointer with green over white, which are no colors of the window.
+func flag() -> NSCursor {
+    let image = NSImage(size: NSSize(width: 40, height: 30), flipped: false) { rect in
+        let (lower, upper) = rect.divided(atDistance: rect.height / 2, from: .minYEdge)
+        NSColor.white.setFill()
+        lower.fill()
+        NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1).setFill()
+        upper.fill()
+        return true
+    }
+    return NSCursor(image: image, hotSpot: NSPoint(x: 5, y: 7))
+}
+
 func showWindow() {
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
@@ -42,7 +82,9 @@ func showWindow() {
         backing: .buffered, defer: false)
     window.level = .floating
     window.delegate = window
-    window.contentView?.wantsLayer = true
+    let content = Content()
+    window.contentView = content
+    content.wantsLayer = true
     let input: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .leftMouseUp]
     let monitor = NSEvent.addLocalMonitorForEvents(matching: input) { event in
         let names: [(NSEvent.ModifierFlags, String)] = [
@@ -61,8 +103,12 @@ func showWindow() {
     }
     var isRed = false
     let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+        if content.isStill { return }
         isRed.toggle()
         window.contentView?.layer?.backgroundColor = NSColor(srgbRed: isRed ? 1 : 0, green: 0, blue: isRed ? 0 : 1, alpha: 1).cgColor
+    }
+    Thread.detachNewThread {
+        while let line = readLine() { DispatchQueue.main.async { content.take(line) } }
     }
     window.makeKeyAndOrderFront(nil)
     app.activate(ignoringOtherApps: true)
@@ -132,7 +178,7 @@ func decode(_ unit: Data, _ format: CMVideoFormatDescription, _ session: VTDecom
     return picture
 }
 
-func pictures(_ path: String, _ png: String) throws {
+func pictures(_ path: String, _ place: Double, _ png: String) throws {
     var parameters: [Data] = []
     var open: (CMVideoFormatDescription, VTDecompressionSession)?
     var last: NSBitmapImageRep?
@@ -149,8 +195,8 @@ func pictures(_ path: String, _ png: String) throws {
             guard let (format, session) = open else { throw Failure(text: "the video begins without its parameters") }
             guard let image = try decode(unit, format, session) else { continue }
             let picture = NSBitmapImageRep(cgImage: image)
-            // Away from the middle, where the pointer clicks.
-            let color = picture.colorAt(x: picture.pixelsWide * 2 / 5, y: picture.pixelsHigh * 2 / 5)
+            let color = picture.colorAt(
+                x: Int(Double(picture.pixelsWide) * place), y: Int(Double(picture.pixelsHigh) * place))
             let (red, blue) = (color?.redComponent ?? 0, color?.blueComponent ?? 0)
             let name = red > 0.6 && blue < 0.4 ? "red" : blue > 0.6 && red < 0.4 ? "blue" : "neither"
             say("\(picture.pixelsWide)x\(picture.pixelsHigh) \(name)")
@@ -159,6 +205,19 @@ func pictures(_ path: String, _ png: String) throws {
         }
     }
     try last?.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: png))
+}
+
+// shape says the size of an image, and the colors of its two halves.
+func shape(_ png: String) throws {
+    guard let image = NSBitmapImageRep(data: try Data(contentsOf: URL(fileURLWithPath: png))) else {
+        throw Failure(text: "no image: \(png)")
+    }
+    let halves = [1, 3].map { quarter in
+        let color = image.colorAt(x: image.pixelsWide / 2, y: image.pixelsHigh * quarter / 4)
+        let parts = [color?.redComponent, color?.greenComponent, color?.blueComponent, color?.alphaComponent]
+        return parts.map { ($0 ?? 0) > 0.6 ? "1" : ($0 ?? 0) < 0.4 ? "0" : "?" }.joined()
+    }
+    say("\(image.pixelsWide)x\(image.pixelsHigh) \(halves.joined(separator: " "))")
 }
 
 // lock does what the item of the Apple menu does, for which there is no public
@@ -184,10 +243,13 @@ do {
     case "facts": try facts()
     case "window": showWindow()
     case "pointer": try pointer()
-    case "pictures" where arguments.count == 4: try pictures(arguments[2], arguments[3])
+    case "pictures" where arguments.count == 5:
+        guard let place = Double(arguments[3]) else { throw Failure(text: "no place: \(arguments[3])") }
+        try pictures(arguments[2], place, arguments[4])
+    case "shape" where arguments.count == 3: try shape(arguments[2])
     case "lock": try lock()
     case "windows" where arguments.count == 3: windows(of: arguments[2])
-    default: throw Failure(text: "usage: mac facts | window | pointer | pictures file png | lock | windows pid")
+    default: throw Failure(text: "usage: mac facts | window | pointer | pictures file place png | shape png | lock | windows pid")
     }
 } catch {
     FileHandle.standardError.write(Data("mac: \(error)\n".utf8))

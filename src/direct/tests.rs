@@ -149,6 +149,7 @@ struct Unheard {
     inputs: mpsc::Receiver<input::Session>,
     _clipboards: mpsc::Receiver<clipboard::Session>,
     _files: mpsc::Receiver<files::Session>,
+    pointers: mpsc::Receiver<pointer::Session>,
 }
 
 /// Serves those who arrive until the end, with the look at the lists as the only
@@ -166,6 +167,7 @@ fn serve_arrivals<'scope>(
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
     let (seats, taken) = mpsc::channel();
+    let (pointers, looks) = mpsc::channel();
     let threads = Threads {
         streams,
         inputs,
@@ -178,6 +180,7 @@ fn serve_arrivals<'scope>(
             sessions: mpsc::channel().0,
             is_available: || true,
         }),
+        pointers: Some(pointers),
         terminal: false,
         waker: waker.clone(),
     };
@@ -188,6 +191,7 @@ fn serve_arrivals<'scope>(
         inputs: entered,
         _clipboards: shared,
         _files: received,
+        pointers: looks,
     }
 }
 
@@ -1350,6 +1354,43 @@ fn a_viewer_learns_how_long_a_picture_took() {
             let took_us = u64::from(u16::from_be_bytes([*high, *low]) & 0x7fff) * 100;
             assert!((40_000..=now_us() - shown_us + 100).contains(&took_us));
         }
+    });
+}
+
+/// A viewer that draws the pointer gets pictures without it and hears what it looks
+/// like, until it wants it back in the pictures, as for a TV that shows them too.
+#[test]
+fn a_viewer_can_draw_the_pointer() {
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let capture = service.threads.streams.try_recv().unwrap();
+        let is_drawn = || {
+            let order = capture.orders.recv_timeout(PATIENCE).unwrap();
+            let pictures = video::Output::Pictures(Vec::new());
+            capture.output.send(Ok(pictures)).unwrap();
+            order.pointer
+        };
+        assert!(is_drawn());
+        let refused = client.call(1, "guestPointerSet", &json!({"drawn": 1}));
+        assert_eq!(refused["error"]["code"], -32602);
+        assert!(service.threads.pointers.try_recv().is_err());
+
+        let answer = client.call(2, "guestPointerSet", &json!({"drawn": true}));
+        assert_eq!(answer["result"], json!(null), "{answer}");
+        let pointer = service.threads.pointers.try_recv().unwrap();
+        while is_drawn() {}
+        for (look, expected) in [
+            (pointer::Look::Unknown, json!({})),
+            (pointer::Look::Hidden, json!({"hidden": true})),
+        ] {
+            pointer.tell(&look);
+            let told = client.hear(|message| message["method"] == "guestPointer");
+            assert_eq!(told["params"], expected);
+        }
+
+        client.call(3, "guestPointerSet", &json!({"drawn": false}));
+        while !is_drawn() {}
+        assert!(pointer.abandoned());
     });
 }
 

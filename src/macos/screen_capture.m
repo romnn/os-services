@@ -1,6 +1,7 @@
 // Capture through ScreenCaptureKit, for screen_capture.rs. A stream of a
 // display delivers NV12 (video range, BT.601) at the configured size with the
-// pointer drawn in, so the encoder reads the frames without a conversion.
+// pointer drawn in, unless that is turned off, so the encoder reads the frames
+// without a conversion.
 // Another one delivers the sound of the Mac. Compiled with ARC.
 
 #import <CoreMedia/CoreMedia.h>
@@ -80,6 +81,7 @@ static void set_error(char *error, size_t length, NSString *text) {
 
 @interface GuestCapture : NSObject
 @property(strong) SCStream *stream;
+@property(strong) SCStreamConfiguration *config;
 @property(strong) GuestCaptureOutput *output;
 @property(strong) dispatch_queue_t queue;
 // Under @synchronized(self): the start finished, or the caller stopped
@@ -126,6 +128,7 @@ static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
                                                       excludingWindows:@[]];
     GuestCapture *capture = [GuestCapture new];
+    capture.config = config;
     capture.output = [GuestCaptureOutput new];
     capture.queue = dispatch_queue_create("ipkvm-os-services.capture", DISPATCH_QUEUE_SERIAL);
     capture.stream = [[SCStream alloc] initWithFilter:filter
@@ -196,6 +199,21 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
         // the stream writes into the other two.
         config.queueDepth = 4;
         return start_stream(display, config, SCStreamOutputTypeScreen, error, error_length);
+    }
+}
+
+// Draws the pointer into the frames from now on, or leaves it out. The stream goes
+// on, and the frames that follow soon show it.
+void guest_capture_draw_pointer(void *handle, bool drawn) {
+    @autoreleasepool {
+        GuestCapture *capture = (__bridge GuestCapture *)handle;
+        capture.config.showsCursor = drawn;
+        [capture.stream updateConfiguration:capture.config
+                          completionHandler:^(NSError *err) {
+                            if (err == nil) return;
+                            fprintf(stderr, "the pointer in the picture stays as it was: %s\n",
+                                    err.localizedDescription.UTF8String);
+                          }];
     }
 }
 

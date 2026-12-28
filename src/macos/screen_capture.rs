@@ -1,6 +1,6 @@
 //! The streams of ScreenCaptureKit (`screen_capture.m`): the picture of one
-//! display, as NV12 frames at the configured size with the pointer drawn in,
-//! and the sound of the whole Mac.
+//! display, as NV12 frames at the configured size, with the pointer drawn in
+//! unless that is turned off, and the sound of the whole Mac.
 
 use crate::video::{clock::now_us, nv12::Nv12Layout};
 use std::{
@@ -19,6 +19,7 @@ extern "C" {
         error: *mut c_char,
         error_length: usize,
     ) -> *mut c_void;
+    fn guest_capture_draw_pointer(handle: *mut c_void, drawn: bool);
     fn guest_sound_start(error: *mut c_char, error_length: usize) -> *mut c_void;
     fn guest_capture_next(
         handle: *mut c_void,
@@ -144,6 +145,13 @@ impl ScreenCapture {
             guest_capture_start(display_id, width, height, fps as i32, error, error_length)
         })?;
         Ok(Self { stream, started_us })
+    }
+
+    /// Draws the pointer into the frames from now on, as at first, or leaves it out.
+    /// The stream goes on meanwhile.
+    pub fn draw_pointer(&self, drawn: bool) {
+        // SAFETY: the handle is live until `self` is stopped or dropped.
+        unsafe { guest_capture_draw_pointer(self.0.handle, drawn) };
     }
 
     /// Consume the handle once. The stop may complete in a later USB session.

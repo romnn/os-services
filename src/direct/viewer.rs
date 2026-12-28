@@ -9,6 +9,7 @@ use super::{
     microphone::{self, Answer, Microphone, Microphones},
     newcomer::{Arrival, Caller, Connection},
     pairing::watch::Seat,
+    pointer::{self, Pointer},
     shells::Shells,
     signaling::{self, End},
     sound::{Sound, Sounds},
@@ -109,6 +110,8 @@ pub struct Threads {
     pub sounds: Option<Sounds>,
     /// None on a system where the service cannot add a microphone.
     pub microphones: Option<Microphones>,
+    /// None on a system whose pictures always have the pointer.
+    pub pointers: Option<mpsc::Sender<pointer::Session>>,
     /// Whether a viewer can open a shell.
     pub terminal: bool,
     /// Wakes the network thread, for the threads of the viewer's shells.
@@ -147,6 +150,9 @@ pub struct Viewer<'a> {
     calls: Option<ChannelId>,
     /// The channel for its keyboard and mouse.
     hid: Option<ChannelId>,
+    /// What the pointer looks like, while the viewer draws it and the pictures leave
+    /// it out.
+    pointer: Option<Pointer>,
     /// What still has to go out on the channels, in order.
     outgoing: VecDeque<Outgoing>,
     /// When something last came from it; None once that is too long ago.
@@ -279,6 +285,7 @@ impl<'a> Viewer<'a> {
             keyframe: false,
             calls: None,
             hid: None,
+            pointer: None,
             outgoing: VecDeque::new(),
             heard: None,
             dark: None,
@@ -436,6 +443,7 @@ impl<'a> Viewer<'a> {
         self.serve_files();
         self.serve_shells();
         self.serve_microphone();
+        self.serve_pointer();
         Ok(())
     }
 
@@ -696,6 +704,7 @@ impl<'a> Viewer<'a> {
                 }
                 None => Err(INVALID_PARAMS),
             },
+            ("guestPointerSet", _) => self.set_pointer(&call["params"]),
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
                 clipboard.get(id.clone());
                 return None;
@@ -715,6 +724,15 @@ impl<'a> Viewer<'a> {
             _ => Err(METHOD_NOT_FOUND),
         };
         Some(answer(id, result).to_string().into_bytes())
+    }
+
+    /// Leaves the pointer to the viewer, which hears what it looks like from then
+    /// on, or draws it into the pictures again.
+    fn set_pointer(&mut self, params: &Value) -> Result<Value, (i32, &'static str)> {
+        let pointers = self.threads.pointers.as_ref().ok_or(METHOD_NOT_FOUND)?;
+        let drawn = params["drawn"].as_bool().ok_or(INVALID_PARAMS)?;
+        self.pointer = drawn.then(|| Pointer::open(pointers)).flatten();
+        Ok(Value::Null)
     }
 
     fn video_state(&self) -> VideoInputState {
@@ -831,6 +849,16 @@ impl<'a> Viewer<'a> {
             };
             let result = done.then_some(Value::Null).ok_or(NO_MICROPHONE);
             self.tell(&answer(&call, result));
+        }
+    }
+
+    fn serve_pointer(&mut self) {
+        let (Some(pointer), Some(calls)) = (&mut self.pointer, self.calls) else {
+            return;
+        };
+        let room = self.outgoing.is_empty() && queued(&mut self.rtc, calls) == 0;
+        if let Some(look) = pointer.next(room) {
+            self.notify("guestPointer", &look);
         }
     }
 
@@ -999,6 +1027,7 @@ impl<'a> Viewer<'a> {
             video.order(Order {
                 kbps: encoder_kbps(self.bandwidth),
                 keyframe: std::mem::take(&mut self.keyframe),
+                pointer: self.pointer.is_none(),
             });
         }
     }
