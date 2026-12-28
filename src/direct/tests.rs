@@ -1014,7 +1014,8 @@ fn a_viewer_notices_nothing_of_another_network() {
         assert!(served.is_served());
 
         *places.lock().unwrap() = vec![OTHER];
-        assert_eq!(end(&mut served.socket).0, REFUSED);
+        let reason = "the service no longer listens here".to_owned();
+        assert_eq!(end(&mut served.socket), (REFUSED, reason));
         until(|| !is_open(service.address));
         assert!(is_open(other));
     });
@@ -1067,7 +1068,11 @@ fn an_offer_at_a_closed_door_gets_no_place() {
             let _end = end_of_service;
             let Entrance { poll, waker, .. } = entrance;
             let _threads = serve_arrivals(scope, store, waker, poll, arrivals, shutdown);
-            assert_eq!(end(&mut socket).0, REFUSED);
+            // It gets no answer either.
+            let Message::Close(Some(frame)) = socket.read().unwrap() else {
+                panic!("an answer");
+            };
+            assert_eq!(u16::from(frame.code), REFUSED);
         });
     });
 }

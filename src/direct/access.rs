@@ -128,12 +128,23 @@ pub fn places(local_network: bool) -> Vec<io::Result<Place>> {
         Ok(addresses) => addresses,
         Err(error) => return vec![Err(error)],
     };
-    let mut places = vec![in_the_tailnet(&addresses, |_| true)];
-    if local_network {
-        match platform::default_routes() {
-            Ok(has_one) => places.extend(in_local_networks(&addresses, has_one)),
-            Err(error) => places.push(Err(error)),
-        }
+    let tailnet = in_the_tailnet(&addresses, |_| true);
+    if !local_network {
+        return vec![tailnet];
+    }
+    let local = match platform::default_routes() {
+        Ok(has_one) => in_local_networks(&addresses, has_one),
+        Err(error) => vec![Err(error)],
+    };
+    in_both(tailnet, local)
+}
+
+/// Whoever connects from the local network may have no Tailscale, and it is no
+/// fault then that it is missing.
+fn in_both(tailnet: io::Result<Place>, local: Vec<io::Result<Place>>) -> Vec<io::Result<Place>> {
+    let mut places = local;
+    if tailnet.is_ok() || places.iter().all(Result::is_err) {
+        places.push(tailnet);
     }
     places
 }
@@ -314,6 +325,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn takes_only_the_tailnet_at_its_address() {
+        let interface = Interface {
+            name: "tailscale0".into(),
+            number: 1,
+        };
+        let place = at("100.64.0.1", Network::Tailnet(interface));
+        for peer in ["192.168.1.2", "100.128.0.1", "203.0.113.7", "127.0.0.1"] {
+            assert!(!place.takes(ip(peer)).unwrap(), "{peer}");
+        }
+        // Windows asks whether the way back leads through the interface, and this
+        // one does not exist.
+        #[cfg(not(windows))]
+        for peer in ["100.64.0.2", "::ffff:100.64.0.2", "fd7a:115c:a1e0::2"] {
+            assert!(place.takes(ip(peer)).unwrap(), "{peer}");
+        }
+    }
+
     /// Other users of this computer come from there.
     #[test]
     fn takes_none_of_the_addresses_of_this_computer() {
@@ -377,6 +406,22 @@ mod tests {
             panic!("a place without a router");
         };
         assert_eq!(waiting.to_string(), "waiting for the local network");
+    }
+
+    #[test]
+    fn tailscale_is_not_missed_where_the_local_network_is() {
+        let local = || Ok(at("192.168.4.20", Network::Local { prefix: 24 }));
+        let tailnet = || place_at(ip("127.0.0.1"));
+        let missing = || Err(io::Error::other("missing"));
+        for (places, there, reasons) in [
+            (in_both(missing(), vec![local()]), 1, 0),
+            (in_both(tailnet(), vec![local()]), 2, 0),
+            (in_both(tailnet(), vec![missing()]), 1, 1),
+            (in_both(missing(), vec![missing()]), 0, 2),
+        ] {
+            assert_eq!(places.iter().flatten().count(), there, "{places:?}");
+            assert_eq!(places.len() - there, reasons, "{places:?}");
+        }
     }
 
     /// The system's own answer: a loopback interface leads to no router.
