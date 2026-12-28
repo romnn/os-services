@@ -31,9 +31,9 @@ use keycode::KeyMap;
 use mio::Waker;
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     error::Error,
-    sync::{mpsc, Arc, Mutex, Weak},
+    sync::{mpsc, Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -67,28 +67,22 @@ const LOOK: Duration = Duration::from_millis(250);
 /// wait for it. A compositor answers in a few milliseconds unless it hangs.
 const ANSWER_LOOK: Duration = Duration::from_millis(2);
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
-/// The desktop is stuck when it has entered nothing for this long of what waits. How
-/// much waits says nothing about it: after a gap in the network, all that the viewer
-/// sent meanwhile arrives at once.
+/// The desktop is stuck when an order waits for this long. How many wait says nothing
+/// about it: after a gap in the network, all that the viewer sent meanwhile arrives at
+/// once.
 const STUCK: Duration = Duration::from_secs(5);
 
 /// The network's end of a viewer's input. Once it is dropped, what the
 /// viewer holds is released, and what still waits is not entered.
 pub struct Input {
-    /// Tells the thread that the viewer is there. The channel does not: it
-    /// hands out what waits in it before it says that its sender is gone.
-    /// This goes first when both are dropped.
-    _viewer: Arc<()>,
-    orders: mpsc::Sender<(Order, Progress)>,
+    orders: Orders,
     reports: mpsc::Receiver<Report>,
-    progress: Progress,
 }
 
 /// The thread's end of a viewer's input.
 pub struct Session {
-    orders: mpsc::Receiver<(Order, Progress)>,
+    orders: Orders,
     reports: mpsc::Sender<Report>,
-    viewer: Weak<()>,
     /// Wakes the network thread that the viewer talks to.
     waker: Arc<Waker>,
 }
@@ -110,11 +104,57 @@ impl Control {
 /// What the viewer can control from now on, or why that ended.
 type Report = Result<Control, String>;
 
-/// When the thread last entered something, or got something to do after it had
-/// nothing. Each order has a share of this until it is entered, or nobody is left who
-/// would do that, so the shares tell whether something waits.
-type Progress = Arc<Mutex<Instant>>;
+/// One end of the queue of orders, the viewer's or the thread's.
+struct Orders(Arc<Queue>);
 
+struct Queue {
+    /// The orders that are not done yet, each with the time when it arrived. None
+    /// once one of the two ends is gone.
+    waiting: Mutex<Option<VecDeque<(Instant, Order)>>>,
+    changed: Condvar,
+}
+
+impl Orders {
+    fn lock(&self) -> MutexGuard<'_, Option<VecDeque<(Instant, Order)>>> {
+        self.0.waiting.lock().unwrap()
+    }
+
+    fn add(&self, order: Order) {
+        if let Some(waiting) = &mut *self.lock() {
+            waiting.push_back((Instant::now(), order));
+        }
+        self.0.changed.notify_one();
+    }
+
+    /// The oldest one. It stays there until it is done.
+    fn first(&self) -> Option<(Instant, Order)> {
+        self.lock().as_ref()?.front().cloned()
+    }
+
+    fn first_is_done(&self) {
+        if let Some(waiting) = &mut *self.lock() {
+            waiting.pop_front();
+        }
+    }
+
+    /// Waits for the next one, or until the other end is gone.
+    fn wait(&self, at_most: Duration) {
+        let changed = &self.0.changed;
+        let waited = changed.wait_timeout_while(self.lock(), at_most, |waiting| {
+            waiting.as_ref().is_some_and(VecDeque::is_empty)
+        });
+        drop(waited.unwrap());
+    }
+}
+
+impl Drop for Orders {
+    fn drop(&mut self) {
+        *self.lock() = None;
+        self.0.changed.notify_one();
+    }
+}
+
+#[derive(Clone)]
 enum Order {
     /// Enter what this HID message says.
     Enter(Vec<u8>),
@@ -125,32 +165,29 @@ enum Order {
 
 impl Input {
     pub fn new(waker: Arc<Waker>) -> (Self, Session) {
-        let (sender, orders) = mpsc::channel();
+        let queue = Arc::new(Queue {
+            waiting: Mutex::new(Some(VecDeque::new())),
+            changed: Condvar::new(),
+        });
         let (reporter, reports) = mpsc::channel();
-        let viewer = Arc::new(());
         let session = Session {
-            orders,
+            orders: Orders(queue.clone()),
             reports: reporter,
-            viewer: Arc::downgrade(&viewer),
             waker,
         };
-        let input = Self {
-            _viewer: viewer,
-            orders: sender,
-            reports,
-            progress: Arc::new(Mutex::new(Instant::now())),
-        };
-        (input, session)
+        let orders = Orders(queue);
+        (Self { orders, reports }, session)
     }
 
     pub fn enter(&self, message: Vec<u8>) {
-        self.send(Order::Enter(message));
+        self.orders.add(Order::Enter(message));
     }
 
     /// What the viewer can control from now on, if that is new; an error once
     /// the desktop is gone or stuck.
     pub fn next(&self) -> Result<Option<Control>, String> {
-        if self.something_waits() && self.progress.lock().unwrap().elapsed() >= STUCK {
+        let oldest = self.orders.first();
+        if oldest.is_some_and(|(arrived, _)| arrived.elapsed() >= STUCK) {
             return Err("the desktop takes no input".into());
         }
         self.reports.try_recv().ok().transpose()
@@ -158,23 +195,11 @@ impl Input {
 
     /// The viewer sees this display from now on, or none.
     pub fn show(&self, source: Option<Source>) {
-        self.send(Order::Show(source));
+        self.orders.add(Order::Show(source));
     }
 
     pub fn release_all(&self) {
-        self.send(Order::ReleaseAll);
-    }
-
-    fn send(&self, order: Order) {
-        if !self.something_waits() {
-            *self.progress.lock().unwrap() = Instant::now();
-        }
-        // Without the thread the desktop takes no input, and `next` tells the rest.
-        let _ = self.orders.send((order, self.progress.clone()));
-    }
-
-    fn something_waits(&self) -> bool {
-        Arc::strong_count(&self.progress) > 1
+        self.orders.add(Order::ReleaseAll);
     }
 }
 
@@ -213,7 +238,7 @@ impl Session {
     }
 
     fn abandoned(&self) -> bool {
-        self.viewer.strong_count() == 0
+        self.orders.lock().is_none()
     }
 
     /// Enters the viewer's input until the viewer is gone, and reports what it
@@ -221,21 +246,22 @@ impl Session {
     fn control(&self, mut desktop: Desktop<'_>) -> Result<(), Box<dyn Error>> {
         let mut wait = Duration::ZERO;
         loop {
-            let (order, progress) = self.orders.recv_timeout(wait).ok().unzip();
+            self.orders.wait(wait);
             if self.abandoned() {
                 return Ok(());
             }
             let before = desktop.mouse;
-            match order {
-                Some(Order::Enter(message)) => desktop.enter(&message)?,
-                Some(Order::Show(source)) => desktop.show(source)?,
-                Some(Order::ReleaseAll) => desktop.release_all()?,
+            let order = self.orders.first();
+            match &order {
+                Some((arrived, Order::Enter(message))) => desktop.enter_from(*arrived, message)?,
+                Some((_, Order::Show(source))) => desktop.show(source.clone())?,
+                Some((_, Order::ReleaseAll)) => desktop.release_all()?,
                 None => {}
             }
-            if let Some(progress) = progress {
-                *progress.lock().unwrap() = Instant::now();
-            }
             wait = desktop.do_what_is_due()?;
+            if order.is_some() {
+                self.orders.first_is_done();
+            }
             if let Some(mouse) = desktop.mouse.filter(|_| desktop.mouse != before) {
                 let keyboard = true;
                 self.report(Ok(Control { keyboard, mouse }));
@@ -377,17 +403,18 @@ impl<'a> Desktop<'a> {
         Ok(waits.fold(look, Duration::min))
     }
 
-    /// Enters what a HID message says; a message of another type is ignored.
-    fn enter(&mut self, message: &[u8]) -> Result<(), Box<dyn Error>> {
+    /// Enters what a HID message says that arrived then; a message of another type is
+    /// ignored.
+    fn enter_from(&mut self, arrived: Instant, message: &[u8]) -> Result<(), Box<dyn Error>> {
         match *message {
             [KEYBOARD_REPORT, modifiers, ref keys @ ..] => {
-                self.keyboard_heard = Instant::now();
+                self.keyboard_heard = arrived;
                 let modifiers = (0..8).filter(|bit| modifiers & (1 << bit) != 0);
                 let held = modifiers.map(|bit| FIRST_MODIFIER + bit);
                 self.hold_keys(held.chain(keys.iter().copied()).collect())
             }
             [KEYPRESS_REPORT, usage, pressed] => {
-                self.keyboard_heard = Instant::now();
+                self.keyboard_heard = arrived;
                 if pressed != 0 {
                     self.press(usage)
                 } else {
@@ -395,7 +422,7 @@ impl<'a> Desktop<'a> {
                 }
             }
             [KEYPRESS_KEEP_ALIVE] => {
-                self.keyboard_heard = Instant::now();
+                self.keyboard_heard = arrived;
                 Ok(())
             }
             [POINTER_REPORT, x0, x1, x2, x3, y0, y1, y2, y3, buttons] => {
@@ -583,6 +610,13 @@ mod tests {
 
         fn turn_wheel(&mut self, up: i8, right: i8) -> Result<(), Box<dyn Error>> {
             self.write(format!("up {up} right {right}"))
+        }
+    }
+
+    impl Desktop<'_> {
+        /// Enters a message that arrives now.
+        pub fn enter(&mut self, message: &[u8]) -> Result<(), Box<dyn Error>> {
+            self.enter_from(Instant::now(), message)
         }
     }
 
@@ -789,9 +823,6 @@ mod tests {
             input.enter(vec![KEYPRESS_REPORT, A, 0]);
             assert_eq!(input.next(), Ok(None));
         }
-        // Something still waits after them, but the desktop has moved on.
-        let _waits = input.progress.clone();
-        *input.progress.lock().unwrap() -= STUCK;
         thread::scope(|scope| {
             scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
             assert_eq!(wait_for(2 * TIMES, &lines), ["+4 -4"; TIMES].join(" "));
@@ -800,17 +831,20 @@ mod tests {
         });
     }
 
+    /// What waits has arrived this much earlier.
+    fn pass(time: Duration, input: &Input) {
+        for (arrived, _) in input.orders.lock().iter_mut().flatten() {
+            *arrived -= time;
+        }
+    }
+
     #[test]
-    fn a_desktop_is_stuck_when_it_enters_nothing_of_what_waits() {
+    fn a_desktop_is_stuck_when_something_waits_for_too_long() {
         let (_poll, waker) = waker();
         let (input, session) = Input::new(waker);
-        let time_passes = || *input.progress.lock().unwrap() -= STUCK;
-        time_passes();
-        assert_eq!(input.next(), Ok(None));
-        // The time without anything to enter does not count.
         input.enter(vec![KEYPRESS_REPORT, A, 1]);
         assert_eq!(input.next(), Ok(None));
-        time_passes();
+        pass(STUCK, &input);
         // What comes later does not make up for it.
         input.enter(vec![KEYPRESS_REPORT, A, 0]);
         let stuck = "the desktop takes no input".to_owned();
@@ -820,8 +854,23 @@ mod tests {
         session.refuse(&*Box::<dyn Error>::from("not allowed"));
         drop(session);
         input.enter(vec![KEYPRESS_REPORT, A, 1]);
-        time_passes();
         assert_eq!(input.next(), Ok(Some(Control::NONE)));
+    }
+
+    #[test]
+    fn old_signs_of_life_hold_no_key_down() {
+        let (sender, lines) = mpsc::channel();
+        let (_poll, waker) = waker();
+        let (input, session) = Input::new(waker);
+        input.enter(vec![KEYPRESS_REPORT, A, 1]);
+        input.enter(vec![KEYPRESS_KEEP_ALIVE]);
+        input.enter(vec![KEYPRESS_REPORT, B, 1]);
+        pass(KEY_TIMEOUT, &input);
+        thread::scope(|scope| {
+            scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
+            assert_eq!(wait_for(4, &lines), "+4 -4 +5 -5");
+            drop(input);
+        });
     }
 
     #[test]

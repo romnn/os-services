@@ -41,7 +41,7 @@ extern "C" {
 }
 
 /// The display that the pictures show.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Source {
     pub id: CGDirectDisplayID,
 }
