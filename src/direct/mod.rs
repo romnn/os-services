@@ -77,10 +77,11 @@ const PACKETS: Token = Token(1);
 const SIGNALS: Token = Token(2);
 const CALLERS: Token = Token(3);
 
-/// Serves viewers until the process is asked to stop: at `address`, or else at
-/// this computer's address in its tailnet. While that is not there, it waits.
-/// The service starts with the desktop, which can be before Tailscale, and
-/// Tailscale can stop, start again or change the address at any time.
+/// Serves viewers until the process is asked to stop: at `address` alone, or else
+/// at this computer's address in its tailnet, and in its local network too if the
+/// settings say so. While none is there, it waits. The service starts with the
+/// desktop, which can be before the networks, and each of them can go, come back or
+/// change the address at any time.
 pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
     if let Some(ip) = address.map(|address| address.ip()) {
         if !access::may_listen_on(ip) {
@@ -103,12 +104,13 @@ pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
     let Some(house) = try_until(&shutdown, || House::open(&store)) else {
         return Ok(());
     };
-    serve(
-        address,
-        &Arc::new(house),
-        settings.allow_terminal,
-        &shutdown,
-    )
+    let port = address.map_or(PORT, |address| address.port());
+    let places = || match address {
+        Some(address) => vec![access::place_at(address.ip())],
+        None => access::places(settings.reachable_from_local_network),
+    };
+    let house = Arc::new(house);
+    serve(places, port, &house, settings.allow_terminal, &shutdown)
 }
 
 /// Tries again and again until it works, and says each reason once. None after
@@ -172,65 +174,63 @@ impl House {
 
 /// Where viewers get in.
 struct Door {
-    /// The address that was asked for.
-    ip: Option<IpAddr>,
     place: access::Place,
     listener: TcpListener,
     udp: UdpSocket,
     /// Where packets arrive.
     address: SocketAddr,
-    /// Nobody gets here any more.
+    /// Nobody gets here any more. Whoever has the place here still keeps the door,
+    /// and hears of it by this.
     closed: AtomicBool,
 }
 
 impl Door {
-    /// `registry` hears of its packets.
-    fn open(address: Option<SocketAddr>, registry: &Registry) -> io::Result<Self> {
-        let ip = address.map(|address| address.ip());
-        // Comes before the sockets, which could otherwise belong to an
-        // interface that Tailscale replaced meanwhile.
-        let place = access::place(ip)?;
-        let port = address.map_or(PORT, |address| address.port());
+    /// Opens one, and returns with it what tells that a connection waits there.
+    /// `packets` hears of its packets.
+    fn open(place: access::Place, port: u16, packets: &Registry) -> io::Result<(Self, Poll)> {
         let address = SocketAddr::new(place.ip, port);
         let refused = |error| io::Error::other(format!("cannot listen at {address}: {error}"));
         let listener = access::bind(&place, port, Type::STREAM).map_err(refused)?;
         listener.listen(BACKLOG)?;
         listener.set_nonblocking(true)?;
+        let mut listener = TcpListener::from_std(listener.into());
         let udp = access::bind(&place, port, Type::DGRAM).map_err(refused)?;
         udp.set_nonblocking(true)?;
         let mut udp = UdpSocket::from_std(udp.into());
-        registry.register(&mut udp, PACKETS, Interest::READABLE)?;
+        packets.register(&mut udp, PACKETS, Interest::READABLE)?;
+        let callers = Poll::new()?;
+        let registry = callers.registry();
+        registry.register(&mut listener, CALLERS, Interest::READABLE)?;
         eprintln!("direct: waiting for a viewer at {address}");
-        Ok(Self {
-            ip,
+        let door = Self {
             place,
-            listener: TcpListener::from_std(listener.into()),
+            listener,
             address: udp.local_addr()?,
             udp,
             closed: AtomicBool::new(false),
-        })
+        };
+        Ok((door, callers))
     }
 
-    /// What tells that a connection waits.
-    fn callers(&mut self) -> io::Result<Poll> {
-        let poll = Poll::new()?;
-        poll.registry()
-            .register(&mut self.listener, CALLERS, Interest::READABLE)?;
-        Ok(poll)
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
     }
+}
 
-    /// Whether viewers still get here. A socket stays bound to the interface
-    /// and the address it had.
-    fn is_open(&self) -> bool {
-        access::place(self.ip).is_ok_and(|place| place == self.place)
-    }
+/// What all doors need to pass on those who come in.
+struct Hall<'a> {
+    house: &'a Arc<House>,
+    viewers: mpsc::SyncSender<Arrival>,
+    waker: &'a Arc<Waker>,
+    shutdown: &'a AtomicBool,
 }
 
 /// Serves one viewer after another until `shutdown`, wherever they get in. The
 /// viewer that has the place keeps it until it leaves, or until another one takes
 /// over that says so (see `Viewer::admit`).
 fn serve(
-    address: Option<SocketAddr>,
+    places: impl Fn() -> Vec<io::Result<access::Place>> + Send,
+    port: u16,
     house: &Arc<House>,
     terminal: bool,
     shutdown: &AtomicBool,
@@ -246,8 +246,14 @@ fn serve(
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
     let (seats, taken) = mpsc::channel();
+    let hall = Hall {
+        house,
+        viewers,
+        waker: &waker,
+        shutdown,
+    };
     thread::scope(|scope| {
-        scope.spawn(|| keep_open(address, &packets, house, &viewers, &waker, shutdown));
+        scope.spawn(|| keep_open(scope, places, port, &packets, &hall));
         scope.spawn(|| video::run(wanted, &waker));
         scope.spawn(|| input::run(sessions));
         scope.spawn(|| clipboard::run(shared, &waker));
@@ -287,23 +293,49 @@ fn serve_viewers(
     }
 }
 
-/// Opens the door at `address` again and again, and takes the connections there,
-/// until `shutdown`.
-fn keep_open(
-    address: Option<SocketAddr>,
+/// Keeps a door open at each of the `places` as they come and go, until `shutdown`.
+/// Whoever is connected through a door that stays notices nothing of the others.
+fn keep_open<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    places: impl Fn() -> Vec<io::Result<access::Place>>,
+    port: u16,
     packets: &Registry,
-    house: &Arc<House>,
-    viewers: &mpsc::SyncSender<Arrival>,
-    waker: &Arc<Waker>,
-    shutdown: &AtomicBool,
+    hall: &'scope Hall<'_>,
 ) {
-    let open = || {
-        let mut door = Door::open(address, packets)?;
-        let callers = door.callers()?;
-        Ok((door, callers))
-    };
-    while let Some((door, callers)) = try_until(shutdown, open) {
-        accept(&Arc::new(door), callers, house, viewers, waker, shutdown);
+    let mut doors: Vec<Arc<Door>> = Vec::new();
+    let mut told = Vec::new();
+    while !hall.shutdown.load(Ordering::Relaxed) {
+        let mut reasons = Vec::new();
+        let mut there = Vec::new();
+        for place in places() {
+            match place {
+                Ok(place) => there.push(place),
+                Err(error) => reasons.push(error.to_string()),
+            }
+        }
+        // A socket stays bound to the interface and the address it had.
+        doors.retain(|door| {
+            let stays = there.contains(&door.place);
+            door.closed.store(!stays, Ordering::Relaxed);
+            stays
+        });
+        there.retain(|place| doors.iter().all(|door| door.place != *place));
+        for place in there {
+            match Door::open(place, port, packets) {
+                Ok((door, callers)) => {
+                    let door = Arc::new(door);
+                    doors.push(door.clone());
+                    scope.spawn(move || accept(&door, callers, hall));
+                }
+                Err(error) => reasons.push(error.to_string()),
+            }
+        }
+        // Says each reason once, for as long as it lasts.
+        for reason in reasons.iter().filter(|reason| !told.contains(*reason)) {
+            eprintln!("direct: {reason}");
+        }
+        told = reasons;
+        thread::sleep(SHUTDOWN_POLL);
     }
 }
 
@@ -311,16 +343,10 @@ fn keep_open(
 /// `shutdown` or until the door is closed. Each has a thread of its own until
 /// then, or one that says nothing, as a browser opens ahead of time, would hold
 /// up the viewers after it.
-fn accept(
-    door: &Arc<Door>,
-    mut callers: Poll,
-    house: &Arc<House>,
-    viewers: &mpsc::SyncSender<Arrival>,
-    waker: &Arc<Waker>,
-    shutdown: &AtomicBool,
-) {
+fn accept(door: &Arc<Door>, mut callers: Poll, hall: &Hall) {
     use io::ErrorKind::{Interrupted, WouldBlock};
-    while !shutdown.load(Ordering::Relaxed) && door.is_open() {
+    let house = hall.house;
+    while !hall.shutdown.load(Ordering::Relaxed) && !door.is_closed() {
         let stream = match next_connection(&door.listener, &mut callers) {
             Ok(stream) => stream,
             Err(error) if matches!(error.kind(), Interrupted | WouldBlock) => continue,
@@ -337,7 +363,8 @@ fn accept(
             eprintln!("direct: refused a connection: {MOST_NEWCOMERS} others wait already");
             continue;
         }
-        let (house, viewers, waker) = (house.clone(), viewers.clone(), waker.clone());
+        let (viewers, waker) = (hall.viewers.clone(), hall.waker.clone());
+        let house = house.clone();
         let admission = house.admission.clone();
         // Whoever has not made an offer yet does not keep a closed door's port.
         let way_in = Arc::downgrade(door);
@@ -358,7 +385,6 @@ fn accept(
             eprintln!("direct: refused a connection: {error}");
         }
     }
-    door.closed.store(true, Ordering::Relaxed);
 }
 
 /// Waits for the next connection, until it is time to look for a shutdown.
@@ -378,7 +404,7 @@ fn next_connection(listener: &TcpListener, callers: &mut Poll) -> io::Result<Tcp
 fn admit(stream: TcpStream, place: &access::Place) -> Result<(Line, IpAddr), Box<dyn Error>> {
     let peer = stream.peer_addr()?.ip();
     if !place.takes(peer)? {
-        return Err(format!("{peer} is not another computer of the tailnet").into());
+        return Err(format!("{peer} is not another computer of that network").into());
     }
     Ok((Line::new(stream, newcomer::PATIENCE)?, peer))
 }

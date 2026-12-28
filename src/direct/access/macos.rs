@@ -3,8 +3,12 @@
 //! it. With userspace networking there is none, and the service waits for one.
 
 use super::{in_tailnet, Interface};
-use socket2::Socket;
-use std::{io, net::IpAddr, num::NonZeroU32};
+use socket2::{Domain, Socket, Type};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU32,
+};
 
 /// Whether this address is one that tells Tailscale's interface.
 pub fn is_tailscale(own: &if_addrs::Interface) -> bool {
@@ -31,12 +35,24 @@ pub fn keep_to(socket: &Socket, interface: &Interface, ip: IpAddr) -> io::Result
     }
 }
 
+/// Tells whether an interface has a default route.
+pub fn default_routes() -> io::Result<impl Fn(&if_addrs::Interface) -> bool> {
+    Ok(|own: &if_addrs::Interface| leads_out(own).is_ok())
+}
+
+/// Fails when nothing leads through this interface to an address elsewhere. That one
+/// belongs to nobody, and connecting a UDP socket sends nothing.
+fn leads_out(own: &if_addrs::Interface) -> io::Result<()> {
+    let elsewhere = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 9));
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    socket.bind_device_by_index_v4(own.index.and_then(NonZeroU32::new))?;
+    socket.connect(&elsewhere.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use if_addrs::get_if_addrs;
-    use socket2::{Domain, Type};
-    use std::net::SocketAddr;
 
     #[test]
     fn only_the_interface_of_tailscale_counts() {

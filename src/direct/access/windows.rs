@@ -6,10 +6,13 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     os::windows::io::AsRawSocket as _,
+    ptr, slice,
 };
 use windows::Win32::{
-    NetworkManagement::IpHelper::GetBestInterfaceEx,
-    Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET, SOCKET},
+    NetworkManagement::IpHelper::{
+        FreeMibTable, GetBestInterfaceEx, GetIpForwardTable2, MIB_IPFORWARD_ROW2,
+    },
+    Networking::WinSock::{WSAIoctl, AF_INET, SIO_UDP_CONNRESET, SOCKET},
 };
 
 /// The ID that Tailscale gives its interface on every computer. Only an
@@ -37,6 +40,31 @@ pub fn leads_through(interface: &Interface, peer: IpAddr) -> io::Result<bool> {
         return Err(io::Error::from_raw_os_error(status.cast_signed()));
     }
     Ok(number == interface.number)
+}
+
+/// Tells whether an interface has a default route.
+pub fn default_routes() -> io::Result<impl Fn(&if_addrs::Interface) -> bool> {
+    let mut table = ptr::null_mut();
+    // SAFETY: the pointer lives until the call returns.
+    let status = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+    if status.is_err() {
+        return Err(io::Error::from_raw_os_error(status.0.cast_signed()));
+    }
+    // SAFETY: after a success, the table has that many rows, and nothing else
+    // changes it until it is freed.
+    let rows = unsafe {
+        let first = (&raw const (*table).Table).cast::<MIB_IPFORWARD_ROW2>();
+        slice::from_raw_parts(first, (*table).NumEntries as usize)
+    };
+    let defaults = rows
+        .iter()
+        .filter(|route| route.DestinationPrefix.PrefixLength == 0);
+    let interfaces: Vec<u32> = defaults.map(|route| route.InterfaceIndex).collect();
+    // SAFETY: the table is from the call above, and nothing uses it any more.
+    unsafe { FreeMibTable(table.cast()) };
+    Ok(move |own: &if_addrs::Interface| {
+        own.index.is_some_and(|number| interfaces.contains(&number))
+    })
 }
 
 /// Keeps the port for this socket. Windows lets another program listen at a port
@@ -77,7 +105,7 @@ fn ignore_lost_peers(socket: &Socket) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::direct::access::{bind, place};
+    use crate::direct::access::{bind, place_at};
     use if_addrs::get_if_addrs;
     use std::{net::UdpSocket, time::Duration};
 
@@ -97,7 +125,7 @@ mod tests {
 
     #[test]
     fn nobody_else_gets_the_port() {
-        let here = place(Some("127.0.0.1".parse().unwrap())).unwrap();
+        let here = place_at("127.0.0.1".parse().unwrap()).unwrap();
         for kind in [Type::STREAM, Type::DGRAM] {
             let first = bind(&here, 0, kind).unwrap();
             let address = first.local_addr().unwrap();
@@ -109,7 +137,7 @@ mod tests {
 
     #[test]
     fn a_peer_that_left_does_not_end_the_receiving() {
-        let here = place(Some("127.0.0.1".parse().unwrap())).unwrap();
+        let here = place_at("127.0.0.1".parse().unwrap()).unwrap();
         let socket = UdpSocket::from(bind(&here, 0, Type::DGRAM).unwrap());
         let patience = Some(Duration::from_secs(5));
         socket.set_read_timeout(patience).unwrap();

@@ -34,7 +34,9 @@ Only a viewer whose key the user made known, on every network and without a sett
 - **A viewer takes the place of another one** only if it names that one.
 - **A viewer that is removed** is disconnected within about a second, from its shells and files too.
 
-The service also listens only on a Tailscale address or a loopback address. At a Tailscale address, it takes only other computers of the tailnet. On Linux, it also binds to the network interface of Tailscale. Windows and macOS drop what comes in for that address through another interface, as long as they have their default network settings. On Windows, the service also refuses a viewer that it would not answer through Tailscale at the moment when that viewer connects, whatever these settings are.
+The service also listens only on a Tailscale address or a loopback address, unless the settings say `reachable-from-local-network = true`. At a Tailscale address, it takes only other computers of the tailnet. On Linux, it also binds to the network interface of Tailscale. Windows and macOS drop what comes in for that address through another interface, as long as they have their default network settings. On Windows, the service also refuses a viewer that it would not answer through Tailscale at the moment when that viewer connects, whatever these settings are.
+
+With `reachable-from-local-network = true`, it also listens on the private IPv4 addresses of each interface that has a default route and is no tunnel, in every network that the computer joins. There it takes only other computers whose addresses are in the subnet of that address. This keeps out containers, other networks of the computer and most of what a router forwards from the internet, but it proves nothing: the key alone decides who gets in. Whoever can read the traffic of that network also sees the names and the public keys of both sides, and that they connect. The session itself is encrypted.
 
 A way to connect that these rules refuse is in scope.
 

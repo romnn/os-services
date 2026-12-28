@@ -12,6 +12,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{Read as _, Write as _},
+    sync::Mutex,
     time::{Instant, SystemTime},
 };
 use str0m::{
@@ -52,15 +53,20 @@ fn with_entrance(test: impl FnOnce(Entrance<'_>, End<'_>)) {
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
     // The system picks free ports.
-    let here = Some("127.0.0.1:0".parse().unwrap());
-    let mut door = Door::open(here, poll.registry()).unwrap();
-    let callers = door.callers().unwrap();
+    let here = access::place_at("127.0.0.1".parse().unwrap()).unwrap();
+    let (door, callers) = Door::open(here, 0, poll.registry()).unwrap();
     let door = Arc::new(door);
     let (viewers, arrivals) = mpsc::sync_channel(MOST_NEWCOMERS);
     let shutdown = AtomicBool::new(false);
+    let hall = Hall {
+        house: &house,
+        viewers,
+        waker: &waker,
+        shutdown: &shutdown,
+    };
     thread::scope(|scope| {
         let end = End(&shutdown);
-        scope.spawn(|| accept(&door, callers, &house, &viewers, &waker, &shutdown));
+        scope.spawn(|| accept(&door, callers, &hall));
         let entrance = Entrance {
             house: &house,
             door: &door,
@@ -920,6 +926,149 @@ fn one_connection_too_many_is_refused_until_there_is_room() {
         drop(entrance.arrivals.recv_timeout(PATIENCE).unwrap());
         let _next = open(address);
         assert!(upgrade(address).is_none());
+    });
+}
+
+/// Runs the test with a service whose places the test changes, all at one port.
+/// Viewers come to the first loopback address, and `::1` is the other network.
+fn with_places(first: &[&'static str], test: impl FnOnce(&Service, &Mutex<Vec<&'static str>>)) {
+    let folder = tempfile::tempdir().unwrap();
+    let house = Arc::new(House::in_folder(folder.path()));
+    let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
+    let packets = poll.registry().try_clone().unwrap();
+    let (viewers, arrivals) = mpsc::sync_channel(MOST_NEWCOMERS);
+    let shutdown = AtomicBool::new(false);
+    let places = Mutex::new(first.to_vec());
+    let there = || {
+        let places = places.lock().unwrap();
+        let addresses = places.iter().map(|place| place.parse().unwrap());
+        addresses.map(access::place_at).collect()
+    };
+    // A port that was free a moment ago.
+    let any = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = any.local_addr().unwrap();
+    drop(any);
+    let hall = Hall {
+        house: &house,
+        viewers,
+        waker: &waker,
+        shutdown: &shutdown,
+    };
+    thread::scope(|scope| {
+        let _end = End(&shutdown);
+        scope.spawn(|| keep_open(scope, there, address.port(), &packets, &hall));
+        until(|| is_open(address));
+        test(
+            &Service {
+                address,
+                packets: address,
+                threads: serve_arrivals(scope, &house.store, &waker, poll, arrivals, &shutdown),
+                key: house.key.public(),
+                store: house.store.clone(),
+            },
+            &places,
+        );
+    });
+}
+
+fn is_open(address: SocketAddr) -> bool {
+    TcpStream::connect(address).is_ok()
+}
+
+fn until(is_so: impl Fn() -> bool) {
+    let until = Instant::now() + PATIENCE;
+    while !is_so() {
+        assert!(Instant::now() < until, "it does not come to that");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+const HERE: &str = "127.0.0.1";
+const OTHER: &str = "::1";
+
+/// As when a laptop is put into its dock, or Tailscale stops.
+#[test]
+fn a_viewer_notices_nothing_of_another_network() {
+    with_places(&[HERE], |service, places| {
+        let laptop = service.knows("laptop");
+        let mut served = Client::connect(service, &laptop);
+        let other = SocketAddr::new(OTHER.parse().unwrap(), service.address.port());
+        for order in [[OTHER, HERE], [HERE, OTHER]] {
+            *places.lock().unwrap() = order.to_vec();
+            until(|| is_open(other));
+            assert!(served.is_served());
+            *places.lock().unwrap() = vec![HERE];
+            until(|| !is_open(other));
+            assert!(served.is_served());
+        }
+
+        // Another program has the port there for a while.
+        let taken = std::net::TcpListener::bind(other).unwrap();
+        *places.lock().unwrap() = vec![OTHER, HERE];
+        let since = Instant::now();
+        served.wait_until(|_| since.elapsed() > 3 * SHUTDOWN_POLL);
+        assert!(served.is_served());
+        drop(taken);
+        until(|| is_open(other));
+        assert!(served.is_served());
+
+        *places.lock().unwrap() = vec![OTHER];
+        assert_eq!(end(&mut served.socket).0, REFUSED);
+        until(|| !is_open(service.address));
+        assert!(is_open(other));
+    });
+}
+
+#[test]
+fn all_networks_have_one_list_and_one_place() {
+    with_places(&[HERE, OTHER], |service, _| {
+        let [laptop, tablet] = ["laptop", "tablet"].map(|name| service.knows(name));
+        let mut served = Client::connect(service, &laptop);
+        let other = SocketAddr::new(OTHER.parse().unwrap(), service.address.port());
+        until(|| is_open(other));
+        let ask = |key: &KeyPair, take_over: Option<&Occupied>| {
+            let peer = Peer::new();
+            let (socket, introduction) = open(other);
+            let computer = introduction.recognize(&service.key).unwrap();
+            let sent = computer.offer(key, &peer.sdp, take_over);
+            peer.send(socket, sent)
+        };
+        assert_eq!(
+            end(&mut ask(&KeyPair::generate(), None).socket).0,
+            NOT_KNOWN
+        );
+        let laptop_is_there = ask(&tablet, None).take_answer().unwrap();
+        assert_eq!(laptop_is_there.name().as_str(), "laptop");
+        assert!(served.is_served());
+        let mut takes_over = ask(&tablet, Some(&laptop_is_there));
+        assert_eq!(served.is_replaced_by(), "tablet");
+        assert_eq!(takes_over.take_answer(), None);
+    });
+}
+
+/// The network can go while an offer waits. Somebody else still holds the door.
+#[test]
+fn an_offer_at_a_closed_door_gets_no_place() {
+    with_entrance(|entrance, end_of_service| {
+        let store = &entrance.house.store;
+        let laptop = know(store, "laptop");
+        let (mut socket, introduction) = open(entrance.door.listener.local_addr().unwrap());
+        say(
+            &mut socket,
+            offer(introduction, &laptop, &Peer::new().sdp).message(),
+        );
+        let arrival = entrance.arrivals.recv_timeout(PATIENCE).unwrap();
+        entrance.door.closed.store(true, Ordering::Relaxed);
+        let (viewers, arrivals) = mpsc::channel();
+        viewers.send(arrival).unwrap();
+        let shutdown = end_of_service.0;
+        thread::scope(|scope| {
+            let _end = end_of_service;
+            let Entrance { poll, waker, .. } = entrance;
+            let _threads = serve_arrivals(scope, store, waker, poll, arrivals, shutdown);
+            assert_eq!(end(&mut socket).0, REFUSED);
+        });
     });
 }
 
