@@ -18,4 +18,5 @@ The first release of the fork. It is based on version 0.4.8 of upstream.
 - **A text that a password manager marks as secret stays on the computer,** also when you copy it at the very moment when the clipboard is read.
 - **Dropped files always land in the Downloads folder,** which is created if it is missing, and never in the home folder.
 - **A full disk does not end a connection:** on Windows and on a Mac, a line that the log has no room for is lost, and nothing else happens.
+- **On Windows, the service is gone once you remove it.** Before, it could stay registered and running without a word, when a scheduled task of another program went away at that moment.
 - **Through a KVM too:** during full-screen motion, the encoder of an NVIDIA or AMD card, and on Linux of an Intel one, is held to its bitrate. On Linux with several monitors, the mouse lands where it points under NVIDIA's X server, and under Wayland unless the monitor is turned.
