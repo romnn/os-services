@@ -45,7 +45,7 @@ release:
   footer: |
     [What changed](https://github.com/romnn/os-services/blob/{{ .Tag }}/CHANGELOG.md)
 
-    `brew install romnn/tap/os-services` installs it on Linux and on a Mac. The setup for Windows works through a KVM only.
+    `brew install romnn/tap/os-services` installs it on Linux and on a Mac. For Windows, there is a setup below. [How to go on](https://github.com/romnn/os-services/blob/{{ .Tag }}/README.md)
   # A run that uploaded these and then failed to write the cask can run again. It
   # replaces them with equal files.
   replace_existing_artifacts: true

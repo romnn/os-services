@@ -131,7 +131,7 @@ pub fn install_access() -> Result<(), Box<dyn Error>> {
 
 fn join(user: &str, group: &str) -> Result<(), Box<dyn Error>> {
     run("usermod", &["-aG", group, user])?;
-    println!("added {user} to {group}, which counts once {user} logs in again");
+    println!("added {user} to {group}, which counts after a restart of the computer");
     Ok(())
 }
 

@@ -67,6 +67,18 @@ If two copies of the service run, they take the USB session of the KVM from each
 
 On macOS, a service that you start manually does not offer updates to the KVM.
 
+## What encoding on the processor costs
+
+These are the pictures a second of a direct connection while the screen scrolls, measured in a virtual machine with Linux on a processor of 2017:
+
+| Screen | 2 cores | 4 cores |
+| --- | --- | --- |
+| 1920x1080 | 60 | 60 |
+| 2560x1440 | 40 to 55 | 55 |
+| 3840x2160 | 15 | 20 to 25 |
+
+That takes one core, and up to two on a larger screen. While nothing changes on the screen, the service takes a tenth of a core, and a quarter at 3840x2160.
+
 ## Test video capture without a KVM
 
 This test is available only on Linux. `--capture-test` runs the same capture and hardware encoding as a KVM session. It writes the video to a file and does not send it to a KVM. The result shows if a problem is in capture and encoding on this computer, or in the connection to the KVM.

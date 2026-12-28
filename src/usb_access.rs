@@ -40,7 +40,7 @@ const USB_ACCESS: Question = Question {
     text: "IP-KVM OS Services cannot open the KVM's USB device. This computer \
 does not allow it yet.\n\n\
 To allow it, select Allow USB Access and enter an administrator password. This also installs \
-the screen capture helper. The KVM can show your screen after you log out and log in again.",
+the screen capture helper. The KVM can show your screen after you restart the computer.",
     yes: "Allow USB Access",
     no: Some("Not Now"),
     subject: "USB access",
