@@ -259,14 +259,13 @@ CHECKS = {
 }
 
 
-def allow_a_terminal():
-    settings = Path.home() / ".config/ipkvm-os-services/config.toml"
+def start_service():
+    # It has a home folder of its own, and leaves the user's settings alone.
+    home = FOLDER / "home"
+    settings = home / ".config/ipkvm-os-services/config.toml"
     settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text("allow-terminal = true\n")
-
-
-def start_service():
-    program = Program("service", SERVICE, "--serve", ADDRESS)
+    program = Program("service", "/usr/bin/env", f"HOME={home}", SERVICE, "--serve", ADDRESS)
     program.says("waiting for a viewer at")
     return program
 
@@ -297,7 +296,6 @@ def check(name, test):
 
 FOLDER.mkdir(parents=True, exist_ok=True)
 here = json.loads(run(MAC, "facts"))
-allow_a_terminal()
 service = start_service()
 window = Program("window", MAC, "window")
 results = []
