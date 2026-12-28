@@ -17,4 +17,5 @@ The first release of the fork. It is based on version 0.4.8 of upstream.
 - **Installs with Homebrew** on Linux and on a Mac, with Apple silicon or an Intel processor: `brew install romnn/tap/os-services`.
 - **A text that a password manager marks as secret stays on the computer,** also when you copy it at the very moment when the clipboard is read.
 - **Dropped files always land in the Downloads folder,** which is created if it is missing, and never in the home folder.
+- **A full disk does not end a connection:** on Windows and on a Mac, a line that the log has no room for is lost, and nothing else happens.
 - **Through a KVM too:** during full-screen motion, the encoder of an NVIDIA or AMD card, and on Linux of an Intel one, is held to its bitrate. On Linux with several monitors, the mouse lands where it points under NVIDIA's X server, and under Wayland unless the monitor is turned.
