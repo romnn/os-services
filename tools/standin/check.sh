@@ -17,7 +17,8 @@
 #   script needs sudo without a password, xterm, xdotool, xrandr, wl-clipboard
 #   and grim.
 # - On Windows, this runs in the Bash of Git, as an administrator, with the
-#   usbip of usbip-win2.
+#   usbip of usbip-win2. The program of desktop.cs starts it on a desktop of its
+#   own, where no window of the user's covers the test's.
 set -euo pipefail
 
 service=$1 standin=$2
