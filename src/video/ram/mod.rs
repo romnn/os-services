@@ -293,7 +293,7 @@ impl RamPipeline {
         }
         let started = Instant::now();
         let pts_ms = (job.capture_us / 1_000) as i64;
-        let packets = match active.encode(job.nv12.as_deref(), pts_ms, job.shown_us) {
+        let packets = match active.encode(job.nv12.as_deref(), pts_ms) {
             Ok(packets) => packets,
             Err(err) => {
                 // The encoder failed, not the wire: video ends, the session
@@ -304,7 +304,8 @@ impl RamPipeline {
             }
         };
         let write_started = Instant::now();
-        let Ok((bytes, keyframe)) = active.write(packets, wire, job.capture_us) else {
+        let written = active.write(packets, wire, job.capture_us, job.shown_us);
+        let Ok((bytes, keyframe)) = written else {
             return;
         };
         if bytes == 0 {

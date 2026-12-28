@@ -96,14 +96,14 @@ impl Encoder {
         // milliseconds.
         self.last_us = now_us().max(self.last_us + 1_000);
         let pts_ms = self.last_us as i64 / 1_000;
-        let encoded = self.encoder.encode(nv12, pts_ms, shown_us);
+        let encoded = self.encoder.encode(nv12, pts_ms);
         for packet in encoded.map_err(failed)? {
             let unit = self.encoder.unit(packet).map_err(failed)?;
             pictures.push(Picture {
                 data: unit.data,
                 keyframe: unit.idr,
                 captured_us: self.last_us,
-                shown_us: unit.shown_us,
+                shown_us,
             });
         }
         Ok(())
