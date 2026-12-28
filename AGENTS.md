@@ -4,6 +4,8 @@ This is a fork of [jetkvm/os-services](https://github.com/jetkvm/os-services). I
 
 [docs/development.md](docs/development.md) says how to build and test. Read the decision records in [adr/](adr/) before you change what they govern. A change that alters a decision comes with a new record that supersedes the old one.
 
+The documentation for users is one site for both programs, in `docs/content/docs/` of [jetkvm-desktop-rs](https://github.com/romnn/jetkvm-desktop-rs), and a change here that users notice belongs there too. So `docs/install.md` and `docs/troubleshooting.md` of upstream stay deleted after a rebase: what upstream changed in them goes there, into `behind-jetkvm/`, `run/` and `getting-started/`, or into `help/jetkvm-messages.md`.
+
 # Versions
 
 [ADR 1](adr/0001-versions-of-our-own.md) has the reasons.

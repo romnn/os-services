@@ -25,17 +25,23 @@ function Start-Program([string] $Path, [string] $Arguments, [int] $EndsWith = 0)
     }
 }
 
-# The registered services, each by its arguments and its state.
+# The registered services, each by its arguments and its state. Or an error:
+# Windows cannot list the tasks when one goes away meanwhile, of any program.
 function Get-Services {
-    Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -like 'IP-KVM OS Services*' |
-        ForEach-Object { "$($_.Actions.Arguments) ($($_.State))" } | Sort-Object
+    try {
+        Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -like 'IP-KVM OS Services*' |
+            ForEach-Object { "$($_.Actions.Arguments) ($($_.State))" } | Sort-Object
+    } catch {
+        "error: $_"
+    }
 }
 
 # Waits until the services with these arguments run, and no other one is
-# registered.
+# registered. It has as long as a program, since the uninstaller works on after
+# its program ends.
 function Wait-ForServices([string] $When, [string[]] $Arguments = @()) {
     $expected = ($Arguments | ForEach-Object { "$_ (Running)" }) -join ', '
-    $deadline = (Get-Date).AddMinutes(1)
+    $deadline = (Get-Date).AddMinutes(3)
     while (($found = (Get-Services) -join ', ') -ne $expected) {
         if ((Get-Date) -gt $deadline) {
             throw "${When}: the services are [$found], and not [$expected]"
