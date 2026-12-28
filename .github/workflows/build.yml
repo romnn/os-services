@@ -183,10 +183,8 @@ jobs:
           download innounp.zip jrathlev/InnoUnpacker-Windows-GUI/releases/download/ui_2_2_14/innounp-2.zip \
             078ddb005aa17e669f0b5545980bff92200f7401418174172dca0d75f9e5d8f0
           7z e innounp.zip innounp.exe
-          # The setup can crash, so only its files are used: the two drivers, and
-          # on ARM the runtime of Visual C++, which the computers for x86-64 have.
+          # The setup can crash, so only its files are used.
           ./innounp.exe -e -b usbip-setup.exe
-          if [[ -e vc_redist.arm64.exe ]]; then ./vc_redist.arm64.exe /quiet /norestart; fi
           pnputil /add-driver usbip2_filter.inf
           ./devnode.exe install usbip2_ude.inf 'ROOT\USBIP_WIN2\UDE'
           cygpath -w "$PWD" >> "$GITHUB_PATH"
