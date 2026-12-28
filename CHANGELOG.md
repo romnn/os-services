@@ -6,14 +6,14 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 The first release of the fork. It is based on version 0.4.8 of upstream.
 
-- **Shows and controls a computer without a KVM**, over Tailscale: `--serve` lets [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) connect straight to it, on Linux, on Windows 11 and on a Mac. [How to set it up](docs/direct.md)
+- **Shows and controls a computer without a KVM**, over Tailscale: `--serve` lets [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) connect straight to it, on Linux, on Windows 11 and on a Mac. [How to set it up](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/)
 - **Picture, keyboard, mouse, sound, clipboard and files** go over that connection, and with `--terminal` a shell does too.
 - **On Linux, programs hear you** while you have the microphone on in the viewer: they find one named **jetkvm-desktop**. This needs PipeWire 1.0 or PulseAudio 16.
 - **Starts with the desktop** after `--install-service --serve`.
 - **On Linux, the viewer stays connected while the screen sleeps,** and a key or a mouse move wakes it.
-- **On Windows, some things need someone at the computer:** the lock screen, questions for permission, and programs that run as an administrator. [What does not work there](docs/direct.md#on-windows)
+- **On Windows, some things need someone at the computer:** the lock screen, questions for permission, and programs that run as an administrator. [What does not work there](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/windows/#what-does-not-work)
 - **Works under NVIDIA's X server,** and, on Windows too, in a virtual machine or on a computer whose graphics card cannot encode.
-- **Builds for 64-bit ARM** on [Linux](docs/install.md#computers-with-an-arm-processor), and on [Windows](docs/install.md#windows).
+- **Builds for 64-bit ARM** on [Linux and on Windows](https://romnn.github.io/jetkvm-desktop-rs/docs/getting-started/encoders/#arm-processors).
 - **Installs with Homebrew** on Linux and on a Mac, with Apple silicon or an Intel processor: `brew install romnn/tap/os-services`.
 - **A text that a password manager marks as secret stays on the computer,** also when you copy it at the very moment when the clipboard is read.
 - **Dropped files always land in the Downloads folder,** which is created if it is missing, and never in the home folder.
