@@ -212,12 +212,13 @@ jobs:
             ${{ runner.temp }}/setup
 
   macos:
-    # A pull request does not wait for one of GitHub's Macs with an Intel
-    # processor, which can take hours to start.
+    # GitHub has few Macs left with the older images, such as macos-15, and
+    # drops a job that got none after a while. A pull request does not wait for
+    # one with an Intel processor, which can take hours to start.
     strategy:
       fail-fast: false
       matrix:
-        image: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-15"]' || '["macos-15", "macos-26-intel"]') }}
+        image: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-latest"]' || '["macos-latest", "macos-26-intel"]') }}
     runs-on: ${{ matrix.image }}
     timeout-minutes: 120
     env:
