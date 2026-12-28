@@ -34,6 +34,10 @@ impl Settings {
         };
         let text = match fs::read_to_string(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            // PowerShell writes UTF-16 with `>`.
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Err(unreadable("are not saved as UTF-8", &"save it as UTF-8"));
+            }
             Err(error) => return Err(unreadable("cannot be read", &error)),
             Ok(text) => text,
         };
@@ -79,6 +83,16 @@ mod tests {
             assert!(!settings.reachable_from_local_network);
             assert!(settings.viewers.is_empty());
         }
+    }
+
+    #[test]
+    fn says_what_is_wrong_with_a_file_in_utf_16() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.toml");
+        fs::write(&path, b"\xFF\xFEa\0").unwrap();
+        let unreadable = Settings::read(&path).unwrap_err();
+        assert!(unreadable.told.ends_with("are not saved as UTF-8"));
+        assert!(unreadable.reason.ends_with("config.toml: save it as UTF-8"));
     }
 
     #[test]
