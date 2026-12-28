@@ -23,7 +23,24 @@ A report is in scope if it lets someone use these abilities without the permissi
 
 The service for a KVM accepts these requests only through the USB connection of the KVM, and only from a KVM that the signed-in user allowed. It opens no network port. Only a service that a user starts with `--serve` does (see below). All users with access to the web UI of the KVM can use these abilities, so the access control of the KVM protects them.
 
-A service that a user starts with `--serve` shows the screen to a viewer over the network, without a KVM, and enters its keyboard and mouse input. The viewer also hears the sound, reads and replaces the text on the clipboard and puts files in the Downloads folder, and with `--terminal` it can open a shell. On Linux, it can also speak into a microphone of the service. On Windows, all of these but the picture and the input go on while the computer is locked. On Linux with systemd-logind, it stops both while another user has the first seat, which is the only one that it looks at. It listens only on a Tailscale address or a loopback address. At a Tailscale address, it takes only other computers of the tailnet. On Linux, it also binds to the network interface of Tailscale. Windows and macOS drop what comes in for that address through another interface, as long as they have their default network settings. On Windows, the service also refuses a viewer that it would not answer through Tailscale at the moment when that viewer connects, whatever these settings are. It asks for no password: the access controls of the tailnet decide who can connect. [Who can connect](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/#what-the-service-refuses) has the details. A way to connect that these rules refuse is in scope.
+A service that a user starts with `--serve` shows the screen to a viewer over the network, without a KVM, and enters its keyboard and mouse input. The viewer also hears the sound, reads and replaces the text on the clipboard and puts files in the Downloads folder, and with `allow-terminal = true` in the settings it can open a shell. On Linux, it can also speak into a microphone of the service. On Windows, all of these but the picture and the input go on while the computer is locked. On Linux with systemd-logind, it stops both while another user has the first seat, which is the only one that it looks at.
+
+### Who can connect without a KVM
+
+Only a viewer whose key the user made known, on every network and without a setting that turns this off. [ADR 38 of jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0038-each-side-knows-the-other-by-its-key.md) specifies how, and [its crate](https://github.com/romnn/jetkvm-desktop-rs/tree/main/crates/jetkvm-desktop-pairing) does it for both programs.
+
+- **The key becomes known** when the user writes it into the settings, or types a code into the viewer that `--pair` shows. A code has eight digits, and is valid for two minutes, three tries and one viewer. Nobody who listens can use or guess it afterwards (OPAQUE, RFC 9807).
+- **Each connection proves both keys** with signatures over the whole offer and answer. Those have the fingerprints of the certificates that encrypt the session. Before that, the service reads nothing else of an offer, and whoever is connected notices nothing.
+- **A viewer takes the place of another one** only if it names that one.
+- **A viewer that is removed** is disconnected within about a second, from its shells and files too.
+
+The service also listens only on a Tailscale address or a loopback address. At a Tailscale address, it takes only other computers of the tailnet. On Linux, it also binds to the network interface of Tailscale. Windows and macOS drop what comes in for that address through another interface, as long as they have their default network settings. On Windows, the service also refuses a viewer that it would not answer through Tailscale at the moment when that viewer connects, whatever these settings are.
+
+A way to connect that these rules refuse is in scope.
+
+**Somebody who reaches the service without a known key** can learn its version, its key and the name of the computer, and whether a code is valid at the moment. They do not learn who is known or connected. They can keep others from connecting for as long as they try, with eight open connections, and from pairing, by using up the tries of each code. Whoever is connected stays.
+
+**The files of the service** are for the user alone. They are in `~/.local/share/ipkvm-os-services` on Linux, `~/Library/Application Support/ipkvm-os-services` on macOS and `%LOCALAPPDATA%\ipkvm-os-services` on Windows: its own `key`, the viewers that a code let in, `paired.toml`, and the last `code`. Every program that runs as the user can read them, and so could a viewer that had the input or a shell. After you remove a viewer that you no longer trust, also delete `key`, start the service again, and pair the others anew. [The documentation](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/#a-viewer-that-you-no-longer-trust) has the steps.
 
 ## Out of scope
 

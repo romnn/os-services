@@ -1,31 +1,36 @@
-//! A connection that is not a viewer's yet. It becomes one with a valid offer,
-//! and until then nobody else notices it: it has one deadline for all that it
-//! sends, however slowly, and little room for it.
+//! A connection that is not a viewer's yet. It becomes one with the signed offer
+//! of a viewer that is known, or that a code has just paired. Until then nobody
+//! else notices it: it has one deadline for all that it sends, however slowly,
+//! and little room for it.
 
 use super::{
     access,
-    signaling::{self, Signal},
+    pairing::{Guest, Known},
+    signaling::{self, End},
+    Door, House,
+};
+use jetkvm_desktop_pairing::{
+    service::{self, Offer, OfferError, PairError, PairRequest},
+    Read as Reading,
 };
 use serde_json::json;
 use socket2::SockRef;
 use std::{
     error::Error,
     io::{self, BufRead as _, BufReader, Read, Write},
-    net::{IpAddr, TcpStream},
-    sync::Arc,
+    net::{IpAddr, SocketAddr, TcpStream},
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
-use str0m::change::SdpOffer;
 use tungstenite::{
     protocol::{CloseFrame, WebSocketConfig},
     Message, WebSocket,
 };
 
-/// How long a connection has to make its offer. The viewer gives each of its
-/// steps as long.
+/// How long a connection has to make its offer, also when it pairs before.
 pub const PATIENCE: Duration = Duration::from_secs(10);
 /// The longest message of the WebSocket, and the most that waits there to be
-/// sent. An offer has a few kilobytes.
+/// sent.
 const LONGEST_MESSAGE: usize = 64 * 1024;
 /// The start of the request that finds the computers a viewer can connect to.
 /// A JetKVM answers it too.
@@ -37,11 +42,19 @@ const MOST_STATUS_REQUEST: u64 = 8 * 1024;
 /// for as long as this lives.
 pub type Admission = Arc<()>;
 
-/// A viewer that has made its offer, which nobody has looked at yet.
+/// A viewer that has made its offer, and has signed it.
 pub struct Arrival {
     pub connection: Connection,
-    pub offer: SdpOffer,
+    pub caller: Caller,
+    /// Where it came in, unless that is closed by now.
+    pub door: Weak<Door>,
     pub admission: Admission,
+}
+
+/// Who makes an offer that counts.
+pub struct Caller {
+    pub offer: Offer,
+    pub guest: Guest,
 }
 
 /// A viewer's open WebSocket.
@@ -51,7 +64,13 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn end(mut self, frame: CloseFrame) {
+    /// Refuses it for this reason, which the log and the viewer get.
+    pub fn refuse(&mut self, error: &(dyn Error + 'static)) {
+        eprintln!("direct: refused {}: {error}", self.peer);
+        self.end(signaling::end(error));
+    }
+
+    pub fn end(&mut self, frame: CloseFrame) {
         // Whoever left reads no more.
         let _ = self.socket.close(Some(frame));
     }
@@ -82,7 +101,7 @@ impl Line {
     }
 
     /// Leaves the connection to the network thread, whose reads never wait.
-    fn hand_over(&mut self) -> io::Result<()> {
+    pub fn hand_over(&mut self) -> io::Result<()> {
         SockRef::from(&self.stream).set_nonblocking(true)?;
         self.until = None;
         Ok(())
@@ -132,16 +151,18 @@ impl Write for Line {
 }
 
 /// Serves a connection until it is a viewer's. None when it only asked for the
-/// status.
+/// status, or was refused.
 pub fn greet(
     line: Line,
     peer: IpAddr,
     admission: Admission,
+    house: &House,
+    door: Weak<Door>,
 ) -> Result<Option<Arrival>, Box<dyn Error>> {
     let mut start = [0; STATUS_REQUEST.len()];
     line.once(|stream| stream.peek(&mut start))?;
     if start == STATUS_REQUEST {
-        return Ok(answer_status(line).map(|()| None)?);
+        return Ok(answer_status(line, house).map(|()| None)?);
     }
     let limits = WebSocketConfig::default()
         .write_buffer_size(0)
@@ -151,51 +172,147 @@ pub fn greet(
     let socket = tungstenite::accept_hdr_with_config(line, access::check, Some(limits))
         .map_err(|error| io::Error::other(error.to_string()))?;
     let mut connection = Connection { socket, peer };
-    match hear_offer(&mut connection.socket) {
-        Ok(offer) => {
-            connection.socket.get_mut().hand_over()?;
-            Ok(Some(Arrival {
-                connection,
-                offer,
-                admission,
-            }))
-        }
+    let caller = hear_offer(&mut connection.socket, house).and_then(|caller| {
+        connection.socket.get_mut().hand_over()?;
+        Ok(caller)
+    });
+    match caller {
+        Ok(caller) => Ok(Some(Arrival {
+            connection,
+            caller,
+            door,
+            admission,
+        })),
         Err(error) => {
-            connection.end(signaling::end(&error.to_string()));
-            Err(error)
+            connection.refuse(&*error);
+            // A viewer sends its offer right after what this can be about. A
+            // connection that closes with something unread is reset, and on Windows
+            // the viewer then loses the reason. So the viewer closes first, or its time
+            // is over.
+            while connection.socket.read().is_ok() {}
+            Ok(None)
         }
     }
 }
 
-/// Says what this is, which can be all that the viewer wants to know: one of
-/// another major version leaves. Otherwise it makes its offer.
-fn hear_offer(socket: &mut WebSocket<Line>) -> Result<SdpOffer, Box<dyn Error>> {
-    socket.send(Message::text(signaling::metadata()))?;
+/// Says who this is, which can be all that the viewer wants to know: one of
+/// another major version leaves. Otherwise it makes its offer, after it has
+/// paired if it is not known here.
+fn hear_offer(socket: &mut WebSocket<Line>, house: &House) -> Result<Caller, Box<dyn Error>> {
+    let version = crate::protocol::SENDER_VERSION;
+    let connection = service::Connection::new(house.key.clone(), house.name.clone(), version);
+    socket.send(Message::text(connection.message()))?;
+    match hear(socket, connection, |connection, text| {
+        Ok(connection.read(text)?)
+    })? {
+        service::Message::Pair(request) => pair(socket, house, request),
+        service::Message::Offer(offer) => {
+            let known = house.store.known();
+            let checked = offer.check(|key| known.guest(key).is_some());
+            let offer = checked.map_err(|error| match error {
+                OfferError::NotKnown => not_known(&known),
+                other => other.into(),
+            })?;
+            let guest = known.guest(&offer.viewer()).ok_or(End::NotKnown)?;
+            Ok(Caller {
+                guest: guest.clone(),
+                offer,
+            })
+        }
+    }
+}
+
+/// Lets a viewer in that knows the code, and takes its offer. The viewer is saved
+/// before it gets an answer, as one that has an answer can come back.
+fn pair(
+    socket: &mut WebSocket<Line>,
+    house: &House,
+    request: PairRequest,
+) -> Result<Caller, Box<dyn Error>> {
+    let House { store, codes, .. } = house;
+    let exchange = codes.use_valid(store, |code| code.answer(request));
+    let exchange = exchange.and_then(Result::ok).ok_or(End::NoCode)?;
+    socket.send(Message::text(exchange.message()))?;
+    let proven = hear(socket, exchange, |exchange, text| {
+        match codes.use_valid(store, |code| exchange.read(code, text)) {
+            None | Some(Err(PairError::NotValid)) => Err(End::NoCode.into()),
+            Some(read) => Ok(read?),
+        }
+    })?;
+    let offer = hear(socket, proven, |proven, text| {
+        proven.read(text).map_err(|error| match error {
+            OfferError::NotKnown => End::NotKnown.into(),
+            other => other.into(),
+        })
+    })?;
+    let paired = offer.paired().ok_or(End::NotKnown)?;
+    let guest = store.add(paired.key(), paired.name()).map_err(|error| {
+        eprintln!("direct: {error}");
+        "OS Services on this computer could not save the viewer"
+    })?;
+    let Guest { name, key, .. } = &guest;
+    eprintln!("direct: a code paired the viewer {name}, {key}");
+    Ok(Caller { offer, guest })
+}
+
+/// Waits for the message that is due after `step`, over those that this version
+/// does not know.
+fn hear<Step, Next>(
+    socket: &mut WebSocket<Line>,
+    mut step: Step,
+    read: impl Fn(Step, &str) -> Result<Reading<Next, Step>, Box<dyn Error>>,
+) -> Result<Next, Box<dyn Error>> {
     loop {
         match socket.read()? {
-            Message::Text(text) => {
-                if let Signal::Offer(sdp) = signaling::decode(&text)? {
-                    return Ok(SdpOffer::from_sdp_string(&sdp)?);
-                }
-            }
+            Message::Text(text) => match read(step, &text)? {
+                Reading::Next(next) => return Ok(next),
+                Reading::Unknown(same) => step = same,
+            },
             Message::Close(_) => return Err("it left without an offer".into()),
             _ => {}
         }
     }
 }
 
+/// Why a viewer is refused that is in no list. While one of them cannot be read,
+/// all hear that, and nobody learns whether another one has them.
+fn not_known(known: &Known) -> Box<dyn Error> {
+    match known.unreadable() {
+        Some(unreadable) => {
+            eprintln!("direct: {unreadable}");
+            unreadable.told.clone().into()
+        }
+        None => End::NotKnown.into(),
+    }
+}
+
 /// Tells a viewer that looks for computers that this is one, and no JetKVM.
 /// Whoever is connected notices nothing of it.
-fn answer_status(mut line: Line) -> io::Result<()> {
+fn answer_status(mut line: Line, house: &House) -> io::Result<()> {
     // A connection that is closed with something unread in it takes the
     // answer back, so the request is read to its end, an empty line.
     let request = BufReader::new((&mut line).take(MOST_STATUS_REQUEST));
+    let mut hosts = Vec::new();
     for line in request.lines() {
-        if line?.is_empty() {
+        let line = line?;
+        if line.is_empty() {
             break;
         }
+        match line.split_once(':') {
+            Some((name, value)) if name.eq_ignore_ascii_case("host") => {
+                hosts.push(value.trim().to_owned());
+            }
+            _ => {}
+        }
     }
-    let status = json!({"isSetup": true, "source": "guest"}).to_string();
+    let mut status = json!({"isSetup": true, "source": "guest"});
+    // A web page can have its own name point here, and then read the answer. It
+    // cannot have the browser ask for an address.
+    if !hosts.is_empty() && hosts.iter().all(|host| is_address(host)) {
+        status["key"] = json!(house.key.public());
+        status["name"] = json!(house.name);
+    }
+    let status = status.to_string();
     write!(
         line,
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
@@ -204,10 +321,25 @@ fn answer_status(mut line: Line) -> io::Result<()> {
     )
 }
 
+/// Whether the `Host` of a request is an IP address, with a port or without.
+fn is_address(host: &str) -> bool {
+    let alone = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'));
+    host.parse::<SocketAddr>().is_ok() || alone.unwrap_or(host).parse::<IpAddr>().is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+
+    fn refusal(line: Line, peer: IpAddr) -> String {
+        let folder = tempfile::tempdir().unwrap();
+        let house = House::in_folder(folder.path());
+        let ended = greet(line, peer, Admission::default(), &house, Weak::new());
+        ended.err().unwrap().to_string()
+    }
 
     #[test]
     fn sending_slowly_gives_nobody_more_time() {
@@ -228,10 +360,7 @@ mod tests {
                     thread::sleep(Duration::from_millis(20));
                 }
             });
-            let ended = greet(line, peer.ip(), Admission::default())
-                .err()
-                .unwrap()
-                .to_string();
+            let ended = refusal(line, peer.ip());
             assert!(ended.contains("no offer in time"), "{ended}");
             assert!(began.elapsed() < Duration::from_secs(5));
             trickle.join().unwrap();
@@ -245,12 +374,36 @@ mod tests {
         let (accepted, peer) = listener.accept().unwrap();
         let (began, patience) = (Instant::now(), Duration::from_millis(500));
         let line = Line::new(accepted, patience).unwrap();
-        let ended = greet(line, peer.ip(), Admission::default()).err().unwrap();
-        assert!(ended.to_string().contains("no offer in time"), "{ended}");
+        let ended = refusal(line, peer.ip());
+        assert!(ended.contains("no offer in time"), "{ended}");
         let took = began.elapsed();
         assert!(
             took >= patience / 2 && took < Duration::from_secs(5),
             "{took:?}"
         );
+    }
+    #[test]
+    fn an_address_is_no_name() {
+        for address in [
+            "100.64.0.7",
+            "100.64.0.7:8080",
+            "[fd7a:115c:a1e0::1]:8080",
+            "[::1]",
+        ] {
+            assert!(is_address(address), "{address}");
+        }
+        for name in [
+            "office",
+            "office:8080",
+            "localhost",
+            "",
+            // A browser takes each of these for an address, or as good as one.
+            "100.64.0.1.example.com:8080",
+            "100.64.0.1.:8080",
+            "0x64400001:8080",
+            "1681915905:8080",
+        ] {
+            assert!(!is_address(name), "{name}");
+        }
     }
 }

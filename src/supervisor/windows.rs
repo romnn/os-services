@@ -259,7 +259,7 @@ pub fn stop_sender(service: Service) -> Result<(), Box<dyn std::error::Error>> {
 fn stop_event_name(service: Service) -> io::Result<Vec<u16>> {
     let kind = match service {
         Service::Kvm => "",
-        Service::Direct { .. } => "direct-",
+        Service::Direct => "direct-",
     };
     Ok(wide(&format!(
         "Global\\ipkvm-os-services-{kind}stop-{}",

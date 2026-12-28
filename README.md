@@ -51,13 +51,12 @@ Not for:
 
 - **A computer that nobody has signed in to,** without a JetKVM. The program starts when you sign in, so it shows no BIOS, and nothing right after a restart.
 - **Administering Windows without a JetKVM.** [Some things](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/windows/#what-does-not-work) do not work: the lock screen, questions whether an app may make changes, and input to programs that run as an administrator.
-- **Several viewers at once.** Each of the two ways has one, and the last one to connect takes its place.
+- **Several viewers at once.** Each of the two ways has one. A new one asks before it takes over, except on a JetKVM.
 - **A JetKVM that keeps OS Services up to date.** It does that for [the original](https://github.com/jetkvm/os-services), but not for this fork.
 
 ## Connect directly
 
-> [!WARNING]
-> Once OS Services runs with `--serve`, every computer in your Tailscale network can see and control the other computer, without a password. To allow only your own devices, see [Who can connect](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/#allow-only-your-own-devices) first.
+OS Services lets in only the viewers that you paired with it, each of them once, with a code. Whoever is in can do nearly all that you can do at that computer, so pair only your own devices. [Who can connect](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/) has the details.
 
 1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network. On your computer, install the viewer, with `brew install romnn/tap/jetkvm-desktop` or [without Homebrew](https://romnn.github.io/jetkvm-desktop-rs/docs/getting-started/install/).
 
@@ -100,13 +99,19 @@ Not for:
    & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --install-service --serve
    ```
 
-3. On your computer, start the viewer with the name of the other computer in Tailscale, and port 8080:
+   The last command shows a code of eight digits, which is valid for two minutes, and the command for another one.
+
+3. On your computer, start the viewer with the name of the other computer in Tailscale:
 
    ```sh
-   jetkvm-desktop office:8080
+   jetkvm-desktop office
    ```
 
+   The viewer asks for the code, and from then on the two computers know each other.
+
    Tailscale's app shows the name, and `tailscale status` lists it. Without a name, the viewer lists what it finds in your networks: choose the other computer under **Found**.
+
+On the other computer, `ipkvm-os-services --list-viewers` shows who may connect, and `--forget-viewer` with a name removes one.
 
 [Connect directly](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/) has the details, and [Troubleshooting](https://romnn.github.io/jetkvm-desktop-rs/docs/help/troubleshooting/) what to do if there is no picture.
 

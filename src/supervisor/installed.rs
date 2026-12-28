@@ -9,6 +9,7 @@
 //! go.
 
 use super::{publisher, update::start};
+use crate::direct::pairing::store::make_private_folder;
 use std::{
     error::Error,
     fs,
@@ -119,7 +120,8 @@ enum Publisher {
 
 /// Puts a copy of `files` in the folder as its app.
 fn install_files(folder: &Path, files: &Path, publisher: Publisher) -> io::Result<()> {
-    fs::create_dir_all(folder)?;
+    // The keys of the direct connection are in it too.
+    make_private_folder(folder)?;
     let fresh = folder.join("app.new");
     remove(&fresh)?;
     let installed = copy_tree(files, &fresh)
@@ -308,6 +310,8 @@ mod tests {
 
         let program = program(&folder);
         assert_eq!(fs::read_to_string(&program).unwrap(), "release 1");
+        let rights = fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(rights & 0o777, 0o700, "no other user puts files there");
         // The link is copied as a link, and the program keeps its mode.
         assert_eq!(
             fs::read_link(&program).unwrap(),

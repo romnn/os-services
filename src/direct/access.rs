@@ -1,9 +1,9 @@
-//! Who may connect. The connection itself asks for no password: the user's
-//! tailnet authenticates every computer on it and encrypts what they send.
-//! So the service listens only at the computer's address in it. An address
-//! proves nothing: Linux takes packets for it on every interface, and a
-//! computer on the local network can send from any address. What keeps those
-//! out is with each system (`linux`, `macos`, `windows`).
+//! From where one can connect at all. Whom the service lets in is a question of
+//! keys (`pairing`), and this comes before it: the service listens only at the
+//! computer's address in the user's tailnet. An address proves nothing: Linux takes
+//! packets for it on every interface, and a computer on the local network can send
+//! from any address. What keeps those out is with each system (`linux`, `macos`,
+//! `windows`).
 
 #[cfg(target_os = "linux")]
 mod linux;
