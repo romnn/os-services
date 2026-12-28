@@ -200,7 +200,8 @@ def is_window(last):
 
 def leave_the_pointer_out(viewer, shape):
     def last():
-        return pictures("pointer", 0.5)[-1:]
+        # The viewer makes the file once it runs.
+        return pictures("pointer", 0.5)[-1:] if (FOLDER / "pointer.h265").exists() else []
 
     until("the pointer should be in the picture at first", last, is_own_pointer)
     viewer.tell("draw")
