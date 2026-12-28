@@ -45,31 +45,31 @@ Good for:
 
 - **Working on another computer of your own,** with its sound, a shared clipboard, files and a shell.
 - **A virtual machine,** also one without a graphics card. The processor then encodes the picture.
-- **Both ways at once:** the viewer shows the computer directly, and [changes to the JetKVM](https://github.com/romnn/jetkvm-desktop-rs#use-both) by itself when that fails.
+- **Both ways at once:** the viewer shows the computer directly, and [changes to the JetKVM](https://romnn.github.io/jetkvm-desktop-rs/docs/jetkvm/both/) by itself when that fails.
 
 Not for:
 
 - **A computer that nobody has signed in to,** without a JetKVM. The program starts when you sign in, so it shows no BIOS, and nothing right after a restart.
-- **Administering Windows without a JetKVM.** [Some things](docs/direct.md#what-to-know-on-windows) do not work: the lock screen, questions whether an app may make changes, and input to programs that run as an administrator.
+- **Administering Windows without a JetKVM.** [Some things](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/windows/#what-does-not-work) do not work: the lock screen, questions whether an app may make changes, and input to programs that run as an administrator.
 - **Several viewers at once.** Each of the two ways has one, and the last one to connect takes its place.
 - **A JetKVM that keeps OS Services up to date.** It does that for [the original](https://github.com/jetkvm/os-services), but not for this fork.
 
 ## Connect directly
 
 > [!WARNING]
-> Once OS Services runs with `--serve`, every computer in your Tailscale network can see and control the other computer, without a password. To allow only your own devices, see [Who can connect](docs/direct.md#who-can-connect) first.
+> Once OS Services runs with `--serve`, every computer in your Tailscale network can see and control the other computer, without a password. To allow only your own devices, see [Who can connect](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/who-can-connect/#allow-only-your-own-devices) first.
 
-1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network. On your computer, install the viewer, with `brew install romnn/tap/jetkvm-desktop` or [without Homebrew](https://github.com/romnn/jetkvm-desktop-rs#install).
+1. Install [Tailscale](https://tailscale.com/download) on both computers, and sign in to the same network. On your computer, install the viewer, with `brew install romnn/tap/jetkvm-desktop` or [without Homebrew](https://romnn.github.io/jetkvm-desktop-rs/docs/getting-started/install/).
 
 2. On the other computer, install OS Services and start it.
 
-   **On Linux,** with [Homebrew](https://brew.sh), or [without it](docs/direct.md#without-homebrew):
+   **On Linux,** with [Homebrew](https://brew.sh), or [without it](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/linux/#without-homebrew):
 
    ```sh
    brew install romnn/tap/os-services
    ```
 
-   Let it see the screen and, on a Wayland desktop, type and click. **Every program that you run can then do that too.** Over SSH, or with NVIDIA graphics, [some steps differ](docs/direct.md#on-linux).
+   Let it see the screen and, on a Wayland desktop, type and click. **Every program that you run can then do that too.** Over SSH, or with NVIDIA graphics, [some steps differ](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/linux/).
 
    ```sh
    sudo "$(command -v ipkvm-os-services)" --install-linux-capture-access
@@ -92,7 +92,7 @@ Not for:
    ipkvm-os-services --install-service --serve
    ```
 
-   macOS asks for [two permissions](docs/direct.md#on-a-mac). Allow both, and run the second command again.
+   macOS asks for [two permissions](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/mac/#set-it-up). Allow both, and run the second command again.
 
    **On Windows,** download the file that ends in `windows_amd64_setup.exe`, or in `windows_arm64_setup.exe` for ARM, from the [latest release](https://github.com/romnn/os-services/releases/latest), and run it. Then open **PowerShell**, but not as an administrator:
 
@@ -100,13 +100,15 @@ Not for:
    & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --install-service --serve
    ```
 
-3. On your computer, start the viewer with port 8080 and the address that `tailscale ip -4` prints on the other one, or [the log](docs/direct.md#on-a-mac) on a Mac:
+3. On your computer, start the viewer with the name of the other computer in Tailscale, and port 8080:
 
    ```sh
-   jetkvm-desktop 100.64.0.7:8080
+   jetkvm-desktop office:8080
    ```
 
-[Connect directly](docs/direct.md) has the details, and [Troubleshooting](docs/troubleshooting.md) what to do if there is no picture.
+   Tailscale's app shows the name, and `tailscale status` lists it. Without a name, the viewer lists what it finds in your networks: choose the other computer under **Found**.
+
+[Connect directly](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/) has the details, and [Troubleshooting](https://romnn.github.io/jetkvm-desktop-rs/docs/help/troubleshooting/) what to do if there is no picture.
 
 ## Behind a JetKVM
 
@@ -145,10 +147,15 @@ Nobody has tried these on the real thing yet:
 
 ## Documentation
 
-- **[Connect directly](docs/direct.md):** each system from nothing to the first picture, and who can connect
-- **[Details of a direct connection](docs/direct-details.md):** the picture, the keyboard, the sound, the microphone, the clipboard, files and the terminal
-- **[Install](docs/install.md):** behind a KVM, what each system needs, updating and removing
-- **[Troubleshooting](docs/troubleshooting.md):** the logs, and what their messages mean
+The [documentation](https://romnn.github.io/jetkvm-desktop-rs/) covers this program and `jetkvm-desktop` together:
+
+- **[Connect directly](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/):** each system from nothing to the first picture, and who can connect
+- **[OS Services behind a JetKVM](https://romnn.github.io/jetkvm-desktop-rs/docs/behind-jetkvm/):** how to install it, also if you use only the browser
+- **[Keep it running](https://romnn.github.io/jetkvm-desktop-rs/docs/run/):** updating, restarting, the logs and removing
+- **[Troubleshooting](https://romnn.github.io/jetkvm-desktop-rs/docs/help/troubleshooting/):** what to do about what you see, and what the messages in the logs mean
+
+In this repository:
+
 - **[Security](SECURITY.md):** what the program can do, and how to report a vulnerability
 - **[Protocol](PROTOCOL.md):** between the program and any KVM that wants to use it
 - **[Development](docs/development.md):** building, testing and releasing

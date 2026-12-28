@@ -80,14 +80,14 @@ if [[ "$1" == appimage ]]; then
 fi
 "$cache/linuxdeploy-$machine.AppImage" --appimage-extract-and-run "${arguments[@]}"
 
-# The AppImage runs on glibc 2.35 and newer (docs/install.md). A bundled
-# library that needs a newer one would raise that minimum, so the build
-# fails instead. Weak symbols do not count.
+# The AppImage runs on glibc 2.35 and newer, as the documentation says. A
+# bundled library that needs a newer one would raise that minimum, so the
+# build fails instead. Weak symbols do not count.
 minimum=2.35
 newest=$({ find "$appdir/usr" -type f \( -name '*.so*' -o -perm -u+x \) -exec objdump -T {} + 2>/dev/null || true; } |
     awk '$2 != "w" && match($0, /GLIBC_2\.[0-9]+/) { print substr($0, RSTART + 6, RLENGTH - 6) }' |
     sort -V | tail -1)
 if [[ "$(printf '%s\n%s\n' "$newest" "$minimum" | sort -V | tail -1)" != "$minimum" ]]; then
-    echo "the AppImage needs glibc $newest, more than the minimum $minimum in docs/install.md" >&2
+    echo "the AppImage needs glibc $newest, more than the minimum $minimum in the documentation" >&2
     exit 1
 fi

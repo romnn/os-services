@@ -79,9 +79,10 @@ homebrew_casks:
                 args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/IP-KVM OS Services.app"]
           end
     caveats: |
-      How to set it up, who can then control this computer, and how to start the
-      new version after an upgrade:
-        https://github.com/romnn/os-services/blob/main/docs/direct.md
+      How to set it up, and who can then control this computer:
+        https://romnn.github.io/jetkvm-desktop-rs/docs/direct/
+      How to start the new version after an upgrade:
+        https://romnn.github.io/jetkvm-desktop-rs/docs/run/update/#os-services
     commit_author:
       name: romnn
       email: contact@romnn.com
