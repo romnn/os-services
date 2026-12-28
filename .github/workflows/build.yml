@@ -145,9 +145,9 @@ jobs:
     needs: windows
     if: github.ref_type != 'tag'
     # On ARM, the session runs only when someone starts this workflow by hand.
-    # GitHub's computers with an ARM processor break it in three ways that are not
-    # the service's: a notification or a console opens over the window of the test,
-    # the Bash of Git ends early without an error, and the setup of usbip crashes.
+    # GitHub's computers with an ARM processor break it in two ways that are not the
+    # service's: a notification or a console opens over the window of the test, and
+    # the Bash of Git ends early without an error.
     strategy:
       fail-fast: false
       matrix:
@@ -180,8 +180,14 @@ jobs:
           7z e -r ffmpeg.7z ffmpeg.exe ffprobe.exe
           download usbip-setup.exe vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}.exe \
             ${{ matrix.arch == 'arm64' && 'cab7ff97f79275eeb5c5b8bb2eb3111ff6b6c4eead07d9bec9be5bd1e3a35800' || '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a' }}
-          ./usbip-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-          cygpath -w "$PWD" '/c/Program Files/USBip' >> "$GITHUB_PATH"
+          download innounp.zip jrathlev/InnoUnpacker-Windows-GUI/releases/download/ui_2_2_14/innounp-2.zip \
+            078ddb005aa17e669f0b5545980bff92200f7401418174172dca0d75f9e5d8f0
+          7z e innounp.zip innounp.exe
+          # The setup can crash, so only its files are used.
+          ./innounp.exe -e -b usbip-setup.exe
+          pnputil /add-driver usbip2_filter.inf
+          ./devnode.exe install usbip2_ude.inf 'ROOT\USBIP_WIN2\UDE'
+          cygpath -w "$PWD" >> "$GITHUB_PATH"
       - name: Keep the display on, and ask no new user about privacy
         run: |
           powercfg /change monitor-timeout-ac 0
