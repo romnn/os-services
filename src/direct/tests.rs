@@ -748,6 +748,13 @@ fn a_code_is_over_after_three_tries_or_two_minutes() {
                 assert!(hear(&mut socket).contains("answer"));
             } else {
                 assert_eq!(end(&mut socket), refused);
+                // The offer that nobody wanted did not break the connection, or
+                // the reason would be lost on Windows.
+                let closed = socket.read().unwrap_err();
+                assert!(
+                    matches!(closed, tungstenite::Error::ConnectionClosed),
+                    "{closed}"
+                );
             }
         }
 

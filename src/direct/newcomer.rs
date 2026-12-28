@@ -65,12 +65,12 @@ pub struct Connection {
 
 impl Connection {
     /// Refuses it for this reason, which the log and the viewer get.
-    pub fn refuse(self, error: &(dyn Error + 'static)) {
+    pub fn refuse(&mut self, error: &(dyn Error + 'static)) {
         eprintln!("direct: refused {}: {error}", self.peer);
         self.end(signaling::end(error));
     }
 
-    pub fn end(mut self, frame: CloseFrame) {
+    pub fn end(&mut self, frame: CloseFrame) {
         // Whoever left reads no more.
         let _ = self.socket.close(Some(frame));
     }
@@ -185,6 +185,11 @@ pub fn greet(
         })),
         Err(error) => {
             connection.refuse(&*error);
+            // A viewer sends its offer right after what this can be about. A
+            // connection that closes with something unread is reset, and on Windows
+            // the viewer then loses the reason. So the viewer closes first, or its time
+            // is over.
+            while connection.socket.read().is_ok() {}
             Ok(None)
         }
     }
