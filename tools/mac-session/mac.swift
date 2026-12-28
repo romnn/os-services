@@ -172,6 +172,12 @@ func lock() throws {
     guard status == 0 else { throw Failure(text: "the screen does not lock: \(status)") }
 }
 
+// windows says how many windows the process with this ID has on the screen.
+func windows(of process: String) {
+    let shown = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+    say("\(shown.filter { "\($0[kCGWindowOwnerPID as String] ?? "")" == process }.count)")
+}
+
 let arguments = CommandLine.arguments
 do {
     switch arguments.dropFirst().first {
@@ -180,7 +186,8 @@ do {
     case "pointer": try pointer()
     case "pictures" where arguments.count == 4: try pictures(arguments[2], arguments[3])
     case "lock": try lock()
-    default: throw Failure(text: "usage: mac facts | window | pointer | pictures file png | lock")
+    case "windows" where arguments.count == 3: windows(of: arguments[2])
+    default: throw Failure(text: "usage: mac facts | window | pointer | pictures file png | lock | windows pid")
     }
 } catch {
     FileHandle.standardError.write(Data("mac: \(error)\n".utf8))

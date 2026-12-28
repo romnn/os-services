@@ -334,34 +334,49 @@ def listen_in_the_local_network():
 
 
 def come_back_after_a_quit():
-    """The service as launchd keeps it, which macOS quits after the user allowed it to record the screen."""
-    label = f"gui/{os.getuid()}/com.jetkvm.os-services.direct"
+    """The service for viewers as launchd keeps it. After the user allowed it to record the screen, macOS
+    quits it and opens the app."""
+    agents = Path.home() / "Library/LaunchAgents"
     log = Path.home() / "Library/Logs/IP-KVM OS Services/direct.log"
-    log.unlink(missing_ok=True)
+
+    def said():
+        return log.read_text() if log.exists() else ""
 
     def agent(field):
+        label = f"gui/{os.getuid()}/com.jetkvm.os-services.direct"
         shown = subprocess.run(["launchctl", "print", label], capture_output=True, text=True, timeout=LIMIT).stdout
         found = re.search(rf"^\t{field} = (\d+)", shown, re.MULTILINE)
         return int(found[1]) if found else None
 
-    run(SERVICE, "--install-service", "--serve")
+    before = len(said())
     try:
+        run(SERVICE, "--install-service", "--serve")
         # From then on, it ends in order when it is asked to.
-        until(
-            "the service should wait for a viewer or a network",
-            lambda: log.read_text() if log.exists() else "",
-            lambda said: "waiting for" in said,
-        )
+        until("the service should wait for a viewer", lambda: said()[before:], lambda new: "waiting for" in new)
         first = agent("pid")
         os.kill(first, signal.SIGTERM)
-        until("launchd should run it anew", lambda: agent("pid"), lambda now: now not in (None, first))
+        second = until("launchd should run it again", lambda: agent("pid"), lambda now: now not in (None, first))
         # launchd always started it again after a failure, which would prove nothing.
         if (status := agent("last exit code")) != 0:
             raise Failed(f"the service should end with 0 as after a quit, but ends with {status}")
+
+        app = Program("app", SERVICE)
+        try:
+            until(
+                "the app should show its message",
+                lambda: run(MAC, "windows", str(app.process.pid)).strip(),
+                lambda count: count != "0",
+            )
+        finally:
+            app.end()
+        if (agents / "com.jetkvm.os-services.plist").exists():
+            raise Failed("opening the app should install no service for a KVM")
+        if (now := agent("pid")) != second:
+            raise Failed(f"opening the app should leave the service alone, but {second} is {now} now")
     finally:
         run(SERVICE, "--uninstall-service", "--serve")
-    if agent("pid"):
-        raise Failed("the service should be gone once it is uninstalled")
+    if agent("last exit code") is not None or (agents / "com.jetkvm.os-services.direct.plist").exists():
+        raise Failed("nothing of the service should be left once it is uninstalled")
 
 
 # GitHub takes no comma in these names.

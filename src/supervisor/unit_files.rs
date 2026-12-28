@@ -36,24 +36,6 @@ impl Service {
             Self::Direct => "com.jetkvm.os-services.direct",
         }
     }
-
-    /// The file name of the agent in `~/Library/LaunchAgents`.
-    pub fn agent_file(self) -> String {
-        format!("{}.plist", self.launchd_label())
-    }
-
-    /// The service that opening the app starts, by the agents in this folder:
-    /// the one for viewers where it is the only one, and else the one for the
-    /// KVM. The user opens the app for a KVM, but macOS also opens it by
-    /// itself, after the user allowed it to record the screen.
-    pub fn of_opened_app(agents: &std::path::Path) -> Self {
-        let has = |service: Self| agents.join(service.agent_file()).exists();
-        if has(Self::Direct) && !has(Self::Kvm) {
-            Self::Direct
-        } else {
-            Self::Kvm
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -235,10 +217,10 @@ const APP_IDENTIFIER: &str = "com.romnn.os-services";
 /// The launchd agent that starts the service in the user's Aqua session.
 /// AssociatedBundleIdentifiers names the app, so that Login Items shows it.
 /// ProcessType Interactive gives it the scheduling of a foreground app,
-/// which live capture needs to keep its frame rate. KeepAlive starts it again
-/// however it ended: macOS quits it after the user allowed it to record the
-/// screen, and an update ends it (see `update::RESTART_STATUS`). Only
-/// unloading the agent ends it for good.
+/// which live capture needs to keep its frame rate. KeepAlive also starts
+/// the new program after an update (see `update::RESTART_STATUS`). The
+/// service for viewers starts again after a clean exit too: macOS quits the
+/// program after the user allowed it to record the screen.
 #[cfg(any(target_os = "macos", test))]
 pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
     let label = service.launchd_label();
@@ -248,6 +230,10 @@ pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
         .map(|argument| format!("<string>{argument}</string>"))
         .collect::<String>();
     let (executable, log) = (xml_escape(executable), xml_escape(log));
+    let keep_alive = match service {
+        Service::Kvm => "<dict><key>SuccessfulExit</key><false/></dict>",
+        Service::Direct => "<true/>",
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -257,7 +243,7 @@ pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
   <key>AssociatedBundleIdentifiers</key><string>{APP_IDENTIFIER}</string>
   <key>ProgramArguments</key><array><string>{executable}</string>{arguments}</array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>KeepAlive</key>{keep_alive}
   <key>StandardErrorPath</key><string>{log}</string>
   <key>StandardOutPath</key><string>{log}</string>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
@@ -343,17 +329,6 @@ mod tests {
     }
 
     #[test]
-    fn an_opened_app_starts_the_service_that_the_mac_has() {
-        let agents = tempfile::tempdir().unwrap();
-        let opened = || Service::of_opened_app(agents.path());
-        assert_eq!(opened(), Service::Kvm);
-        std::fs::write(agents.path().join(Service::Direct.agent_file()), "").unwrap();
-        assert_eq!(opened(), Service::Direct);
-        std::fs::write(agents.path().join(Service::Kvm.agent_file()), "").unwrap();
-        assert_eq!(opened(), Service::Kvm);
-    }
-
-    #[test]
     fn each_service_has_an_agent_of_its_own() {
         let agent = |service| launchd_plist(service, "/x", "/log");
         let kvm = agent(Service::Kvm);
@@ -362,6 +337,9 @@ mod tests {
         let direct = agent(Service::Direct);
         assert!(direct.contains("<key>Label</key><string>com.jetkvm.os-services.direct</string>"));
         assert!(direct.contains("<string>/x</string><string>--serve</string></array>"));
+        // Only the one for viewers starts again after a clean exit.
+        assert!(kvm.contains("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"));
+        assert!(direct.contains("<key>KeepAlive</key><true/>"));
         // Both belong to the app.
         let app = "<key>AssociatedBundleIdentifiers</key><string>com.romnn.os-services</string>";
         assert!(kvm.contains(app) && direct.contains(app));

@@ -186,20 +186,7 @@ impl Action {
     /// Performs an administrative action; returns the process exit code.
     pub fn perform(self) -> i32 {
         let result: Result<(), Box<dyn Error>> = match self {
-            Self::Open => {
-                #[cfg(target_os = "macos")]
-                let result = platform::install_opened();
-                #[cfg(not(target_os = "macos"))]
-                let result = install_service(true);
-                match &result {
-                    Ok(()) => platform::tell_user(OPENED, false),
-                    Err(error) => platform::tell_user(
-                        &format!("IP-KVM OS Services could not start: {error}."),
-                        true,
-                    ),
-                }
-                result
-            }
+            Self::Open => open(),
             Self::Run => Ok(()),
             Self::Serve { address } => platform::serve(address),
             #[cfg(windows)]
@@ -251,24 +238,41 @@ impl Action {
     }
 }
 
+/// Does what opening the app is for, and shows the user the result.
+fn open() -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "macos")]
+    let result = platform::open();
+    #[cfg(not(target_os = "macos"))]
+    let result = install_service(true);
+    match &result {
+        Ok(()) => platform::tell_user(OPENED, false),
+        Err(error) => platform::tell_user(
+            &format!("IP-KVM OS Services could not start: {error}."),
+            true,
+        ),
+    }
+    result
+}
+
 /// Opening the app while the service runs reaches the running service on
 /// macOS instead of starting the program. The service shows the message and
-/// starts the program on disk to install the service again, which may be a
-/// newer version than this process. That registers the agent again and
-/// restarts the service; it runs in its own process group, so it outlives
-/// this process when launchd stops the agent.
+/// starts the program on disk with `--install-service`, which may be a newer
+/// version than this process. That registers the agent again and restarts
+/// the service; it runs in its own process group, so it outlives this
+/// process when launchd stops the agent. The service for viewers has no need
+/// of that where it is the only one.
 #[cfg(target_os = "macos")]
 pub fn reopened() {
     use std::os::unix::process::CommandExt;
     platform::tell_user(OPENED, false);
+    if platform::only_direct() {
+        return;
+    }
     let started = std::env::current_exe().and_then(|program| {
-        let mut install = std::process::Command::new(program);
-        install.arg("--install-service");
-        if platform::opened_service().is_ok_and(|service| service == Service::Direct) {
-            // Its code for a new viewer does not belong into the log.
-            install.arg("--serve").stdout(std::process::Stdio::null());
-        }
-        install.process_group(0).spawn()
+        std::process::Command::new(program)
+            .arg("--install-service")
+            .process_group(0)
+            .spawn()
     });
     if let Err(error) = started {
         eprintln!("ipkvm-os-services: could not register the service again: {error}");
@@ -750,27 +754,36 @@ mod platform {
         install_agent(Service::Direct, false)
     }
 
-    /// Installs the service that opening the app starts.
-    pub fn install_opened() -> Result<(), Box<dyn Error>> {
-        super::refuse_root("install the service")?;
-        install_agent(opened_service()?, true)
+    /// Opening the app is for a KVM. But macOS opens it too, after it quit the
+    /// service for viewers, which launchd may be starting again by then.
+    pub fn open() -> Result<(), Box<dyn Error>> {
+        if only_direct() {
+            let target = format!("{}/{}", domain(), Service::Direct.launchd_label());
+            return run("launchctl", &["kickstart", &target]).map_err(Into::into);
+        }
+        super::install_service(true)
     }
 
-    pub fn opened_service() -> Result<Service, Box<dyn Error>> {
-        Ok(Service::of_opened_app(&agents()?))
+    /// Whether the service for viewers is installed, and none for a KVM.
+    pub fn only_direct() -> bool {
+        let has = |service| agent(service).is_ok_and(|plist| plist.exists());
+        has(Service::Direct) && !has(Service::Kvm)
     }
 
-    fn agents() -> Result<PathBuf, Box<dyn Error>> {
+    fn agent(service: Service) -> Result<PathBuf, Box<dyn Error>> {
         let home = dirs::home_dir().ok_or("no home directory")?;
-        Ok(home.join("Library/LaunchAgents"))
+        let agents = home.join("Library/LaunchAgents");
+        Ok(agents.join(format!("{}.plist", service.launchd_label())))
+    }
+
+    fn domain() -> String {
+        format!("gui/{}", unsafe { libc::getuid() })
     }
 
     fn install_agent(service: Service, enable: bool) -> Result<(), Box<dyn Error>> {
-        let agents = agents()?;
-        let label = service.launchd_label();
-        let plist = agents.join(service.agent_file());
-        let domain = format!("gui/{}", unsafe { libc::getuid() });
-        let target = format!("{domain}/{label}");
+        let plist = agent(service)?;
+        let domain = domain();
+        let target = format!("{domain}/{}", service.launchd_label());
         // The program can be started through a link, as Homebrew makes one.
         let executable = std::env::current_exe()?.canonicalize()?;
         let path = executable.to_string_lossy();
@@ -796,7 +809,7 @@ mod platform {
         }
         let log = super::log_of(service)?;
         std::fs::create_dir_all(log.parent().expect("the log is in a folder"))?;
-        std::fs::create_dir_all(&agents)?;
+        std::fs::create_dir_all(plist.parent().expect("the agent is in a folder"))?;
         std::fs::write(
             &plist,
             unit_files::launchd_plist(service, &path, &log.to_string_lossy()),
