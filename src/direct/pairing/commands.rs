@@ -24,22 +24,36 @@ fn show_code(store: &Store) -> Result<String, String> {
     ))
 }
 
-/// What to say at the end of the setup: how the first viewer gets in. A code is
-/// soon over, so there is one only for a service that `runs`. `pair` is the
-/// command that shows one later.
-pub fn after_setup(runs: bool, pair: &str) -> Result<String, String> {
-    let store = Store::of_user()?;
+/// What to say at the end of the setup.
+#[derive(Debug, PartialEq)]
+pub enum AfterSetup {
+    /// The code for the first viewer. The user has to see it.
+    Code(String),
+    /// How to get a code later. A script that brought the viewers along must not
+    /// wait until somebody has read it.
+    Hint(String),
+}
+
+/// How the first viewer gets in. A code is soon over, so there is one only for a
+/// service that `runs`. `pair` is the command that shows one later.
+pub fn after_setup(runs: bool, pair: &str) -> Result<AfterSetup, String> {
+    first_viewer(&Store::of_user()?, runs, pair)
+}
+
+fn first_viewer(store: &Store, runs: bool, pair: &str) -> Result<AfterSetup, String> {
     let known = store.known();
     if known.unreadable().is_some() || !known.guests.is_empty() {
-        return Ok(format!("To let in another viewer:\n  {pair}"));
+        let hint = format!("To let in another viewer:\n  {pair}");
+        return Ok(AfterSetup::Hint(hint));
     }
     if !runs {
-        return Ok(format!("To let in a viewer once it runs:\n  {pair}"));
+        let hint = format!("To let in a viewer once it runs:\n  {pair}");
+        return Ok(AfterSetup::Hint(hint));
     }
-    Ok(format!(
-        "{}\nFor another code:\n  {pair}",
-        show_code(&store)?
-    ))
+    let code = show_code(store)?;
+    Ok(AfterSetup::Code(format!(
+        "{code}\nFor another code:\n  {pair}"
+    )))
 }
 
 pub fn print_key() -> Result<String, String> {
@@ -170,6 +184,18 @@ mod tests {
         .unwrap();
         assert!(forget(&store, "phone").is_err());
         assert!(list(&store.known()).contains("from the settings and by a code"));
+    }
+
+    #[test]
+    fn the_setup_shows_a_code_only_while_nobody_is_known() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::in_folder(folder.path());
+        let said = |runs| first_viewer(&store, runs, "--pair").unwrap();
+        assert!(matches!(said(true), AfterSetup::Code(_)));
+        assert!(matches!(said(false), AfterSetup::Hint(_)));
+        let settings = format!("[viewers]\nlaptop = \"{}\"\n", new_key());
+        fs::write(&store.settings, settings).unwrap();
+        assert!(matches!(said(true), AfterSetup::Hint(_)));
     }
 
     #[test]
