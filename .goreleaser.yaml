@@ -62,7 +62,7 @@ release:
     - glob: target/ffmpeg-source.tar.gz
 
 homebrew_casks:
-  - description: Shows and controls the screen of this computer from another one
+  - description: Remote desktop server, over Tailscale or through a JetKVM
     homepage: https://github.com/romnn/os-services
     binaries: [bin/ipkvm-os-services]
     custom_block: |
