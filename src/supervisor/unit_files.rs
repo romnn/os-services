@@ -36,6 +36,24 @@ impl Service {
             Self::Direct => "com.jetkvm.os-services.direct",
         }
     }
+
+    /// The file name of the agent in `~/Library/LaunchAgents`.
+    pub fn agent_file(self) -> String {
+        format!("{}.plist", self.launchd_label())
+    }
+
+    /// The service that opening the app starts, by the agents in this folder:
+    /// the one for viewers where it is the only one, and else the one for the
+    /// KVM. The user opens the app for a KVM, but macOS also opens it by
+    /// itself, after the user allowed it to record the screen.
+    pub fn of_opened_app(agents: &std::path::Path) -> Self {
+        let has = |service: Self| agents.join(service.agent_file()).exists();
+        if has(Self::Direct) && !has(Self::Kvm) {
+            Self::Direct
+        } else {
+            Self::Kvm
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -217,8 +235,10 @@ const APP_IDENTIFIER: &str = "com.romnn.os-services";
 /// The launchd agent that starts the service in the user's Aqua session.
 /// AssociatedBundleIdentifiers names the app, so that Login Items shows it.
 /// ProcessType Interactive gives it the scheduling of a foreground app,
-/// which live capture needs to keep its frame rate. KeepAlive also starts
-/// the new program after an update (see `update::RESTART_STATUS`).
+/// which live capture needs to keep its frame rate. KeepAlive starts it again
+/// however it ended: macOS quits it after the user allowed it to record the
+/// screen, and an update ends it (see `update::RESTART_STATUS`). Only
+/// unloading the agent ends it for good.
 #[cfg(any(target_os = "macos", test))]
 pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
     let label = service.launchd_label();
@@ -237,7 +257,7 @@ pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
   <key>AssociatedBundleIdentifiers</key><string>{APP_IDENTIFIER}</string>
   <key>ProgramArguments</key><array><string>{executable}</string>{arguments}</array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>KeepAlive</key><true/>
   <key>StandardErrorPath</key><string>{log}</string>
   <key>StandardOutPath</key><string>{log}</string>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
@@ -320,6 +340,17 @@ mod tests {
         let plist = launchd_plist(Service::Kvm, "/Applications/A&B.app/x", "/Users/u/<log>");
         assert!(plist.contains("<string>/Applications/A&amp;B.app/x</string>"));
         assert!(plist.contains("<string>/Users/u/&lt;log&gt;</string>"));
+    }
+
+    #[test]
+    fn an_opened_app_starts_the_service_that_the_mac_has() {
+        let agents = tempfile::tempdir().unwrap();
+        let opened = || Service::of_opened_app(agents.path());
+        assert_eq!(opened(), Service::Kvm);
+        std::fs::write(agents.path().join(Service::Direct.agent_file()), "").unwrap();
+        assert_eq!(opened(), Service::Direct);
+        std::fs::write(agents.path().join(Service::Kvm.agent_file()), "").unwrap();
+        assert_eq!(opened(), Service::Kvm);
     }
 
     #[test]

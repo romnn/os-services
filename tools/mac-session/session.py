@@ -19,6 +19,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import string
 import subprocess
 import sys
@@ -332,6 +333,37 @@ def listen_in_the_local_network():
         print(*local.lines, sep="\n", flush=True)
 
 
+def come_back_after_a_quit():
+    """The service as launchd keeps it, which macOS quits after the user allowed it to record the screen."""
+    label = f"gui/{os.getuid()}/com.jetkvm.os-services.direct"
+    log = Path.home() / "Library/Logs/IP-KVM OS Services/direct.log"
+    log.unlink(missing_ok=True)
+
+    def agent(field):
+        shown = subprocess.run(["launchctl", "print", label], capture_output=True, text=True, timeout=LIMIT).stdout
+        found = re.search(rf"^\t{field} = (\d+)", shown, re.MULTILINE)
+        return int(found[1]) if found else None
+
+    run(SERVICE, "--install-service", "--serve")
+    try:
+        # From then on, it ends in order when it is asked to.
+        until(
+            "the service should wait for a viewer or a network",
+            lambda: log.read_text() if log.exists() else "",
+            lambda said: "waiting for" in said,
+        )
+        first = agent("pid")
+        os.kill(first, signal.SIGTERM)
+        until("launchd should run it anew", lambda: agent("pid"), lambda now: now not in (None, first))
+        # launchd always started it again after a failure, which would prove nothing.
+        if (status := agent("last exit code")) != 0:
+            raise Failed(f"the service should end with 0 as after a quit, but ends with {status}")
+    finally:
+        run(SERVICE, "--uninstall-service", "--serve")
+    if agent("pid"):
+        raise Failed("the service should be gone once it is uninstalled")
+
+
 # GitHub takes no comma in these names.
 CHECKS = {
     "a viewer sees the screen": see_the_screen,
@@ -349,6 +381,7 @@ CHECKS = {
 NETWORK_CHECKS = {
     "the service listens in the local network": listen_in_the_local_network,
     "it leaves out a network without a router": leave_out_a_network_without_a_router,
+    "the service comes back after a quit": come_back_after_a_quit,
 }
 
 

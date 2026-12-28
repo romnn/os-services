@@ -4,6 +4,8 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 ## Unreleased
 
+- **On a Mac, the direct connection survives Quit & Reopen:** the service comes back by itself after macOS quits it for a permission. Opening the app no longer starts the service for a KVM on a Mac that has only the direct one.
+
 ## 1.0.0
 
 The first release of the fork. It is based on version 0.4.8 of upstream.
