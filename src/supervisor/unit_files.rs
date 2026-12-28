@@ -218,7 +218,9 @@ const APP_IDENTIFIER: &str = "com.romnn.os-services";
 /// AssociatedBundleIdentifiers names the app, so that Login Items shows it.
 /// ProcessType Interactive gives it the scheduling of a foreground app,
 /// which live capture needs to keep its frame rate. KeepAlive also starts
-/// the new program after an update (see `update::RESTART_STATUS`).
+/// the new program after an update (see `update::RESTART_STATUS`). The
+/// service for viewers starts again after a clean exit too: macOS quits the
+/// program after the user allowed it to record the screen.
 #[cfg(any(target_os = "macos", test))]
 pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
     let label = service.launchd_label();
@@ -228,6 +230,10 @@ pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
         .map(|argument| format!("<string>{argument}</string>"))
         .collect::<String>();
     let (executable, log) = (xml_escape(executable), xml_escape(log));
+    let keep_alive = match service {
+        Service::Kvm => "<dict><key>SuccessfulExit</key><false/></dict>",
+        Service::Direct => "<true/>",
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -237,7 +243,7 @@ pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
   <key>AssociatedBundleIdentifiers</key><string>{APP_IDENTIFIER}</string>
   <key>ProgramArguments</key><array><string>{executable}</string>{arguments}</array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>KeepAlive</key>{keep_alive}
   <key>StandardErrorPath</key><string>{log}</string>
   <key>StandardOutPath</key><string>{log}</string>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
@@ -331,6 +337,9 @@ mod tests {
         let direct = agent(Service::Direct);
         assert!(direct.contains("<key>Label</key><string>com.jetkvm.os-services.direct</string>"));
         assert!(direct.contains("<string>/x</string><string>--serve</string></array>"));
+        // Only the one for viewers starts again after a clean exit.
+        assert!(kvm.contains("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"));
+        assert!(direct.contains("<key>KeepAlive</key><true/>"));
         // Both belong to the app.
         let app = "<key>AssociatedBundleIdentifiers</key><string>com.romnn.os-services</string>";
         assert!(kvm.contains(app) && direct.contains(app));
