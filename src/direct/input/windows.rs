@@ -585,7 +585,7 @@ mod tests {
             scope.spawn(move || serve(&mut there.windows(), &served));
             let (viewer, session) = Input::new(waker);
             sessions.send(session).unwrap();
-            viewer.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
+            viewer.enter(vec![KEYPRESS_REPORT, SHIFT, 1]);
             fake.wait(|state| state.took == ["+shift"]);
             fake.refuses(Refuses::Everything);
             drop(viewer);

@@ -20,6 +20,7 @@ The first release of the fork. It is based on version 0.4.8 of upstream.
 - **Installs with Homebrew** on Linux and on a Mac, with Apple silicon or an Intel processor: `brew install romnn/tap/os-services`.
 - **A text that a password manager marks as secret stays on the computer,** also when you copy it at the very moment when the clipboard is read.
 - **Dropped files always land in the Downloads folder,** which is created if it is missing, and never in the home folder.
+- **A short gap in the network loses no key and no click.** Before, all that arrived at once after it could end the connection.
 - **A full disk does not end a connection:** on Windows and on a Mac, a line that the log has no room for is lost, and nothing else happens.
 - **On Windows, no message that this program might not have run correctly,** which came after you closed one of its windows.
 - **On Windows, the service is gone once you remove it.** Before, it could stay registered and running without a word, when a scheduled task of another program went away at that moment.
