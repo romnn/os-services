@@ -7,7 +7,7 @@
 use super::target::{probe_targets, AccessUnit, Capture};
 use crate::protocol::VideoCodec;
 use crate::usb_access::capture_command;
-use crate::video::{display::CaptureTarget, pointer::Reach, schedule::Slot};
+use crate::video::{display::CaptureTarget, message::Reach, schedule::Slot};
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;

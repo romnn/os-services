@@ -11,7 +11,12 @@ use crate::video::{
     annex_b::{extract_parameter_sets, is_annex_b, unit_has_idr, unit_has_parameter_sets},
     CaptureFailure, QualityTarget,
 };
-use crate::video::{bitrate, nv12::Nv12Layout, openh264};
+use crate::video::{
+    bitrate,
+    message::{self, Reach},
+    nv12::Nv12Layout,
+    openh264,
+};
 use std::{
     error::Error,
     sync::Mutex,
@@ -225,8 +230,8 @@ impl VideoEncoder {
 
     /// Writes the encoded packets as access units; returns the bytes written
     /// and whether one was a keyframe. Every IDR carries its parameter sets
-    /// so a decoder can join at any keyframe. A failure here ends the
-    /// session, as a wire failure does.
+    /// so a decoder can join at any keyframe, and every picture says how long
+    /// it took. A failure here ends the session, as a wire failure does.
     pub fn write(
         &mut self,
         packets: Vec<Packet>,
@@ -236,8 +241,10 @@ impl VideoEncoder {
         let (mut bytes, mut keyframe) = (0, false);
         for packet in packets {
             let unit = self.unit(packet).map_err(|reason| wire.fail(reason))?;
-            wire.write_access_unit(&unit.data, capture_us, unit.idr, unit.has_parameter_sets)?;
-            bytes += unit.data.len();
+            let marked = message::mark(self.codec, &unit.data, Reach::ALL, capture_us);
+            let data = marked.unwrap_or(unit.data);
+            wire.write_access_unit(&data, capture_us, unit.idr, unit.has_parameter_sets)?;
+            bytes += data.len();
             keyframe |= unit.idr;
         }
         Ok((bytes, keyframe))

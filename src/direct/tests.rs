@@ -2,6 +2,7 @@
 //! control it do not run, so nothing of the computer is read or changed.
 
 use super::{microphone::Microphones, video::Stream, *};
+use crate::video::clock::us_of;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use jetkvm_desktop_pairing::{
     viewer::{self, Introduction, Occupied, Place, Proof},
@@ -332,6 +333,7 @@ impl Peer {
             waits: Some((sent, self.pending)),
             channels: HashMap::new(),
             told: Vec::new(),
+            pictures: Vec::new(),
         }
     }
 }
@@ -347,6 +349,7 @@ struct Client {
     channels: HashMap<String, ChannelId>,
     /// What it was told on the channel for calls.
     told: Vec<Value>,
+    pictures: Vec<Vec<u8>>,
 }
 
 impl Client {
@@ -392,6 +395,7 @@ impl Client {
                 {
                     self.told.push(serde_json::from_slice(&data.data).unwrap());
                 }
+                Output::Event(Event::MediaData(media)) => self.pictures.push(media.data.to_vec()),
                 Output::Event(_) => {}
             }
         };
@@ -1301,6 +1305,48 @@ fn a_viewer_learns_whether_its_input_can_bring_the_picture_back() {
         hears(json!("locked"), false, false);
         has_a_picture();
         hears(Value::Null, true, false);
+    });
+}
+
+/// Whichever capture and encoder a picture comes from, it says itself how long it
+/// took.
+#[test]
+fn a_viewer_learns_how_long_a_picture_took() {
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let capture = service.threads.streams.try_recv().unwrap();
+        let began = video::Output::Began {
+            codec: crate::protocol::VideoCodec::H264,
+            width: 1920,
+            height: 1080,
+            source: video::Source::numbered(1),
+        };
+        capture.output.send(Ok(began)).unwrap();
+        let sent = Instant::now();
+        let age = Duration::from_millis(40);
+        let slice = [0, 0, 0, 1, 0x65, 0x88];
+        let picture = video::Picture {
+            data: slice.to_vec(),
+            keyframe: true,
+            captured_us: us_of(sent) - age.as_micros() as u64,
+        };
+        let pictures = video::Output::Pictures(vec![picture]);
+        capture.output.send(Ok(pictures)).unwrap();
+        client.wait_until(|client| !client.pictures.is_empty());
+
+        let unit = &client.pictures[0];
+        // The time, the end of the message, and the picture as it was.
+        let end = unit.strip_suffix(&slice).expect("the picture as it was");
+        let [.., high, low, 0x80] = *end else {
+            panic!("{unit:?}");
+        };
+        let tenths = u16::from_be_bytes([high, low]) & 0x7fff;
+        let took = Duration::from_micros(100) * tenths.into();
+        let rounded = Duration::from_micros(100);
+        assert!(
+            took + rounded >= age && took <= age + sent.elapsed() + rounded,
+            "{took:?}"
+        );
     });
 }
 

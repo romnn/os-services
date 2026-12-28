@@ -16,6 +16,7 @@ use super::{
     Door, SHUTDOWN_POLL, SIGNALS,
 };
 use crate::protocol::{ClipboardCapabilities, VideoCodec};
+use crate::video::message::{self, Reach};
 use jetkvm_desktop_pairing::{service::Offer, Name};
 use mio::{Events, Interest, Poll, Waker};
 use serde::Serialize;
@@ -154,7 +155,7 @@ pub struct Viewer<'a> {
     dark: Option<Dark>,
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
-    payload: Option<Pt>,
+    format: Option<(VideoCodec, Pt)>,
     /// What it can control, once that is known.
     control: Option<Control>,
     /// What the viewer can do with the clipboard, once that is known.
@@ -282,7 +283,7 @@ impl<'a> Viewer<'a> {
             heard: None,
             dark: None,
             size: None,
-            payload: None,
+            format: None,
             control: None,
             clipboard: None,
         }
@@ -935,7 +936,7 @@ impl<'a> Viewer<'a> {
                     source,
                 }) => {
                     input.show(Some(source));
-                    self.payload = self.video_payload(codec);
+                    self.format = self.video_payload(codec).map(|payload| (codec, payload));
                     self.dark = None;
                     self.size = Some((width, height));
                     self.report_state();
@@ -960,10 +961,15 @@ impl<'a> Viewer<'a> {
     fn send_picture(&mut self, picture: Picture) -> Result<(), Box<dyn Error>> {
         let time = MediaTime::from_micros(picture.captured_us);
         let writer = self.track.and_then(|track| self.rtc.writer(track));
-        let (writer, payload) = writer
-            .zip(self.payload)
+        let (writer, (codec, payload)) = writer
+            .zip(self.format)
             .ok_or("the viewer takes no more video")?;
-        writer.write(payload, Instant::now(), time, picture.data)?;
+        let Picture {
+            data, captured_us, ..
+        } = picture;
+        // The input of this viewer needs no reach: it names a place on the display.
+        let marked = message::mark(codec, &data, Reach::ALL, captured_us);
+        writer.write(payload, Instant::now(), time, marked.unwrap_or(data))?;
         self.drain()?;
         Ok(())
     }

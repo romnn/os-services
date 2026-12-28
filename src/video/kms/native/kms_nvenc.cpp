@@ -433,16 +433,16 @@ int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
   if (!self->capture.wait_for_frame())
     return KMS_PULL_IDLE;
   self->stages.mark("pace");
+  const uint64_t pts_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
   KmsFrame grabbed;
   int32_t pull = self->capture.grab(grabbed);
   if (pull != KMS_PULL_ENCODED)
     return pull;
   self->stages.mark("grab");
   const bool other_modifier = self->capture.other_modifier();
-  const uint64_t pts_us =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count();
 
   // A cursor that cannot be read or drawn leaves the frame without it, and
   // the stream goes on.

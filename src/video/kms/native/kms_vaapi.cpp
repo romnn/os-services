@@ -479,9 +479,6 @@ bool wrap_prime_frame(KmsEncoder *self, const drmtap_dmabuf_desc &desc,
   frame->height = self->capture.height;
   if (desc.format == self->capture.fourcc)
     frame->hw_frames_ctx = av_buffer_ref(self->frames_ref);
-  frame->pts = std::chrono::duration_cast<std::chrono::microseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch())
-                   .count();
   return true;
 }
 
@@ -648,6 +645,10 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
                                     std::chrono::microseconds(longest_wait_us)))
     return KMS_PULL_IDLE;
   self->stages.mark("pace");
+  const uint64_t pts_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
   KmsFrame grabbed;
   int32_t pull = self->capture.grab(grabbed, KmsCapture::Formats::PackedRgb);
   if (pull != KMS_PULL_ENCODED)
@@ -663,7 +664,7 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
   if (!wrapped)
     return !mapped || other_modifier ? KMS_PULL_SCANOUT_CHANGED : -2;
 
-  uint64_t pts_us = uint64_t(self->prime_frame->pts);
+  self->prime_frame->pts = int64_t(pts_us);
   int ret = mapped ? import_scanout(self) : 0;
   if (ret < 0) {
     av_frame_unref(self->prime_frame);

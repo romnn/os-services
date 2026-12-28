@@ -359,9 +359,12 @@ The KVM ignores a status while video is not registered. It faults the video serv
 
 A frame that breaks these rules faults the video service.
 
-#### The reach of the mouse
+#### What a viewer learns with each picture
 
-The computer spreads the KVM's absolute mouse over its whole desktop. When the video shows one of several displays, the sender names the positions of the mouse that reach this display. A viewer spreads its pointer over these positions only. They are for the viewer: the KVM does not need them.
+Two things about a picture are for the viewer, and the KVM passes them on as a part of the video without a need to know them:
+
+- **The reach of the mouse.** The computer spreads the KVM's absolute mouse over its whole desktop. When the video shows one of several displays, the sender names the positions of the mouse that reach this display. A viewer spreads its pointer over these positions only.
+- **The encode time.** It is the time from the moment that the screen showed the picture to the moment that the sender starts to write the access unit, with waiting, converting and encoding. Where the system does not tell when the screen showed the picture, it starts when the sender starts to read the screen. For a picture that is sent again, it starts when the sender found that the screen still shows it.
 
 They are an SEI message of the type `user_data_unregistered` (5), directly before the first VCL NAL unit of the access unit. It is a NAL unit of type 6 in H.264, and of type 39 in H.265:
 
@@ -372,10 +375,12 @@ They are an SEI message of the type `user_data_unregistered` (5), directly befor
 | 18 | 2 | `last_x` | The rightmost position. |
 | 20 | 2 | `first_y` | The topmost position. |
 | 22 | 2 | `last_y` | The bottommost position. |
+| 24 | 2 | `encode_time` | In tenths of a millisecond, 0 to 32767. The largest value also stands for every longer time. |
 
-- Each position is big-endian, with bit 15 set. So the message contains no two zero bytes in a row, and needs no emulation prevention.
-- The message applies to the picture of its access unit only. Without a message, every position reaches the display, or the sender does not know which ones do.
-- At this time, the sender adds the message on Linux only: in a Wayland session, and for a display that the X server of NVIDIA's driver runs. It adds none for a rotated display under Wayland.
+- Each field after `uuid` is big-endian, with bit 15 set. So the message contains no two zero bytes in a row, and needs no emulation prevention.
+- The message applies to the picture of its access unit only. It adds 34 bytes to a picture in H.264, and 35 in H.265.
+- A viewer reads as many fields as the payload size of the message says, since later versions can add some at the end. Senders up to version 1.0.0 have none for `encode_time`, and add the message only when not all positions reach the display.
+- The positions are 0 to 32767 on both axes when all of them reach the display, or when the sender does not know which ones do. At this time, it names others on Linux only: in a Wayland session, and for a display that the X server of NVIDIA's driver runs. It names none for a rotated display under Wayland.
 
 ### `video.snapshot` and `video.image`
 

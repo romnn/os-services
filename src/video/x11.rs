@@ -10,7 +10,7 @@
 //! `Place` tells where in the X screen a display is, under every driver.
 
 use super::display::{Area, CaptureTarget, EDID_BASE_BLOCK};
-use super::pointer::Reach;
+use super::message::Reach;
 use crate::services::accessibility::on_x11;
 use std::{
     error::Error,

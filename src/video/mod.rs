@@ -13,6 +13,7 @@ pub mod desktop;
 pub mod display;
 #[cfg(target_os = "linux")]
 pub mod kms;
+pub mod message;
 #[cfg(target_os = "linux")]
 pub mod missing_encoder;
 #[cfg(any(not(target_os = "linux"), test))]

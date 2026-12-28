@@ -1,5 +1,11 @@
 //! The clock of the captures.
 
+/// A moment of the past on this clock.
+#[cfg(any(not(target_os = "linux"), test))]
+pub fn us_of(moment: std::time::Instant) -> u64 {
+    now_us().saturating_sub(moment.elapsed().as_micros() as u64)
+}
+
 /// The time on CLOCK_MONOTONIC, which the native captures use too.
 #[cfg(unix)]
 pub fn now_us() -> u64 {

@@ -8,6 +8,7 @@ use super::{cursor::CursorCompositor, dxgi::Desktop, FrameClock, FrameJob};
 use crate::protocol::VideoSchedule;
 use crate::session::worker::Worker;
 use crate::video::{
+    clock::{now_us, us_of},
     desktop::{Frame, Pass},
     display::Display,
     schedule::Schedule,
@@ -143,11 +144,16 @@ impl Source {
             .next(started + window.unwrap_or(FRAME_INTERVAL))
             .map_err(|err| format!("capture failed: {err}"))?;
         let frames = &mut self.frames;
-        let (capture_us, capture_wait) = frames.clock.pass(started);
-        let idle = FrameJob::idle(capture_us, capture_wait);
+        let capture_wait = started.elapsed();
+        let idle = FrameJob::idle(now_us(), capture_wait);
         match pass {
-            Pass::Fresh { mut frame, convert } => {
+            Pass::Fresh {
+                mut frame,
+                shown,
+                convert,
+            } => {
                 worker.submit(FrameJob {
+                    capture_us: us_of(shown),
                     nv12: Some(frames.fresh_frame(&mut frame, worker)?),
                     capture_wait: capture_wait.saturating_sub(convert),
                     convert,

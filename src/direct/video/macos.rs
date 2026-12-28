@@ -9,7 +9,10 @@ use super::{
 use crate::direct::permissions;
 use crate::macos::screen_capture::{Next, ScreenCapture};
 use crate::protocol::VideoCodec;
-use crate::video::display::Display;
+use crate::video::{
+    clock::{now_us, us_of},
+    display::Display,
+};
 use core_foundation::{
     base::TCFType as _,
     string::{CFString, CFStringRef},
@@ -120,19 +123,20 @@ impl Capture for Screen {
         } else {
             REPEAT
         };
-        let still = match self.screen.next(wait) {
+        let (captured_us, still) = match self.screen.next(wait) {
             Next::Frame(frame) => {
                 let layout = self.encoder.layout();
                 frame.copy_into(&mut self.nv12, &layout).map_err(failed)?;
-                false
+                (us_of(frame.shown), false)
             }
-            Next::Idle if began => true,
+            // The display shows the last one still.
+            Next::Idle if began => (now_us(), true),
             Next::Idle => return Ok(()),
             Next::Stopped(reason) => return Err(Failure::Fatal(reason)),
         };
         let nv12 = Some(&self.nv12[..]).filter(|_| !(still && self.encoder.keeps_picture()));
         // VideoToolbox may drop the picture.
-        self.encoder.encode(nv12, keyframe, pictures)
+        self.encoder.encode(nv12, captured_us, keyframe, pictures)
     }
 }
 

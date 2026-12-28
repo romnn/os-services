@@ -9,7 +9,7 @@ use super::x11_nvenc::X11Encoder;
 use crate::protocol::VideoCodec;
 use crate::supervisor::linux::{helper, Helper};
 use crate::video::display::{find_online, CaptureTarget, Display, DisplaySelector};
-use crate::video::pointer::Reach;
+use crate::video::message::Reach;
 use crate::video::schedule::Slot;
 use std::{error::Error, fmt, path::Path, time::Duration};
 

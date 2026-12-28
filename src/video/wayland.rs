@@ -5,7 +5,7 @@
 //! for the compositor.
 
 use super::display::Area;
-use super::pointer::Reach;
+use super::message::Reach;
 use std::{error::Error, io::ErrorKind};
 use wayland_client::{
     backend::WaylandError,

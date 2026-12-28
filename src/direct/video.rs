@@ -76,6 +76,9 @@ pub enum Output {
 pub struct Picture {
     pub data: Vec<u8>,
     pub keyframe: bool,
+    /// When the screen showed it, on the clock of `video::clock`: as the system
+    /// tells where it hands pictures over, and otherwise when the capture began to
+    /// read the screen. The viewer learns how long the picture takes from there on.
     pub captured_us: u64,
 }
 

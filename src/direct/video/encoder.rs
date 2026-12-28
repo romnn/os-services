@@ -80,11 +80,12 @@ impl Encoder {
         self.last_us > 0 && self.encoder.takes_idle()
     }
 
-    /// Encodes one picture of the screen as it is now, or the last one again, and
-    /// appends it to `pictures` unless the encoder drops it.
+    /// Encodes one picture of the screen, or the last one again, and appends it to
+    /// `pictures` unless the encoder drops it.
     pub fn encode(
         &mut self,
         nv12: Option<&[u8]>,
+        captured_us: u64,
         keyframe: bool,
         pictures: &mut Vec<Picture>,
     ) -> Result<(), Failure> {
@@ -93,7 +94,7 @@ impl Encoder {
         }
         // The encoders take no two pictures with the same time, which is in
         // milliseconds.
-        self.last_us = now_us().max(self.last_us + 1_000);
+        self.last_us = captured_us.max(self.last_us + 1_000);
         let encoded = self.encoder.encode(nv12, self.last_us as i64 / 1_000);
         for packet in encoded.map_err(failed)? {
             let unit = self.encoder.unit(packet).map_err(failed)?;
