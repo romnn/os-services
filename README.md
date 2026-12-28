@@ -1,6 +1,6 @@
 <h1 align="center">IP-KVM OS Services</h1>
 
-<p align="center">Lets another computer show and control this one.</p>
+<p align="center">Remote desktop server for Linux, Windows and macOS.</p>
 
 <p align="center">
     <a href="#connect-directly">Connect directly</a> ·
