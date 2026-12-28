@@ -1293,6 +1293,22 @@ fn a_viewer_learns_whether_its_input_can_bring_the_picture_back() {
     });
 }
 
+/// Its thread does not run, so it takes nothing. The viewer hears of it although it
+/// enters nothing more.
+#[test]
+fn a_viewer_leaves_a_desktop_that_takes_no_input() {
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        // More than a gap in the network leaves behind.
+        for _ in 0..200 {
+            client.send("hidrpc", &[0x09]);
+        }
+        assert!(client.is_served());
+        let reason = "the desktop takes no input".to_owned();
+        assert_eq!(client.step_to_the_end(), (REFUSED, reason));
+    });
+}
+
 /// Without the thread for it, there is no microphone here, as on a Mac.
 #[test]
 fn a_viewer_is_served_without_the_microphones_thread() {
