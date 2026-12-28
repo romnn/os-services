@@ -191,16 +191,22 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
         config.width = width;
         config.height = height;
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        // The encoder tells the viewer the same colors (encoder.c).
         config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
+        config.colorSpaceName = kCGColorSpaceSRGB;
         config.showsCursor = pointer;
         // Shorter than the frames are apart: with exactly their spacing,
         // ScreenCaptureKit holds each frame of a display that refreshes at
         // fps for up to 3 ms and drops about one in ten. At 225 Hz it still
         // passes every second frame.
         config.minimumFrameInterval = CMTimeMake(6, fps * 7);
-        // The capture keeps its newest frame and the output one more, so
-        // the stream writes into the other two.
-        config.queueDepth = 4;
+        // The stream writes into the buffers that no frame holds, and for a
+        // moment there can be six: one on its way to the output, the one that
+        // waits there, the one that the capture hands on, the one that this
+        // replaces, the one that goes to the encoder, and the one before that.
+        // Eight is the most that ScreenCaptureKit takes. Each step takes the
+        // newest frame alone, so none waits behind another.
+        config.queueDepth = 8;
         return start_stream(display, config, SCStreamOutputTypeScreen, error, error_length);
     }
 }
@@ -291,6 +297,50 @@ int32_t guest_capture_copy(void *frame, uint8_t *dst, size_t dst_length, size_t 
     return 0;
 }
 
+// Whether a frame from guest_capture_next is NV12 of width x height.
+bool guest_capture_has_size(void *frame, size_t width, size_t height) {
+    CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer((CMSampleBufferRef)frame);
+    return CVPixelBufferGetPixelFormatType(pixels) ==
+               kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+           CVPixelBufferGetWidth(pixels) == width && CVPixelBufferGetHeight(pixels) == height;
+}
+
+// A frame like those from guest_capture_next, to try an encoder with. It is black,
+// or the NV12 picture at nv12, whose rows have no gaps. NULL when macOS has none.
+void *guest_capture_create(size_t width, size_t height, const uint8_t *nv12) {
+    @autoreleasepool {
+        NSDictionary *shared = @{(__bridge id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+        CVPixelBufferRef pixels = NULL;
+        CMVideoFormatDescriptionRef format = NULL;
+        CMSampleBufferRef frame = NULL;
+        CMSampleTimingInfo no_time = kCMTimingInfoInvalid;
+        CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                            (__bridge CFDictionaryRef)shared, &pixels);
+        if (pixels == NULL) return NULL;
+        CVPixelBufferLockBaseAddress(pixels, 0);
+        for (size_t plane = 0; plane < 2; plane++) {
+            uint8_t *row = CVPixelBufferGetBaseAddressOfPlane(pixels, plane);
+            for (size_t rows = height >> plane; rows > 0; rows--) {
+                if (nv12) {
+                    memcpy(row, nv12, width);
+                    nv12 += width;
+                } else {
+                    memset(row, plane == 0 ? 16 : 128, width);
+                }
+                row += CVPixelBufferGetBytesPerRowOfPlane(pixels, plane);
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pixels, 0);
+        CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &format);
+        if (format) {
+            CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, format, &no_time, &frame);
+            CFRelease(format);
+        }
+        CVPixelBufferRelease(pixels);
+        return frame;
+    }
+}
+
 // When the display showed a frame from guest_capture_next, in microseconds of
 // mach_absolute_time, or 0 if ScreenCaptureKit does not say.
 uint64_t guest_capture_shown_us(void *frame) {
@@ -342,7 +392,7 @@ int64_t guest_sound_samples(void *sound, const float **samples, char *error, siz
     return -1;
 }
 
-// Releases what guest_capture_next returned.
+// Releases what guest_capture_next or guest_capture_create returned.
 void guest_capture_release(void *captured) {
     CFRelease(captured);
 }

@@ -16,6 +16,18 @@ pub struct Nv12Layout {
 }
 
 impl Nv12Layout {
+    /// The planes one after the other, without a gap.
+    #[cfg(not(target_os = "linux"))]
+    pub fn packed((width, height): (usize, usize)) -> Self {
+        Self {
+            width,
+            height,
+            y_stride: width,
+            uv_offset: width * height,
+            uv_stride: width,
+        }
+    }
+
     /// The size of a frame buffer in this layout.
     pub fn buffer_len(&self) -> usize {
         self.uv_offset + self.uv_stride * self.height.div_ceil(2)

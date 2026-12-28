@@ -4,6 +4,7 @@
 use super::{
     ffmpeg::{self, Codec, Packet},
     software::SoftwareCodec,
+    Image,
 };
 use crate::protocol::VideoCodec;
 use crate::session::worker::{Wire, WorkerFailure};
@@ -132,6 +133,9 @@ pub struct VideoEncoder {
     pub default_kbps: u32,
     first: bool,
     parameter_sets: Vec<u8>,
+    /// The picture that the CPU encodes, which it reads from memory.
+    #[cfg(target_os = "macos")]
+    nv12: Vec<u8>,
     pub last_encode: Duration,
     #[cfg(windows)]
     _timer: ffmpeg::FineTimer,
@@ -165,6 +169,8 @@ impl VideoEncoder {
             default_kbps,
             first: true,
             parameter_sets: Vec::new(),
+            #[cfg(target_os = "macos")]
+            nv12: Vec::new(),
             last_encode: Duration::ZERO,
             #[cfg(windows)]
             _timer: ffmpeg::FineTimer::start(),
@@ -192,7 +198,7 @@ impl VideoEncoder {
         self.bitrate = kbps;
     }
 
-    /// The NV12 layout the encoder reads.
+    /// The NV12 layout the encoder reads, where a picture does not bring its own.
     pub fn nv12_layout(&self) -> Nv12Layout {
         match &self.inner {
             Inner::Hardware(codec) => codec.layout,
@@ -210,19 +216,31 @@ impl VideoEncoder {
     /// decline.
     pub fn encode(
         &mut self,
-        yuv: Option<&[u8]>,
+        picture: Option<&Image>,
         pts_ms: i64,
     ) -> Result<Vec<Packet>, Box<dyn Error>> {
         let started = Instant::now();
-        let packets = match (&mut self.inner, yuv) {
-            (Inner::Hardware(codec), Some(yuv)) => codec.encode(yuv, pts_ms).map_err(|code| {
-                hardware_failed();
-                format!("hardware video encode failed: {code}")
-            })?,
+        let packets = match (&mut self.inner, picture) {
+            (Inner::Hardware(codec), Some(picture)) => {
+                codec.encode(picture, pts_ms).map_err(|code| {
+                    hardware_failed();
+                    format!("hardware video encode failed: {code}")
+                })?
+            }
             (Inner::Hardware(_), None) => Vec::new(),
-            (Inner::Software(codec), yuv) => codec
-                .encode(yuv)
-                .map_err(|code| format!("OpenH264 could not encode: {code}"))?,
+            (Inner::Software(codec), picture) => {
+                #[cfg(target_os = "macos")]
+                let picture = match picture {
+                    Some(frame) => {
+                        frame.copy_into(&mut self.nv12, &codec.layout)?;
+                        Some(&self.nv12[..])
+                    }
+                    None => None,
+                };
+                codec
+                    .encode(picture)
+                    .map_err(|code| format!("OpenH264 could not encode: {code}"))?
+            }
         };
         self.last_encode = started.elapsed();
         Ok(packets)
@@ -280,7 +298,7 @@ impl VideoEncoder {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::capture, *};
 
     /// The encoders the probe finds on this computer, with their codecs.
     fn probed() -> Vec<(String, VideoCodec)> {
@@ -289,6 +307,12 @@ mod tests {
         let mut found = vec![(codecs.h264, VideoCodec::H264)];
         found.extend(codecs.h265.map(|name| (name, VideoCodec::H265)));
         found
+    }
+
+    fn encode(encoder: &mut VideoEncoder, pixels: &[u8], pts_ms: i64) -> Vec<Packet> {
+        let picture = capture::image((1280, 720), pixels.to_vec());
+        let packets = encoder.encode(Some(&picture), pts_ms);
+        packets.expect("frame encodes")
     }
 
     #[test]
@@ -305,7 +329,7 @@ mod tests {
             let mut pixels = vec![128; encoder.nv12_layout().buffer_len()];
             for pts in [0, 17, 34, 51, 2000, 2017] {
                 pixels[..1280].fill((pts % 200 + 16) as u8);
-                let packets = encoder.encode(Some(&pixels), pts).expect("frame encodes");
+                let packets = encode(&mut encoder, &pixels, pts);
                 // One packet for each frame, from the first on, so the
                 // encoder holds no frame back.
                 assert_eq!(packets.len(), 1, "{name} withheld frame {pts}");
@@ -343,9 +367,7 @@ mod tests {
                         encoder.set_bitrate(2000);
                     }
                     pixels[..1280].fill((frame % 200 + 16) as u8);
-                    let packets = encoder
-                        .encode(Some(&pixels), frame * 33)
-                        .expect("frame encodes");
+                    let packets = encode(&mut encoder, &pixels, frame * 33);
                     packets
                         .into_iter()
                         .any(|packet| unit_has_idr(codec, &packet.data))
@@ -382,9 +404,7 @@ mod tests {
                     state ^= state << 17;
                     *byte = 112 + (state as u8 & 31);
                 }
-                let packets = encoder
-                    .encode(Some(&pixels), frame * 33)
-                    .expect("frame encodes");
+                let packets = encode(&mut encoder, &pixels, frame * 33);
                 packets.iter().map(|packet| packet.data.len()).sum()
             })
             .collect()

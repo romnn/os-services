@@ -1,18 +1,28 @@
 //! macOS capture: a ScreenCaptureKit stream that delivers NV12 with the
-//! pointer drawn in, copied straight into a buffer the worker encodes.
+//! pointer drawn in, which the worker encodes where it is.
 
 use super::{FrameClock, FrameJob};
 use crate::macos::screen_capture::{Frame, Next, ScreenCapture};
 use crate::protocol::VideoSchedule;
 use crate::session::worker::Worker;
 use crate::video::{
-    clock::now_us, display::Display, nv12::Nv12Layout, schedule::Schedule, Captured, Configured,
-    FPS, FRAME_INTERVAL,
+    clock::now_us, display::Display, schedule::Schedule, Captured, Configured, FPS, FRAME_INTERVAL,
 };
 use std::{
     error::Error,
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+/// A picture as the encoders take it.
+pub type Image = Frame;
+/// A picture on its way to an encoder.
+pub type OwnedImage = Arc<Frame>;
+
+#[cfg(test)]
+pub fn image(size: (usize, usize), nv12: Vec<u8>) -> OwnedImage {
+    Arc::new(Frame::new(size, Some(&nv12)).expect("a buffer for the picture"))
+}
 
 /// Which frame goes to the worker.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,14 +37,13 @@ enum Sent {
 pub struct Source {
     /// None between one display and the next.
     capture: Option<ScreenCapture>,
-    layout: Nv12Layout,
     /// `Configured::takes_idle`.
     takes_idle: bool,
     clock: FrameClock,
     /// The newest frame. ScreenCaptureKit delivers nothing while the screen
     /// does not change, so an idle desktop sends this frame again: for an
     /// encoder that waits for one, and every `IDLE_REPEAT`.
-    last: Option<Frame>,
+    last: Option<Arc<Frame>>,
     /// The encoder waits for a frame: the first one after a restart, or the
     /// answer to a keyframe request. An idle desktop sends `last`.
     owed: bool,
@@ -47,7 +56,6 @@ impl Source {
     pub fn open(display: Display, configured: &Configured) -> Result<Self, Box<dyn Error>> {
         let mut source = Self {
             capture: None,
-            layout: configured.layout,
             takes_idle: configured.takes_idle,
             clock: FrameClock::new(),
             last: None,
@@ -70,8 +78,8 @@ impl Source {
         self.set_configured(configured);
         self.capture = Some(ScreenCapture::start(
             display.id(),
-            self.layout.width,
-            self.layout.height,
+            configured.layout.width,
+            configured.layout.height,
             FPS,
             true,
         )?);
@@ -91,9 +99,8 @@ impl Source {
         self.capture.take().expect("capture is open").stop()
     }
 
-    /// The encoder changed: copy into its layout from the next frame on.
+    /// The encoder changed.
     pub fn set_configured(&mut self, configured: &Configured) {
-        self.layout = configured.layout;
         self.takes_idle = configured.takes_idle;
         self.restart();
     }
@@ -114,30 +121,27 @@ impl Source {
         let (capture_us, capture_wait) = self.clock.pass(started);
         match frame {
             Next::Frame(frame) => {
-                self.submit(worker, &frame, Sent::Fresh, capture_us, capture_wait)?;
-                self.last = Some(frame);
+                let shown_us = frame.shown_us;
+                self.last = Some(Arc::new(frame));
+                self.submit(worker, Sent::Fresh, shown_us, capture_us, capture_wait);
                 Ok(Captured::Frame)
             }
             Next::Idle => {
-                match self.last.take() {
-                    Some(frame) if self.owed || self.clock.repeat_due() => {
-                        let again = Sent::Again { keyed: self.owed };
-                        let submitted =
-                            self.submit(worker, &frame, again, capture_us, capture_wait);
-                        self.last = Some(frame);
-                        submitted?;
-                    }
-                    last => {
-                        self.last = last;
-                        self.clock.check_first_frame(self.sent)?;
-                        worker.note_idle();
-                        if self.takes_idle {
-                            worker.submit(FrameJob::idle(capture_us, capture_wait));
-                        }
+                if self.last.is_some() && (self.owed || self.clock.repeat_due()) {
+                    let again = Sent::Again { keyed: self.owed };
+                    // The display shows the last one still.
+                    let shown_us = Some(now_us());
+                    self.submit(worker, again, shown_us, capture_us, capture_wait);
+                } else {
+                    self.clock.check_first_frame(self.sent)?;
+                    worker.note_idle();
+                    if self.takes_idle {
+                        worker.submit(FrameJob::idle(capture_us, capture_wait));
                     }
                 }
                 Ok(Captured::Idle)
             }
+            Next::Resized => Ok(Captured::DisplayChanged),
             Next::Stopped(reason) => {
                 eprintln!("screen capture stopped: {reason}");
                 Ok(Captured::DisplayChanged)
@@ -145,34 +149,27 @@ impl Source {
         }
     }
 
-    /// Copies `frame` in the encoder's layout to the worker.
+    /// Hands the newest frame to the worker.
     fn submit(
         &mut self,
         worker: &Worker,
-        frame: &Frame,
         sent: Sent,
+        shown_us: Option<u64>,
         capture_us: u64,
         capture_wait: Duration,
-    ) -> Result<(), Box<dyn Error>> {
-        let started = Instant::now();
-        let mut nv12 = worker.take_buffer();
-        frame.copy_into(&mut nv12, &self.layout)?;
+    ) {
         self.sent = true;
         self.owed = false;
         self.clock.sent();
         worker.submit(FrameJob {
-            nv12: Some(nv12),
+            nv12: self.last.clone(),
             capture_us,
-            shown_us: match sent {
-                Sent::Fresh => frame.shown_us,
-                Sent::Again { .. } => Some(now_us()),
-            },
+            shown_us,
             capture_wait,
-            convert: started.elapsed(),
+            convert: Duration::ZERO,
             fresh: sent == Sent::Fresh,
             keyframe_resend: sent == Sent::Again { keyed: true },
         });
-        Ok(())
     }
 
     pub fn keyframe_requested(&mut self) {

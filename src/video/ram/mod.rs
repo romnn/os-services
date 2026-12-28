@@ -18,7 +18,7 @@ mod encoder;
 mod ffmpeg;
 mod software;
 
-pub use capture::Source;
+pub use capture::{Image, Source};
 pub use encoder::{probe, EncoderCodecs, VideoEncoder};
 
 use super::{
@@ -29,6 +29,7 @@ use super::{
 };
 use crate::protocol::{SnapshotRequest, VideoCodec, VideoConfig};
 use crate::session::worker::{FailureSlot, ServiceReplier, Wire, WorkerFailure};
+use capture::OwnedImage;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -50,7 +51,7 @@ const IDLE_REPEAT: Duration = Duration::from_millis(250);
 pub struct FrameJob {
     /// The captured frame, converted and ready to encode. None when nothing
     /// changed since the last one.
-    pub nv12: Option<Vec<u8>>,
+    pub nv12: Option<OwnedImage>,
     pub capture_us: u64,
     /// When the screen showed it, on the clock of `video::clock`, if that is
     /// known. For a repeat, that is when it was found to show it still.
@@ -142,7 +143,7 @@ pub struct FrameMailbox {
     /// A command was queued since the worker last waited: the next wait
     /// returns at once instead of missing a wake that came before it.
     woken: AtomicBool,
-    buffers: Mutex<Vec<Vec<u8>>>,
+    buffers: Mutex<Vec<OwnedImage>>,
     /// Capture passes that produced no frame.
     idle: AtomicU32,
     /// Jobs a newer frame displaced before the worker took them.
@@ -192,12 +193,17 @@ impl FrameMailbox {
     }
 
     /// A recycled NV12 buffer, or a new empty one.
+    #[cfg(windows)]
     pub fn take_buffer(&self) -> Vec<u8> {
         self.buffers.lock().unwrap().pop().unwrap_or_default()
     }
 
-    fn recycle(&self, buffer: Option<Vec<u8>>) {
-        self.buffers.lock().unwrap().extend(buffer);
+    fn recycle(&self, buffer: Option<OwnedImage>) {
+        // On macOS the buffers are the capture's, which gets one back once it is
+        // dropped.
+        if cfg!(windows) {
+            self.buffers.lock().unwrap().extend(buffer);
+        }
     }
 
     pub fn note_idle(&self) {
@@ -361,8 +367,15 @@ impl RamPipeline {
     fn serve_snapshot(&mut self) {
         let layout = self.encoder.as_ref().map(VideoEncoder::nv12_layout);
         let newest = self.newest.as_ref();
-        self.snapshots
-            .serve(|| Picture::nv12(newest?.nv12.clone()?, layout?));
+        self.snapshots.serve(|| {
+            let (picture, layout) = (newest?.nv12.as_deref()?, layout?);
+            let mut nv12 = Vec::new();
+            #[cfg(windows)]
+            nv12.extend_from_slice(picture);
+            #[cfg(target_os = "macos")]
+            picture.copy_into(&mut nv12, &layout).ok()?;
+            Picture::nv12(nv12, layout)
+        });
     }
 
     /// Forgets the frames of a stream that ended.
@@ -528,9 +541,10 @@ mod tests {
     }
 
     fn frame(capture_us: u64) -> FrameJob {
+        // Each is another picture.
+        let nv12 = vec![capture_us as u8; 320 * 240 * 3 / 2];
         FrameJob {
-            // Each is another picture.
-            nv12: Some(vec![capture_us as u8; 320 * 240 * 3 / 2]),
+            nv12: Some(capture::image((320, 240), nv12)),
             fresh: true,
             ..FrameJob::idle(capture_us, Duration::ZERO)
         }

@@ -7,7 +7,7 @@ use super::{
     Capture, Failure, Order, Picture, FPS,
 };
 use crate::direct::permissions;
-use crate::macos::screen_capture::{Next, ScreenCapture};
+use crate::macos::screen_capture::{Frame, Next, ScreenCapture};
 use crate::protocol::VideoCodec;
 use crate::video::{clock::now_us, display::Display};
 use core_foundation::{
@@ -69,7 +69,7 @@ pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), 
         screen,
         power,
         encoder,
-        nv12: Vec::new(),
+        last: None,
         next_look: Instant::now() + LOOK,
     };
     Ok((display, capture))
@@ -88,8 +88,7 @@ struct Screen {
     screen: ScreenCapture,
     power: Power,
     encoder: Encoder,
-    /// The last picture as the encoder takes it; empty before the first.
-    nv12: Vec<u8>,
+    last: Option<Frame>,
     next_look: Instant,
 }
 
@@ -119,7 +118,7 @@ impl Capture for Screen {
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
         self.look().map_err(Failure::Changed)?;
-        let began = !self.nv12.is_empty();
+        let began = self.last.is_some();
         let wait = if began {
             self.encoder.due_in(keyframe)
         } else {
@@ -127,18 +126,20 @@ impl Capture for Screen {
         };
         let (shown_us, still) = match self.screen.next(wait) {
             Next::Frame(frame) => {
-                let layout = self.encoder.layout();
-                frame.copy_into(&mut self.nv12, &layout).map_err(failed)?;
-                (frame.shown_us, false)
+                let shown_us = frame.shown_us;
+                self.last = Some(frame);
+                (shown_us, false)
             }
             // The display shows the last one still.
             Next::Idle if began => (Some(now_us()), true),
             Next::Idle => return Ok(()),
+            Next::Resized => return Err(Failure::Changed("the display has another size".into())),
             Next::Stopped(reason) => return Err(Failure::Fatal(reason)),
         };
-        let nv12 = Some(&self.nv12[..]).filter(|_| !(still && self.encoder.keeps_picture()));
+        let last = self.last.as_ref();
+        let picture = last.filter(|_| !(still && self.encoder.keeps_picture()));
         // VideoToolbox may drop the picture.
-        self.encoder.encode(nv12, shown_us, keyframe, pictures)
+        self.encoder.encode(picture, shown_us, keyframe, pictures)
     }
 }
 

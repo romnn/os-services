@@ -4,8 +4,7 @@ use super::{Failure, Picture, FPS};
 use crate::protocol::VideoCodec;
 use crate::video::{
     clock::now_us,
-    nv12::Nv12Layout,
-    ram::{self, VideoEncoder},
+    ram::{self, Image, VideoEncoder},
     QualityTarget,
 };
 use std::time::Duration;
@@ -59,7 +58,8 @@ impl Encoder {
     }
 
     /// How `encode` reads a picture.
-    pub fn layout(&self) -> Nv12Layout {
+    #[cfg(windows)]
+    pub fn layout(&self) -> crate::video::nv12::Nv12Layout {
         self.encoder.nv12_layout()
     }
 
@@ -84,7 +84,7 @@ impl Encoder {
     /// appends it to `pictures` unless the encoder drops it.
     pub fn encode(
         &mut self,
-        nv12: Option<&[u8]>,
+        picture: Option<&Image>,
         shown_us: Option<u64>,
         keyframe: bool,
         pictures: &mut Vec<Picture>,
@@ -96,7 +96,7 @@ impl Encoder {
         // milliseconds.
         self.last_us = now_us().max(self.last_us + 1_000);
         let pts_ms = self.last_us as i64 / 1_000;
-        let encoded = self.encoder.encode(nv12, pts_ms);
+        let encoded = self.encoder.encode(picture, pts_ms);
         for packet in encoded.map_err(failed)? {
             let unit = self.encoder.unit(packet).map_err(failed)?;
             pictures.push(Picture {

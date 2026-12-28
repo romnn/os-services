@@ -39,6 +39,8 @@ extern "C" {
         uv_offset: usize,
         uv_stride: usize,
     ) -> i32;
+    fn guest_capture_has_size(frame: *mut c_void, width: usize, height: usize) -> bool;
+    fn guest_capture_create(width: usize, height: usize, nv12: *const u8) -> *mut c_void;
     fn guest_capture_shown_us(frame: *mut c_void) -> u64;
     fn guest_sound_samples(
         sound: *mut c_void,
@@ -124,9 +126,6 @@ struct Captured {
     buffer: *mut c_void,
 }
 
-// The retain count of a buffer is thread-safe, and the buffer is only read.
-unsafe impl Send for Captured {}
-
 impl Drop for Captured {
     fn drop(&mut self) {
         unsafe { guest_capture_release(self.buffer) };
@@ -136,6 +135,7 @@ impl Drop for Captured {
 /// A stream of one display.
 pub struct ScreenCapture {
     stream: Stream,
+    size: (usize, usize),
     started_us: u64,
 }
 
@@ -153,7 +153,11 @@ impl ScreenCapture {
         let stream = Stream::start(|error, error_length| unsafe {
             guest_capture_start(display_id, width, height, fps, pointer, error, error_length)
         })?;
-        Ok(Self { stream, started_us })
+        Ok(Self {
+            stream,
+            size: (width, height),
+            started_us,
+        })
     }
 
     /// Draws the pointer into the frames from now on, or leaves it out.
@@ -172,6 +176,11 @@ impl ScreenCapture {
     pub fn next(&mut self, timeout: Duration) -> Next {
         match self.stream.next(timeout) {
             Ok(Some(captured)) => {
+                let (width, height) = self.size;
+                // SAFETY: as below.
+                if !unsafe { guest_capture_has_size(captured.buffer, width, height) } {
+                    return Next::Resized;
+                }
                 // SAFETY: this only reads the frame, which `captured` keeps.
                 let shown_us = unsafe { guest_capture_shown_us(captured.buffer) };
                 // The first one can be of a screen that has stood still for long,
@@ -190,12 +199,15 @@ pub enum Next {
     Frame(Frame),
     /// No new frame arrived.
     Idle,
+    /// The frame has another size than the stream was started with.
+    Resized,
     /// The stream ended, with the reason ScreenCaptureKit gave, for example
     /// when the display went away.
     Stopped(String),
 }
 
-/// A captured frame, which is a sample buffer.
+/// A captured frame: a sample buffer, which keeps its pixels from being written to
+/// again for as long as it lives.
 pub struct Frame {
     captured: Captured,
     /// When the display showed it, on the clock of `video::clock`, if
@@ -203,7 +215,32 @@ pub struct Frame {
     pub shown_us: Option<u64>,
 }
 
+// SAFETY: a frame is only read once the stream handed it over, and CoreFoundation
+// counts its references across threads.
+unsafe impl Send for Frame {}
+unsafe impl Sync for Frame {}
+
 impl Frame {
+    /// One that no stream captured, to try an encoder with: black, or the picture in
+    /// `nv12`, whose rows have no gaps. None when macOS has no buffer for it.
+    pub fn new((width, height): (usize, usize), nv12: Option<&[u8]>) -> Option<Self> {
+        let pixels = nv12.map_or(ptr::null(), |nv12| {
+            assert_eq!(nv12.len(), width * height * 3 / 2);
+            nv12.as_ptr()
+        });
+        // SAFETY: there is a picture of this size at `pixels`, or it is null.
+        let buffer = unsafe { guest_capture_create(width, height, pixels) };
+        (!buffer.is_null()).then_some(Self {
+            captured: Captured { buffer },
+            shown_us: None,
+        })
+    }
+
+    /// The `CMSampleBuffer`, for as long as `self` lives.
+    pub fn as_ptr(&self) -> *const c_void {
+        self.captured.buffer
+    }
+
     /// Writes the frame into `nv12` with `layout`.
     pub fn copy_into(&self, nv12: &mut Vec<u8>, layout: &Nv12Layout) -> io::Result<()> {
         nv12.resize(layout.buffer_len(), 0);
@@ -294,6 +331,17 @@ fn message(error: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// macOS makes the rows of a frame longer than these.
+    #[test]
+    fn a_picture_comes_back_from_its_frame() {
+        let layout = Nv12Layout::packed((322, 242));
+        let nv12: Vec<u8> = (0..=250).cycle().take(layout.buffer_len()).collect();
+        let frame = Frame::new((322, 242), Some(&nv12)).unwrap();
+        let mut copy = Vec::new();
+        frame.copy_into(&mut copy, &layout).unwrap();
+        assert!(copy == nv12);
+    }
 
     #[test]
     fn left_and_right_take_turns() {
