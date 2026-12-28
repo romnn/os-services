@@ -17,7 +17,10 @@ function Stop-Task {
     $task.Stop(0)
     $running = 4
     $deadline = (Get-Date).AddSeconds(10)
-    while ($task.State -eq $running -and (Get-Date) -lt $deadline) {
+    while ($task.State -eq $running) {
+        if ((Get-Date) -ge $deadline) {
+            throw 'the service did not stop'
+        }
         Start-Sleep -Milliseconds 200
     }
     return $true
