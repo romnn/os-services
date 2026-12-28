@@ -203,7 +203,8 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
 }
 
 // Draws the pointer into the frames from now on, or leaves it out. The stream goes
-// on, and the frames that follow soon show it.
+// on, and the frames that follow soon show it. One that cannot change ends, so that
+// another takes over that begins as it should be.
 void guest_capture_draw_pointer(void *handle, bool drawn) {
     @autoreleasepool {
         GuestCapture *capture = (__bridge GuestCapture *)handle;
@@ -211,8 +212,7 @@ void guest_capture_draw_pointer(void *handle, bool drawn) {
         [capture.stream updateConfiguration:capture.config
                           completionHandler:^(NSError *err) {
                             if (err == nil) return;
-                            fprintf(stderr, "the pointer in the picture stays as it was: %s\n",
-                                    err.localizedDescription.UTF8String);
+                            [capture.output stream:capture.stream didStopWithError:err];
                           }];
     }
 }
