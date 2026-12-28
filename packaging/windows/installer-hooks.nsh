@@ -14,7 +14,7 @@ Var DirectService
 !define MUI_CUSTOMFUNCTION_GUIINIT RememberDirectService
 Function RememberDirectService
   ; With its path: Windows would look beside this installer first.
-  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$ErrorActionPreference = 'Stop'; $$name = 'IP-KVM OS Services Direct ' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $$task = Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq $$name; [Console]::Write([string]($$task.Actions.Arguments -replace '^--run', '--install-service'))"`
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$ErrorActionPreference = 'Stop'; $$name = 'IP-KVM OS Services Direct ' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $$scheduler = New-Object -ComObject Schedule.Service; $$scheduler.Connect(); $$arguments = ''; try { $$arguments = $$scheduler.GetFolder('\').GetTask($$name).Definition.Actions.Item(1).Arguments } catch [IO.FileNotFoundException] { }; [Console]::Write(($$arguments -replace '^--run', '--install-service'))"`
   Pop $0
   Pop $DirectService
   ; Without an answer, an update could lose the registration.

@@ -1,25 +1,31 @@
 $ErrorActionPreference = 'Stop'
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $name = "$env:OS_SERVICES_TASK $($identity.User.Value)"
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$folder = $scheduler.GetFolder('\')
 
 # Stops the task and waits for its process to exit, so the installer can
-# replace the executable.
+# replace the executable. Get-ScheduledTask reads the tasks of all programs to
+# find one, and fails when any of them goes away meanwhile.
 function Stop-Task {
-    if (-not (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)) {
+    try {
+        $task = $folder.GetTask($name)
+    } catch [System.IO.FileNotFoundException] {
         return $false
     }
-    Stop-ScheduledTask -TaskName $name
+    $task.Stop(0)
+    $running = 4
     $deadline = (Get-Date).AddSeconds(10)
-    while ((Get-ScheduledTask -TaskName $name).State -eq 'Running' -and (Get-Date) -lt $deadline) {
+    while ($task.State -eq $running -and (Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 200
     }
     return $true
 }
 
 if ($env:OS_SERVICES_INSTALL -eq '1') {
-    Stop-Task | Out-Null
-    if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
-        Unregister-ScheduledTask -TaskName $name -Confirm:$false
+    if (Stop-Task) {
+        $folder.DeleteTask($name, 0)
     }
     $user = $identity.Name
     $action = New-ScheduledTaskAction -Execute $env:OS_SERVICES_EXECUTABLE -Argument $env:OS_SERVICES_ARGUMENTS
@@ -33,11 +39,9 @@ if ($env:OS_SERVICES_INSTALL -eq '1') {
     # A task that an elevated installer registers gives the user only read
     # access. Full access lets a later update or removal without elevation
     # change it.
-    $scheduler = New-Object -ComObject Schedule.Service
-    $scheduler.Connect()
-    $scheduler.GetFolder('\').GetTask($name).SetSecurityDescriptor(
+    $folder.GetTask($name).SetSecurityDescriptor(
         "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$($identity.User.Value))", 0)
     Start-ScheduledTask -TaskName $name
 } elseif (Stop-Task) {
-    Unregister-ScheduledTask -TaskName $name -Confirm:$false
+    $folder.DeleteTask($name, 0)
 }

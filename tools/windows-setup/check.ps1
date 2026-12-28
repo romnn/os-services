@@ -14,10 +14,12 @@ $ErrorActionPreference = 'Stop'
 $Setup = Resolve-Path $Setup
 $installed = "$env:LOCALAPPDATA\IP-KVM OS Services"
 $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\IP-KVM OS Services'
+# An update took more than four minutes on a busy computer.
+$limit = [TimeSpan]::FromMinutes(10)
 
 function Start-Program([string] $Path, [string] $Arguments, [int] $EndsWith = 0) {
     $process = [Diagnostics.Process]::Start($Path, $Arguments)
-    if (-not $process.WaitForExit(180000)) {
+    if (-not $process.WaitForExit($limit.TotalMilliseconds)) {
         throw "$Path $Arguments does not end"
     }
     if ($process.ExitCode -ne $EndsWith) {
@@ -41,7 +43,7 @@ function Get-Services {
 # its program ends.
 function Wait-ForServices([string] $When, [string[]] $Arguments = @()) {
     $expected = ($Arguments | ForEach-Object { "$_ (Running)" }) -join ', '
-    $deadline = (Get-Date).AddMinutes(3)
+    $deadline = (Get-Date) + $limit
     while (($found = (Get-Services) -join ', ') -ne $expected) {
         if ((Get-Date) -gt $deadline) {
             throw "${When}: the services are [$found], and not [$expected]"
