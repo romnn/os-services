@@ -9,7 +9,7 @@
 //! go.
 
 use super::{publisher, update::start};
-use crate::direct::pairing::make_private_folder;
+use crate::direct::pairing::store::make_private_folder;
 use std::{
     error::Error,
     fs,

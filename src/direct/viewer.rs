@@ -382,15 +382,17 @@ impl<'a> Viewer<'a> {
             if self.door.closed.load(Ordering::Relaxed) {
                 return Err(CLOSED.into());
             }
+            // Comes before the arrivals: one that has to go hears this, and not that
+            // somebody took over.
+            if self.seat.guest().is_none() {
+                return Err(End::NotKnown.into());
+            }
             let successor = arrivals
                 .try_recv()
                 .ok()
                 .and_then(|arrival| Self::admit(arrival, Some(self), self.threads));
             if successor.is_some() {
                 return Ok(successor);
-            }
-            if self.seat.guest().is_none() {
-                return Err(End::NotKnown.into());
             }
             if matches!(self.phase, Phase::Setup { until } if Instant::now() >= until) {
                 return Err("it did not connect in time".into());

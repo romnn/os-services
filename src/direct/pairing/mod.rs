@@ -5,7 +5,7 @@
 mod codes;
 pub mod commands;
 mod settings;
-mod store;
+pub mod store;
 pub mod watch;
 
 pub use codes::Codes;
@@ -13,7 +13,7 @@ use jetkvm_desktop_pairing::{Name, PublicKey};
 use serde::de::DeserializeOwned;
 pub use settings::Settings;
 use std::{collections::BTreeMap, fmt};
-pub use store::{make_private_folder, Store};
+pub use store::Store;
 use toml::Spanned;
 
 /// A line of one of the lists.
