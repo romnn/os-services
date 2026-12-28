@@ -90,10 +90,7 @@ pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
         }
     }
     let store = Store::of_user()?;
-    let settings = Settings::read(&store.settings).unwrap_or_else(|unreadable| {
-        eprintln!("direct: the settings do not count: {unreadable}");
-        Settings::default()
-    });
+    let settings = Settings::of_user();
     if settings.allow_terminal {
         eprintln!("direct: viewers can open a shell");
     }

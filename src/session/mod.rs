@@ -11,6 +11,7 @@ pub mod control;
 pub mod worker;
 
 use crate::approval::{Approval, PinStore};
+use crate::direct::pairing::Settings;
 use crate::protocol::{self, ControlRecord, Registration, VideoConfig};
 use crate::services::{file_transfer, update};
 use crate::supervisor::update::{Installation, Staged};
@@ -68,7 +69,19 @@ impl<'a> Session<'a> {
             replier.reply(protocol::ServiceReply::Update(reply))
         });
         let reader = ControlReader::spawn(negotiated.rx, files, updates);
-        let link = ControlLink::new(reader, &settings, shutdown, staged, approval, capture_stop);
+        let allows_terminal = Settings::of_user().allow_terminal;
+        if settings.terminal_enabled && !allows_terminal {
+            eprintln!("ipkvm-os-services: the KVM gets no shell, as the settings allow none");
+        }
+        let link = ControlLink::new(
+            reader,
+            &settings,
+            allows_terminal,
+            shutdown,
+            staged,
+            approval,
+            capture_stop,
+        );
         Ok((Self { worker, link }, negotiated.device))
     }
 }

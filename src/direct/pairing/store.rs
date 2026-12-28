@@ -15,7 +15,7 @@ use std::{
 use tempfile::NamedTempFile;
 use toml::Spanned;
 
-const FOLDER: &str = "ipkvm-os-services";
+pub(super) const FOLDER: &str = "ipkvm-os-services";
 /// How many seconds a code is valid.
 pub const CODE_LASTS: u64 = 120;
 
@@ -42,19 +42,12 @@ struct Pairing<'a> {
 
 impl Store {
     pub fn of_user() -> Result<Self, String> {
-        // A Mac's own folder for settings is hidden from people, and the viewer
-        // reads its settings here too.
-        let settings = if cfg!(target_os = "macos") {
-            dirs::home_dir().map(|home| home.join(".config"))
-        } else {
-            dirs::config_dir()
-        };
         let (folder, settings) = dirs::data_local_dir()
-            .zip(settings)
+            .zip(Settings::path())
             .ok_or("the user has no home folder")?;
         Ok(Self {
             folder: folder.join(FOLDER),
-            settings: settings.join(FOLDER).join("config.toml"),
+            settings,
         })
     }
 

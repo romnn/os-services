@@ -173,6 +173,8 @@ pub struct ControlLink<'a> {
     pub capture_stop: &'a mut CaptureStop,
     reader: ControlReader,
     terminals: terminal::Terminals,
+    /// The user of this computer allows a shell. The KVM has to as well.
+    allows_terminal: bool,
     files_allowed: bool,
     capture_display: Option<String>,
     /// The sender sets the mode of the KVM display and tells this KVM so.
@@ -205,6 +207,7 @@ impl<'a> ControlLink<'a> {
     pub fn new(
         reader: ControlReader,
         settings: &SessionSettings,
+        allows_terminal: bool,
         shutdown: &'a AtomicBool,
         staged: update::StagedUpdate,
         approval: Approval,
@@ -213,7 +216,8 @@ impl<'a> ControlLink<'a> {
         let wake = reader.shell_wake();
         Self {
             reader,
-            terminals: terminal::Terminals::new(settings.terminal_enabled, wake),
+            terminals: terminal::Terminals::new(allows_terminal && settings.terminal_enabled, wake),
+            allows_terminal,
             files_allowed: settings.files_enabled,
             capture_display: capture_display(settings),
             sets_display_mode: crate::video::display::SETS_MODE && settings.display_mode_by_sender,
@@ -429,7 +433,8 @@ impl<'a> ControlLink<'a> {
         worker: &Worker,
         replies: &mut Vec<crate::protocol::TerminalReply>,
     ) {
-        self.terminals.set_shell(settings.terminal_enabled, replies);
+        let shell = self.allows_terminal && settings.terminal_enabled;
+        self.terminals.set_shell(shell, replies);
         if self.files_allowed != settings.files_enabled {
             self.files_allowed = settings.files_enabled;
             let capabilities = file_transfer::capabilities(settings.files_enabled);
@@ -610,6 +615,7 @@ mod tests {
         let link = ControlLink::new(
             reader,
             &settings,
+            true,
             shutdown,
             Default::default(),
             approval(name),
@@ -884,6 +890,7 @@ mod tests {
         let mut link = ControlLink::new(
             reader,
             &settings,
+            true,
             &shutdown,
             Default::default(),
             approval("output"),
@@ -924,6 +931,48 @@ mod tests {
         });
     }
 
+    /// A shell needs the word of the user and that of the KVM, also after the
+    /// KVM changed its mind.
+    #[test]
+    fn a_kvm_gets_no_shell_that_the_user_does_not_allow() {
+        let (written, _wire) = mpsc::channel();
+        let worker = Worker::spawn(Recorder {
+            written,
+            cancelled: Arc::default(),
+        });
+        let shutdown = AtomicBool::new(false);
+        let settings = |terminal_enabled| SessionSettings {
+            terminal_enabled,
+            ..Default::default()
+        };
+        for allows_terminal in [false, true] {
+            let (kvm, inputs) = mpsc::channel();
+            let reader = ControlReader {
+                inputs,
+                wakes: kvm,
+                wake_queued: Arc::default(),
+                stop: Arc::default(),
+                refused: Arc::default(),
+                thread: None,
+            };
+            let mut stop = CaptureStop::default();
+            let mut link = ControlLink::new(
+                reader,
+                &settings(true),
+                allows_terminal,
+                &shutdown,
+                Default::default(),
+                approval("shell"),
+                &mut stop,
+            );
+            assert_eq!(link.terminal_enabled(), allows_terminal);
+            link.apply_session_config(settings(false), &worker, &mut Vec::new());
+            assert!(!link.terminal_enabled());
+            link.apply_session_config(settings(true), &worker, &mut Vec::new());
+            assert_eq!(link.terminal_enabled(), allows_terminal);
+        }
+    }
+
     /// `--forget-kvm` runs in another process and changes only the list;
     /// the open session with that KVM ends and serves nothing more, and a
     /// session with another KVM does not end.
@@ -954,6 +1003,7 @@ mod tests {
             let mut link = ControlLink::new(
                 reader,
                 &settings,
+                true,
                 &shutdown,
                 Default::default(),
                 approval,
@@ -1080,6 +1130,7 @@ mod tests {
         let mut link = ControlLink::new(
             reader,
             &settings,
+            true,
             &shutdown,
             Default::default(),
             approval,

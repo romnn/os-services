@@ -177,7 +177,7 @@ The sender opens a session only with a KVM that its user approved. The KVM's key
 
 ### `session.config`
 
-The KVM owns the session policy, and the sender has none of its own. The KVM sends the policy after `session.ready` and after each change.
+The KVM owns the session policy. Only for shells, the user of the target decides too: a sender whose user does not allow them sends `terminal.capabilities` with no bit set, also while `terminal_enabled` is true. The KVM sends the policy after `session.ready` and after each change.
 
 | Member | Type | Description |
 |---|---|---|
@@ -193,7 +193,7 @@ The KVM owns the session policy, and the sender has none of its own. The KVM sen
 `terminal_enabled`, `files_enabled` and `capture_display` are required. The sender ignores unknown members, and applies each change immediately:
 
 - When a flag becomes false, the sender ends the activity of the service (shells or transfers) and withdraws the service.
-- When a flag becomes true, the sender registers the service again.
+- When a flag becomes true, the sender registers the service again, but not a terminal service whose shells the user does not allow.
 - When `capture_display` changes, the sender captures the new display and starts a new stream.
 
 ### `session.info`
