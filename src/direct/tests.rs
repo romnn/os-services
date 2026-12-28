@@ -12,6 +12,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{Read as _, Write as _},
+    sync::Mutex,
     time::{Instant, SystemTime},
 };
 use str0m::{
@@ -25,6 +26,10 @@ use tungstenite::{Message, WebSocket};
 
 /// How long a test waits for what has to come, also on a computer that is busy.
 const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Where most viewers of the tests come, and an address in another network.
+const HERE: &str = "127.0.0.1";
+const OTHER: &str = "::1";
 
 /// Ends the service when a test ends, also when it fails.
 struct End<'a>(&'a AtomicBool);
@@ -44,6 +49,40 @@ struct Entrance<'a> {
     waker: &'a Arc<Waker>,
     /// Those who made an offer.
     arrivals: mpsc::Receiver<Arrival>,
+    /// Whether its network is there.
+    is_there: &'a AtomicBool,
+}
+
+/// Doors at a port that the system picks for the first one, and where the offers
+/// arrive.
+fn doors(
+    house: &Arc<House>,
+    waker: &Arc<Waker>,
+    poll: &Poll,
+    first: Look,
+) -> (Doors, mpsc::Receiver<Arrival>) {
+    let (viewers, arrivals) = mpsc::channel();
+    let mut doors = Doors {
+        port: 0,
+        open: Vec::new(),
+        callers: Poll::new().unwrap(),
+        packets: poll.registry().try_clone().unwrap(),
+        house: house.clone(),
+        viewers,
+        waker: waker.clone(),
+    };
+    assert!(doors.follow(first).is_empty());
+    doors.port = doors.open[0].listener.local_addr().unwrap().port();
+    (doors, arrivals)
+}
+
+/// A look that finds these loopback addresses.
+fn finds(addresses: &[&str]) -> Look {
+    let place = |address: &&str| access::look_at(address.parse().unwrap()).unwrap().places;
+    Look {
+        places: addresses.iter().flat_map(place).collect(),
+        ..Look::default()
+    }
 }
 
 fn with_entrance(test: impl FnOnce(Entrance<'_>, End<'_>)) {
@@ -51,22 +90,25 @@ fn with_entrance(test: impl FnOnce(Entrance<'_>, End<'_>)) {
     let house = Arc::new(House::in_folder(folder.path()));
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
-    // The system picks free ports.
-    let here = Some("127.0.0.1:0".parse().unwrap());
-    let mut door = Door::open(here, poll.registry()).unwrap();
-    let callers = door.callers().unwrap();
-    let door = Arc::new(door);
-    let (viewers, arrivals) = mpsc::sync_channel(MOST_NEWCOMERS);
+    let (mut doors, arrivals) = doors(&house, &waker, &poll, finds(&[HERE]));
+    let door = doors.open[0].clone();
     let shutdown = AtomicBool::new(false);
+    let is_there = AtomicBool::new(true);
     thread::scope(|scope| {
         let end = End(&shutdown);
-        scope.spawn(|| accept(&door, callers, &house, &viewers, &waker, &shutdown));
+        let (shutdown, is_there) = (&shutdown, &is_there);
+        let look = || {
+            let is_there = is_there.load(Ordering::Relaxed);
+            Ok(finds(if is_there { &[HERE] } else { &[] }))
+        };
+        scope.spawn(move || doors.keep(look, shutdown));
         let entrance = Entrance {
             house: &house,
             door: &door,
             poll,
             waker: &waker,
             arrivals,
+            is_there,
         };
         test(entrance, end);
     });
@@ -156,6 +198,7 @@ fn with_service(test: impl FnOnce(&Service)) {
             poll,
             waker,
             arrivals,
+            is_there: _,
         } = entrance;
         let shutdown = end.0;
         thread::scope(|scope| {
@@ -234,7 +277,13 @@ impl Peer {
     }
 
     fn with(takes: RtcConfig, media: Option<MediaKind>) -> Self {
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        Self::at(HERE, takes, media)
+    }
+
+    /// One that is in the network of this address.
+    fn at(ip: &str, takes: RtcConfig, media: Option<MediaKind>) -> Self {
+        let ip: IpAddr = ip.parse().unwrap();
+        let udp = std::net::UdpSocket::bind((ip, 0)).unwrap();
         let mut rtc = takes.build(Instant::now());
         rtc.add_local_candidate(Candidate::host(udp.local_addr().unwrap(), "udp").unwrap());
         let mut wanted = rtc.sdp_api();
@@ -257,7 +306,18 @@ impl Peer {
 
     /// Makes the offer, and leaves the answer for later.
     fn arrive(self, service: &Service, key: &KeyPair, take_over: Option<&Occupied>) -> Client {
-        let (socket, introduction) = open(service.address);
+        self.arrive_at(service.address, service, key, take_over)
+    }
+
+    /// The same at another door of the service.
+    fn arrive_at(
+        self,
+        address: SocketAddr,
+        service: &Service,
+        key: &KeyPair,
+        take_over: Option<&Occupied>,
+    ) -> Client {
+        let (socket, introduction) = open(address);
         let computer = introduction.recognize(&service.key).unwrap();
         let sent = computer.offer(key, &self.sdp, take_over);
         self.send(socket, sent)
@@ -920,6 +980,187 @@ fn one_connection_too_many_is_refused_until_there_is_room() {
         drop(entrance.arrivals.recv_timeout(PATIENCE).unwrap());
         let _next = open(address);
         assert!(upgrade(address).is_none());
+    });
+}
+
+/// Runs the test with a service whose networks the test changes. A look fails while
+/// there is None. Viewers come to [`HERE`], and the other network is at [`OTHER`].
+fn with_networks(
+    first: &'static [&'static str],
+    test: impl FnOnce(&Service, &dyn Fn(Option<&'static [&'static str]>)),
+) {
+    let folder = tempfile::tempdir().unwrap();
+    let house = Arc::new(House::in_folder(folder.path()));
+    let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
+    let (mut doors, arrivals) = doors(&house, &waker, &poll, finds(&[HERE]));
+    let address = doors.open[0].listener.local_addr().unwrap();
+    let packets = doors.open[0].address;
+    let shutdown = AtomicBool::new(false);
+    let networks = Mutex::new(Some(first));
+    let look = || match *networks.lock().unwrap() {
+        Some(addresses) => Ok(finds(addresses)),
+        None => Err(io::Error::other("no memory")),
+    };
+    thread::scope(|scope| {
+        let _end = End(&shutdown);
+        let (shutdown, look) = (&shutdown, &look);
+        scope.spawn(move || doors.keep(look, shutdown));
+        let service = Service {
+            address,
+            packets,
+            threads: serve_arrivals(scope, &house.store, &waker, poll, arrivals, shutdown),
+            key: house.key.public(),
+            store: house.store.clone(),
+        };
+        test(&service, &|now| *networks.lock().unwrap() = now);
+    });
+}
+
+fn is_open(address: SocketAddr) -> bool {
+    TcpStream::connect(address).is_ok()
+}
+
+fn until(mut is_so: impl FnMut() -> bool) {
+    let until = Instant::now() + PATIENCE;
+    while !is_so() {
+        assert!(Instant::now() < until, "it does not come to that");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// As when a laptop is put into its dock, or Tailscale stops.
+#[test]
+fn a_viewer_notices_nothing_of_another_network() {
+    with_networks(&[HERE], |service, change| {
+        let laptop = service.knows("laptop");
+        let mut served = Client::connect(service, &laptop);
+        let other = SocketAddr::new(OTHER.parse().unwrap(), service.address.port());
+        let mut stays_for_some_looks = || {
+            let since = Instant::now();
+            served.wait_until(|_| since.elapsed() > 3 * SHUTDOWN_POLL);
+            assert!(served.is_served());
+        };
+        for both in [&[OTHER, HERE], &[HERE, OTHER]] {
+            change(Some(both));
+            until(|| is_open(other));
+            // Nobody could look, so all stays as it is.
+            change(None);
+            stays_for_some_looks();
+            assert!(is_open(other));
+            change(Some(&[HERE]));
+            until(|| !is_open(other));
+            stays_for_some_looks();
+        }
+
+        // Another program has the port there for a while.
+        let taken = std::net::TcpListener::bind(other).unwrap();
+        change(Some(&[OTHER, HERE]));
+        stays_for_some_looks();
+        drop(taken);
+        until(|| is_open(other));
+        stays_for_some_looks();
+
+        change(Some(&[OTHER]));
+        let reason = "the service no longer listens here".to_owned();
+        assert_eq!(end(&mut served.socket), (REFUSED, reason));
+        until(|| !is_open(service.address));
+        assert!(is_open(other));
+    });
+}
+
+#[test]
+fn all_networks_have_one_list_and_one_place() {
+    with_networks(&[HERE, OTHER], |service, _| {
+        let [laptop, tablet] = ["laptop", "tablet"].map(|name| service.knows(name));
+        let mut served = Client::connect(service, &laptop);
+        let address = SocketAddr::new(OTHER.parse().unwrap(), service.address.port());
+        until(|| is_open(address));
+        let ask = |key: &KeyPair, take_over: Option<&Occupied>| {
+            let peer = Peer::at(OTHER, RtcConfig::new(), Some(MediaKind::Video));
+            peer.arrive_at(address, service, key, take_over)
+        };
+        assert_eq!(
+            end(&mut ask(&KeyPair::generate(), None).socket).0,
+            NOT_KNOWN
+        );
+        let laptop_is_there = ask(&tablet, None).take_answer().unwrap();
+        assert_eq!(laptop_is_there.name().as_str(), "laptop");
+        assert!(served.is_served());
+        let mut takes_over = ask(&tablet, Some(&laptop_is_there));
+        assert_eq!(served.is_replaced_by(), "tablet");
+        takes_over.take_seat();
+        assert!(takes_over.is_served());
+    });
+}
+
+/// Another user of this computer comes from one of its own addresses.
+#[test]
+fn nobody_gets_in_from_an_address_that_is_not_taken() {
+    let folder = tempfile::tempdir().unwrap();
+    let house = Arc::new(House::in_folder(folder.path()));
+    let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
+    let look = || Look {
+        places: vec![access::Place::local(HERE.parse().unwrap(), 8)],
+        ..Look::default()
+    };
+    let (mut doors, _arrivals) = doors(&house, &waker, &poll, look());
+    let address = doors.open[0].listener.local_addr().unwrap();
+    let shutdown = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let _end = End(&shutdown);
+        let shutdown = &shutdown;
+        scope.spawn(move || doors.keep(|| Ok(look()), shutdown));
+        assert!(upgrade(address).is_none());
+    });
+}
+
+/// Strangers in a café keep nobody out of the tailnet.
+#[test]
+fn too_many_in_one_network_leave_room_in_another_one() {
+    with_networks(&[HERE, OTHER], |service, _| {
+        let other = SocketAddr::new(OTHER.parse().unwrap(), service.address.port());
+        // The connection that finds the door open is the first of those that wait.
+        let mut first = None;
+        until(|| {
+            first = TcpStream::connect(other).ok();
+            first.is_some()
+        });
+        let _others: Vec<_> = (1..MOST_NEWCOMERS).map(|_| open(other)).collect();
+        assert!(upgrade(other).is_none());
+        let laptop = service.knows("laptop");
+        assert!(Client::connect(service, &laptop).is_served());
+    });
+}
+
+/// The network can go while an offer waits. Somebody else still holds the door.
+#[test]
+fn an_offer_at_a_closed_door_gets_no_place() {
+    with_entrance(|entrance, end_of_service| {
+        let store = &entrance.house.store;
+        let laptop = know(store, "laptop");
+        let (mut socket, introduction) = open(entrance.door.listener.local_addr().unwrap());
+        say(
+            &mut socket,
+            offer(introduction, &laptop, &Peer::new().sdp).message(),
+        );
+        let arrival = entrance.arrivals.recv_timeout(PATIENCE).unwrap();
+        entrance.is_there.store(false, Ordering::Relaxed);
+        until(|| entrance.door.is_closed());
+        let (viewers, arrivals) = mpsc::channel();
+        viewers.send(arrival).unwrap();
+        let shutdown = end_of_service.0;
+        thread::scope(|scope| {
+            let _end = end_of_service;
+            let Entrance { poll, waker, .. } = entrance;
+            let _threads = serve_arrivals(scope, store, waker, poll, arrivals, shutdown);
+            // It gets no answer either.
+            let Message::Close(Some(frame)) = socket.read().unwrap() else {
+                panic!("an answer");
+            };
+            assert_eq!(u16::from(frame.code), REFUSED);
+        });
     });
 }
 
