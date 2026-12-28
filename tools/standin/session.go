@@ -174,7 +174,7 @@ func (k *kvm) handle(id messageID, payload []byte) {
 		if k.open && !k.forgotten {
 			report("error: the session ended, which nobody asked for")
 		}
-		k.active, k.open = false, false
+		k.active, k.open, k.forgotten = false, false, false
 	case sessionInfo:
 		k.open = true
 		report("info %s", payload)

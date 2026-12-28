@@ -1,16 +1,20 @@
 //! What the user sets in `config.toml`. No program writes that file, so that a
 //! dotfile manager can own it.
 
-use super::{Listed, Mistake, Unreadable};
+use super::{store::FOLDER, Listed, Mistake, Unreadable};
 use jetkvm_desktop_pairing::PublicKey;
 use serde::Deserialize;
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
 use toml::Spanned;
 
 /// Without a file, or without a line for it, nothing here is allowed.
 #[derive(Debug, Default)]
 pub struct Settings {
-    /// Whether a viewer can open a shell.
+    /// Whether a viewer or a KVM can open a shell.
     pub allow_terminal: bool,
     /// Whether viewers can connect from the local network, without Tailscale.
     pub reachable_from_local_network: bool,
@@ -27,6 +31,29 @@ struct Text {
 }
 
 impl Settings {
+    /// What the user set. Settings that cannot be read allow nothing.
+    pub fn of_user() -> Self {
+        let Some(path) = Self::path() else {
+            return Self::default();
+        };
+        Self::read(&path).unwrap_or_else(|unreadable| {
+            eprintln!("ipkvm-os-services: the settings do not count: {unreadable}");
+            Self::default()
+        })
+    }
+
+    /// Where the user sets it. None for a user without a home folder.
+    pub fn path() -> Option<PathBuf> {
+        // A Mac's own folder for settings is hidden from people, and the viewer
+        // reads its settings here too.
+        let folder = if cfg!(target_os = "macos") {
+            dirs::home_dir().map(|home| home.join(".config"))
+        } else {
+            dirs::config_dir()
+        };
+        Some(folder?.join(FOLDER).join("config.toml"))
+    }
+
     pub fn read(path: &Path) -> Result<Self, Unreadable> {
         let unreadable = |problem: &str, reason: &dyn std::fmt::Display| Unreadable {
             told: format!("The settings of OS Services on this computer {problem}"),

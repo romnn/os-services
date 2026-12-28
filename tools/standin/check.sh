@@ -68,6 +68,14 @@ hear() {
   await answered "$1" || fail "the stand-in did not say \"$1\""
 }
 
+# Takes the user's approval of the KVM back, which ends the session.
+forget() {
+  ask forget
+  "$service" --forget-kvm "$fingerprint" > /dev/null
+  hear '^session closed, reason 0$'
+  hear '^session closed, reason 3$'
+}
+
 clipboard_is() {
   [[ $(read_clipboard) == "$1" ]]
 }
@@ -133,6 +141,7 @@ if [[ ${OS:-} == Windows_NT ]]; then
   expected=1
   # Paths that the programs of Windows read too, and that Bash leaves as they are.
   work=$(cygpath -m "$3") source=$(cygpath -w "$source")
+  settings=$(cygpath -m "$APPDATA")/ipkvm-os-services/config.toml
   export MSYS_NO_PATHCONV=1
   # The manifest makes it count the same pixels as the service.
   /c/Windows/Microsoft.NET/Framework/v4.0.30319/csc.exe -nologo "-out:$work/window.exe" \
@@ -153,6 +162,7 @@ else
   work=$(realpath "$3")
   # The KVMs that the user approved stay as they are.
   export XDG_CONFIG_HOME=$work/config
+  settings=$XDG_CONFIG_HOME/ipkvm-os-services/config.toml
   if pgrep -x ipkvm-os-servic > /dev/null; then
     fail "another instance of the service runs"
   fi
@@ -202,6 +212,7 @@ WINDOW
 fi
 
 # The desktop says which displays there are, and where. The service is tested.
+[[ ! -e $settings ]] || fail "$settings is there already"
 mapfile -t displays < <(displays)
 ((${#displays[@]} == expected)) ||
   fail "this needs $expected displays, and there are ${#displays[@]}"
@@ -234,6 +245,16 @@ attach
 "$service" --run > "$work/service.log" 2>&1 &
 hear '^session closed, reason 3$'
 step
+"$service" --approve-kvm "$fingerprint" > /dev/null
+hear '^info .*'
+ask run true
+hear '^shell opened, status 1$'
+forget
+echo "ok: the KVM gets no shell that the user does not allow"
+
+step
+mkdir -p "${settings%/*}"
+echo 'allow-terminal = true' > "$settings"
 "$service" --approve-kvm "$fingerprint" > /dev/null
 hear '^info .*'
 offered=${BASH_REMATCH[0]}
@@ -307,10 +328,7 @@ for i in "${!displays[@]}"; do
   echo "ok: picture, mouse and keyboard on $name"
 done
 
-ask forget
-"$service" --forget-kvm "$fingerprint" > /dev/null
-hear '^session closed, reason 0$'
-hear '^session closed, reason 3$'
+forget
 echo "ok: the session ends once its KVM is no longer approved, and does not open again"
 
 end || fail "not everything ended when it was asked to"

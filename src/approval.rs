@@ -255,8 +255,8 @@ pub fn dialog_text(kvm: &Fingerprint, replaces_another: bool) -> String {
         ""
     };
     format!(
-        "{warning}It can see your screen, use your clipboard, open a terminal and \
-         save files.\n\n\
+        "{warning}It can see your screen, use your clipboard and save files, and open \
+         a terminal if your settings allow that.\n\n\
          Fingerprint: {kvm}\n\
          Allow only if your KVM's settings show this fingerprint."
     )
