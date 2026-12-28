@@ -120,6 +120,17 @@ struct Waiting {
     keyboard_heard: Instant,
 }
 
+impl Waiting {
+    /// Whether the last one is a move that `next` makes needless, so that a desktop
+    /// that takes its time does not fall behind the mouse. The one before it holds
+    /// the same buttons then, or the last one would press or release one.
+    fn last_is_outdone_by(&self, next: &Order) -> bool {
+        let held = next.held_buttons();
+        let mut before = self.orders.iter().rev().take(2);
+        held.is_some() && before.len() == 2 && before.all(|(_, order)| order.held_buttons() == held)
+    }
+}
+
 impl Orders {
     fn lock(&self) -> MutexGuard<'_, Option<Waiting>> {
         self.0.waiting.lock().unwrap()
@@ -130,6 +141,9 @@ impl Orders {
             let now = Instant::now();
             if order.is_about_the_keyboard() {
                 waiting.keyboard_heard = now;
+            }
+            if waiting.last_is_outdone_by(&order) {
+                waiting.orders.pop_back();
             }
             waiting.orders.push_back((now, order));
         }
@@ -189,6 +203,17 @@ impl Order {
             message[..],
             [KEYBOARD_REPORT, _, ..] | [KEYPRESS_REPORT, _, _] | [KEYPRESS_KEEP_ALIVE]
         )
+    }
+
+    /// The buttons that a report of the pointer holds.
+    fn held_buttons(&self) -> Option<u8> {
+        match self {
+            Self::Enter(message) => match message[..] {
+                [POINTER_REPORT, _, _, _, _, _, _, _, _, buttons] => Some(buttons),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -595,6 +620,43 @@ mod tests {
     /// What was written since the last time.
     fn read(lines: &mpsc::Receiver<String>) -> String {
         lines.try_iter().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Of the moves that wait, only the newest counts, and each button changes where
+    /// the viewer changed it.
+    #[test]
+    fn a_slow_desktop_gets_the_newest_position() {
+        let waker =
+            Arc::new(Waker::new(mio::Poll::new().unwrap().registry(), mio::Token(0)).unwrap());
+        let (input, session) = Input::new(waker);
+        let report = |x, buttons| vec![POINTER_REPORT, 0, 0, 0, x, 0, 0, 0, 0, buttons];
+        for (x, buttons) in [
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+        ] {
+            input.enter(report(x, buttons));
+        }
+        input.enter(vec![KEYPRESS_REPORT, A, 1]);
+        input.enter(report(8, 0));
+        input.enter(report(9, 0));
+        let waiting = session.orders.lock().take().unwrap();
+        let messages = waiting.orders.into_iter().map(|(_, order)| match order {
+            Order::Enter(message) => message,
+            _ => unreachable!(),
+        });
+        // The first can be under way already, so it stays.
+        let mut expected: Vec<_> = [(1, 0), (3, 0), (3, 1), (5, 1), (5, 0), (7, 0)]
+            .map(|(x, buttons)| report(x, buttons))
+            .into();
+        expected.extend([vec![KEYPRESS_REPORT, A, 1], report(8, 0), report(9, 0)]);
+        assert_eq!(messages.collect::<Vec<_>>(), expected);
     }
 
     /// Waits for the next `count` lines.

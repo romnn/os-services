@@ -5,6 +5,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 ## Unreleased
 
 - **On Windows, a busy computer delays the picture less:** the service runs at normal priority, where Windows had put it below that, and the direct connection asks for the processor and the graphics card as early as the one for a KVM. The setup takes care of it. If you replace the program by hand, run `ipkvm-os-services --install-service` once, with `--serve` for the direct connection.
+- **A slow desktop keeps up with the mouse** of a direct connection: of the positions that wait for it, only the newest counts. Newer viewers send up to 250 a second.
 - **Breaking: a KVM opens no shell until you allow it.** As for a direct connection, that takes `allow-terminal = true` in [the settings](https://romnn.github.io/jetkvm-desktop-rs/docs/settings/os-services/) of this computer. Without the line, the terminal in the JetKVM's web page is off too. It counts from the next connection with the KVM.
 - **On a Mac, the direct connection survives Quit & Reopen:** its service comes back by itself after macOS quits it for a permission. Opening the app no longer starts the service for a KVM on a Mac that has only the one for a direct connection. After the update, run `ipkvm-os-services --install-service --serve` once.
 - **The viewer shows how long this computer takes** to capture and encode a picture, as a part of the latency, directly and through a KVM. It takes a jetkvm-desktop that is newer than 1.0.0; an older one works as before.
