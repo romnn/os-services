@@ -108,32 +108,47 @@ type Report = Result<Control, String>;
 struct Orders(Arc<Queue>);
 
 struct Queue {
-    /// The orders that are not done yet, each with the time when it arrived. None
-    /// once one of the two ends is gone.
-    waiting: Mutex<Option<VecDeque<(Instant, Order)>>>,
+    /// None once one of the two ends is gone.
+    waiting: Mutex<Option<Waiting>>,
     changed: Condvar,
 }
 
+struct Waiting {
+    /// Those that are not done yet, each with the time when it arrived.
+    orders: VecDeque<(Instant, Order)>,
+    /// When the viewer last said something about the keyboard, which can still wait.
+    keyboard_heard: Instant,
+}
+
 impl Orders {
-    fn lock(&self) -> MutexGuard<'_, Option<VecDeque<(Instant, Order)>>> {
+    fn lock(&self) -> MutexGuard<'_, Option<Waiting>> {
         self.0.waiting.lock().unwrap()
     }
 
     fn add(&self, order: Order) {
         if let Some(waiting) = &mut *self.lock() {
-            waiting.push_back((Instant::now(), order));
+            let now = Instant::now();
+            if order.is_about_the_keyboard() {
+                waiting.keyboard_heard = now;
+            }
+            waiting.orders.push_back((now, order));
         }
         self.0.changed.notify_one();
     }
 
     /// The oldest one. It stays there until it is done.
-    fn first(&self) -> Option<(Instant, Order)> {
-        self.lock().as_ref()?.front().cloned()
+    fn first(&self) -> Option<Order> {
+        let (_arrived, order) = self.lock().as_ref()?.orders.front()?.clone();
+        Some(order)
+    }
+
+    fn keyboard_heard(&self) -> Option<Instant> {
+        Some(self.lock().as_ref()?.keyboard_heard)
     }
 
     fn first_is_done(&self) {
         if let Some(waiting) = &mut *self.lock() {
-            waiting.pop_front();
+            waiting.orders.pop_front();
         }
     }
 
@@ -141,7 +156,9 @@ impl Orders {
     fn wait(&self, at_most: Duration) {
         let changed = &self.0.changed;
         let waited = changed.wait_timeout_while(self.lock(), at_most, |waiting| {
-            waiting.as_ref().is_some_and(VecDeque::is_empty)
+            waiting
+                .as_ref()
+                .is_some_and(|waiting| waiting.orders.is_empty())
         });
         drop(waited.unwrap());
     }
@@ -163,10 +180,25 @@ enum Order {
     ReleaseAll,
 }
 
+impl Order {
+    fn is_about_the_keyboard(&self) -> bool {
+        let Self::Enter(message) = self else {
+            return false;
+        };
+        matches!(
+            message[..],
+            [KEYBOARD_REPORT, _, ..] | [KEYPRESS_REPORT, _, _] | [KEYPRESS_KEEP_ALIVE]
+        )
+    }
+}
+
 impl Input {
     pub fn new(waker: Arc<Waker>) -> (Self, Session) {
         let queue = Arc::new(Queue {
-            waiting: Mutex::new(Some(VecDeque::new())),
+            waiting: Mutex::new(Some(Waiting {
+                orders: VecDeque::new(),
+                keyboard_heard: Instant::now(),
+            })),
             changed: Condvar::new(),
         });
         let (reporter, reports) = mpsc::channel();
@@ -186,8 +218,11 @@ impl Input {
     /// What the viewer can control from now on, if that is new; an error once
     /// the desktop is gone or stuck.
     pub fn next(&self) -> Result<Option<Control>, String> {
-        let oldest = self.orders.first();
-        if oldest.is_some_and(|(arrived, _)| arrived.elapsed() >= STUCK) {
+        let is_late = |waiting: &Waiting| {
+            let oldest = waiting.orders.front();
+            oldest.is_some_and(|(arrived, _)| arrived.elapsed() >= STUCK)
+        };
+        if self.orders.lock().as_ref().is_some_and(is_late) {
             return Err("the desktop takes no input".into());
         }
         self.reports.try_recv().ok().transpose()
@@ -247,18 +282,18 @@ impl Session {
         let mut wait = Duration::ZERO;
         loop {
             self.orders.wait(wait);
-            if self.abandoned() {
-                return Ok(());
-            }
             let before = desktop.mouse;
             let order = self.orders.first();
             match &order {
-                Some((arrived, Order::Enter(message))) => desktop.enter_from(*arrived, message)?,
-                Some((_, Order::Show(source))) => desktop.show(source.clone())?,
-                Some((_, Order::ReleaseAll)) => desktop.release_all()?,
+                Some(Order::Enter(message)) => desktop.enter(message)?,
+                Some(Order::Show(source)) => desktop.show(source.clone())?,
+                Some(Order::ReleaseAll) => desktop.release_all()?,
                 None => {}
             }
-            wait = desktop.do_what_is_due()?;
+            let Some(keyboard_heard) = self.orders.keyboard_heard() else {
+                return Ok(());
+            };
+            wait = desktop.do_what_is_due(keyboard_heard)?;
             if order.is_some() {
                 self.orders.first_is_done();
             }
@@ -331,8 +366,6 @@ struct Desktop<'a> {
     /// The bits of those that the viewer last said are down. Only one that was
     /// not among them is a press.
     reported: u8,
-    /// When the viewer last said something about the keyboard.
-    keyboard_heard: Instant,
 }
 
 impl Drop for Desktop<'_> {
@@ -354,7 +387,6 @@ impl<'a> Desktop<'a> {
             keys: BTreeSet::new(),
             buttons: 0,
             reported: 0,
-            keyboard_heard: Instant::now(),
         }
     }
 
@@ -390,8 +422,8 @@ impl<'a> Desktop<'a> {
 
     /// Releases the keys, repeats one and looks for the display when it is
     /// time to. Returns how long that can wait the next time.
-    fn do_what_is_due(&mut self) -> Result<Duration, Box<dyn Error>> {
-        if self.keys_left() == Some(Duration::ZERO) {
+    fn do_what_is_due(&mut self, keyboard_heard: Instant) -> Result<Duration, Box<dyn Error>> {
+        if self.keys_left(keyboard_heard) == Some(Duration::ZERO) {
             self.release_keys()?;
         }
         if self.next_look <= Instant::now() {
@@ -399,31 +431,26 @@ impl<'a> Desktop<'a> {
         }
         let repeat = self.device.repeat_key()?;
         let look = self.next_look.saturating_duration_since(Instant::now());
-        let waits = [self.keys_left(), repeat].into_iter().flatten();
+        let waits = [self.keys_left(keyboard_heard), repeat]
+            .into_iter()
+            .flatten();
         Ok(waits.fold(look, Duration::min))
     }
 
-    /// Enters what a HID message says that arrived then; a message of another type is
-    /// ignored.
-    fn enter_from(&mut self, arrived: Instant, message: &[u8]) -> Result<(), Box<dyn Error>> {
+    /// Enters what a HID message says; a message of another type is ignored.
+    fn enter(&mut self, message: &[u8]) -> Result<(), Box<dyn Error>> {
         match *message {
             [KEYBOARD_REPORT, modifiers, ref keys @ ..] => {
-                self.keyboard_heard = arrived;
                 let modifiers = (0..8).filter(|bit| modifiers & (1 << bit) != 0);
                 let held = modifiers.map(|bit| FIRST_MODIFIER + bit);
                 self.hold_keys(held.chain(keys.iter().copied()).collect())
             }
             [KEYPRESS_REPORT, usage, pressed] => {
-                self.keyboard_heard = arrived;
                 if pressed != 0 {
                     self.press(usage)
                 } else {
                     self.release(usage)
                 }
-            }
-            [KEYPRESS_KEEP_ALIVE] => {
-                self.keyboard_heard = arrived;
-                Ok(())
             }
             [POINTER_REPORT, x0, x1, x2, x3, y0, y1, y2, y3, buttons] => {
                 let bounds = match self.look()? {
@@ -458,9 +485,9 @@ impl<'a> Desktop<'a> {
     /// How long the keys that are down stay down unless the viewer says
     /// something about the keyboard. It is silent about modifiers, so these
     /// alone stay.
-    fn keys_left(&self) -> Option<Duration> {
+    fn keys_left(&self, keyboard_heard: Instant) -> Option<Duration> {
         self.keys.range(..FIRST_MODIFIER).next()?;
-        Some(KEY_TIMEOUT.saturating_sub(self.keyboard_heard.elapsed()))
+        Some(KEY_TIMEOUT.saturating_sub(keyboard_heard.elapsed()))
     }
 
     /// Releases every key but the modifiers.
@@ -613,13 +640,6 @@ mod tests {
         }
     }
 
-    impl Desktop<'_> {
-        /// Enters a message that arrives now.
-        pub fn enter(&mut self, message: &[u8]) -> Result<(), Box<dyn Error>> {
-            self.enter_from(Instant::now(), message)
-        }
-    }
-
     fn desktop() -> (Desktop<'static>, mpsc::Receiver<String>) {
         desktop_that_answers(true)
     }
@@ -687,21 +707,23 @@ mod tests {
 
     #[test]
     fn only_a_message_about_the_keyboard_keeps_a_key_down() {
-        let (mut desktop, _lines) = desktop();
-        assert_eq!(desktop.keys_left(), None);
-        desktop.enter(&[KEYPRESS_REPORT, SHIFT, 1]).unwrap();
-        assert_eq!(desktop.keys_left(), None);
-        desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
-        assert!(desktop.keys_left().is_some());
-
-        let heard = desktop.keyboard_heard;
-        desktop.enter(&pointer_report(0, 0, 0)).unwrap();
-        // Messages cut short.
-        desktop.enter(&[KEYPRESS_REPORT, A]).unwrap();
-        desktop.enter(&[]).unwrap();
-        assert_eq!(desktop.keyboard_heard, heard);
-        desktop.enter(&[KEYPRESS_KEEP_ALIVE]).unwrap();
-        assert!(desktop.keyboard_heard > heard);
+        let (_poll, waker) = waker();
+        let (input, _session) = Input::new(waker);
+        for (message, is_about_it) in [
+            (vec![KEYPRESS_REPORT, A, 1], true),
+            (vec![KEYPRESS_KEEP_ALIVE], true),
+            (vec![KEYBOARD_REPORT, 0], true),
+            (pointer_report(0, 0, 0), false),
+            // Cut short
+            (vec![KEYPRESS_REPORT, A], false),
+            (vec![], false),
+        ] {
+            pass(KEY_TIMEOUT, &input);
+            let before = input.orders.keyboard_heard();
+            input.enter(message.clone());
+            let is_heard = input.orders.keyboard_heard() != before;
+            assert_eq!(is_heard, is_about_it, "{message:?}");
+        }
     }
 
     #[test]
@@ -831,9 +853,15 @@ mod tests {
         });
     }
 
-    /// What waits has arrived this much earlier.
+    /// All that arrived did so this much earlier.
     fn pass(time: Duration, input: &Input) {
-        for (arrived, _) in input.orders.lock().iter_mut().flatten() {
+        let mut waiting = input.orders.lock();
+        let Waiting {
+            orders,
+            keyboard_heard,
+        } = waiting.as_mut().unwrap();
+        *keyboard_heard -= time;
+        for (arrived, _) in orders {
             *arrived -= time;
         }
     }
@@ -857,20 +885,26 @@ mod tests {
         assert_eq!(input.next(), Ok(Some(Control::NONE)));
     }
 
+    /// The desktop stood still meanwhile, so the older ones still wait.
     #[test]
-    fn old_signs_of_life_hold_no_key_down() {
-        let (sender, lines) = mpsc::channel();
-        let (_poll, waker) = waker();
-        let (input, session) = Input::new(waker);
-        input.enter(vec![KEYPRESS_REPORT, A, 1]);
-        input.enter(vec![KEYPRESS_KEEP_ALIVE]);
-        input.enter(vec![KEYPRESS_REPORT, B, 1]);
-        pass(KEY_TIMEOUT, &input);
-        thread::scope(|scope| {
-            scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
-            assert_eq!(wait_for(4, &lines), "+4 -4 +5 -5");
-            drop(input);
-        });
+    fn a_key_stays_down_until_the_signs_of_life_stop() {
+        for (goes_on, entered) in [(true, "+4 display -4"), (false, "+4 -4 display")] {
+            let (sender, lines) = mpsc::channel();
+            let (_poll, waker) = waker();
+            let (input, session) = Input::new(waker);
+            input.enter(vec![KEYPRESS_REPORT, A, 1]);
+            input.enter(vec![KEYPRESS_KEEP_ALIVE]);
+            input.show(Some(Source::numbered(1)));
+            pass(KEY_TIMEOUT, &input);
+            if goes_on {
+                input.enter(vec![KEYPRESS_KEEP_ALIVE]);
+            }
+            thread::scope(|scope| {
+                scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
+                assert_eq!(wait_for(3, &lines), entered);
+                drop(input);
+            });
+        }
     }
 
     #[test]
@@ -905,11 +939,11 @@ mod tests {
         desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
         let first = desktop.next_look;
         desktop.enter(&[KEYPRESS_KEEP_ALIVE]).unwrap();
-        desktop.do_what_is_due().unwrap();
+        desktop.do_what_is_due(Instant::now()).unwrap();
         assert!(desktop.next_look > first);
         let second = desktop.next_look;
         desktop.enter(&[KEYPRESS_KEEP_ALIVE]).unwrap();
-        desktop.do_what_is_due().unwrap();
+        desktop.do_what_is_due(Instant::now()).unwrap();
         assert_eq!(desktop.next_look, second);
     }
 
@@ -918,8 +952,8 @@ mod tests {
         let (mut desktop, lines) = desktop_that_answers(false);
         desktop.show(Some(Source::numbered(1))).unwrap();
         desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
-        desktop.keyboard_heard -= KEY_TIMEOUT;
-        assert!(desktop.do_what_is_due().unwrap() <= ANSWER_LOOK);
+        let heard = Instant::now() - KEY_TIMEOUT;
+        assert!(desktop.do_what_is_due(heard).unwrap() <= ANSWER_LOOK);
         assert_eq!(read(&lines), "display +4 -4");
         assert_eq!(desktop.mouse, None);
     }
