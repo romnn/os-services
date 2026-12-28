@@ -48,8 +48,9 @@ pub struct Uinput {
 impl Uinput {
     pub fn open() -> Result<Self, Box<dyn Error>> {
         Self::create().map_err(|error| {
-            let help =
-                format!("run this program with sudo and {INPUT_ACCESS_FLAG}, then sign in again");
+            let help = format!(
+                "run this program with sudo and {INPUT_ACCESS_FLAG}, then restart the computer"
+            );
             format!("cannot use /dev/uinput: {error}; {help}").into()
         })
     }

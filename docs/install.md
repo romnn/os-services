@@ -1,30 +1,34 @@
 # Install IP-KVM OS Services
 
+This page is for a computer that a JetKVM is plugged into. To show a computer without one, follow [Connect directly](direct.md). [Where the program is](#where-the-program-is), [Update](#update) and [Remove](#remove) are for both.
+
 The service runs in the desktop session of the user who is signed in on the computer that the KVM is connected to. The operating system starts the service when that user signs in. If the service fails, it starts again after a few seconds. You change all settings in the KVM's web UI. The service has no settings of its own. When the service sends no video, the KVM shows the video from its HDMI capture, and the clipboard, the terminal and file transfer still work.
 
 ## Get the installer
 
-Each [release](https://github.com/jetkvm/os-services/releases/latest) has the installer for each operating system:
+First turn on **Settings > OS Services > Enable OS Services** on the JetKVM's web page. Without that, the service finds no KVM.
 
 | OS | Installer |
 |---|---|
-| Windows | The `windows-x86_64-setup.exe` file |
-| macOS | The `macos-aarch64.dmg` file, for Apple silicon |
-| Linux | The `linux-x86_64.tar.gz` file, which contains the AppImage |
+| Windows | The file of the [latest release](https://github.com/romnn/os-services/releases/latest) that ends in `windows_amd64_setup.exe`, or in `windows_arm64_setup.exe` for ARM |
+| macOS | [Homebrew](https://brew.sh), with `brew install romnn/tap/os-services` |
+| Linux | The file of the [latest release](https://github.com/romnn/os-services/releases/latest) that ends in `linux_amd64.AppImage`, or in `linux_arm64.AppImage` for ARM |
 
 After you install the service, allow the KVM. See [Allow the KVM](#allow-the-kvm).
 
+For video, the computer needs a display: the KVM's display over HDMI, or a display of the computer itself, such as a laptop panel or a monitor.
+
 ## Windows
 
-Run the installer. It installs the service for the current user, in `%LOCALAPPDATA%\IP-KVM OS Services`, and starts it. The service then starts each time you sign in. To connect [without a KVM](direct.md#on-windows), register one more service.
+Run the installer. It installs the service for the current user, in `%LOCALAPPDATA%\IP-KVM OS Services`, and starts it. The service then starts each time you sign in. The installer is not signed, so Windows may warn you.
 
 The graphics card encodes the video, with Quick Sync (Intel), NVENC (NVIDIA) or AMF (AMD). If none of them opens, as in most virtual machines, the CPU encodes the video, up to 3840x2160. While the screen moves, that takes about one core at 1920x1080.
 
-On a computer with an ARM processor, the CPU always encodes the video. Only the [releases of this fork](https://github.com/romnn/os-services/releases) have the installer for it. A session with a simulated KVM works on one of GitHub's computers, but nobody has tried it on a real one yet.
+On a computer with an ARM processor, the CPU always encodes the video. A session with a simulated KVM works on one of GitHub's computers, but nobody has tried it on a real one yet.
 
 ## macOS
 
-1. Open the DMG and drag **IP-KVM OS Services** to **Applications**.
+1. If the Mac already has **IP-KVM OS Services** from JetKVM, [remove it](#remove) first, because Homebrew does not replace it. Then run `brew install romnn/tap/os-services`, which puts the app into **Applications**.
 2. Open **IP-KVM OS Services** from **Applications**. The app starts the service and shows a confirmation. The service then starts each time you sign in.
 3. Give the service the Screen Recording permission. macOS asks for it the first time that the service connects to the KVM. If you do not see the request, open **System Settings > Privacy & Security > Screen & System Audio Recording** and turn on **IP-KVM OS Services**.
 
@@ -32,21 +36,27 @@ Without the permission, the KVM shows its HDMI capture.
 
 The [screen elements](#screen-elements) need one more permission.
 
-The [releases of this fork](https://github.com/romnn/os-services/releases) also have the app for a Mac with an Intel processor, and `brew install romnn/tap/os-services` puts it into **Applications**. Nobody has tried that one with a KVM yet.
+Homebrew also has the app for a Mac with an Intel processor. Nobody has tried that one with a KVM yet.
 
 ## Linux
 
-1. Extract the `.tar.gz` file.
-2. Open the AppImage from a file manager, or run `./<file>.AppImage`. The service copies its files to `~/.local/share/ipkvm-os-services` and starts from there. The applications menu gets the entry **IP-KVM OS Services**. You can then delete the AppImage.
-3. At **Allow USB access?**, click **Allow USB Access** and enter an administrator password. The service installs the USB access rule and the capture helper, adds you to the `ipkvm-capture` group, and connects to the KVM.
-4. Sign out and sign in again. Capture needs the new group membership.
+1. Make the AppImage executable, and open it:
+
+   ```sh
+   chmod +x os-services_*.AppImage
+   ./os-services_*.AppImage
+   ```
+
+   The service copies its files to `~/.local/share/ipkvm-os-services` and starts from there. The applications menu gets the entry **IP-KVM OS Services**. You can then delete the AppImage.
+2. At **Allow USB access?**, click **Allow USB Access** and enter an administrator password. The service installs the USB access rule and the capture helper, adds you to the `ipkvm-capture` group, and connects to the KVM.
+3. Restart the computer. Capture needs the new group membership. Signing out for a moment is not enough, because some of your programs go on running then.
 
 To install the parts one at a time, for example for other users, run these commands:
 
 ```sh
 sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-usb-access
 sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-capture-access
-sudo usermod -aG ipkvm-capture <user>
+sudo usermod -aG ipkvm-capture "$USER"
 ```
 
 **Every program that a member of the group `ipkvm-capture` runs can read the screen at any time**, whoever is signed in, and also at the sign-in screen. Otherwise, a program on a Wayland desktop has to ask you first.
@@ -61,8 +71,8 @@ If the AppImage does not start or shows an error, check that the computer has wh
   ```
 
 - For the video, Linux 5.7 or newer, or an older kernel to which its maker added `DRM_IOCTL_MODE_GETFB2`. An X11 session on the NVIDIA proprietary driver does not need this.
-- FUSE, only to open the AppImage. If the AppImage reports a FUSE error, run `./<file>.AppImage --appimage-extract-and-run`, or install the `fusermount3` program (the `fuse3` package on Debian and Ubuntu). The installed service does not use FUSE.
-- `zenity` for the dialogs. Without `zenity`, use the commands in [Allow the KVM](#allow-the-kvm) and in step 3.
+- FUSE, only to open the AppImage. If the AppImage reports a FUSE error, run it with `--appimage-extract-and-run` as the first option, or install the `fusermount3` program (the `fuse3` package on Debian and Ubuntu). The installed service does not use FUSE.
+- `zenity` for the dialogs, which only a KVM needs. Without `zenity`, run `sudo ~/.local/share/ipkvm-os-services/app/AppRun --install-linux-access` in place of step 2, and [allow the KVM](#allow-the-kvm) from a terminal.
 
 ### Window managers and computers without systemd
 
@@ -74,21 +84,23 @@ The service starts at sign-in through the systemd user unit and the autostart en
   exec ~/.local/share/ipkvm-os-services/app/AppRun --install-service
   ```
 
-- **A computer without systemd.** The install needs no extra step. The autostart entry starts the program, and the program keeps the service running: it starts the service again after a failure and after an update. The log is the file `~/.local/state/ipkvm-os-services/service.log`.
+  To [connect directly](direct.md), add `--serve` to it.
+
+- **A computer without systemd,** behind a KVM. The install needs no extra step. The autostart entry starts the program, and the program keeps the service running: it starts the service again after a failure and after an update. The log is the file `~/.local/state/ipkvm-os-services/service.log`.
 
 ### Video encoders on Linux
 
-On Linux, the GPU encodes the video with VAAPI (Intel and AMD) or NVENC (NVIDIA). If the GPU has no H.264 encoder, the CPU encodes the video, which takes about one core while the screen moves. On Fedora, the `openh264` package lets the GPU do a part of the work, and with AMD graphics, `mesa-va-drivers-freeworld` from RPM Fusion all of it.
+On Linux, the GPU encodes the video with VAAPI (Intel and AMD) or NVENC (NVIDIA). If the GPU has no H.264 encoder, the CPU encodes the video, which takes about one core while the screen moves. Only [NVIDIA's own driver with X11](#nvidia) needs the encoder of the card. On Fedora, the `openh264` package lets the GPU do a part of the work, and with AMD graphics, `mesa-va-drivers-freeworld` from RPM Fusion all of it.
 
 ### Computers with an ARM processor
 
-The service also runs on 64-bit ARM, such as servers and single-board computers. Its tests pass there on one of GitHub's computers, but nobody has tried it on a real board yet. Only the [releases of this fork](https://github.com/romnn/os-services/releases) have the AppImage for it.
+The service also runs on 64-bit ARM, such as servers and single-board computers. Its tests pass there on one of GitHub's computers, but nobody has tried it on a real board yet.
 
 An AMD card encodes with VAAPI, and an NVIDIA card with NVENC, as on x86-64. The service does not use the encoders of boards, such as that of a Jetson. There the CPU encodes, if it can read the picture of the display. Drivers such as those for Raspberry Pi, Rockchip and Apple computers may keep the picture in a layout that only the GPU can turn into pixels, and nobody knows yet where that works.
 
 ### NVIDIA
 
-On the NVIDIA proprietary driver, the service sends video in Wayland and X11 sessions. In an X11 session, it copies the picture from the X server and does not use the capture helper. Only NVENC can encode this copy, so without NVENC there is no video.
+On the NVIDIA proprietary driver, the service sends video in Wayland and X11 sessions. In an X11 session, it copies the picture from the X server and does not use the capture helper. Only NVENC can encode this copy, so without NVENC there is no video. A display that another GPU of the computer drives, such as a laptop panel at an Intel one, still needs the helper.
 
 The GPU that shows the display also encodes the video. If `CUDA_VISIBLE_DEVICES` is set and leaves out that GPU, start the service without the variable.
 
@@ -109,7 +121,7 @@ On Linux, the service turns on the accessibility support of the desktop session 
 When a KVM connects for the first time, the service shows the **Allow this KVM?** dialog with the KVM's fingerprint. The KVM's web UI shows its fingerprint in the OS Services settings.
 
 1. Compare the two fingerprints.
-2. If they are the same, click **Allow** (**Yes** on Windows). If they are different, click **Don't Allow** (**No** on Windows).
+2. If they are the same, click **Allow** (**Yes** on Windows). The settings then say **Connected**. If they are different, click **Don't Allow** (**No** on Windows).
 
 Each user of the computer allows the KVM one time.
 
@@ -128,120 +140,130 @@ Some steps in this document and in [Troubleshooting](troubleshooting.md) run the
 
 | OS | Program |
 |---|---|
-| Windows | `"$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe"` (PowerShell) |
+| Windows | `& "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe"` in PowerShell |
 | macOS | `"/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services"` |
 | Linux | `~/.local/share/ipkvm-os-services/app/AppRun` |
 
+On Linux, `~/.local/share`, `~/.config` and `~/.local/state` are elsewhere if you set `XDG_DATA_HOME`, `XDG_CONFIG_HOME` or `XDG_STATE_HOME`.
+
 ## Update
 
-This fork takes no update from a KVM: a KVM has JetKVM's packages, which would replace the program with one that cannot connect [without a KVM](direct.md). Install each new [release](https://github.com/romnn/os-services/releases) by hand, as the end of this section describes. The rest is about JetKVM's own program.
+A JetKVM does not update this fork: it has the packages of [the original](https://github.com/jetkvm/os-services), which cannot [connect directly](direct.md). So install each new [release](https://github.com/romnn/os-services/releases/latest) yourself. A service that runs keeps the old version until it starts again, which these steps do.
 
-A KVM that implements the update service of the [protocol](../PROTOCOL.md#update-service) keeps the service up to date. The KVM sends each release over USB, so the computer needs no network access. The KVM selects the release and verifies its signature. The service checks the size and the hash of the package, installs it and starts again. The KVM decides when to update, so see the KVM's documentation for its update settings.
+- **Windows:** Run the new installer over the old version. It starts the service again, and also the one for a direct connection if you use that.
+- **macOS:** Run `brew upgrade os-services`. Then open the app, or run [the command for a direct connection](direct.md#update).
+- **Linux:** Open the AppImage of the new release. For a direct connection, [start it with two options](direct.md#update). With both services, do both.
 
-On macOS, the service also checks the code signature of the new app. A service from a release installs only an app that the same Developer ID team signed. The check needs no network access. If the check fails, the service keeps the installed version and reports the failure to the KVM.
-
-The update starts the service again, so the video from the service stops for a few seconds.
-
-The KVM can update a service that you installed with the Windows installer, the macOS app or the AppImage. On Linux, the update replaces the files in `~/.local/share/ipkvm-os-services`. A service that still runs from an AppImage, as releases up to 0.4.5 do, moves to this folder when the KVM updates it; you can then delete the AppImage.
-
-The update cannot replace the capture helper in `/usr/local/libexec`, because only an administrator can. If the new version carries a newer helper, the service shows the dialog **Update the screen capture helper**. Click **Update Helper** and enter an administrator password. Until then, the KVM shows its HDMI capture, and the other services work. See [Troubleshooting](troubleshooting.md) if the dialog is closed.
-
-On Linux, a release also checks who made the package. It installs the package only if the package carries a signature from the release key of the installed release. If the check fails, the service keeps the installed version and tells the KVM the reason. For this reason, a release does not install a development release, which has no signature.
-
-On Windows, a service that has an Authenticode signature runs only an installer that the publisher of the service signed. It deletes any other installer and tells the KVM why. The Windows release has no Authenticode signature, so it does not do this check.
-
-If the service cannot replace itself, for example because you do not have write access to its folder, update it manually with the installer from a [release](https://github.com/jetkvm/os-services/releases/latest):
-
-- **Windows:** Install the new release over the old one. The installer starts the service again.
-- **macOS:** Replace the app in **Applications**. Then open the app to start the service again. The service [without a KVM](direct.md#update-or-remove-on-a-mac) needs another command.
-- **Linux:** Open the AppImage of the new release. It replaces the installed files and starts the service again.
+If the new version carries a newer capture helper, only an administrator can install that on Linux. Behind a JetKVM, the service shows the dialog **Update the screen capture helper**: click **Update Helper** and enter an administrator password. Until then, the KVM shows its HDMI capture, and the other services work. See [Troubleshooting](troubleshooting.md#linux) if the dialog is closed.
 
 ## Remove
 
-- **Windows:**
-  1. Remove **IP-KVM OS Services** in **Settings > Apps**. The uninstaller removes the service. It keeps the log and the list of allowed KVMs.
-  2. Optional: Delete the log and the list of allowed KVMs. In PowerShell:
+There are two services, the one for a JetKVM and the one for a [direct connection](direct.md). `--uninstall-service` removes the first, and `--uninstall-service --serve` the second. To keep one of them, run only the command for the other, and stop there.
 
-     ```powershell
-     Remove-Item -Recurse "$env:LOCALAPPDATA\IP-KVM OS Services"
-     Remove-Item -Recurse "$env:LOCALAPPDATA\ipkvm-os-services"
-     ```
+### Remove on Windows
 
-- **macOS:**
-  1. Remove the registration:
+1. Remove **IP-KVM OS Services** in **Settings > Apps**. The uninstaller removes both services. It keeps the logs and the list of allowed KVMs.
+2. Optional: Delete the logs and the list of allowed KVMs. In PowerShell:
 
-     ```sh
-     "/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services" --uninstall-service
-     ```
+   ```powershell
+   Remove-Item -Recurse "$env:LOCALAPPDATA\IP-KVM OS Services"
+   Remove-Item -Recurse "$env:LOCALAPPDATA\ipkvm-os-services"
+   ```
 
-     If you registered the service [without a KVM](direct.md#update-or-remove-on-a-mac), remove that too:
+To remove only one service, run one of these in PowerShell instead:
 
-     ```sh
-     "/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services" --uninstall-service --serve
-     ```
+```powershell
+# The one for a direct connection
+& "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --uninstall-service --serve
 
-  2. Delete the app from **Applications**.
-  3. Open **System Settings > Privacy & Security > Screen & System Audio Recording**. Select **IP-KVM OS Services**, and then click the remove button (**−**).
-  4. Optional: Delete the list of allowed KVMs and the log:
+# The one for a JetKVM
+& "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --uninstall-service
+```
 
-     ```sh
-     rm -r ~/Library/Application\ Support/ipkvm-os-services
-     rm -r ~/Library/Logs/IP-KVM\ OS\ Services
-     ```
+### Remove on macOS
 
-  If you deleted the app before step 1, the registration stays, and macOS tries to start the service each time you sign in. Remove the registration by hand:
+1. Remove the services. This works for the app from JetKVM too:
 
-  ```sh
-  launchctl bootout gui/$(id -u)/com.jetkvm.os-services
-  rm ~/Library/LaunchAgents/com.jetkvm.os-services.plist
-  ```
+   ```sh
+   service="/Applications/IP-KVM OS Services.app/Contents/MacOS/ipkvm-os-services"
 
-- **Linux:**
-  1. Remove the registration:
+   # The one for a direct connection, which the app from JetKVM does not have
+   "$service" --uninstall-service --serve
 
-     ```sh
-     ~/.local/share/ipkvm-os-services/app/AppRun --uninstall-service
-     ```
+   # The one for a JetKVM
+   "$service" --uninstall-service
+   ```
 
-  2. Delete the files of the service:
+2. Remove the app with `brew uninstall os-services`, or move the one from JetKVM from **Applications** to the Trash.
+3. Open **System Settings > Privacy & Security**. In each list that has **IP-KVM OS Services**, select it, and click the remove button (**−**):
+   - **Screen & System Audio Recording**
+   - **Accessibility**, which macOS 27 calls **Device Control and Data Access**, and from 27.3 on **System & App Protection Override**
+4. Optional: Delete the logs and the list of allowed KVMs:
 
-     ```sh
-     rm -r ~/.local/share/ipkvm-os-services
-     ```
+   ```sh
+   rm -rf ~/Library/Logs/IP-KVM\ OS\ Services
+   rm -rf ~/Library/Application\ Support/ipkvm-os-services
+   ```
 
-  3. Optional: Delete the list of allowed KVMs. On a computer without systemd, also delete the log:
+If you deleted the app before step 1, macOS tries to start the services each time you sign in. Remove them by hand:
 
-     ```sh
-     rm -r ~/.config/ipkvm-os-services
-     rm -r ~/.local/state/ipkvm-os-services
-     ```
+```sh
+launchctl bootout gui/$(id -u)/com.jetkvm.os-services.direct
+launchctl bootout gui/$(id -u)/com.jetkvm.os-services
+rm -f ~/Library/LaunchAgents/com.jetkvm.os-services.direct.plist
+rm -f ~/Library/LaunchAgents/com.jetkvm.os-services.plist
+```
 
-  4. All users of the computer share the USB access rule, the capture helper and the `ipkvm-capture` group. If no other user uses the service, delete them and reload the udev rules:
+### Remove on Linux
 
-     ```sh
-     sudo rm /etc/udev/rules.d/70-ipkvm-os-services.rules
-     sudo rm /usr/local/libexec/drmtap-helper
-     sudo groupdel ipkvm-capture
-     sudo udevadm control --reload
-     ```
+1. Remove the services:
 
-     If you [allowed input on Wayland](direct.md#allow-input-on-wayland), delete that rule and its group too:
+   ```sh
+   # The one for a direct connection
+   ~/.local/share/ipkvm-os-services/app/AppRun --uninstall-service --serve
 
-     ```sh
-     sudo rm /etc/udev/rules.d/71-ipkvm-direct-input.rules
-     sudo udevadm control --reload
-     sudo chown root:root /dev/uinput
-     sudo groupdel ipkvm-input
-     ```
+   # The one for a JetKVM
+   ~/.local/share/ipkvm-os-services/app/AppRun --uninstall-service
+   ```
 
-  If you deleted the files before step 1, the registration stays, and the desktop tries to start the service each time you sign in. Remove the registration by hand:
+   With Homebrew, the program is `ipkvm-os-services`.
 
-  ```sh
-  systemctl --user disable --now ipkvm-os-services.service
-  rm ~/.config/systemd/user/ipkvm-os-services.service
-  rm ~/.config/autostart/ipkvm-os-services.desktop
-  rm ~/.local/share/applications/ipkvm-os-services.desktop
-  systemctl --user daemon-reload
-  ```
+2. Delete the program:
 
-  On a computer without systemd, run only the two `rm` commands for the `.desktop` files.
+   ```sh
+   # From an AppImage
+   rm -r ~/.local/share/ipkvm-os-services
+
+   # With Homebrew
+   brew uninstall os-services
+   ```
+
+3. All users of the computer share the access to the screen, to the keyboard and the mouse, and to the KVM's USB device. If no other user needs these, delete them, and restart the computer:
+
+   ```sh
+   sudo rm -f /usr/local/libexec/drmtap-helper /usr/local/libexec/drmtap-helper.version
+   sudo rm -f /etc/udev/rules.d/70-ipkvm-os-services.rules
+   sudo rm -f /etc/udev/rules.d/71-ipkvm-direct-input.rules
+   sudo groupdel ipkvm-capture
+   sudo groupdel ipkvm-input
+   ```
+
+   A group that was never made gives an error, which means nothing.
+
+4. Optional: Delete the list of allowed KVMs and, on a computer without systemd, the log:
+
+   ```sh
+   rm -rf ~/.config/ipkvm-os-services ~/.local/state/ipkvm-os-services
+   ```
+
+If you deleted the program before step 1, the desktop tries to start the services each time you sign in. Remove them by hand:
+
+```sh
+systemctl --user disable --now ipkvm-os-services-direct.service ipkvm-os-services.service
+rm -f ~/.config/systemd/user/ipkvm-os-services{-direct,}.service
+rm -f ~/.config/autostart/ipkvm-os-services{-direct,}.desktop
+rm -f ~/.local/share/applications/ipkvm-os-services.desktop
+systemctl --user daemon-reload
+```
+
+On a computer without systemd, run only the last two `rm` commands.

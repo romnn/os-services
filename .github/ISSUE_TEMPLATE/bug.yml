@@ -32,5 +32,5 @@ body:
   - type: textarea
     attributes:
       label: Service log
-      description: The log lines from the time of the problem. To find the log, see [Logs](https://github.com/jetkvm/os-services/blob/main/docs/troubleshooting.md#logs).
+      description: The log lines from the time of the problem. To find the log, see [Logs](https://github.com/romnn/os-services/blob/main/docs/troubleshooting.md#logs).
       render: text

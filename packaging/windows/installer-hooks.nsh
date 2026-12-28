@@ -38,6 +38,10 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; Whom Windows names as the publisher in its settings. The publisher in
+  ; tauri.conf.json stays JetKVM: the setup keeps the program's folder under that
+  ; name, and has to find the one of JetKVM's own setup to uninstall it first.
+  WriteRegStr SHCTX "${UNINSTKEY}" "Publisher" "romnn"
   nsExec::ExecToLog '"$INSTDIR\${MAINBINARYNAME}.exe" --install-service'
   Pop $0
   ${If} $0 != 0
