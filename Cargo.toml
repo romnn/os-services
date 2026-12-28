@@ -56,7 +56,12 @@ mio = { version = "1", features = ["net", "os-poll"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 if-addrs = "0.15"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-base64 = "0.22"
+# How the service and a viewer know each other, with both roles.
+jetkvm-desktop-pairing = { git = "https://github.com/romnn/jetkvm-desktop-rs", rev = "26985809ba0147d84e364abaad9f57aeb8ebebe8" }
+# The settings of the user, and the list of the viewers that a code let in.
+toml = { version = "1.2", default-features = false, features = ["display", "parse", "serde", "std"] }
+# What this computer is called.
+gethostname = "1.1"
 # The codes of the kernel, of X and of macOS for USB key usages.
 keycode = "1.0"
 # The sound for a viewer: a port of libopus. It is Rust alone, so the program

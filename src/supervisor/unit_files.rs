@@ -7,21 +7,15 @@ pub enum Service {
     /// Serves the KVM.
     Kvm,
     /// Serves viewers over the network, without a KVM.
-    Direct {
-        /// Whether a viewer can open a shell.
-        terminal: bool,
-    },
+    Direct,
 }
-
-/// Lets the viewers of the direct service open a shell.
-pub const TERMINAL_FLAG: &str = "--terminal";
 
 #[cfg(target_os = "linux")]
 impl Service {
     pub fn unit(self) -> &'static str {
         match self {
             Self::Kvm => "ipkvm-os-services.service",
-            Self::Direct { .. } => "ipkvm-os-services-direct.service",
+            Self::Direct => "ipkvm-os-services-direct.service",
         }
     }
 
@@ -29,7 +23,7 @@ impl Service {
     pub fn autostart_file(self) -> &'static str {
         match self {
             Self::Kvm => "ipkvm-os-services.desktop",
-            Self::Direct { .. } => "ipkvm-os-services-direct.desktop",
+            Self::Direct => "ipkvm-os-services-direct.desktop",
         }
     }
 }
@@ -39,7 +33,7 @@ impl Service {
     pub fn launchd_label(self) -> &'static str {
         match self {
             Self::Kvm => LAUNCHD_LABEL,
-            Self::Direct { .. } => "com.jetkvm.os-services.direct",
+            Self::Direct => "com.jetkvm.os-services.direct",
         }
     }
 }
@@ -50,7 +44,7 @@ impl Service {
     pub fn task(self) -> &'static str {
         match self {
             Self::Kvm => "IP-KVM OS Services",
-            Self::Direct { .. } => "IP-KVM OS Services Direct",
+            Self::Direct => "IP-KVM OS Services Direct",
         }
     }
 
@@ -59,8 +53,7 @@ impl Service {
     pub fn task_arguments(self) -> &'static [&'static str] {
         match self {
             Self::Kvm => &["--run"],
-            Self::Direct { terminal: false } => &["--run", "--serve"],
-            Self::Direct { terminal: true } => &["--run", "--serve", TERMINAL_FLAG],
+            Self::Direct => &["--run", "--serve"],
         }
     }
 }
@@ -71,8 +64,7 @@ impl Service {
     fn arguments(self) -> &'static [&'static str] {
         match self {
             Self::Kvm => &["--run"],
-            Self::Direct { terminal: false } => &["--serve"],
-            Self::Direct { terminal: true } => &["--serve", TERMINAL_FLAG],
+            Self::Direct => &["--serve"],
         }
     }
 }
@@ -269,12 +261,7 @@ mod tests {
 
     #[test]
     fn systemd_unit_quotes_the_executable() {
-        let direct = |terminal| Service::Direct { terminal };
-        for (service, arguments) in [
-            (Service::Kvm, "--run"),
-            (direct(false), "--serve"),
-            (direct(true), "--serve --terminal"),
-        ] {
+        for (service, arguments) in [(Service::Kvm, "--run"), (Service::Direct, "--serve")] {
             let unit = systemd_unit(service, "/opt/a b/100% $HOME ${HOME}/svc").unwrap();
             let start = r#"ExecStart="/opt/a b/100%% $HOME ${HOME}/svc""#;
             assert!(unit.contains(&format!("{start} {arguments}\n")), "{unit}");
@@ -341,12 +328,9 @@ mod tests {
         let kvm = agent(Service::Kvm);
         assert!(kvm.contains("<key>Label</key><string>com.jetkvm.os-services</string>"));
         assert!(kvm.contains("<string>/x</string><string>--run</string>"));
-        let direct = agent(Service::Direct { terminal: false });
+        let direct = agent(Service::Direct);
         assert!(direct.contains("<key>Label</key><string>com.jetkvm.os-services.direct</string>"));
         assert!(direct.contains("<string>/x</string><string>--serve</string></array>"));
-        let with_terminal = agent(Service::Direct { terminal: true });
-        let arguments = "<string>--serve</string><string>--terminal</string></array>";
-        assert!(with_terminal.contains(arguments), "{with_terminal}");
         // Both belong to the app.
         let app = "<key>AssociatedBundleIdentifiers</key><string>com.romnn.os-services</string>";
         assert!(kvm.contains(app) && direct.contains(app));

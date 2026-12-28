@@ -2,12 +2,16 @@
 //! control it do not run, so nothing of the computer is read or changed.
 
 use super::{microphone::Microphones, video::Stream, *};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use jetkvm_desktop_pairing::{
+    viewer::{self, Introduction, Occupied, Place, Proof},
+    Code, PublicKey, Read as Reading,
+};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
+    fs,
     io::{Read as _, Write as _},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 use str0m::{
     change::{SdpAnswer, SdpPendingOffer},
@@ -30,23 +34,40 @@ impl Drop for End<'_> {
     }
 }
 
-/// Runs `test` with a door that takes connections, and with those of them that
-/// made an offer.
-fn with_door(test: impl FnOnce(&Door, Poll, &Arc<Waker>, mpsc::Receiver<Arrival>, End<'_>)) {
-    // The system picks free ports.
-    let mut door = Door::open(Some("127.0.0.1:0".parse().unwrap())).unwrap();
+/// A house whose door takes connections, without anybody behind it who serves
+/// the viewers.
+struct Entrance<'a> {
+    house: &'a House,
+    door: &'a Door,
+    poll: Poll,
+    waker: &'a Arc<Waker>,
+    /// Those who made an offer.
+    arrivals: mpsc::Receiver<Arrival>,
+}
+
+fn with_entrance(test: impl FnOnce(Entrance<'_>, End<'_>)) {
+    let folder = tempfile::tempdir().unwrap();
+    let house = Arc::new(House::in_folder(folder.path()));
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
-    poll.registry()
-        .register(&mut door.udp, PACKETS, Interest::READABLE)
-        .unwrap();
+    // The system picks free ports.
+    let here = Some("127.0.0.1:0".parse().unwrap());
+    let mut door = Door::open(here, poll.registry()).unwrap();
     let callers = door.callers().unwrap();
+    let door = Arc::new(door);
     let (viewers, arrivals) = mpsc::sync_channel(MOST_NEWCOMERS);
     let shutdown = AtomicBool::new(false);
     thread::scope(|scope| {
         let end = End(&shutdown);
-        scope.spawn(|| accept(&door, callers, viewers, &waker, &shutdown));
-        test(&door, poll, &waker, arrivals, end);
+        scope.spawn(|| accept(&door, callers, &house, &viewers, &waker, &shutdown));
+        let entrance = Entrance {
+            house: &house,
+            door: &door,
+            poll,
+            waker: &waker,
+            arrivals,
+        };
+        test(entrance, end);
     });
 }
 
@@ -60,39 +81,83 @@ struct Service {
     streams: mpsc::Receiver<Stream>,
     /// The input of its viewers.
     inputs: mpsc::Receiver<input::Session>,
+    key: PublicKey,
+    store: Store,
+}
+
+impl Service {
+    /// Makes the key of a viewer that is known by this name.
+    fn knows(&self, name: &str) -> KeyPair {
+        know(&self.store, name)
+    }
+}
+
+fn know(store: &Store, name: &str) -> KeyPair {
+    let pair = KeyPair::generate();
+    store.add(pair.public(), &Name::new(name).unwrap()).unwrap();
+    pair
+}
+
+fn forget_all(store: &Store) {
+    store.change_paired(|_, paired| paired.clear()).unwrap();
+}
+
+/// What the viewers have in place of the threads, which do not run.
+fn no_threads(
+    waker: &Arc<Waker>,
+    streams: mpsc::Sender<Stream>,
+    inputs: mpsc::Sender<input::Session>,
+) -> Threads {
+    Threads {
+        streams,
+        inputs,
+        clipboards: unanswered(),
+        files: unanswered(),
+        sounds: None,
+        microphones: Some(Microphones {
+            // Its thread is gone.
+            sessions: mpsc::channel().0,
+            is_available: || true,
+        }),
+        terminal: false,
+        waker: waker.clone(),
+    }
+}
+
+/// The way to somebody who takes everything and does nothing.
+fn unanswered<T: Send + 'static>() -> mpsc::Sender<T> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _taken: Vec<T> = receiver.into_iter().collect();
+    });
+    sender
 }
 
 fn with_service(test: impl FnOnce(&Service)) {
-    with_door(|door, mut poll, waker, arrivals, end| {
-        let (streams, wanted) = mpsc::channel();
+    with_entrance(|entrance, end| {
+        let Entrance {
+            house,
+            door,
+            mut poll,
+            waker,
+            arrivals,
+        } = entrance;
+        let (sender, streams) = mpsc::channel();
         let (inputs, entered) = mpsc::channel();
-        let (clipboards, _clipboards) = mpsc::channel();
-        let (files, _files) = mpsc::channel();
-        let threads = Threads {
-            streams,
-            inputs,
-            clipboards,
-            files,
-            sounds: None,
-            microphones: Some(Microphones {
-                // Its thread is gone.
-                sessions: mpsc::channel().0,
-                is_available: || true,
-            }),
-            terminal: false,
-            waker: waker.clone(),
-        };
+        let threads = no_threads(waker, sender, inputs);
         let service = Service {
             address: door.listener.local_addr().unwrap(),
-            packets: door.udp.local_addr().unwrap(),
-            streams: wanted,
+            packets: door.address,
+            streams,
             inputs: entered,
+            key: house.key.public(),
+            store: house.store.clone(),
         };
         let shutdown = end.0;
         thread::scope(|scope| {
             let _end = end;
             scope.spawn(move || {
-                serve_viewers(&door.udp, &mut poll, &arrivals, &threads, shutdown).unwrap();
+                serve_viewers(&mut poll, &arrivals, &house.store, &threads, shutdown);
             });
             test(&service);
         });
@@ -107,20 +172,34 @@ fn upgrade(address: SocketAddr) -> Option<WebSocket<Line>> {
 }
 
 /// Opens a viewer's WebSocket up to where its offer comes.
-fn open(address: SocketAddr) -> WebSocket<Line> {
+fn open(address: SocketAddr) -> (WebSocket<Line>, Introduction) {
     let mut socket = upgrade(address).expect("there is room for a viewer");
-    assert_eq!(read(&mut socket)["type"], "device-metadata");
-    socket
+    let own = crate::protocol::SENDER_VERSION.parse().unwrap();
+    let introduction = Introduction::read(&hear(&mut socket), &own).unwrap();
+    (socket, introduction.unwrap())
 }
 
-fn read(socket: &mut WebSocket<Line>) -> Value {
-    serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+fn hear(socket: &mut WebSocket<Line>) -> String {
+    socket.read().unwrap().into_text().unwrap().to_string()
 }
 
-fn offer(sdp: &str) -> Message {
-    let description = json!({"type": "offer", "sdp": sdp, "later": 1}).to_string();
-    let data = json!({"sd": STANDARD.encode(description), "later": [2]});
-    Message::text(json!({"type": "offer", "data": data, "later": {}}).to_string())
+fn say(socket: &mut WebSocket<Line>, message: &str) {
+    socket.send(Message::text(message)).unwrap();
+}
+
+/// The message that was due, which the service has sent.
+fn due<Next, Same>(read: Reading<Next, Same>) -> Next {
+    match read {
+        Reading::Next(next) => next,
+        Reading::Unknown(_) => panic!("another message"),
+    }
+}
+
+/// A signed offer of this viewer, with this session description.
+fn offer(introduction: Introduction, key: &KeyPair, sdp: &str) -> viewer::Offer {
+    let computer = introduction.key();
+    let computer = introduction.recognize(&computer).unwrap();
+    computer.offer(key, sdp, None)
 }
 
 /// The code and the reason that the service ends this connection with.
@@ -132,32 +211,24 @@ fn end(socket: &mut WebSocket<Line>) -> (u16, String) {
     }
 }
 
-/// A viewer that has made its offer.
-struct Client {
-    socket: WebSocket<Line>,
+/// The WebRTC peer of a viewer before it connects.
+struct Peer {
     udp: std::net::UdpSocket,
     rtc: Rtc,
-    /// Its channels that are open, by their labels.
-    channels: HashMap<String, ChannelId>,
-    /// What it was told on the channel for calls.
-    told: Vec<Value>,
+    pending: SdpPendingOffer,
+    /// Its session description. It names no address: the service finds that with
+    /// the first packet.
+    sdp: String,
 }
 
-impl Client {
-    /// Makes an offer and leaves the answer for later. It names no address: the
-    /// service finds that with the first packet.
-    fn arrive(address: SocketAddr) -> (Self, SdpPendingOffer) {
-        Self::arrive_with(address, &RtcConfig::new(), Some(MediaKind::Video))
+impl Peer {
+    fn new() -> Self {
+        Self::with(RtcConfig::new(), Some(MediaKind::Video))
     }
 
-    fn arrive_with(
-        address: SocketAddr,
-        takes: &RtcConfig,
-        media: Option<MediaKind>,
-    ) -> (Self, SdpPendingOffer) {
-        let mut socket = open(address);
+    fn with(takes: RtcConfig, media: Option<MediaKind>) -> Self {
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut rtc = takes.clone().build(Instant::now());
+        let mut rtc = takes.build(Instant::now());
         rtc.add_local_candidate(Candidate::host(udp.local_addr().unwrap(), "udp").unwrap());
         let mut wanted = rtc.sdp_api();
         if let Some(kind) = media {
@@ -169,36 +240,72 @@ impl Client {
         let (wanted, pending) = wanted.apply().unwrap();
         let sdp = wanted.to_sdp_string();
         let lines = sdp.lines().filter(|line| !line.contains("candidate"));
-        let sdp: String = lines.flat_map(|line| [line, "\r\n"]).collect();
-        socket.send(offer(&sdp)).unwrap();
-        let client = Self {
-            socket,
+        Self {
             udp,
             rtc,
+            pending,
+            sdp: lines.flat_map(|line| [line, "\r\n"]).collect(),
+        }
+    }
+
+    /// Makes the offer, and leaves the answer for later.
+    fn arrive(self, service: &Service, key: &KeyPair, take_over: Option<&Occupied>) -> Client {
+        let (socket, introduction) = open(service.address);
+        let computer = introduction.recognize(&service.key).unwrap();
+        let sent = computer.offer(key, &self.sdp, take_over);
+        self.send(socket, sent)
+    }
+
+    fn send(self, mut socket: WebSocket<Line>, sent: viewer::Offer) -> Client {
+        say(&mut socket, sent.message());
+        Client {
+            socket,
+            udp: self.udp,
+            rtc: self.rtc,
+            waits: Some((sent, self.pending)),
             channels: HashMap::new(),
             told: Vec::new(),
-        };
-        (client, pending)
+        }
     }
+}
 
-    fn take_answer(&mut self, pending: SdpPendingOffer) {
-        let answer = read(&mut self.socket);
-        assert_eq!(answer["type"], "answer");
-        let description = STANDARD.decode(answer["data"].as_str().unwrap()).unwrap();
-        let description: Value = serde_json::from_slice(&description).unwrap();
-        let answer = SdpAnswer::from_sdp_string(description["sdp"].as_str().unwrap()).unwrap();
-        self.rtc.sdp_api().accept_answer(pending, answer).unwrap();
-    }
+/// A viewer that has made its offer.
+struct Client {
+    socket: WebSocket<Line>,
+    udp: std::net::UdpSocket,
+    rtc: Rtc,
+    /// What the answer is for, until it is there.
+    waits: Option<(viewer::Offer, SdpPendingOffer)>,
+    /// Its channels that are open, by their labels.
+    channels: HashMap<String, ChannelId>,
+    /// What it was told on the channel for calls.
+    told: Vec<Value>,
+}
 
+impl Client {
     /// A viewer that the service serves.
-    fn connect(address: SocketAddr) -> Self {
-        let (mut client, pending) = Self::arrive(address);
-        client.take_seat(pending);
+    fn connect(service: &Service, key: &KeyPair) -> Self {
+        let mut client = Peer::new().arrive(service, key, None);
+        client.take_seat();
         client
     }
 
-    fn take_seat(&mut self, pending: SdpPendingOffer) {
-        self.take_answer(pending);
+    /// Reads the answer. Returns who else has the place, if somebody has.
+    fn take_answer(&mut self) -> Option<Occupied> {
+        let (sent, pending) = self.waits.take().unwrap();
+        let answer = due(sent.read(&hear(&mut self.socket)).unwrap());
+        match answer.place {
+            Place::Given { sdp } => {
+                let answer = SdpAnswer::from_sdp_string(&sdp).unwrap();
+                self.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+                None
+            }
+            Place::Occupied(other) => Some(other),
+        }
+    }
+
+    fn take_seat(&mut self) {
+        assert_eq!(self.take_answer(), None);
         self.wait_until(|client| client.channels.len() == 3);
     }
 
@@ -238,6 +345,23 @@ impl Client {
         self.rtc.handle_input(input).unwrap();
     }
 
+    /// Goes on until the service closes the WebSocket, and returns how it did.
+    fn step_to_the_end(&mut self) -> (u16, String) {
+        self.socket.get_mut().hand_over().unwrap();
+        loop {
+            match self.socket.read() {
+                Ok(Message::Close(Some(frame))) => {
+                    return (frame.code.into(), frame.reason.to_string())
+                }
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.step();
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
     fn wait_until(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
         let until = Instant::now() + PATIENCE;
         while !done(self) {
@@ -271,74 +395,410 @@ impl Client {
     fn is_served(&mut self) -> bool {
         self.call(1, "getVideoState", &json!({}))["result"].is_object()
     }
+
+    /// The name of the one who took its place.
+    fn is_replaced_by(&mut self) -> Value {
+        self.hear(|message| message["method"] == "otherSessionConnected")["params"]["by"].take()
+    }
 }
 
 /// The codes that a viewer tells apart: it goes on trying, or stops.
 const REFUSED: u16 = 1011;
+const NOT_KNOWN: u16 = 4401;
+const NO_CODE: u16 = 4403;
 const TAKEN_OVER: u16 = 4409;
 
 #[test]
 fn whoever_makes_no_offer_that_can_be_fulfilled_changes_nothing() {
     with_service(|service| {
-        let address = service.address;
-        let mut first = Client::connect(address);
+        let laptop = service.knows("laptop");
+        let mut first = Client::connect(service, &laptop);
         let _capture = service.streams.try_recv().unwrap();
 
         // One waits for something, and one wanted to know the version.
-        let _silent = TcpStream::connect(address).unwrap();
-        drop(open(address));
+        let _silent = TcpStream::connect(service.address).unwrap();
+        drop(open(service.address));
         assert!(first.is_served());
 
-        for message in [offer("nonsense"), Message::text("x".repeat(100_000))] {
-            let mut socket = open(address);
-            // The service can close before it has read all.
-            let _ = socket.send(message);
-            while socket.read().is_ok() {}
-            assert!(first.is_served());
-        }
+        let (mut socket, _) = open(service.address);
+        // The service can close before it has read all.
+        let _ = socket.send(Message::text("x".repeat(100_000)));
+        while socket.read().is_ok() {}
+        assert!(first.is_served());
+
+        // The others have the same key, and so a right to the place.
+        let (mut socket, introduction) = open(service.address);
+        let nonsense = offer(introduction, &laptop, "nonsense");
+        say(&mut socket, nonsense.message());
+        assert_eq!(end(&mut socket).0, REFUSED);
+        assert!(first.is_served());
 
         let other_codecs = RtcConfig::new().clear_codecs().enable_vp8(true);
-        let video = Some(MediaKind::Video);
-        let (mut unfit, _) = Client::arrive_with(address, &other_codecs, video);
+        let unfit = Peer::with(other_codecs, Some(MediaKind::Video));
+        let mut unfit = unfit.arrive(service, &laptop, None);
         let reason = "the viewer takes neither H.265 nor H.264".to_owned();
         assert_eq!(end(&mut unfit.socket), (REFUSED, reason));
         assert!(first.is_served());
 
         // One without a window wants no video.
-        let (mut second, answer) = Client::arrive_with(address, &RtcConfig::new(), None);
-        second.take_seat(answer);
+        let mut second = Peer::with(RtcConfig::new(), None).arrive(service, &laptop, None);
+        second.take_seat();
         assert_eq!(end(&mut first.socket).0, TAKEN_OVER);
         assert!(second.is_served());
         assert!(service.streams.try_recv().is_err());
     });
 }
 
-/// Otherwise each would come back at once and take the place of the other.
+/// A device comes back before the service has noticed that it was gone.
 #[test]
-fn a_viewer_learns_that_another_one_took_its_place() {
-    with_service(|&Service { address, .. }| {
-        let mut served = Client::connect(address);
-        let (mut connects, _) = Client::arrive(address);
+fn a_viewer_gets_its_own_place_back() {
+    with_service(|service| {
+        let laptop = service.knows("laptop");
+        let mut served = Client::connect(service, &laptop);
+        let mut connects = Peer::new().arrive(service, &laptop, None);
+        assert_eq!(served.is_replaced_by(), "laptop");
         assert_eq!(end(&mut served.socket).0, TAKEN_OVER);
         // Of two that come at once, the last one gets the place.
-        let (mut last, answer) = Client::arrive(address);
+        let mut last = Peer::new().arrive(service, &laptop, None);
         assert_eq!(end(&mut connects.socket).0, TAKEN_OVER);
-        last.take_seat(answer);
+        last.take_seat();
         assert!(last.is_served());
+    });
+}
+
+#[test]
+fn another_viewer_takes_over_only_from_the_one_it_names() {
+    with_service(|service| {
+        let [laptop, tablet, phone] = ["laptop", "tablet", "phone"].map(|name| service.knows(name));
+        let mut served = Client::connect(service, &laptop);
+
+        // It learns who is there, and the connection ends without an error.
+        let mut asks = Peer::new().arrive(service, &tablet, None);
+        let laptop_is_there = asks.take_answer().unwrap();
+        assert_eq!(laptop_is_there.name().as_str(), "laptop");
+        assert_eq!(end(&mut asks.socket), (1000, String::new()));
+        assert!(served.is_served());
+
+        let mut takes_over = Peer::new().arrive(service, &tablet, Some(&laptop_is_there));
+        assert_eq!(served.is_replaced_by(), "tablet");
+        assert_eq!(end(&mut served.socket).0, TAKEN_OVER);
+        takes_over.take_seat();
+        assert!(takes_over.is_served());
+
+        // Its user agreed to replace the laptop, and nobody else.
+        let mut late = Peer::new().arrive(service, &phone, Some(&laptop_is_there));
+        assert_eq!(late.take_answer().unwrap().name().as_str(), "tablet");
+        assert!(takes_over.is_served());
+    });
+}
+
+#[test]
+fn a_viewer_that_is_not_known_changes_nothing_and_learns_nothing() {
+    with_service(|service| {
+        let laptop = service.knows("laptop");
+        let mut served = Client::connect(service, &laptop);
+
+        let mut stranger = Peer::new().arrive(service, &KeyPair::generate(), None);
+        let refused = end(&mut stranger.socket);
+        assert_eq!(refused, (NOT_KNOWN, String::new()));
+
+        // An offer that a known viewer made for another connection.
+        let (_first, introduction) = open(service.address);
+        let overheard = offer(introduction, &laptop, &Peer::new().sdp);
+        let (mut again, _) = open(service.address);
+        say(&mut again, overheard.message());
+        assert_eq!(end(&mut again), refused);
+        assert!(served.is_served());
+    });
+}
+
+/// `--forget-viewer` can run while its offer waits.
+#[test]
+fn a_viewer_that_was_removed_after_its_offer_gets_no_place() {
+    with_entrance(|entrance, _end| {
+        let store = &entrance.house.store;
+        let laptop = know(store, "laptop");
+        let (mut socket, introduction) = open(entrance.door.listener.local_addr().unwrap());
+        let sent = offer(introduction, &laptop, &Peer::new().sdp);
+        say(&mut socket, sent.message());
+        let arrival = entrance.arrivals.recv_timeout(PATIENCE).unwrap();
+        forget_all(store);
+        let threads = no_threads(entrance.waker, unanswered(), unanswered());
+        assert!(Viewer::admit(arrival, None, store, &threads).is_none());
+        assert_eq!(end(&mut socket).0, NOT_KNOWN);
+    });
+}
+
+/// The shells, the files and the held keys end as the capture does: with the
+/// viewer that has them.
+#[test]
+fn a_viewer_that_is_removed_is_disconnected() {
+    with_service(|service| {
+        let laptop = service.knows("laptop");
+        let mut client = Client::connect(service, &laptop);
+        let capture = service.streams.try_recv().unwrap();
+        let shows_something = || {
+            let dark = video::Dark {
+                reason: "asleep",
+                takes_input: true,
+            };
+            capture.output.send(Ok(video::Output::Dark(dark))).is_ok()
+        };
+        assert!(shows_something());
+        assert!(client.is_served());
+
+        let removed = Instant::now();
+        forget_all(&service.store);
+        assert_eq!(end(&mut client.socket).0, NOT_KNOWN);
+        let took = removed.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        let until = Instant::now() + PATIENCE;
+        while shows_something() {
+            assert!(Instant::now() < until, "the capture goes on");
+        }
+    });
+}
+
+/// Whoever edits the settings through the viewer can mend a mistake.
+#[test]
+fn a_mistake_in_the_settings_lets_nobody_new_in_and_nobody_out() {
+    with_service(|service| {
+        let declared = KeyPair::generate();
+        let line = format!("[viewers]\ndesk = \"{}\"\n", declared.public());
+        fs::write(&service.store.settings, &line).unwrap();
+        let mut served = Client::connect(service, &declared);
+
+        fs::write(&service.store.settings, format!("{line}laptop =\n")).unwrap();
+        // The service looks at least once meanwhile.
+        let since = Instant::now();
+        served.wait_until(|_| since.elapsed() > Duration::from_secs(2));
+        assert!(served.is_served());
+
+        // It says the same to whoever is refused, in the list or not.
+        let told = "The settings of OS Services on this computer have a mistake in line 3";
+        for key in [&declared, &KeyPair::generate()] {
+            let mut refused = Peer::new().arrive(service, key, None);
+            assert_eq!(end(&mut refused.socket), (REFUSED, told.to_owned()));
+        }
+        let paired = service.knows("tablet");
+        let mut asks = Peer::new().arrive(service, &paired, None);
+        assert_eq!(asks.take_answer().unwrap().name().as_str(), "desk");
+        assert!(served.is_served());
+
+        fs::write(&service.store.settings, "").unwrap();
+        assert_eq!(end(&mut served.socket).0, NOT_KNOWN);
+    });
+}
+
+/// Begins to pair, up to where the viewer proves that it knows the code.
+fn begin(service: &Service, code: &Code, key: &KeyPair) -> (WebSocket<Line>, Proof) {
+    let (mut socket, introduction) = open(service.address);
+    let pairing = introduction.pair(key, &Name::new("laptop").unwrap(), code);
+    say(&mut socket, pairing.message());
+    let proof = due(pairing.read(&hear(&mut socket)).unwrap());
+    (socket, proof)
+}
+
+/// Tries to begin, and returns how the service ends that.
+fn cannot_begin(service: &Service, code: &Code) -> (u16, String) {
+    let (mut socket, introduction) = open(service.address);
+    let name = Name::new("laptop").unwrap();
+    let pairing = introduction.pair(&KeyPair::generate(), &name, code);
+    say(&mut socket, pairing.message());
+    end(&mut socket)
+}
+
+fn pair(service: &Service, code: &Code, key: &KeyPair) -> Client {
+    let (mut socket, Proof { message, computer }) = begin(service, code, key);
+    say(&mut socket, &message);
+    let peer = Peer::with(RtcConfig::new(), None);
+    let sent = computer.offer(key, &peer.sdp, None);
+    peer.send(socket, sent)
+}
+
+fn publish(service: &Service) -> Code {
+    let code = Code::random();
+    service.store.publish(&code).unwrap();
+    code
+}
+
+#[test]
+fn a_code_lets_one_viewer_in_for_good() {
+    with_service(|service| {
+        let code = publish(service);
+        let [laptop, tablet] = [(); 2].map(|()| KeyPair::generate());
+        // It leaves once it has the answer, and somebody else finds a free place.
+        assert_eq!(pair(service, &code, &laptop).take_answer(), None);
+        assert_eq!(cannot_begin(service, &code), (NO_CODE, String::new()));
+        let desk = service.knows("desk");
+        let until = Instant::now() + PATIENCE;
+        let mut served = loop {
+            let mut client = Peer::new().arrive(service, &desk, None);
+            if client.take_answer().is_none() {
+                break client;
+            }
+            assert!(Instant::now() < until, "the place stays taken");
+        };
+        served.wait_until(|client| client.channels.len() == 3);
+        // The visit before started none.
+        let _capture = service.streams.try_recv().unwrap();
+        assert!(service.streams.try_recv().is_err());
+
+        // One that pairs learns who is there too, and is known from then on.
+        let other = pair(service, &publish(service), &tablet).take_answer();
+        assert_eq!(other.unwrap().name().as_str(), "desk");
+        let known = service.store.known();
+        let name = |key: &KeyPair| known.name_of(&key.public()).unwrap().as_str().to_owned();
+        assert_eq!([name(&laptop), name(&tablet)], ["laptop", "laptop 2"]);
+        assert!(served.is_served());
+    });
+}
+
+#[test]
+fn a_code_is_over_after_three_tries_or_two_minutes() {
+    with_service(|service| {
+        let refused = (NO_CODE, String::new());
+        let never_shown = Code::random();
+        assert_eq!(cannot_begin(service, &never_shown), refused);
+
+        let code = publish(service);
+        let key = KeyPair::generate();
+        let tries: [_; 3] = std::array::from_fn(|_| begin(service, &code, &key));
+        assert_eq!(cannot_begin(service, &code), refused);
+        // Whoever has begun may finish, and after that nobody else.
+        for (at, (mut socket, Proof { message, computer })) in tries.into_iter().enumerate() {
+            say(&mut socket, &message);
+            let sent = computer.offer(&key, &Peer::new().sdp, None);
+            // The service can have closed the connection already.
+            let _ = socket.send(Message::text(sent.message()));
+            if at == 0 {
+                assert!(hear(&mut socket).contains("answer"));
+            } else {
+                assert_eq!(end(&mut socket), refused);
+            }
+        }
+
+        // One that is over, and one for longer than a command shows it.
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let now = now.unwrap().as_secs();
+        for end in [now - 1, now + 200] {
+            let file = service.store.folder.join("code");
+            fs::write(file, format!("00427183 {end}\n")).unwrap();
+            let code = "00427183".parse().unwrap();
+            assert_eq!(cannot_begin(service, &code), refused);
+        }
+    });
+}
+
+#[test]
+fn a_try_ends_with_its_code() {
+    with_service(|service| {
+        let key = KeyPair::generate();
+        let another = |service: &Service| drop(publish(service));
+        let none = |service: &Service| {
+            fs::write(service.store.folder.join("code"), "").unwrap();
+        };
+        for replace in [another as fn(&Service), none] {
+            let (mut socket, proof) = begin(service, &publish(service), &key);
+            replace(service);
+            say(&mut socket, &proof.message);
+            assert_eq!(end(&mut socket), (NO_CODE, String::new()));
+        }
+        assert_eq!(service.store.known().name_of(&key.public()), None);
+    });
+}
+
+/// Somebody in between lets the pairing pass, and offers with a key of their own.
+#[test]
+fn only_the_key_that_paired_gets_in_with_the_code() {
+    with_service(|service| {
+        for other in [service.knows("tablet"), KeyPair::generate()] {
+            let laptop = KeyPair::generate();
+            let (mut socket, proof) = begin(service, &publish(service), &laptop);
+            say(&mut socket, &proof.message);
+            let sent = proof.computer.offer(&other, &Peer::new().sdp, None);
+            say(&mut socket, sent.message());
+            assert_eq!(end(&mut socket).0, NOT_KNOWN);
+            assert_eq!(service.store.known().name_of(&laptop.public()), None);
+        }
+    });
+}
+
+#[test]
+fn a_viewer_that_cannot_be_saved_gets_no_answer() {
+    with_service(|service| {
+        let list = service.store.folder.join("paired.toml");
+        fs::write(&list, "broken").unwrap();
+        let mut unsaved = pair(service, &publish(service), &KeyPair::generate());
+        let told = "OS Services on this computer could not save the viewer".to_owned();
+        assert_eq!(end(&mut unsaved.socket), (REFUSED, told));
+        assert_eq!(fs::read_to_string(&list).unwrap(), "broken");
+    });
+}
+
+/// Somebody in between can exchange the certificate, but not what the viewer
+/// signed about its own.
+#[test]
+fn a_certificate_that_the_viewer_did_not_sign_ends_the_session() {
+    with_service(|service| {
+        let laptop = service.knows("laptop");
+        let provider = str0m::crypto::from_feature_flags();
+        let new_certificate = || provider.dtls_provider.generate_certificate().unwrap();
+        let [own, other] = [new_certificate(), new_certificate()];
+        let line = |hash: &str, digest: &[u8]| {
+            let digest: Vec<_> = digest.iter().map(|byte| format!("{byte:02X}")).collect();
+            format!("a=fingerprint:{hash} {}\r\n", digest.join(":"))
+        };
+        let sha256 =
+            |certificate: &[u8]| line("sha-256", &provider.sha256_provider.sha256(certificate));
+        let sha1 = provider.sha1_provider.sha1(&own.certificate);
+        for (signed, works) in [
+            (sha256(&own.certificate), true),
+            (sha256(&other.certificate), false),
+            // Right, but somebody could make another certificate that has it too.
+            (line("sha-1", &sha1), false),
+            (String::new(), false),
+        ] {
+            let certificate = RtcConfig::new().set_dtls_cert(own.clone());
+            let mut peer = Peer::with(certificate, Some(MediaKind::Video));
+            let rest = peer.sdp.split_inclusive("\r\n");
+            let rest: String = rest
+                .filter(|line| !line.starts_with("a=fingerprint"))
+                .collect();
+            // What counts for the whole session stands before the first medium.
+            peer.sdp = rest.replacen("m=", &format!("{signed}m="), 1);
+            let mut client = peer.arrive(service, &laptop, None);
+            if works {
+                client.take_seat();
+                assert_eq!(service.streams.try_iter().count(), 1);
+                continue;
+            }
+            if !signed.is_empty() {
+                assert_eq!(client.take_answer(), None);
+            }
+            assert_eq!(client.step_to_the_end().0, REFUSED, "{signed}");
+            assert!(client.channels.is_empty(), "{signed}");
+            assert_eq!(service.streams.try_iter().count(), 0, "{signed}");
+        }
     });
 }
 
 /// An offer that nobody has answered yet counts too.
 #[test]
 fn one_connection_too_many_is_refused_until_there_is_room() {
-    with_door(|door, _poll, _waker, arrivals, _end| {
-        let address = door.listener.local_addr().unwrap();
+    with_entrance(|entrance, _end| {
+        let address = entrance.door.listener.local_addr().unwrap();
+        let laptop = know(&entrance.house.store, "laptop");
         let _waiting: Vec<_> = (0..MOST_NEWCOMERS)
-            .map(|_| Client::arrive(address))
+            .map(|_| {
+                let (mut socket, introduction) = open(address);
+                say(&mut socket, offer(introduction, &laptop, "").message());
+                socket
+            })
             .collect();
         assert!(upgrade(address).is_none());
         // It leaves room for another one.
-        drop(arrivals.recv_timeout(PATIENCE).unwrap());
+        drop(entrance.arrivals.recv_timeout(PATIENCE).unwrap());
         let _next = open(address);
         assert!(upgrade(address).is_none());
     });
@@ -346,49 +806,49 @@ fn one_connection_too_many_is_refused_until_there_is_room() {
 
 #[test]
 fn a_packet_from_elsewhere_ends_nothing() {
-    with_service(
-        |&Service {
-             address, packets, ..
-         }| {
-            // It looks like the first one of DTLS.
-            let mut foreign = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40];
-            foreign.resize(53, 1);
-            let elsewhere = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let disturb = || elsewhere.send_to(&foreign, packets).unwrap();
+    with_service(|service| {
+        // It looks like the first one of DTLS.
+        let mut foreign = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40];
+        foreign.resize(53, 1);
+        let elsewhere = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let disturb = || elsewhere.send_to(&foreign, service.packets).unwrap();
 
-            let (mut client, answer) = Client::arrive(address);
-            client.take_answer(answer);
-            client.wait_until(|client| {
-                disturb();
-                client.channels.len() == 3
-            });
+        let mut client = Peer::new().arrive(service, &service.knows("laptop"), None);
+        assert_eq!(client.take_answer(), None);
+        client.wait_until(|client| {
             disturb();
-            assert!(client.is_served());
-        },
-    );
+            client.channels.len() == 3
+        });
+        disturb();
+        assert!(client.is_served());
+    });
 }
 
 /// What an older viewer relies on, and what a newer one may try: the two may
 /// have any versions with the same major number.
 #[test]
 fn a_viewer_of_another_version_is_understood() {
-    with_service(|&Service { address, .. }| {
-        let mut early = upgrade(address).unwrap();
-        let version = read(&mut early)["data"]["deviceVersion"].clone();
-        let numbers = version.as_str().unwrap().split('.');
-        assert!(numbers
-            .map(str::parse)
-            .all(|number: Result<u32, _>| number.is_ok()));
+    with_service(|service| {
+        let laptop = service.knows("laptop");
+        let mut early = upgrade(service.address).unwrap();
+        let introduction = hear(&mut early);
+        let metadata: Value = serde_json::from_str(&introduction).unwrap();
+        assert_eq!(metadata["type"], "device-metadata");
+        assert_eq!(metadata["data"]["source"], "guest");
+        let version = metadata["data"]["deviceVersion"].as_str().unwrap();
+        let own = version.parse().unwrap();
         // Unknown messages before the offer change nothing.
-        early.send(Message::text(r#"{"type": "later"}"#)).unwrap();
-        early.send(offer("nonsense")).unwrap();
+        say(&mut early, r#"{"type": "later"}"#);
+        let introduction = Introduction::read(&introduction, &own).unwrap().unwrap();
+        let nonsense = offer(introduction, &laptop, "nonsense");
+        say(&mut early, nonsense.message());
         assert_eq!(end(&mut early).0, REFUSED);
 
-        let mut client = Client::connect(address);
-        client
-            .socket
-            .send(Message::text(r#"{"type": "later"}"#))
-            .unwrap();
+        // Nothing at all counts there after the answer.
+        let mut client = Client::connect(service, &laptop);
+        for later in ["later", "new-ice-candidate", "offer"] {
+            say(&mut client.socket, &json!({"type": later}).to_string());
+        }
         client.send("of-a-later-viewer", b"anything");
         client.send("hidrpc", &[0x7f, 1, 2, 3]);
         client.send("rpc", b"no JSON");
@@ -422,7 +882,7 @@ fn a_viewer_of_another_version_is_understood() {
 #[test]
 fn a_viewer_learns_whether_its_input_can_bring_the_picture_back() {
     with_service(|service| {
-        let mut client = Client::connect(service.address);
+        let mut client = Client::connect(service, &service.knows("laptop"));
         let capture = service.streams.try_recv().unwrap();
         let input = service.inputs.try_recv().unwrap();
         let controls = |keyboard, mouse| input.report(Ok(input::Control { keyboard, mouse }));
@@ -476,8 +936,8 @@ fn a_viewer_learns_whether_its_input_can_bring_the_picture_back() {
 /// Without the thread for it, there is no microphone here, as on a Mac.
 #[test]
 fn a_viewer_is_served_without_the_microphones_thread() {
-    with_service(|&Service { address, .. }| {
-        let mut client = Client::connect(address);
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
         for (id, method) in [(1, "getMicrophoneState"), (2, "guestMicrophoneSet")] {
             let answer = client.call(id, method, &json!({"enabled": true}));
             assert_eq!(answer["error"]["code"], -32601, "{method}");
@@ -487,18 +947,33 @@ fn a_viewer_is_served_without_the_microphones_thread() {
 }
 
 #[test]
-fn a_computer_says_that_it_is_one_until_the_shutdown() {
-    with_service(|&Service { address, .. }| {
-        for _ in 0..2 {
+fn a_computer_says_its_name_only_to_who_asks_for_its_address() {
+    with_service(|&Service { address, key, .. }| {
+        let (_socket, introduction) = open(address);
+        let short = json!({"isSetup": true, "source": "guest"});
+        let mut whole = short.clone();
+        whole["key"] = json!(key);
+        whole["name"] = json!(introduction.name());
+        for (headers, expected) in [
+            (format!("Host: {address}\r\n"), &whole),
+            ("hOST:100.64.0.7\r\n".into(), &whole),
+            // A web page can have its own name point here.
+            ("Host: page.example.com:8080\r\n".into(), &short),
+            (format!("Host: {address}\r\nHost: example.com\r\n"), &short),
+            (String::new(), &short),
+        ] {
             let mut stream = TcpStream::connect(address).unwrap();
             stream.set_read_timeout(Some(PATIENCE)).unwrap();
             // The answer waits for the end of the request.
             stream.write_all(b"GET /device/status ").unwrap();
             thread::sleep(Duration::from_millis(20));
-            stream.write_all(b"HTTP/1.1\r\n\r\n").unwrap();
+            write!(stream, "HTTP/1.1\r\n{headers}\r\n").unwrap();
             let mut answer = String::new();
             stream.read_to_string(&mut answer).unwrap();
-            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{answer}");
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body, *expected, "{headers}");
         }
     });
 }

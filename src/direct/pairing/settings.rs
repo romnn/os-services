@@ -1,0 +1,149 @@
+//! What the user sets in `config.toml`. No program writes that file, so that a
+//! dotfile manager can own it.
+
+use super::{Listed, Mistake, Unreadable};
+use jetkvm_desktop_pairing::PublicKey;
+use serde::Deserialize;
+use std::{collections::BTreeMap, fs, io, path::Path};
+use toml::Spanned;
+
+/// Without a file, or without a line, each of these is as `default` has it.
+#[derive(Debug, Default)]
+pub struct Settings {
+    /// Whether a viewer can open a shell.
+    pub allow_terminal: bool,
+    /// Whether viewers get here from the local network too.
+    pub reachable_from_local_network: bool,
+    /// The viewers that the user lets in.
+    pub viewers: Vec<Listed>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct Text {
+    allow_terminal: bool,
+    reachable_from_local_network: bool,
+    viewers: BTreeMap<String, Spanned<PublicKey>>,
+}
+
+impl Settings {
+    pub fn read(path: &Path) -> Result<Self, Unreadable> {
+        let unreadable = |problem: &str, reason: &dyn std::fmt::Display| Unreadable {
+            told: format!("The settings of OS Services on this computer {problem}"),
+            reason: format!("{}: {reason}", path.display()),
+        };
+        let text = match fs::read_to_string(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(unreadable("cannot be read", &error)),
+            Ok(text) => text,
+        };
+        Self::parse(&text).map_err(|Mistake { line, reason }| {
+            let place = format!("line {line}");
+            unreadable(
+                &format!("have a mistake in {place}"),
+                &format_args!("{place}: {reason}"),
+            )
+        })
+    }
+
+    fn parse(text: &str) -> Result<Self, Mistake> {
+        let Text {
+            allow_terminal,
+            reachable_from_local_network,
+            viewers,
+        } = super::parse(text)?;
+        Ok(Self {
+            allow_terminal,
+            reachable_from_local_network,
+            viewers: super::listed(text, viewers)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "pair_11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+
+    #[test]
+    fn nothing_is_allowed_without_a_line_or_without_a_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.toml");
+        for text in [None, Some(""), Some("[viewers]\n")] {
+            if let Some(text) = text {
+                fs::write(&path, text).unwrap();
+            }
+            let settings = Settings::read(&path).unwrap();
+            assert!(!settings.allow_terminal);
+            assert!(!settings.reachable_from_local_network);
+            assert!(settings.viewers.is_empty());
+        }
+    }
+
+    #[test]
+    fn reads_what_the_user_wrote() {
+        let text = format!(
+            "allow-terminal = true\nreachable-from-local-network = true\n\n[viewers]\n\"my laptop\" = \"{KEY}\"\n"
+        );
+        let settings = Settings::parse(&text).unwrap();
+        assert!(settings.allow_terminal && settings.reachable_from_local_network);
+        let [viewer] = &settings.viewers[..] else {
+            panic!("{settings:?}");
+        };
+        assert_eq!(viewer.name.as_str(), "my laptop");
+        assert_eq!(viewer.key.to_string(), KEY);
+        assert_eq!(viewer.line, 5);
+    }
+
+    /// One mistake, and the whole file declares nobody. The viewer learns the line.
+    #[test]
+    fn a_mistake_names_its_line() {
+        let twice = format!("[viewers]\nlaptop = \"{KEY}\"\n\ntablet = \"{KEY}\"\n");
+        let private = KEY.replace("pair_", "private_pair_");
+        let long = format!(
+            "[viewers]\nlaptop = \"{KEY}\"\n{} = \"{KEY}\"\n",
+            "x".repeat(65)
+        );
+        for (text, line) in [
+            ("allow-terminal = true\nlaptop =\n".to_owned(), 2),
+            ("allow-terminal = 1\n".to_owned(), 1),
+            ("\nallow-terminals = true\n".to_owned(), 2),
+            ("[viewers]\nlaptop = \"pair_short\"\n".to_owned(), 2),
+            (format!("[viewers]\nlaptop = \"{private}\"\n"), 2),
+            (twice, 4),
+            (long, 3),
+        ] {
+            let mistake = Settings::parse(&text).unwrap_err();
+            assert_eq!(mistake.line, line, "{text}: {}", mistake.reason);
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.toml");
+        fs::write(&path, "\n\n\n]").unwrap();
+        let unreadable = Settings::read(&path).unwrap_err();
+        assert_eq!(
+            unreadable.told,
+            "The settings of OS Services on this computer have a mistake in line 4"
+        );
+    }
+
+    /// As `Set-Content -Encoding UTF8` of Windows PowerShell writes it.
+    #[test]
+    fn a_mark_at_the_start_and_the_line_ends_of_windows_are_no_mistake() {
+        let text = format!("\u{feff}allow-terminal = true\r\n[viewers]\r\nlaptop = '{KEY}'\r\n");
+        let settings = Settings::parse(&text).unwrap();
+        assert!(settings.allow_terminal);
+        assert_eq!(settings.viewers[0].line, 3);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_an_empty_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.toml");
+        fs::write(&path, [0xff]).unwrap();
+        assert!(Settings::read(&path).is_err());
+        // The folder itself is no file.
+        assert!(Settings::read(folder.path()).is_err());
+    }
+}

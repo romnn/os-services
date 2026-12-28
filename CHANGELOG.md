@@ -7,7 +7,9 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 The first release of the fork. It is based on version 0.4.8 of upstream.
 
 - **Shows and controls a computer without a KVM**, over Tailscale: `--serve` lets [jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs) connect straight to it, on Linux, on Windows 11 and on a Mac. [How to set it up](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/)
-- **Picture, keyboard, mouse, sound, clipboard and files** go over that connection, and with `--terminal` a shell does too.
+- **Only viewers that you paired can connect.** `--pair` shows a code, which lets one viewer in for good. Or write the key of a viewer into the settings, `ipkvm-os-services/config.toml`, as `jetkvm-desktop --print-key` prints it. `--list-viewers` and `--forget-viewer` show and remove them, and `--print-key` prints the key of this computer.
+- **Nobody loses the connection to someone else without a question.** A viewer learns who is connected, and takes over only if its user says so. The other one learns by whom.
+- **Picture, keyboard, mouse, sound, clipboard and files** go over that connection, and with `allow-terminal = true` in the settings a shell does too.
 - **On Linux, programs hear you** while you have the microphone on in the viewer: they find one named **jetkvm-desktop**. This needs PipeWire 1.0 or PulseAudio 16.
 - **Starts with the desktop** after `--install-service --serve`.
 - **On Linux, the viewer stays connected while the screen sleeps,** and a key or a mouse move wakes it.

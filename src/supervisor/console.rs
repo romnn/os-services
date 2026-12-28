@@ -24,6 +24,12 @@ pub fn join() {
     }
 }
 
+/// Whether anybody can read what this program prints. Nobody can when it was
+/// started from the Run dialog, for example.
+pub fn is_there() -> bool {
+    !output().is_null()
+}
+
 /// Opens a console for a service that runs until the user stops it, unless its
 /// output goes to a file or another program. In the console of the command, the
 /// shell already reads the next one, and with it Ctrl+C. Returns whether it opened

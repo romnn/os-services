@@ -7,22 +7,23 @@ use super::{
     files::{self, Files},
     input::{self, Control, Input},
     microphone::{self, Answer, Microphone, Microphones},
-    newcomer::{Arrival, Connection},
+    newcomer::{not_known, Arrival, Connection},
+    pairing::Store,
     shells::Shells,
-    signaling::{self, Signal},
+    signaling::{self, End},
     sound::{Sound, Sounds},
     video::{Dark, Order, Output, Picture, Stream, Video},
-    SHUTDOWN_POLL, SIGNALS,
+    Door, SHUTDOWN_POLL, SIGNALS,
 };
 use crate::protocol::{ClipboardCapabilities, VideoCodec};
-use mio::{net::UdpSocket, Events, Interest, Poll, Waker};
+use jetkvm_desktop_pairing::{service::Offer, Name, PublicKey};
+use mio::{Events, Interest, Poll, Waker};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     error::Error,
     io,
-    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -57,6 +58,8 @@ const MOST_KBPS: f64 = 50_000.0;
 const MOST_QUEUED: Duration = Duration::from_millis(20);
 /// How long a viewer has to connect.
 const SETUP: Duration = Duration::from_secs(10);
+/// How often to look whether the viewer is still known.
+const LOOK: Duration = Duration::from_secs(1);
 /// What the viewer holds is released when nothing came from it for this long.
 /// It sends more often even while nothing happens, and the connection counts
 /// as lost much later.
@@ -87,6 +90,9 @@ const H264_HIGH: u32 = 0x64_0034;
 /// The answer to the viewer's HID handshake: its type and version.
 const HID_HANDSHAKE: [u8; 2] = [1, 1];
 
+/// Why a viewer goes whose network went.
+const CLOSED: &str = "the service no longer listens here";
+
 /// The JSON-RPC errors that a KVM gives too.
 const METHOD_NOT_FOUND: (i32, &str) = (-32601, "Method not found");
 const INVALID_PARAMS: (i32, &str) = (-32602, "Invalid params");
@@ -116,11 +122,23 @@ pub enum Outgoing {
     Close(ChannelId),
 }
 
+/// Who has the place.
+#[derive(Clone)]
+struct Guest {
+    key: PublicKey,
+    /// What it is called in the lists.
+    name: Name,
+}
+
 pub struct Viewer<'a> {
     connection: Connection,
-    udp: &'a UdpSocket,
+    /// Who it is.
+    guest: Guest,
+    store: &'a Store,
+    next_look: Instant,
+    /// Where it came in, and its packets do.
+    door: Arc<Door>,
     datagram: Box<[u8]>,
-    address: SocketAddr,
     threads: &'a Threads,
     rtc: Rtc,
     /// The answer to its offer, which it gets as soon as it is served.
@@ -211,24 +229,49 @@ struct GuestFile {
 }
 
 impl<'a> Viewer<'a> {
-    /// The viewer that arrived. None when its offer cannot be fulfilled: that
-    /// changes nothing for the one before.
+    /// The viewer that arrived, unless somebody else is `connected` whom it does
+    /// not replace. None when it gets no place: that changes nothing for the one
+    /// before.
     pub fn admit(
         arrival: Arrival,
-        udp: &'a UdpSocket,
-        address: SocketAddr,
+        connected: Option<&Self>,
+        store: &'a Store,
         threads: &'a Threads,
     ) -> Option<Self> {
         let Arrival {
-            connection,
+            mut connection,
             offer,
+            door,
             admission: _until_the_offer_is_answered,
         } = arrival;
-        let peer = connection.peer;
-        let mut viewer = Self::new(connection, udp, address, threads);
+        // The lists can have changed since the offer was checked.
+        let known = store.known();
+        let key = offer.viewer();
+        let Some(name) = known.name_of(&key).cloned() else {
+            connection.refuse(&*not_known(&known));
+            return None;
+        };
+        let guest = Guest { key, name };
+        let other = connected.filter(|viewer| !offer.may_replace(&viewer.guest.key));
+        if let Some(Self { guest: other, .. }) = other {
+            let (peer, name) = (connection.peer, &guest.name);
+            eprintln!(
+                "direct: {name} at {peer} leaves the place to {}",
+                other.name
+            );
+            let occupied = offer.occupied(other.name.clone(), other.key);
+            // Whoever left reads no more.
+            let _ = connection.socket.send(Message::text(occupied));
+            connection.end(signaling::answered());
+            return None;
+        }
+        let Some(door) = door.upgrade() else {
+            connection.refuse(&*Box::<dyn Error>::from(CLOSED));
+            return None;
+        };
+        let mut viewer = Self::new(connection, guest, door, store, threads);
         if let Err(error) = viewer.accept(offer) {
-            eprintln!("direct: refused {peer}: {error}");
-            viewer.connection.end(signaling::end(&error.to_string()));
+            viewer.connection.refuse(&*error);
             return None;
         }
         Some(viewer)
@@ -236,16 +279,19 @@ impl<'a> Viewer<'a> {
 
     fn new(
         connection: Connection,
-        udp: &'a UdpSocket,
-        address: SocketAddr,
+        guest: Guest,
+        door: Arc<Door>,
+        store: &'a Store,
         threads: &'a Threads,
     ) -> Self {
         let now = Instant::now();
         Self {
             connection,
-            udp,
+            guest,
+            store,
+            next_look: now + LOOK,
+            door,
             datagram: vec![0; DATAGRAM].into(),
-            address,
             threads,
             rtc: peer(threads.sounds.is_some(), now),
             answer: String::new(),
@@ -268,14 +314,15 @@ impl<'a> Viewer<'a> {
     }
 
     /// Makes the answer to its offer, which says all that the viewer wants.
-    fn accept(&mut self, offer: SdpOffer) -> Result<(), Box<dyn Error>> {
+    fn accept(&mut self, offer: Offer) -> Result<(), Box<dyn Error>> {
+        let wanted = SdpOffer::from_sdp_string(offer.sdp())?;
         // str0m takes one change at a time, each followed by a drain.
-        let candidate = Candidate::host(self.address, "udp")?;
+        let candidate = Candidate::host(self.door.address, "udp")?;
         self.rtc.add_local_candidate(candidate);
         self.drain()?;
         self.rtc.bwe().set_bitrate(Bitrate::ZERO, MOST_BANDWIDTH);
-        let answer = self.rtc.sdp_api().accept_offer(offer)?;
-        self.answer = signaling::answer(&answer.to_sdp_string());
+        let answer = self.rtc.sdp_api().accept_offer(wanted)?;
+        self.answer = offer.answer(&answer.to_sdp_string());
         self.drain()?;
         for line in &answer.media_lines {
             // The line for the channels is none.
@@ -309,20 +356,32 @@ impl<'a> Viewer<'a> {
         shutdown: &AtomicBool,
     ) -> Option<Self> {
         let peer = self.connection.peer;
-        eprintln!("direct: {peer} connected");
-        let served = self.serve(poll, arrivals, shutdown);
-        let reason = match &served {
-            Ok(Some(_)) => "another viewer takes its place".to_owned(),
-            Ok(None) => "the service stops".to_owned(),
-            Err(error) => error.to_string(),
+        eprintln!("direct: {peer} connected as {}", self.guest.name);
+        let (next, reason) = match self.serve(poll, arrivals, shutdown) {
+            Ok(Some(next)) => (Some(next), End::TakenOver.into()),
+            Ok(None) => (None, "the service stops".into()),
+            Err(error) => (None, error),
         };
         eprintln!("direct: {peer} disconnected: {reason}");
-        let next = served.ok().flatten();
-        self.connection.end(match next {
-            Some(_) => signaling::taken_over(),
-            None => signaling::end(&reason),
-        });
+        if let Some(next) = &next {
+            self.say_who_takes_over(&next.guest.name);
+        }
+        self.connection.end(signaling::end(&*reason));
         next
+    }
+
+    /// Tells the viewer whose turn it is now, where nobody else can read it. The
+    /// close frame says the rest, so nothing waits for this to arrive.
+    fn say_who_takes_over(&mut self, by: &Name) {
+        let Some(id) = self.calls else { return };
+        let message =
+            json!({"jsonrpc": "2.0", "method": "otherSessionConnected", "params": {"by": by}});
+        // Nothing else that waits still matters.
+        self.outgoing.clear();
+        self.outgoing.push_back(text(id, &message));
+        if let Err(error) = self.send_outgoing() {
+            eprintln!("direct: the viewer does not learn who took over: {error}");
+        }
     }
 
     /// Serves the viewer until another one takes its place, which it returns,
@@ -345,10 +404,17 @@ impl<'a> Viewer<'a> {
             if !self.rtc.is_alive() {
                 return Err("the connection was lost".into());
             }
-            let successor = self.successor(arrivals)?;
+            if self.door.closed.load(Ordering::Relaxed) {
+                return Err(CLOSED.into());
+            }
+            let successor = arrivals
+                .try_recv()
+                .ok()
+                .and_then(|arrival| Self::admit(arrival, Some(self), self.store, self.threads));
             if successor.is_some() {
                 return Ok(successor);
             }
+            self.look_whether_known()?;
             if matches!(self.phase, Phase::Setup { until } if Instant::now() >= until) {
                 return Err("it did not connect in time".into());
             }
@@ -381,18 +447,22 @@ impl<'a> Viewer<'a> {
         Ok(None)
     }
 
-    /// The viewer that takes the place of this one, once there is one.
-    fn successor(
-        &self,
-        arrivals: &mpsc::Receiver<Arrival>,
-    ) -> Result<Option<Self>, Box<dyn Error>> {
-        match arrivals.try_recv() {
-            Ok(arrival) => Ok(Self::admit(arrival, self.udp, self.address, self.threads)),
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err("the service no longer listens here".into())
-            }
+    /// Ends the connection of a viewer that is in no list any more. While one of
+    /// them cannot be read, it stays, so that nobody who edits the settings through
+    /// this connection is shut out by a mistake.
+    fn look_whether_known(&mut self) -> Result<(), Box<dyn Error>> {
+        let now = Instant::now();
+        if now < self.next_look {
+            return Ok(());
         }
+        self.next_look = now + LOOK;
+        let known = self.store.known();
+        match known.name_of(&self.guest.key) {
+            Some(name) => self.guest.name = name.clone(),
+            None if known.unreadable().is_some() => {}
+            None => return Err(End::NotKnown.into()),
+        }
+        Ok(())
     }
 
     /// Passes on what the threads have for the viewer.
@@ -426,7 +496,7 @@ impl<'a> Viewer<'a> {
                 str0m::Output::Transmit(packet) => {
                     // A packet the system does not take is lost like one the
                     // network drops, and is asked for again.
-                    let _ = self.udp.send_to(&packet.contents, packet.destination);
+                    let _ = self.door.udp.send_to(&packet.contents, packet.destination);
                 }
                 str0m::Output::Event(event) => self.on_event(event)?,
             }
@@ -475,6 +545,12 @@ impl<'a> Viewer<'a> {
     fn start(&mut self) -> Result<(), Box<dyn Error>> {
         if !matches!(self.phase, Phase::Setup { .. }) {
             return Ok(());
+        }
+        // The viewer signed the fingerprint of its certificate, which str0m has
+        // compared. SHA-1 would prove nothing, and str0m takes that too.
+        let shown = self.rtc.direct_api().remote_dtls_fingerprint().cloned();
+        if shown.is_none_or(|shown| !shown.hash_func.eq_ignore_ascii_case("sha-256")) {
+            return Err("the viewer did not sign its certificate with SHA-256".into());
         }
         let (input, session) = Input::new(self.threads.waker.clone());
         self.threads.inputs.send(session)?;
@@ -800,7 +876,7 @@ impl<'a> Viewer<'a> {
     /// Reads the packets that arrived. Returns whether there can be more.
     fn read_packets(&mut self) -> Result<bool, Box<dyn Error>> {
         for _ in 0..PACKETS_AT_ONCE {
-            let (length, source) = match self.udp.recv_from(&mut self.datagram) {
+            let (length, source) = match self.door.udp.recv_from(&mut self.datagram) {
                 Ok(received) => received,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(error) => return Err(error.into()),
@@ -811,7 +887,7 @@ impl<'a> Viewer<'a> {
             let packet = Receive {
                 proto: Protocol::Udp,
                 source,
-                destination: self.address,
+                destination: self.door.address,
                 contents,
             };
             let now = Instant::now();
@@ -828,22 +904,10 @@ impl<'a> Viewer<'a> {
         Ok(true)
     }
 
+    /// Nothing counts on the WebSocket after the answer but its end.
     fn read_signals(&mut self) -> Result<(), Box<dyn Error>> {
         loop {
             match self.connection.socket.read() {
-                Ok(Message::Text(text)) => match signaling::decode(&text)? {
-                    // A viewer offers every address it has. Only the one it
-                    // came from counts, and the others may have another form.
-                    Signal::Candidate(line) => match Candidate::from_sdp_string(&line) {
-                        Ok(candidate) if candidate.addr().ip() == self.connection.peer => {
-                            self.rtc.add_remote_candidate(candidate);
-                            self.drain()?;
-                        }
-                        _ => {}
-                    },
-                    // One offer is all that a viewer makes.
-                    Signal::Offer(_) | Signal::Other => {}
-                },
                 Ok(Message::Close(_)) => return Err("the viewer left".into()),
                 Ok(_) => {}
                 Err(tungstenite::Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -1038,6 +1102,7 @@ fn encoder_kbps(bandwidth: Bitrate) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
     use str0m::{change::SdpAnswer, media::Direction};
     #[cfg(target_os = "linux")]
     use {

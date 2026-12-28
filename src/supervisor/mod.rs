@@ -34,21 +34,27 @@ pub mod update;
 #[cfg(windows)]
 pub mod windows;
 
-use crate::{approval::PinStore, protocol::Fingerprint};
-use std::{error::Error, ffi::OsString};
+use crate::{approval::PinStore, direct::pairing::commands, protocol::Fingerprint};
+use std::{
+    error::Error,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 pub use unit_files::Service;
 
 #[cfg(not(windows))]
 const USAGE: &str = "usage: ipkvm-os-services [--run | \
-                     --serve [<address:port>] [--terminal] | \
-                     --install-service [--serve [--terminal]] | \
+                     --serve [<address:port>] | \
+                     --install-service [--serve] | \
                      --uninstall-service [--serve] | \
+                     --pair | --print-key | --list-viewers | --forget-viewer <name> | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 #[cfg(windows)]
 const USAGE: &str = "usage: ipkvm-os-services [--run | --stop [--serve] | \
-                     --serve [<address:port>] [--terminal] | \
-                     --install-service [--serve [--terminal]] | \
+                     --serve [<address:port>] | \
+                     --install-service [--serve] | \
                      --uninstall-service [--serve] | \
+                     --pair | --print-key | --list-viewers | --forget-viewer <name> | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 
 /// Prints the version. An update on Linux and on macOS runs the new program
@@ -69,14 +75,10 @@ pub enum Action {
     Serve {
         /// None for this computer's address in its tailnet.
         address: Option<std::net::SocketAddr>,
-        /// Whether a viewer can open a shell.
-        terminal: bool,
     },
     /// Do the same as the registered service, which writes to its log.
     #[cfg(windows)]
-    RunDirect {
-        terminal: bool,
-    },
+    RunDirect,
     /// Ask this user's running service to end its session and exit, and wait
     /// until it has. The registration stays, so the service starts again at
     /// the next sign-in.
@@ -87,11 +89,15 @@ pub enum Action {
     UninstallService,
     /// Register and start the service that serves viewers over the network,
     /// beside or without the one that serves the KVM.
-    InstallDirectService {
-        /// Whether a viewer can open a shell.
-        terminal: bool,
-    },
+    InstallDirectService,
     UninstallDirectService,
+    /// Show a code that lets one viewer in.
+    Pair,
+    /// Print the key that viewers know this computer by.
+    PrintKey,
+    ListViewers,
+    /// Remove a viewer that a code let in.
+    ForgetViewer(String),
     /// Start this unit for the desktop that the user signed in to. The
     /// autostart entry runs this.
     #[cfg(target_os = "linux")]
@@ -134,43 +140,31 @@ impl Action {
             [] => Ok(Self::Open),
             ["--run"] => Ok(Self::Run),
             #[cfg(windows)]
-            ["--run", "--serve"] => Ok(Self::RunDirect { terminal: false }),
-            #[cfg(windows)]
-            ["--run", "--serve", unit_files::TERMINAL_FLAG] => {
-                Ok(Self::RunDirect { terminal: true })
-            }
-            ["--serve", ref rest @ ..] => {
-                let (rest, terminal) = match rest {
-                    [rest @ .., unit_files::TERMINAL_FLAG] => (rest, true),
-                    _ => (rest, false),
-                };
-                let address = match rest {
-                    [] => None,
-                    [address] => Some(
-                        address
-                            .parse()
-                            .map_err(|_| format!("{address} is not an address and a port"))?,
-                    ),
-                    _ => return Err(USAGE.into()),
-                };
-                Ok(Self::Serve { address, terminal })
-            }
+            ["--run", "--serve"] => Ok(Self::RunDirect),
+            ["--serve"] => Ok(Self::Serve { address: None }),
+            ["--serve", address] if !address.starts_with("--") => match address.parse() {
+                Ok(address) => Ok(Self::Serve {
+                    address: Some(address),
+                }),
+                Err(_) => Err(format!("{address} is not an address and a port")),
+            },
             [VERSION_FLAG] => Ok(Self::Version),
             #[cfg(windows)]
             ["--stop"] => Ok(Self::Stop(Service::Kvm)),
             #[cfg(windows)]
-            ["--stop", "--serve"] => Ok(Self::Stop(Service::Direct { terminal: false })),
+            ["--stop", "--serve"] => Ok(Self::Stop(Service::Direct)),
             ["--approve-kvm", kvm] => Ok(Self::ApproveKvm(Fingerprint::parse(kvm)?)),
             ["--forget-kvm", kvm] => Ok(Self::ForgetKvm(Fingerprint::parse(kvm)?)),
             #[cfg(windows)]
             ["--approval-dialog", text] => Ok(Self::ApprovalDialog(text.into())),
             ["--install-service"] => Ok(Self::InstallService),
             ["--uninstall-service"] => Ok(Self::UninstallService),
-            ["--install-service", "--serve"] => Ok(Self::InstallDirectService { terminal: false }),
-            ["--install-service", "--serve", unit_files::TERMINAL_FLAG] => {
-                Ok(Self::InstallDirectService { terminal: true })
-            }
+            ["--install-service", "--serve"] => Ok(Self::InstallDirectService),
             ["--uninstall-service", "--serve"] => Ok(Self::UninstallDirectService),
+            ["--pair"] => Ok(Self::Pair),
+            ["--print-key"] => Ok(Self::PrintKey),
+            ["--list-viewers"] => Ok(Self::ListViewers),
+            ["--forget-viewer", name] => Ok(Self::ForgetViewer(name.into())),
             #[cfg(target_os = "linux")]
             [unit_files::START_FLAG, unit] => Ok(Self::StartService(unit.into())),
             #[cfg(target_os = "linux")]
@@ -200,9 +194,9 @@ impl Action {
                 result
             }
             Self::Run => Ok(()),
-            Self::Serve { address, terminal } => platform::serve(address, terminal),
+            Self::Serve { address } => platform::serve(address),
             #[cfg(windows)]
-            Self::RunDirect { terminal } => platform::run_direct(terminal),
+            Self::RunDirect => platform::run_direct(),
             Self::Version => {
                 println!("{}", crate::protocol::SENDER_VERSION);
                 Ok(())
@@ -211,8 +205,14 @@ impl Action {
             Self::Stop(service) => windows::stop_sender(service),
             Self::InstallService => install_service(true),
             Self::UninstallService => install_service(false),
-            Self::InstallDirectService { terminal } => install_direct_service(true, terminal),
-            Self::UninstallDirectService => install_direct_service(false, false),
+            Self::InstallDirectService => install_direct_service(),
+            Self::UninstallDirectService => uninstall_direct_service(),
+            Self::Pair => about_viewers("pair", commands::pair),
+            Self::PrintKey => about_viewers("print the key", commands::print_key),
+            Self::ListViewers => about_viewers("list the viewers", commands::list_viewers),
+            Self::ForgetViewer(name) => {
+                about_viewers("forget a viewer", || commands::forget_viewer(&name))
+            }
             #[cfg(target_os = "linux")]
             Self::StartService(unit) => platform::start_at_sign_in(&unit),
             Self::ApproveKvm(kvm) => approve_kvm(&kvm),
@@ -276,9 +276,55 @@ fn install_service(enable: bool) -> Result<(), Box<dyn Error>> {
     platform::install(enable)
 }
 
-fn install_direct_service(enable: bool, terminal: bool) -> Result<(), Box<dyn Error>> {
+/// The service for viewers after its setup.
+struct DirectService {
+    program: PathBuf,
+    /// Whether it runs already. Else it starts with the desktop.
+    runs: bool,
+}
+
+fn install_direct_service() -> Result<(), Box<dyn Error>> {
     refuse_root("install the service")?;
-    platform::install_direct(enable, terminal)
+    let DirectService { program, runs } = platform::install_direct()?;
+    let pair = command(std::env::args_os().next(), &program, "--pair");
+    show(&commands::after_setup(runs, &pair)?);
+    Ok(())
+}
+
+/// What the user types to run `program` with `flag`, on Windows in PowerShell.
+/// `typed` is how this one was started.
+fn command(typed: Option<OsString>, program: &Path, flag: &str) -> String {
+    // The shell found it by its name alone, as after an installation with Homebrew.
+    if let Some(name) = typed.filter(|typed| Path::new(typed).components().count() == 1) {
+        return format!("{} {flag}", name.display());
+    }
+    let call = if cfg!(windows) { "& " } else { "" };
+    format!("{call}\"{}\" {flag}", program.display())
+}
+
+fn uninstall_direct_service() -> Result<(), Box<dyn Error>> {
+    refuse_root("remove the service")?;
+    platform::uninstall_direct()
+}
+
+/// Runs a command about the viewers of the direct service, and shows its answer.
+fn about_viewers(
+    action: &str,
+    command: impl FnOnce() -> Result<String, String>,
+) -> Result<(), Box<dyn Error>> {
+    refuse_root(action)?;
+    show(&command()?);
+    Ok(())
+}
+
+/// Shows the user what a command has to say. Windows can start the program without
+/// a console, as from its Run dialog, and a dialog says it then.
+fn show(text: &str) {
+    #[cfg(windows)]
+    if !console::is_there() {
+        return platform::tell_user(text, false);
+    }
+    println!("{text}");
 }
 
 fn approve_kvm(kvm: &Fingerprint) -> Result<(), Box<dyn Error>> {
@@ -326,7 +372,7 @@ mod platform {
     use super::{
         installed, keeper, run,
         unit_files::{self, Service},
-        Error,
+        DirectService, Error,
     };
     use std::{
         ffi::{c_char, CStr, OsStr},
@@ -353,7 +399,7 @@ mod platform {
                     let data = dirs::data_dir().ok_or("no user data directory")?;
                     Some(data.join("applications").join(unit_files::MENU_FILE))
                 }
-                Service::Direct { .. } => None,
+                Service::Direct => None,
             };
             Ok(Self {
                 service,
@@ -365,9 +411,9 @@ mod platform {
     }
 
     /// Serves viewers over the network until the process is asked to stop.
-    pub fn serve(address: Option<SocketAddr>, terminal: bool) -> Result<(), Box<dyn Error>> {
+    pub fn serve(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
         super::linux::announce_bundled_paths();
-        crate::direct::run(address, terminal)
+        crate::direct::run(address)
     }
 
     /// Registers the service for this user and starts it, or removes the
@@ -400,30 +446,32 @@ mod platform {
         keeper::stop()
     }
 
-    /// Does the same for the service that serves viewers over the network. It
-    /// is started by hand on a computer without systemd.
-    pub fn install_direct(enable: bool, terminal: bool) -> Result<(), Box<dyn Error>> {
-        if !keeper::systemd() {
-            return Err("this needs systemd; run `ipkvm-os-services --serve` instead".into());
+    /// Registers the service that serves viewers over the network, and starts it
+    /// if the desktop runs. On a computer without systemd, it is started by hand.
+    pub fn install_direct() -> Result<DirectService, Box<dyn Error>> {
+        needs_systemd()?;
+        let registration = Registration::of_user(Service::Direct)?;
+        let program = register(&registration)?;
+        // Without the desktop's variables it would have no keyboard and
+        // mouse, and the sign-in does not start it a second time.
+        let runs = |unit| run("systemctl", &["--user", "--quiet", "is-active", unit]).is_ok();
+        let desktop = in_desktop() || runs("graphical-session.target");
+        let runs = desktop || runs(registration.service.unit());
+        if runs {
+            start(registration.service)?;
+            println!("the service was started");
+        } else {
+            println!(
+                "the service starts when you sign in to the desktop; a window manager alone, \
+                 such as sway or i3, may need this command in its configuration"
+            );
         }
-        let registration = Registration::of_user(Service::Direct { terminal })?;
-        if enable {
-            register(&registration)?;
-            // Without the desktop's variables it would have no keyboard and
-            // mouse, and the sign-in does not start it a second time.
-            let runs = |unit| run("systemctl", &["--user", "--quiet", "is-active", unit]).is_ok();
-            let desktop = in_desktop() || runs("graphical-session.target");
-            if desktop || runs(registration.service.unit()) {
-                start(registration.service)?;
-                println!("the service was started");
-            } else {
-                println!(
-                    "the service starts when you sign in to the desktop; a window manager alone, \
-                     such as sway or i3, may need this command in its configuration"
-                );
-            }
-            return Ok(());
-        }
+        Ok(DirectService { program, runs })
+    }
+
+    pub fn uninstall_direct() -> Result<(), Box<dyn Error>> {
+        needs_systemd()?;
+        let registration = Registration::of_user(Service::Direct)?;
         if registration.autostart.exists() {
             fs::remove_file(&registration.autostart)?;
         }
@@ -431,6 +479,13 @@ mod platform {
             remove_user_unit(&registration)?;
         }
         Ok(())
+    }
+
+    fn needs_systemd() -> Result<(), &'static str> {
+        if keeper::systemd() {
+            return Ok(());
+        }
+        Err("this needs systemd; run `ipkvm-os-services --serve` instead")
     }
 
     /// Installs the files of an AppImage in the user's folder (see
@@ -641,7 +696,7 @@ mod platform {
     use super::{
         run,
         unit_files::{self, Service},
-        Error,
+        DirectService, Error,
     };
     use std::{
         net::SocketAddr,
@@ -652,11 +707,11 @@ mod platform {
 
     /// Serves viewers over the network until the process is asked to stop.
     /// AppKit has the main thread meanwhile, as when the service has a KVM.
-    pub fn serve(address: Option<SocketAddr>, terminal: bool) -> Result<(), Box<dyn Error>> {
-        super::limit_log(Service::Direct { terminal });
+    pub fn serve(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
+        super::limit_log(Service::Direct);
         let served = crate::macos::run_with_event_loop(super::reopened, move || {
             crate::direct::permissions::ask();
-            crate::direct::run(address, terminal).map_err(|error| error.to_string())
+            crate::direct::run(address).map_err(|error| error.to_string())
         });
         Ok(served?)
     }
@@ -666,8 +721,14 @@ mod platform {
     }
 
     /// Does the same for the service that serves viewers over the network.
-    pub fn install_direct(enable: bool, terminal: bool) -> Result<(), Box<dyn Error>> {
-        install_agent(Service::Direct { terminal }, enable)
+    pub fn install_direct() -> Result<DirectService, Box<dyn Error>> {
+        install_agent(Service::Direct, true)?;
+        let (program, runs) = (std::env::current_exe()?, true);
+        Ok(DirectService { program, runs })
+    }
+
+    pub fn uninstall_direct() -> Result<(), Box<dyn Error>> {
+        install_agent(Service::Direct, false)
     }
 
     fn install_agent(service: Service, enable: bool) -> Result<(), Box<dyn Error>> {
@@ -740,7 +801,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{console, unit_files::Service, windows, Error};
+    use super::{console, unit_files::Service, windows, DirectService, Error};
     use std::{net::SocketAddr, os::windows::process::CommandExt, process::Command};
 
     /// Keeps PowerShell from opening a console window when the app is
@@ -749,10 +810,10 @@ mod platform {
 
     /// Serves viewers over the network until the process is asked to stop. The user
     /// started it, and reads in a console what it says.
-    pub fn serve(address: Option<SocketAddr>, terminal: bool) -> Result<(), Box<dyn Error>> {
+    pub fn serve(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
         let own_console = console::open_own()?;
         println!("Press Ctrl+C to stop.");
-        crate::direct::run(address, terminal).inspect_err(|error| {
+        crate::direct::run(address).inspect_err(|error| {
             // The console closes with the program.
             if own_console {
                 tell_user(&format!("IP-KVM OS Services ended: {error}."), true);
@@ -762,15 +823,15 @@ mod platform {
 
     /// Does the same for the task, as the program that keeps the service running
     /// or as the service.
-    pub fn run_direct(terminal: bool) -> Result<(), Box<dyn Error>> {
-        let service = Service::Direct { terminal };
+    pub fn run_direct() -> Result<(), Box<dyn Error>> {
+        let service = Service::Direct;
         if windows::keeper_needed() {
             windows::keep(service);
             return Ok(());
         }
         super::open_log(service)?;
         super::limit_log(service);
-        crate::direct::run(None, terminal)
+        crate::direct::run(None)
     }
 
     pub fn install(enable: bool) -> Result<(), Box<dyn Error>> {
@@ -778,14 +839,17 @@ mod platform {
     }
 
     /// Does the same for the service that serves viewers over the network.
-    pub fn install_direct(enable: bool, terminal: bool) -> Result<(), Box<dyn Error>> {
-        change_task(Service::Direct { terminal }, enable)?;
-        if enable {
-            let log = super::log_of(Service::Direct { terminal })?;
-            println!("the service was started; its log is {}", log.display());
-        } else {
-            println!("the service was removed");
-        }
+    pub fn install_direct() -> Result<DirectService, Box<dyn Error>> {
+        change_task(Service::Direct, true)?;
+        let log = super::log_of(Service::Direct)?;
+        println!("the service was started; its log is {}", log.display());
+        let (program, runs) = (std::env::current_exe()?, true);
+        Ok(DirectService { program, runs })
+    }
+
+    pub fn uninstall_direct() -> Result<(), Box<dyn Error>> {
+        change_task(Service::Direct, false)?;
+        println!("the service was removed");
         Ok(())
     }
 
@@ -1040,7 +1104,7 @@ fn log_of(service: Service) -> Result<std::path::PathBuf, Box<dyn Error>> {
     let log = log_path()?;
     Ok(match service {
         Service::Kvm => log,
-        Service::Direct { .. } => log.with_file_name("direct.log"),
+        Service::Direct => log.with_file_name("direct.log"),
     })
 }
 
@@ -1156,36 +1220,52 @@ mod tests {
     }
 
     #[test]
-    fn viewers_get_a_terminal_only_where_the_user_says_so() {
-        let serve = |address, terminal| Ok(Action::Serve { address, terminal });
+    fn viewers_are_served_and_managed_with_flags_of_their_own() {
         let address = "127.0.0.1:8080";
-        let parsed = Some(address.parse().unwrap());
-        assert_eq!(action(&["--serve"]), serve(None, false));
-        assert_eq!(action(&["--serve", "--terminal"]), serve(None, true));
-        assert_eq!(action(&["--serve", address]), serve(parsed, false));
-        assert_eq!(
-            action(&["--serve", address, "--terminal"]),
-            serve(parsed, true)
-        );
+        let parsed = address.parse().unwrap();
+        let serve = |address| Ok(Action::Serve { address });
+        assert_eq!(action(&["--serve"]), serve(None));
+        assert_eq!(action(&["--serve", address]), serve(Some(parsed)));
         assert!(action(&["--serve", "127.0.0.1"]).is_err());
-        assert_eq!(
-            action(&["--serve", "--terminal", address]),
-            Err(USAGE.into())
-        );
+        assert_eq!(action(&["--serve", address, "extra"]), Err(USAGE.into()));
+        for (args, expected) in [
+            (
+                &["--install-service", "--serve"][..],
+                Action::InstallDirectService,
+            ),
+            (
+                &["--uninstall-service", "--serve"],
+                Action::UninstallDirectService,
+            ),
+            (&["--pair"], Action::Pair),
+            (&["--print-key"], Action::PrintKey),
+            (&["--list-viewers"], Action::ListViewers),
+            (
+                &["--forget-viewer", "my laptop"],
+                Action::ForgetViewer("my laptop".into()),
+            ),
+        ] {
+            assert_eq!(action(args), Ok(expected));
+        }
+        assert_eq!(action(&["--forget-viewer"]), Err(USAGE.into()));
+        // The settings of the user say whether there is a terminal.
+        for flags in [&["--serve"][..], &["--install-service", "--serve"]] {
+            let action = action(&[flags, &["--terminal"]].concat());
+            assert_eq!(action, Err(USAGE.into()));
+        }
+    }
 
-        let install = |terminal| Ok(Action::InstallDirectService { terminal });
-        assert_eq!(action(&["--install-service", "--serve"]), install(false));
-        assert_eq!(
-            action(&["--install-service", "--serve", "--terminal"]),
-            install(true)
-        );
-        assert_eq!(
-            action(&["--uninstall-service", "--serve"]),
-            Ok(Action::UninstallDirectService)
-        );
-        // The service for a KVM asks the KVM.
-        for flag in ["--run", "--install-service"] {
-            assert_eq!(action(&[flag, "--terminal"]), Err(USAGE.into()));
+    #[test]
+    fn a_command_that_the_user_is_told_can_be_typed() {
+        let program = Path::new("/home/a b/app/AppRun");
+        let told = |typed: &str| command(Some(typed.into()), program, "--pair");
+        assert_eq!(told("ipkvm-os-services"), "ipkvm-os-services --pair");
+        let call = if cfg!(windows) { "& " } else { "" };
+        for typed in ["./os-services.AppImage", "/home/a b/app/AppRun"] {
+            assert_eq!(
+                told(typed),
+                format!("{call}\"/home/a b/app/AppRun\" --pair")
+            );
         }
     }
 

@@ -54,8 +54,8 @@ function Wait-ForServices([string] $When, [string[]] $Arguments = @()) {
 try {
     Start-Program $Setup '/S'
     Wait-ForServices 'installed' '--run'
-    Start-Program "$installed\ipkvm-os-services.exe" '--install-service --serve --terminal'
-    $both = '--run', '--run --serve --terminal'
+    Start-Program "$installed\ipkvm-os-services.exe" '--install-service --serve'
+    $both = '--run', '--run --serve'
     Wait-ForServices 'the user registered the service for viewers without a KVM' $both
 
     # The PowerShell of the setup loads no module here, so the setup cannot find out
