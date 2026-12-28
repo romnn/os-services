@@ -1,7 +1,7 @@
 //! The commands that show and change who may connect. Each returns what it has
 //! to say to the user.
 
-use super::{Known, Listed, Store};
+use super::{Known, Store};
 use jetkvm_desktop_pairing::Code;
 
 /// Shows a code that pairs one viewer with the service that runs here.
@@ -30,7 +30,7 @@ fn show_code(store: &Store) -> Result<String, String> {
 pub fn after_setup(runs: bool, pair: &str) -> Result<String, String> {
     let store = Store::of_user()?;
     let known = store.known();
-    if known.unreadable().is_some() || !known.all().is_empty() {
+    if known.unreadable().is_some() || !known.guests.is_empty() {
         return Ok(format!("To let in another viewer:\n  {pair}"));
     }
     if !runs {
@@ -51,19 +51,15 @@ pub fn list_viewers() -> Result<String, String> {
 }
 
 fn list(known: &Known) -> String {
-    let mut lines: Vec<String> = known
-        .all()
-        .into_iter()
-        .map(|Listed { name, key, .. }| {
-            let is_in = |list: &[Listed]| list.iter().any(|viewer| viewer.key == *key);
-            let from = match (is_in(known.declared()), is_in(known.paired())) {
-                (true, true) => "from the settings and by a code",
-                (true, false) => "from the settings",
-                _ => "by a code",
-            };
-            format!("{name}\t{key}\t{from}")
-        })
-        .collect();
+    let viewers = known.guests.iter().map(|viewer| {
+        let from = match (viewer.declared, viewer.paired) {
+            (Some(_), true) => "from the settings and by a code",
+            (Some(_), false) => "from the settings",
+            (None, _) => "by a code",
+        };
+        format!("{}\t{}\t{from}", viewer.name, viewer.key)
+    });
+    let mut lines: Vec<String> = viewers.collect();
     if lines.is_empty() {
         lines.push("No viewer may connect yet.".into());
     }
@@ -80,28 +76,23 @@ pub fn forget_viewer(name: &str) -> Result<String, String> {
 }
 
 fn forget(store: &Store, name: &str) -> Result<String, String> {
-    store.change_paired(|known, paired| {
-        let mut called = paired.iter().chain(known.declared());
-        let key = called.find(|viewer| viewer.name.as_str() == name);
-        let key = key
-            .ok_or_else(|| format!("no viewer is called {name}"))?
-            .key;
-        paired.retain(|viewer| viewer.key != key);
-        let mut declared = known.declared().iter();
-        if let Some(Listed { name, line, .. }) = declared.find(|viewer| viewer.key == key) {
-            let settings = store.settings.display();
-            return Err(format!(
-                "{name} may connect until you remove line {line} of {settings}"
-            ));
-        }
-        let unsure = known.settings.as_ref().err().map(|unreadable| {
-            format!("\nThe settings may have it too, but cannot be read: {unreadable}")
-        });
-        Ok(format!(
-            "{name} may no longer connect.{}",
-            unsure.unwrap_or_default()
-        ))
-    })?
+    let known = store.known();
+    // What the list does not show, because a file cannot be read.
+    let unsure = known.unreadable().map_or(String::new(), |unreadable| {
+        format!("\nThis file may have more to say, but cannot be read: {unreadable}")
+    });
+    let guest = known.called(name);
+    let guest = guest.ok_or_else(|| format!("no viewer is called {name}{unsure}"))?;
+    if guest.paired {
+        store.remove(&guest.key)?;
+    }
+    if let Some(line) = guest.declared {
+        let settings = store.settings.display();
+        return Err(format!(
+            "{name} may connect until you remove line {line} of {settings}"
+        ));
+    }
+    Ok(format!("{name} may no longer connect.{unsure}"))
 }
 
 #[cfg(test)]
@@ -145,16 +136,40 @@ mod tests {
             forget(&store, "tablet").unwrap_err(),
             "no viewer is called tablet"
         );
-        // Neither command changed anything about the declared ones.
-        for (called, line) in [("laptop", "line 2 of"), ("phone", "line 3 of")] {
+        // The other two may still connect, now only because of the settings.
+        for (called, line) in [("laptop", "line 2 of"), ("mobile", "line 3 of")] {
             let error = forget(&store, called).unwrap_err();
             assert!(error.contains(line), "{error}");
         }
-        let known = store.known();
-        assert_eq!(known.name_of(&tablet), None);
-        assert_eq!(known.name_of(&laptop), Some(&name("laptop")));
-        assert_eq!(known.name_of(&both), Some(&name("mobile")));
-        assert!(known.paired().is_empty());
+        assert_eq!(
+            list(&store.known()),
+            format!("laptop\t{laptop}\tfrom the settings\nmobile\t{both}\tfrom the settings")
+        );
+    }
+
+    /// The name in `paired.toml` is one that nobody sees, once another viewer has it
+    /// in the settings.
+    #[test]
+    fn the_viewer_that_goes_is_the_one_that_the_list_shows() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::in_folder(folder.path());
+        let [mobile, phone] = [new_key(), new_key()];
+        store.add(mobile, &name("phone")).unwrap();
+        let settings = format!("[viewers]\nphone = \"{phone}\"\n");
+        fs::write(&store.settings, &settings).unwrap();
+        assert!(forget(&store, "phone").is_err());
+        assert_eq!(store.known().guest(&mobile).unwrap().name, name("phone 2"));
+        forget(&store, "phone 2").unwrap();
+        assert!(store.known().guest(&mobile).is_none());
+
+        store.add(mobile, &name("phone")).unwrap();
+        fs::write(
+            &store.settings,
+            settings + &format!("mobile = \"{mobile}\"\n"),
+        )
+        .unwrap();
+        assert!(forget(&store, "phone").is_err());
+        assert!(list(&store.known()).contains("from the settings and by a code"));
     }
 
     #[test]

@@ -2,13 +2,15 @@
 //! WebRTC video, with its sound. The service takes the place of a JetKVM, so a
 //! viewer connects to it the same way, once the two know each other (`pairing`).
 //!
-//! Eight threads share the work. One takes connections, so that nobody who
+//! Nine threads share the work. One takes connections, so that nobody who
 //! connects can hold up the current viewer. One owns the network connection
 //! of the viewer (`viewer`), one the capture and its encoder (`video`), one
 //! enters keyboard and mouse input (`input`), one reads and writes the
-//! clipboard (`clipboard`), and one writes the files that the viewer drops
-//! (`files`). On a system where the service can, one more captures the sound
-//! (`sound`), and one gives programs the viewer's microphone (`microphone`).
+//! clipboard (`clipboard`), one writes the files that the viewer drops
+//! (`files`), and one looks whether the viewer is still known
+//! (`pairing::watch`). On a system where the service can, one more captures the
+//! sound (`sound`), and one gives programs the viewer's microphone
+//! (`microphone`).
 //! Each shell of the viewer (`shells`) has threads of its own, and each
 //! connection has one until it is a viewer's (`newcomer`).
 
@@ -43,7 +45,7 @@ use mio::{
     Events, Interest, Poll, Registry, Token, Waker,
 };
 use newcomer::{Admission, Arrival, Line};
-use pairing::{Codes, Settings, Store};
+use pairing::{watch, Codes, Settings, Store};
 use socket2::Type;
 use std::{
     error::Error,
@@ -92,9 +94,6 @@ pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
     });
     if settings.allow_terminal {
         eprintln!("direct: viewers can open a shell");
-    }
-    if settings.reachable_from_local_network {
-        eprintln!("direct: reachable-from-local-network does nothing in this version");
     }
     let shutdown = Arc::new(AtomicBool::new(false));
     let asked = shutdown.clone();
@@ -246,23 +245,26 @@ fn serve(
     let (inputs, sessions) = mpsc::channel();
     let (clipboards, shared) = mpsc::channel();
     let (files, received) = mpsc::channel();
+    let (watches, guests) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(|| keep_open(address, &packets, house, &viewers, &waker, shutdown));
         scope.spawn(|| video::run(wanted, &waker));
         scope.spawn(|| input::run(sessions));
         scope.spawn(|| clipboard::run(shared, &waker));
         scope.spawn(|| files::run(received, &waker));
+        scope.spawn(|| watch::run(guests, &house.store, &waker));
         let threads = Threads {
             streams,
             inputs,
             clipboards,
             files,
+            watches,
             sounds: sound::start(scope, &waker),
             microphones: microphone::start(scope, &waker),
             terminal,
             waker: waker.clone(),
         };
-        serve_viewers(&mut poll, &arrivals, &house.store, &threads, shutdown);
+        serve_viewers(&mut poll, &arrivals, &threads, shutdown);
     });
     Ok(())
 }
@@ -270,7 +272,6 @@ fn serve(
 fn serve_viewers(
     poll: &mut Poll,
     arrivals: &mpsc::Receiver<Arrival>,
-    store: &Store,
     threads: &Threads,
     shutdown: &AtomicBool,
 ) {
@@ -281,7 +282,7 @@ fn serve_viewers(
             None => arrivals
                 .recv_timeout(SHUTDOWN_POLL)
                 .ok()
-                .and_then(|arrival| Viewer::admit(arrival, None, store, threads)),
+                .and_then(|arrival| Viewer::admit(arrival, None, threads)),
         };
     }
 }

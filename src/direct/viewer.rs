@@ -7,8 +7,11 @@ use super::{
     files::{self, Files},
     input::{self, Control, Input},
     microphone::{self, Answer, Microphone, Microphones},
-    newcomer::{not_known, Arrival, Connection},
-    pairing::Store,
+    newcomer::{Arrival, Caller, Connection},
+    pairing::{
+        watch::{self, Watch},
+        Guest,
+    },
     shells::Shells,
     signaling::{self, End},
     sound::{Sound, Sounds},
@@ -16,7 +19,7 @@ use super::{
     Door, SHUTDOWN_POLL, SIGNALS,
 };
 use crate::protocol::{ClipboardCapabilities, VideoCodec};
-use jetkvm_desktop_pairing::{service::Offer, Name, PublicKey};
+use jetkvm_desktop_pairing::{service::Offer, Name};
 use mio::{Events, Interest, Poll, Waker};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -58,8 +61,6 @@ const MOST_KBPS: f64 = 50_000.0;
 const MOST_QUEUED: Duration = Duration::from_millis(20);
 /// How long a viewer has to connect.
 const SETUP: Duration = Duration::from_secs(10);
-/// How often to look whether the viewer is still known.
-const LOOK: Duration = Duration::from_secs(1);
 /// What the viewer holds is released when nothing came from it for this long.
 /// It sends more often even while nothing happens, and the connection counts
 /// as lost much later.
@@ -105,6 +106,7 @@ pub struct Threads {
     pub inputs: mpsc::Sender<input::Session>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
+    pub watches: mpsc::Sender<watch::Session>,
     /// None on a system whose sound the service cannot capture.
     pub sounds: Option<Sounds>,
     /// None on a system where the service cannot add a microphone.
@@ -122,20 +124,12 @@ pub enum Outgoing {
     Close(ChannelId),
 }
 
-/// Who has the place.
-#[derive(Clone)]
-struct Guest {
-    key: PublicKey,
-    /// What it is called in the lists.
-    name: Name,
-}
-
 pub struct Viewer<'a> {
     connection: Connection,
     /// Who it is.
     guest: Guest,
-    store: &'a Store,
-    next_look: Instant,
+    /// Tells when it is no longer known.
+    watch: Watch,
     /// Where it came in, and its packets do.
     door: Arc<Door>,
     datagram: Box<[u8]>,
@@ -232,26 +226,13 @@ impl<'a> Viewer<'a> {
     /// The viewer that arrived, unless somebody else is `connected` whom it does
     /// not replace. None when it gets no place: that changes nothing for the one
     /// before.
-    pub fn admit(
-        arrival: Arrival,
-        connected: Option<&Self>,
-        store: &'a Store,
-        threads: &'a Threads,
-    ) -> Option<Self> {
+    pub fn admit(arrival: Arrival, connected: Option<&Self>, threads: &'a Threads) -> Option<Self> {
         let Arrival {
             mut connection,
-            offer,
+            caller: Caller { offer, guest },
             door,
             admission: _until_the_offer_is_answered,
         } = arrival;
-        // The lists can have changed since the offer was checked.
-        let known = store.known();
-        let key = offer.viewer();
-        let Some(name) = known.name_of(&key).cloned() else {
-            connection.refuse(&*not_known(&known));
-            return None;
-        };
-        let guest = Guest { key, name };
         let other = connected.filter(|viewer| !offer.may_replace(&viewer.guest.key));
         if let Some(Self { guest: other, .. }) = other {
             let (peer, name) = (connection.peer, &guest.name);
@@ -269,8 +250,12 @@ impl<'a> Viewer<'a> {
             connection.refuse(&*Box::<dyn Error>::from(CLOSED));
             return None;
         };
-        let mut viewer = Self::new(connection, guest, door, store, threads);
-        if let Err(error) = viewer.accept(offer) {
+        // Somebody can have removed it since its offer was checked. The first look
+        // finds that.
+        let (watch, session) = Watch::new(guest.clone());
+        let mut viewer = Self::new(connection, guest, watch, door, threads);
+        let watched = threads.watches.send(session).map_err(Into::into);
+        if let Err(error) = watched.and_then(|()| viewer.accept(offer)) {
             viewer.connection.refuse(&*error);
             return None;
         }
@@ -280,16 +265,15 @@ impl<'a> Viewer<'a> {
     fn new(
         connection: Connection,
         guest: Guest,
+        watch: Watch,
         door: Arc<Door>,
-        store: &'a Store,
         threads: &'a Threads,
     ) -> Self {
         let now = Instant::now();
         Self {
             connection,
             guest,
-            store,
-            next_look: now + LOOK,
+            watch,
             door,
             datagram: vec![0; DATAGRAM].into(),
             threads,
@@ -410,11 +394,13 @@ impl<'a> Viewer<'a> {
             let successor = arrivals
                 .try_recv()
                 .ok()
-                .and_then(|arrival| Self::admit(arrival, Some(self), self.store, self.threads));
+                .and_then(|arrival| Self::admit(arrival, Some(self), self.threads));
             if successor.is_some() {
                 return Ok(successor);
             }
-            self.look_whether_known()?;
+            if self.watch.is_removed() {
+                return Err(End::NotKnown.into());
+            }
             if matches!(self.phase, Phase::Setup { until } if Instant::now() >= until) {
                 return Err("it did not connect in time".into());
             }
@@ -445,24 +431,6 @@ impl<'a> Viewer<'a> {
                 .handle_input(str0m::Input::Timeout(Instant::now()))?;
         }
         Ok(None)
-    }
-
-    /// Ends the connection of a viewer that is in no list any more. While one of
-    /// them cannot be read, it stays, so that nobody who edits the settings through
-    /// this connection is shut out by a mistake.
-    fn look_whether_known(&mut self) -> Result<(), Box<dyn Error>> {
-        let now = Instant::now();
-        if now < self.next_look {
-            return Ok(());
-        }
-        self.next_look = now + LOOK;
-        let known = self.store.known();
-        match known.name_of(&self.guest.key) {
-            Some(name) => self.guest.name = name.clone(),
-            None if known.unreadable().is_some() => {}
-            None => return Err(End::NotKnown.into()),
-        }
-        Ok(())
     }
 
     /// Passes on what the threads have for the viewer.

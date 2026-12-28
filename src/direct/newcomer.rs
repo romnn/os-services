@@ -5,7 +5,7 @@
 
 use super::{
     access,
-    pairing::Known,
+    pairing::{Guest, Known},
     signaling::{self, End},
     Door, House,
 };
@@ -45,10 +45,16 @@ pub type Admission = Arc<()>;
 /// A viewer that has made its offer, and has signed it.
 pub struct Arrival {
     pub connection: Connection,
-    pub offer: Offer,
+    pub caller: Caller,
     /// Where it came in, unless that is closed by now.
     pub door: Weak<Door>,
     pub admission: Admission,
+}
+
+/// Who makes an offer that counts.
+pub struct Caller {
+    pub offer: Offer,
+    pub guest: Guest,
 }
 
 /// A viewer's open WebSocket.
@@ -166,15 +172,14 @@ pub fn greet(
     let socket = tungstenite::accept_hdr_with_config(line, access::check, Some(limits))
         .map_err(|error| io::Error::other(error.to_string()))?;
     let mut connection = Connection { socket, peer };
-    let offer = hear_offer(&mut connection.socket, house).and_then(|offer| {
-        save_if_paired(&offer, house)?;
+    let caller = hear_offer(&mut connection.socket, house).and_then(|caller| {
         connection.socket.get_mut().hand_over()?;
-        Ok(offer)
+        Ok(caller)
     });
-    match offer {
-        Ok(offer) => Ok(Some(Arrival {
+    match caller {
+        Ok(caller) => Ok(Some(Arrival {
             connection,
-            offer,
+            caller,
             door,
             admission,
         })),
@@ -188,7 +193,7 @@ pub fn greet(
 /// Says who this is, which can be all that the viewer wants to know: one of
 /// another major version leaves. Otherwise it makes its offer, after it has
 /// paired if it is not known here.
-fn hear_offer(socket: &mut WebSocket<Line>, house: &House) -> Result<Offer, Box<dyn Error>> {
+fn hear_offer(socket: &mut WebSocket<Line>, house: &House) -> Result<Caller, Box<dyn Error>> {
     let version = crate::protocol::SENDER_VERSION;
     let connection = service::Connection::new(house.key.clone(), house.name.clone(), version);
     socket.send(Message::text(connection.message()))?;
@@ -198,21 +203,27 @@ fn hear_offer(socket: &mut WebSocket<Line>, house: &House) -> Result<Offer, Box<
         service::Message::Pair(request) => pair(socket, house, request),
         service::Message::Offer(offer) => {
             let known = house.store.known();
-            let checked = offer.check(|key| known.name_of(key).is_some());
-            checked.map_err(|error| match error {
+            let checked = offer.check(|key| known.guest(key).is_some());
+            let offer = checked.map_err(|error| match error {
                 OfferError::NotKnown => not_known(&known),
                 other => other.into(),
+            })?;
+            let guest = known.guest(&offer.viewer()).ok_or(End::NotKnown)?;
+            Ok(Caller {
+                guest: guest.clone(),
+                offer,
             })
         }
     }
 }
 
-/// Lets a viewer in that knows the code, and takes its offer.
+/// Lets a viewer in that knows the code, and takes its offer. The viewer is saved
+/// before it gets an answer, as one that has an answer can come back.
 fn pair(
     socket: &mut WebSocket<Line>,
     house: &House,
     request: PairRequest,
-) -> Result<Offer, Box<dyn Error>> {
+) -> Result<Caller, Box<dyn Error>> {
     let House { store, codes, .. } = house;
     let exchange = codes.use_valid(store, |code| code.answer(request));
     let exchange = exchange.and_then(Result::ok).ok_or(End::NoCode)?;
@@ -223,12 +234,20 @@ fn pair(
             Some(read) => Ok(read?),
         }
     })?;
-    hear(socket, proven, |proven, text| {
+    let offer = hear(socket, proven, |proven, text| {
         proven.read(text).map_err(|error| match error {
             OfferError::NotKnown => End::NotKnown.into(),
             other => other.into(),
         })
-    })
+    })?;
+    let paired = offer.paired().ok_or(End::NotKnown)?;
+    let guest = store.add(paired.key(), paired.name()).map_err(|error| {
+        eprintln!("direct: {error}");
+        "OS Services on this computer could not save the viewer"
+    })?;
+    let Guest { name, key, .. } = &guest;
+    eprintln!("direct: a code paired the viewer {name}, {key}");
+    Ok(Caller { offer, guest })
 }
 
 /// Waits for the message that is due after `step`, over those that this version
@@ -252,7 +271,7 @@ fn hear<Step, Next>(
 
 /// Why a viewer is refused that is in no list. While one of them cannot be read,
 /// all hear that, and nobody learns whether another one has them.
-pub fn not_known(known: &Known) -> Box<dyn Error> {
+fn not_known(known: &Known) -> Box<dyn Error> {
     match known.unreadable() {
         Some(unreadable) => {
             eprintln!("direct: {unreadable}");
@@ -260,21 +279,6 @@ pub fn not_known(known: &Known) -> Box<dyn Error> {
         }
         None => End::NotKnown.into(),
     }
-}
-
-/// Saves the viewer that a code has just paired. It comes before the answer: a
-/// viewer that has one can come back.
-fn save_if_paired(offer: &Offer, house: &House) -> Result<(), Box<dyn Error>> {
-    let Some(viewer) = offer.paired() else {
-        return Ok(());
-    };
-    let (key, name) = (viewer.key(), viewer.name());
-    house.store.add(key, name).map_err(|error| {
-        eprintln!("direct: {error}");
-        "OS Services on this computer could not save the viewer"
-    })?;
-    eprintln!("direct: a code paired the viewer {name}, {key}");
-    Ok(())
 }
 
 /// Tells a viewer that looks for computers that this is one, and no JetKVM.
@@ -383,7 +387,17 @@ mod tests {
         ] {
             assert!(is_address(address), "{address}");
         }
-        for name in ["office", "office:8080", "1.example.com", "localhost", ""] {
+        for name in [
+            "office",
+            "office:8080",
+            "localhost",
+            "",
+            // A browser takes each of these for an address, or as good as one.
+            "100.64.0.1.example.com:8080",
+            "100.64.0.1.:8080",
+            "0x64400001:8080",
+            "1681915905:8080",
+        ] {
             assert!(!is_address(name), "{name}");
         }
     }
