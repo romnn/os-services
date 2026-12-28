@@ -55,14 +55,14 @@ pub fn may_listen_on(ip: IpAddr) -> bool {
 }
 
 /// Where the service can listen now.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Place {
     pub ip: IpAddr,
     network: Network,
 }
 
 /// Who can come to a place.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Network {
     /// This computer alone, to try the service there.
     Loopback,
@@ -75,7 +75,7 @@ enum Network {
 }
 
 /// Tailscale's interface.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Interface {
     name: String,
     /// Another one when Tailscale starts again and makes a new interface.
@@ -83,6 +83,13 @@ struct Interface {
 }
 
 impl Place {
+    /// One in a local network with this prefix, for a test.
+    #[cfg(test)]
+    pub fn local(ip: IpAddr, prefix: u8) -> Self {
+        let network = Network::Local { prefix };
+        Self { ip, network }
+    }
+
     /// Whether a connection from `peer` that arrived here is taken. Other users of
     /// this computer reach its addresses too, and come from one of them.
     pub fn takes(&self, peer: IpAddr) -> io::Result<bool> {
@@ -349,17 +356,19 @@ mod tests {
         assert!(!place.takes(ip("198.51.100.9")).unwrap());
     }
 
+    /// The first ones belong to nobody, this computer included.
     #[test]
     fn takes_only_the_tailnet_at_its_address() {
-        let place = tailnet();
-        for peer in ["192.168.1.2", "100.128.0.1", "203.0.113.7", "127.0.0.1"] {
-            assert!(!place.takes(ip(peer)).unwrap(), "{peer}");
+        for peer in ["192.0.2.9", "::ffff:192.0.2.9", "2001:db8::9"] {
+            assert!(!tailnet().takes(ip(peer)).unwrap(), "{peer}");
         }
-        // Windows asks whether the way back leads through the interface, and this
-        // one does not exist.
-        #[cfg(not(windows))]
-        for peer in ["100.64.0.2", "::ffff:100.64.0.2", "fd7a:115c:a1e0::2"] {
-            assert!(place.takes(ip(peer)).unwrap(), "{peer}");
+        for (peer, is_in) in [
+            ("100.64.0.2", true),
+            ("fd7a:115c:a1e0::2", true),
+            ("100.128.0.1", false),
+            ("192.168.1.2", false),
+        ] {
+            assert_eq!(in_tailnet(ip(peer)), is_in, "{peer}");
         }
     }
 

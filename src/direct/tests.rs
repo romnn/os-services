@@ -49,6 +49,8 @@ struct Entrance<'a> {
     waker: &'a Arc<Waker>,
     /// Those who made an offer.
     arrivals: mpsc::Receiver<Arrival>,
+    /// Whether its network is there.
+    is_there: &'a AtomicBool,
 }
 
 /// Doors at a port that the system picks for the first one, and where the offers
@@ -59,7 +61,7 @@ fn doors(
     poll: &Poll,
     first: Look,
 ) -> (Doors, mpsc::Receiver<Arrival>) {
-    let (viewers, arrivals) = mpsc::sync_channel(MOST_NEWCOMERS);
+    let (viewers, arrivals) = mpsc::channel();
     let mut doors = Doors {
         port: 0,
         open: Vec::new(),
@@ -91,16 +93,22 @@ fn with_entrance(test: impl FnOnce(Entrance<'_>, End<'_>)) {
     let (mut doors, arrivals) = doors(&house, &waker, &poll, finds(&[HERE]));
     let door = doors.open[0].clone();
     let shutdown = AtomicBool::new(false);
+    let is_there = AtomicBool::new(true);
     thread::scope(|scope| {
         let end = End(&shutdown);
-        let shutdown = &shutdown;
-        scope.spawn(move || doors.keep(|| Ok(finds(&[HERE])), shutdown));
+        let (shutdown, is_there) = (&shutdown, &is_there);
+        let look = || {
+            let is_there = is_there.load(Ordering::Relaxed);
+            Ok(finds(if is_there { &[HERE] } else { &[] }))
+        };
+        scope.spawn(move || doors.keep(look, shutdown));
         let entrance = Entrance {
             house: &house,
             door: &door,
             poll,
             waker: &waker,
             arrivals,
+            is_there,
         };
         test(entrance, end);
     });
@@ -190,6 +198,7 @@ fn with_service(test: impl FnOnce(&Service)) {
             poll,
             waker,
             arrivals,
+            is_there: _,
         } = entrance;
         let shutdown = end.0;
         thread::scope(|scope| {
@@ -1085,6 +1094,41 @@ fn all_networks_have_one_list_and_one_place() {
     });
 }
 
+/// Another user of this computer comes from one of its own addresses.
+#[test]
+fn nobody_gets_in_from_an_address_that_is_not_taken() {
+    let folder = tempfile::tempdir().unwrap();
+    let house = Arc::new(House::in_folder(folder.path()));
+    let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
+    let look = || Look {
+        places: vec![access::Place::local(HERE.parse().unwrap(), 8)],
+        ..Look::default()
+    };
+    let (mut doors, _arrivals) = doors(&house, &waker, &poll, look());
+    let address = doors.open[0].listener.local_addr().unwrap();
+    let shutdown = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let _end = End(&shutdown);
+        let shutdown = &shutdown;
+        scope.spawn(move || doors.keep(|| Ok(look()), shutdown));
+        assert!(upgrade(address).is_none());
+    });
+}
+
+/// Strangers in a café keep nobody out of the tailnet.
+#[test]
+fn too_many_in_one_network_leave_room_in_another_one() {
+    with_networks(&[HERE, OTHER], |service, _| {
+        let other = SocketAddr::new(OTHER.parse().unwrap(), service.address.port());
+        until(|| is_open(other));
+        let _waiting: Vec<_> = (0..MOST_NEWCOMERS).map(|_| open(other)).collect();
+        assert!(upgrade(other).is_none());
+        let laptop = service.knows("laptop");
+        assert!(Client::connect(service, &laptop).is_served());
+    });
+}
+
 /// The network can go while an offer waits. Somebody else still holds the door.
 #[test]
 fn an_offer_at_a_closed_door_gets_no_place() {
@@ -1097,7 +1141,8 @@ fn an_offer_at_a_closed_door_gets_no_place() {
             offer(introduction, &laptop, &Peer::new().sdp).message(),
         );
         let arrival = entrance.arrivals.recv_timeout(PATIENCE).unwrap();
-        entrance.door.closed.store(true, Ordering::Relaxed);
+        entrance.is_there.store(false, Ordering::Relaxed);
+        until(|| entrance.door.is_closed());
         let (viewers, arrivals) = mpsc::channel();
         viewers.send(arrival).unwrap();
         let shutdown = end_of_service.0;

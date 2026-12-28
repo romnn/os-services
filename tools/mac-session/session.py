@@ -273,25 +273,26 @@ def private_addresses():
 @contextmanager
 def network_without_a_router():
     """An interface like those of virtual machines, which macOS gives a default route that leads nowhere."""
-    pair = ("feth77", "feth78")
-    commands = (
-        f"ifconfig {pair[0]} create",
-        f"ifconfig {pair[1]} create",
-        f"ifconfig {pair[0]} peer {pair[1]}",
-        f"ifconfig {pair[1]} up",
-        f"ifconfig {pair[0]} inet 192.168.219.1/24 up",
-        f"route -n add -inet default -interface {pair[0]} -ifscope {pair[0]}",
-    )
+    name, peer = "feth77", "feth78"
+    made = []
     try:
         try:
-            for command in commands:
+            for each in (name, peer):
+                run("sudo", "-n", "ifconfig", each, "create")
+                made.append(each)
+            for command in (
+                f"ifconfig {name} peer {peer}",
+                f"ifconfig {peer} up",
+                f"ifconfig {name} inet 192.168.219.1/24 up",
+                f"route -n add -inet default -interface {name} -ifscope {name}",
+            ):
                 run("sudo", "-n", *command.split())
         except Failed as failure:
             raise NotTested(f"this Mac makes no such interface: {failure}") from failure
-        yield pair[0]
+        yield name
     finally:
-        for name in pair:
-            subprocess.run(["sudo", "-n", "ifconfig", name, "destroy"], capture_output=True, timeout=LIMIT)
+        for each in reversed(made):
+            subprocess.run(["sudo", "-n", "ifconfig", each, "destroy"], capture_output=True, timeout=LIMIT)
 
 
 def leave_out_a_network_without_a_router():
@@ -342,9 +343,12 @@ CHECKS = {
     "it opens a shell and drops a file": open_a_shell_and_drop_a_file,
     "it hears the Mac": hear_the_mac,
     "the display stays on for it and only for it": let_the_display_sleep,
+    "it sees the lock screen": see_the_lock_screen,
+}
+# These need no right of a program on this Mac.
+NETWORK_CHECKS = {
     "the service listens in the local network": listen_in_the_local_network,
     "it leaves out a network without a router": leave_out_a_network_without_a_router,
-    "it sees the lock screen": see_the_lock_screen,
 }
 
 
@@ -372,13 +376,13 @@ def start_service():
     return program
 
 
-def check(name, test):
-    """Runs a test, and returns the line that says how it went."""
+def check(name, test, rights):
+    """Runs a test that needs these rights, and returns the line that says how it went."""
     global service
     try:
         if service.process.poll() is not None:
             service = start_service()
-        for right, granted in here.items():
+        for right, granted in rights.items():
             if not granted:
                 raise NotTested(f"programs on this Mac may not {right}")
         test()
@@ -402,9 +406,10 @@ here = json.loads(run(MAC, "facts"))
 service = start_service()
 window = Program("window", MAC, "window")
 results = []
-for name, test in CHECKS.items():
-    results.append(check(name, test))
-    print(results[-1], flush=True)
+for checks, rights in ((NETWORK_CHECKS, {}), (CHECKS, here)):
+    for name, test in checks.items():
+        results.append(check(name, test, rights))
+        print(results[-1], flush=True)
 # The failures first, then what was not tested.
 (FOLDER / "results.txt").write_text("\n".join(sorted(results, key=lambda line: line[0])) + "\n")
 window.end()

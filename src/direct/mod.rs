@@ -67,8 +67,8 @@ const PORT: u16 = 8080;
 const RETRY: Duration = Duration::from_secs(1);
 /// How many connections can wait to be taken.
 const BACKLOG: i32 = 16;
-/// How many connections there can be that are not a viewer's yet, from `accept`
-/// until the network thread has answered the offer. One more is closed.
+/// How many connections there can be at each door that are not a viewer's yet, from
+/// `accept` until the network thread has answered the offer. One more is closed.
 const MOST_NEWCOMERS: usize = 8;
 /// The longest that a thread waits before it looks for a shutdown.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
@@ -143,8 +143,6 @@ struct House {
     name: Name,
     store: Store,
     codes: Codes,
-    /// Each connection that is not a viewer's yet has a clone.
-    admission: Admission,
     /// Tells the commands that the service runs.
     _runs: std::fs::File,
 }
@@ -161,7 +159,6 @@ impl House {
                 .map_err(|error| format!("this computer has no usable name: {error}"))?,
             store: store.clone(),
             codes: Codes::default(),
-            admission: Admission::default(),
             _runs: store.say_that_the_service_runs()?,
         })
     }
@@ -180,8 +177,11 @@ struct Door {
     udp: UdpSocket,
     /// Where packets arrive.
     address: SocketAddr,
-    /// Nobody gets here any more. Whoever has the place here still keeps the door,
-    /// and hears of it by this.
+    /// Each connection that came in here and is not a viewer's yet has a clone. Those
+    /// of one network, as in a café, keep nobody out of another one.
+    admission: Admission,
+    /// Nobody gets here any more, for good. Whoever has the place here still keeps
+    /// the door, and hears of it by this.
     closed: AtomicBool,
 }
 
@@ -204,7 +204,7 @@ fn serve(
     let mut poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
     let packets = poll.registry().try_clone()?;
-    let (viewers, arrivals) = mpsc::sync_channel(MOST_NEWCOMERS);
+    let (viewers, arrivals) = mpsc::channel();
     // The scope ends once the threads have: `threads` is gone by then, and
     // with it the last capture.
     let (streams, wanted) = mpsc::channel();
@@ -272,28 +272,30 @@ struct Doors {
     /// Hears of the packets of all of them.
     packets: Registry,
     house: Arc<House>,
-    viewers: mpsc::SyncSender<Arrival>,
+    viewers: mpsc::Sender<Arrival>,
     waker: Arc<Waker>,
 }
 
 impl Doors {
     /// Opens and closes them as the networks come and go, and takes the connections,
     /// until `shutdown`. Whoever is connected through a door that stays notices
-    /// nothing of the others.
+    /// nothing of the others. All doors depend on this thread, so nothing here waits
+    /// but the look at the networks.
     fn keep(&mut self, look: impl Fn() -> io::Result<Look>, shutdown: &AtomicBool) {
-        let mut told = Vec::new();
+        let (mut told, mut failed) = (Vec::new(), Vec::new());
         while !shutdown.load(Ordering::Relaxed) {
             // Nobody knows more than before after a look that failed.
-            let reasons = match look() {
+            let mut reasons = match look() {
                 Ok(look) => self.follow(look),
                 Err(error) => vec![format!("cannot look at the networks: {error}")],
             };
+            reasons.append(&mut failed);
             // Says each reason once, for as long as it lasts.
             for reason in reasons.iter().filter(|reason| !told.contains(*reason)) {
                 eprintln!("direct: {reason}");
             }
             told = reasons;
-            self.take_connections(Instant::now() + SHUTDOWN_POLL);
+            failed = self.take_connections(Instant::now() + SHUTDOWN_POLL);
         }
     }
 
@@ -303,7 +305,9 @@ impl Doors {
         // A socket stays bound to the interface and the address it had.
         self.open.retain(|door| {
             let is_gone = look.is_gone(&door.place);
-            door.closed.store(is_gone, Ordering::Relaxed);
+            if is_gone {
+                door.closed.store(true, Ordering::Relaxed);
+            }
             !is_gone
         });
         let waiting = look
@@ -345,31 +349,47 @@ impl Doors {
             listener,
             address: udp.local_addr()?,
             udp,
+            admission: Admission::default(),
             closed: AtomicBool::new(false),
         })
     }
 
     /// Takes one connection after another, from each door in turn, until it is time
-    /// to look at the networks again.
-    fn take_connections(&mut self, until: Instant) {
-        use io::ErrorKind::{Interrupted, WouldBlock};
-        while let Some(left) = until.checked_duration_since(Instant::now()) {
+    /// to look at the networks again. Returns why doors could take none.
+    fn take_connections(&mut self, until: Instant) -> Vec<String> {
+        use io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, WouldBlock};
+        let mut doors = self.open.clone();
+        let mut reasons = Vec::new();
+        loop {
             let mut is_quiet = true;
-            for door in &self.open {
-                match door.listener.accept() {
+            doors.retain(|door| {
+                let error = match door.listener.accept() {
                     Ok((stream, _)) => {
                         is_quiet = false;
                         self.welcome(stream.into(), door);
+                        return true;
                     }
-                    Err(error) if matches!(error.kind(), Interrupted | WouldBlock) => {}
-                    Err(error) => {
-                        // The connection still waits, as when no more files can be
-                        // open, so the next try would fail at once.
-                        eprintln!("direct: cannot take a connection: {error}");
-                        thread::sleep(RETRY);
+                    Err(error) => error,
+                };
+                match error.kind() {
+                    WouldBlock => true,
+                    // Whoever it was has left already.
+                    ConnectionAborted | ConnectionReset | Interrupted => {
+                        is_quiet = false;
+                        true
+                    }
+                    // The connection still waits, as when no more files can be open,
+                    // so the next try would fail at once.
+                    _ => {
+                        let ip = door.place.ip;
+                        reasons.push(format!("cannot take a connection at {ip}: {error}"));
+                        false
                     }
                 }
-            }
+            });
+            let Some(left) = until.checked_duration_since(Instant::now()) else {
+                return reasons;
+            };
             if is_quiet {
                 // It tells only of what comes after a look that found nothing.
                 let mut events = Events::with_capacity(1);
@@ -382,30 +402,32 @@ impl Doors {
     /// Without one of its own, a connection that says nothing, as a browser opens
     /// ahead of time, would hold up the viewers after it.
     fn welcome(&self, stream: TcpStream, door: &Arc<Door>) {
-        // The one of the house counts for none.
-        if Arc::strong_count(&self.house.admission) > MOST_NEWCOMERS {
+        // The one of the door counts for none.
+        if Arc::strong_count(&door.admission) > MOST_NEWCOMERS {
             eprintln!("direct: refused a connection: {MOST_NEWCOMERS} others wait already");
             return;
         }
         let house = self.house.clone();
         let (viewers, waker) = (self.viewers.clone(), self.waker.clone());
-        let admission = house.admission.clone();
+        let (place, admission) = (door.place.clone(), door.admission.clone());
         // Whoever has not made an offer yet does not keep a closed door's port.
         let way_in = Arc::downgrade(door);
-        let started = admit(stream, &door.place).and_then(|(line, peer)| {
-            let greet = move || match newcomer::greet(line, peer, admission, &house, way_in) {
+        let greet = move || {
+            let (line, peer) = match admit(stream, &place) {
+                Ok(admitted) => admitted,
+                Err(error) => return eprintln!("direct: refused a connection: {error}"),
+            };
+            match newcomer::greet(line, peer, admission, &house, way_in) {
                 Ok(Some(arrival)) => {
-                    // There is room for all that are admitted. The service ends
-                    // when nobody receives any more.
+                    // The service ends when nobody receives any more.
                     let _ = viewers.send(arrival);
                     let _ = waker.wake();
                 }
                 Ok(None) => {}
                 Err(error) => eprintln!("direct: refused {peer}: {error}"),
-            };
-            Ok(thread::Builder::new().spawn(greet)?)
-        });
-        if let Err(error) = started {
+            }
+        };
+        if let Err(error) = thread::Builder::new().spawn(greet) {
             eprintln!("direct: refused a connection: {error}");
         }
     }
