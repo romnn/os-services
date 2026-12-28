@@ -12,6 +12,8 @@ use toml::Spanned;
 pub struct Settings {
     /// Whether a viewer can open a shell.
     pub allow_terminal: bool,
+    /// Whether viewers can connect from the local network, without Tailscale.
+    pub reachable_from_local_network: bool,
     /// The viewers that the user lets in.
     pub viewers: Vec<Listed>,
 }
@@ -20,6 +22,7 @@ pub struct Settings {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct Text {
     allow_terminal: bool,
+    reachable_from_local_network: bool,
     viewers: BTreeMap<String, Spanned<PublicKey>>,
 }
 
@@ -46,10 +49,12 @@ impl Settings {
     fn parse(text: &str) -> Result<Self, Mistake> {
         let Text {
             allow_terminal,
+            reachable_from_local_network,
             viewers,
         } = super::parse(text)?;
         Ok(Self {
             allow_terminal,
+            reachable_from_local_network,
             viewers: super::listed(text, viewers)?,
         })
     }
@@ -71,21 +76,24 @@ mod tests {
             }
             let settings = Settings::read(&path).unwrap();
             assert!(!settings.allow_terminal);
+            assert!(!settings.reachable_from_local_network);
             assert!(settings.viewers.is_empty());
         }
     }
 
     #[test]
     fn reads_what_the_user_wrote() {
-        let text = format!("allow-terminal = true\n\n[viewers]\n\"my laptop\" = \"{KEY}\"\n");
+        let text =
+            "allow-terminal = true\nreachable-from-local-network = true\n\n[viewers]\n".to_owned();
+        let text = text + &format!("\"my laptop\" = \"{KEY}\"\n");
         let settings = Settings::parse(&text).unwrap();
-        assert!(settings.allow_terminal);
+        assert!(settings.allow_terminal && settings.reachable_from_local_network);
         let [viewer] = &settings.viewers[..] else {
             panic!("{settings:?}");
         };
         assert_eq!(viewer.name.as_str(), "my laptop");
         assert_eq!(viewer.key.to_string(), KEY);
-        assert_eq!(viewer.line, 4);
+        assert_eq!(viewer.line, 5);
     }
 
     /// One mistake, and the whole file declares nobody. The viewer learns the line.

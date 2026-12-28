@@ -3,8 +3,17 @@
 //! it. With userspace networking there is none, and the service waits for one.
 
 use super::{in_tailnet, Interface};
+use core_foundation::{
+    array::CFArray,
+    base::{CFType, TCFType as _},
+    dictionary::CFDictionary,
+    string::CFString,
+};
 use socket2::Socket;
-use std::{io, net::IpAddr, num::NonZeroU32};
+use std::{ffi::c_void, io, net::IpAddr, num::NonZeroU32, ptr};
+use system_configuration::{
+    dynamic_store::SCDynamicStoreBuilder, sys::dynamic_store::SCDynamicStoreCopyMultiple,
+};
 
 /// Whether this address is one that tells Tailscale's interface.
 pub fn is_tailscale(own: &if_addrs::Interface) -> bool {
@@ -29,6 +38,53 @@ pub fn keep_to(socket: &Socket, interface: &Interface, ip: IpAddr) -> io::Result
     } else {
         socket.bind_device_by_index_v6(number)
     }
+}
+
+/// Tells whether an interface leads to a router: whether macOS has one configured for
+/// its network, by the user or by DHCP. That is no decision about the routes, which a
+/// VPN can change. The routes do not tell, as macOS also makes a default one for the
+/// networks of virtual machines, which leads nowhere.
+pub fn default_routes() -> io::Result<impl Fn(&if_addrs::Interface) -> bool> {
+    let unknown = || io::Error::other("macOS does not say which networks have a router");
+    let interfaces = with_a_router().ok_or_else(unknown)?;
+    Ok(move |own: &if_addrs::Interface| interfaces.contains(&own.name))
+}
+
+/// The names of the interfaces of all networks that have a router, from one look at
+/// all of them. None if it failed.
+fn with_a_router() -> Option<Vec<String>> {
+    let store = SCDynamicStoreBuilder::<()>::new("ipkvm-os-services").build()?;
+    let networks = CFString::from_static_string("State:/Network/Service/[^/]+/IPv4");
+    let networks = CFArray::from_CFTypes(&[networks]);
+    // SAFETY: the store and the patterns live until the call returns, which takes
+    // patterns without keys.
+    let found = unsafe {
+        let (store, patterns) = (store.as_concrete_TypeRef(), networks.as_concrete_TypeRef());
+        SCDynamicStoreCopyMultiple(store, ptr::null(), patterns)
+    };
+    if found.is_null() {
+        return None;
+    }
+    // SAFETY: it is a dictionary, and the call has left it to its caller.
+    let found: CFDictionary = unsafe { CFDictionary::wrap_under_create_rule(found) };
+    let (_keys, networks) = found.get_keys_and_values();
+    let interface = |network: &*const c_void| {
+        // SAFETY: the values are objects of Core Foundation, which `found` holds.
+        let network = unsafe { CFType::wrap_under_get_rule(*network) };
+        let network = network.downcast::<CFDictionary>()?;
+        text(&network, "Router")?;
+        text(&network, "InterfaceName")
+    };
+    Some(networks.iter().filter_map(interface).collect())
+}
+
+fn text(dictionary: &CFDictionary, name: &'static str) -> Option<String> {
+    let name = CFString::from_static_string(name);
+    let value = dictionary.find(name.as_CFTypeRef())?;
+    // SAFETY: the values of a property list are objects of Core Foundation, and the
+    // dictionary holds this one until the wrapper does too.
+    let value = unsafe { CFType::wrap_under_get_rule(*value) };
+    Some(value.downcast::<CFString>()?.to_string())
 }
 
 #[cfg(test)]

@@ -239,7 +239,7 @@ impl<'a> Viewer<'a> {
             connection.end(signaling::answered());
             return None;
         }
-        let Some(door) = door.upgrade() else {
+        let Some(door) = door.upgrade().filter(|door| !door.is_closed()) else {
             connection.refuse(&*Box::<dyn Error>::from(CLOSED));
             return None;
         };
@@ -379,7 +379,7 @@ impl<'a> Viewer<'a> {
             if !self.rtc.is_alive() {
                 return Err("the connection was lost".into());
             }
-            if self.door.closed.load(Ordering::Relaxed) {
+            if self.door.is_closed() {
                 return Err(CLOSED.into());
             }
             // Comes before the arrivals: one that has to go hears this, and not that

@@ -15,6 +15,7 @@ Each check waits for a fact and never for a time, with a limit that is far more
 than it needs. What this Mac cannot do is not tested, and the line says why.
 """
 
+import ipaddress
 import json
 import os
 import re
@@ -36,6 +37,7 @@ HOME = HOMES / "service"
 LIMIT = 120
 # What macOS calls the reason that the display stays on for a viewer.
 ACTIVITY = "IP-KVM OS Services shows the screen"
+PRIVATE = [ipaddress.ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
 
 # USB usages of the keys on an American keyboard.
 CONTROL, SHIFT, OPTION, COMMAND = 224, 225, 226, 227
@@ -249,6 +251,87 @@ def see_the_lock_screen():
     )
 
 
+def private_addresses():
+    """The private addresses of the interfaces that lead to a router, as the Mac's own programs have
+    them, and what those say."""
+    routes = [line for line in run("netstat", "-rn", "-f", "inet").splitlines() if line.startswith("default ")]
+    interfaces = {}
+    for route in routes:
+        # The flags have a G where a router is.
+        _, _, flags, name = route.split()[:4]
+        interfaces[name] = (run("ifconfig", name), "G" in flags)
+    addresses = {
+        address
+        for shown, has_router in interfaces.values()
+        if has_router and "POINTOPOINT" not in shown
+        for address in re.findall(r"inet (\S+)", shown)
+        if any(ipaddress.ip_address(address) in network for network in PRIVATE)
+    }
+    return addresses, "\n".join([*routes, *(shown for shown, _ in interfaces.values())])
+
+
+@contextmanager
+def network_without_a_router():
+    """An interface like those of virtual machines, which macOS gives a default route that leads nowhere."""
+    name, peer = "feth77", "feth78"
+    made = []
+    try:
+        try:
+            for each in (name, peer):
+                run("sudo", "-n", "ifconfig", each, "create")
+                made.append(each)
+            for command in (
+                f"ifconfig {name} peer {peer}",
+                f"ifconfig {peer} up",
+                f"ifconfig {name} inet 192.168.219.1/24 up",
+                f"route -n add -inet default -interface {name} -ifscope {name}",
+            ):
+                run("sudo", "-n", *command.split())
+        except Failed as failure:
+            raise NotTested(f"this Mac makes no such interface: {failure}") from failure
+        yield name
+    finally:
+        for each in reversed(made):
+            subprocess.run(["sudo", "-n", "ifconfig", each, "destroy"], capture_output=True, timeout=LIMIT)
+
+
+def leave_out_a_network_without_a_router():
+    with network_without_a_router() as name:
+        _, network = private_addresses()
+        if not re.search(rf"^default .*{name}", network, re.MULTILINE):
+            raise NotTested(f"this Mac keeps no default route for {name}: {network}")
+        listen_in_the_local_network()
+
+
+def listen_in_the_local_network():
+    addresses, network = private_addresses()
+    print(network, flush=True)
+    if not addresses:
+        raise NotTested(f"this Mac has no private address in a network with a router: {network}")
+    home = HOMES / "local"
+    settings = home / ".config/ipkvm-os-services/config.toml"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text("reachable-from-local-network = true\n")
+    local = Program("local-service", "/usr/bin/env", f"HOME={home}", SERVICE, "--serve")
+    try:
+        local.says("waiting for a viewer at")
+
+        def sockets():
+            """The TCP and UDP sockets that the service has at its port."""
+            shown = run("lsof", "-nP", "-a", "-p", str(local.process.pid), "-i", ":8080")
+            return set(re.findall(r"(TCP|UDP) (\S+):8080", shown))
+
+        wanted = {(kind, address) for kind in ("TCP", "UDP") for address in addresses}
+        until(f"the service should listen at {addresses} alone, with {network}", sockets, lambda seen: seen == wanted)
+        # Whoever comes from this Mac itself is no other computer.
+        for address in addresses:
+            subprocess.run(["curl", "--silent", f"http://{address}:8080/device/status"], timeout=LIMIT)
+            local.says(f"refused a connection: {re.escape(address)} is not another computer")
+    finally:
+        local.end()
+        print(*local.lines, sep="\n", flush=True)
+
+
 # GitHub takes no comma in these names.
 CHECKS = {
     "a viewer sees the screen": see_the_screen,
@@ -261,6 +344,11 @@ CHECKS = {
     "it hears the Mac": hear_the_mac,
     "the display stays on for it and only for it": let_the_display_sleep,
     "it sees the lock screen": see_the_lock_screen,
+}
+# These need no right of a program on this Mac.
+NETWORK_CHECKS = {
+    "the service listens in the local network": listen_in_the_local_network,
+    "it leaves out a network without a router": leave_out_a_network_without_a_router,
 }
 
 
@@ -288,13 +376,13 @@ def start_service():
     return program
 
 
-def check(name, test):
-    """Runs a test, and returns the line that says how it went."""
+def check(name, test, rights):
+    """Runs a test that needs these rights, and returns the line that says how it went."""
     global service
     try:
         if service.process.poll() is not None:
             service = start_service()
-        for right, granted in here.items():
+        for right, granted in rights.items():
             if not granted:
                 raise NotTested(f"programs on this Mac may not {right}")
         test()
@@ -318,9 +406,10 @@ here = json.loads(run(MAC, "facts"))
 service = start_service()
 window = Program("window", MAC, "window")
 results = []
-for name, test in CHECKS.items():
-    results.append(check(name, test))
-    print(results[-1], flush=True)
+for checks, rights in ((NETWORK_CHECKS, {}), (CHECKS, here)):
+    for name, test in checks.items():
+        results.append(check(name, test, rights))
+        print(results[-1], flush=True)
 # The failures first, then what was not tested.
 (FOLDER / "results.txt").write_text("\n".join(sorted(results, key=lambda line: line[0])) + "\n")
 window.end()
