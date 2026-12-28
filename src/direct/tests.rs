@@ -1388,7 +1388,12 @@ fn a_viewer_can_draw_the_pointer() {
             assert_eq!(told["params"], expected);
         }
 
-        client.call(3, "guestPointerSet", &json!({"drawn": false}));
+        // The same once more changes nothing.
+        client.call(3, "guestPointerSet", &json!({"drawn": true}));
+        assert!(service.threads.pointers.try_recv().is_err());
+        assert!(!pointer.abandoned());
+
+        client.call(4, "guestPointerSet", &json!({"drawn": false}));
         while !is_drawn() {}
         assert!(pointer.abandoned());
     });

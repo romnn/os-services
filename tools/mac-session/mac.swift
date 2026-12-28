@@ -197,8 +197,9 @@ func pictures(_ path: String, _ place: Double, _ png: String) throws {
             let picture = NSBitmapImageRep(cgImage: image)
             let color = picture.colorAt(
                 x: Int(Double(picture.pixelsWide) * place), y: Int(Double(picture.pixelsHigh) * place))
-            let (red, blue) = (color?.redComponent ?? 0, color?.blueComponent ?? 0)
-            let name = red > 0.6 && blue < 0.4 ? "red" : blue > 0.6 && red < 0.4 ? "blue" : "neither"
+            let parts = [color?.redComponent, color?.greenComponent, color?.blueComponent].map { $0 ?? 0 }
+            let strong = zip(["red", "green", "blue"], parts).filter { $0.1 > 0.6 }.map { $0.0 }
+            let name = strong.count == 1 ? strong[0] : "neither"
             say("\(picture.pixelsWide)x\(picture.pixelsHigh) \(name)")
             last = picture
         default: break

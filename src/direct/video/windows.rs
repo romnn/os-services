@@ -3,7 +3,7 @@
 
 use super::{
     encoder::{failed, Encoder, FRAME},
-    Capture, Dark, Failure, Picture, FPS,
+    Capture, Dark, Failure, Order, Picture, FPS,
 };
 use crate::direct::{input, screen};
 use crate::protocol::VideoCodec;
@@ -65,7 +65,7 @@ impl Source {
 }
 
 /// Opens the capture of the display to show, and its encoder.
-pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Failure> {
+pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), Failure> {
     if let Some(dark) = screen::hides_the_desktop() {
         return Err(Failure::Dark(dark));
     }
@@ -73,7 +73,7 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
     let display = display()?;
     let size = capture_size((display.width(), display.height()));
     let fps = display.shown_fps(FPS as u64);
-    let encoder = Encoder::open(codec, size, fps, kbps)?;
+    let encoder = Encoder::open(codec, size, fps, order.kbps)?;
     let desktop = Desktop::open(&display, encoder.layout())
         .map_err(|err| unreadable(err, &display.target()))?;
     let screen = Screen {

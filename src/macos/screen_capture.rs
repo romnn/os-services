@@ -16,6 +16,7 @@ extern "C" {
         width: usize,
         height: usize,
         fps: i32,
+        pointer: bool,
         error: *mut c_char,
         error_length: usize,
     ) -> *mut c_void;
@@ -139,19 +140,27 @@ pub struct ScreenCapture {
 }
 
 impl ScreenCapture {
-    pub fn start(display_id: u32, width: usize, height: usize, fps: u64) -> io::Result<Self> {
+    /// `pointer` says whether the frames have the pointer drawn in.
+    pub fn start(
+        display_id: u32,
+        width: usize,
+        height: usize,
+        fps: u64,
+        pointer: bool,
+    ) -> io::Result<Self> {
         let started_us = now_us();
+        let fps = fps as i32;
         let stream = Stream::start(|error, error_length| unsafe {
-            guest_capture_start(display_id, width, height, fps as i32, error, error_length)
+            guest_capture_start(display_id, width, height, fps, pointer, error, error_length)
         })?;
         Ok(Self { stream, started_us })
     }
 
-    /// Draws the pointer into the frames from now on, as at first, or leaves it out.
+    /// Draws the pointer into the frames from now on, or leaves it out.
     /// The stream goes on meanwhile.
     pub fn draw_pointer(&self, drawn: bool) {
         // SAFETY: the handle is live until `self` is stopped or dropped.
-        unsafe { guest_capture_draw_pointer(self.0.handle, drawn) };
+        unsafe { guest_capture_draw_pointer(self.stream.handle, drawn) };
     }
 
     /// Consume the handle once. The stop may complete in a later USB session.

@@ -190,7 +190,12 @@ def draw_the_pointer():
 
 
 def is_own_pointer(last):
-    return last == [f"{here['size']} neither"]
+    """The upper half of the pointer is green, and its hot spot is there."""
+    return last == [f"{here['size']} green"]
+
+
+def is_window(last):
+    return last in ([f"{here['size']} red"], [f"{here['size']} blue"])
 
 
 def leave_the_pointer_out(viewer, shape):
@@ -204,7 +209,7 @@ def leave_the_pointer_out(viewer, shape):
     # Green and opaque over white and opaque.
     if (seen := run(MAC, "shape", shape).strip()) != f"{width}x{height} 0101 1111":
         raise Failed(f"the pointer of the window should come as it is, not as {seen}")
-    until("the pointer should leave the picture", last, lambda last: last and not is_own_pointer(last))
+    until("the pointer should leave the picture", last, is_window)
 
     since = len(viewer.lines)
     window.tell("hide the pointer")

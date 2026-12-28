@@ -180,7 +180,7 @@ static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
 // Starts a stream of the display at width x height pixels, for about fps
 // frames a second. Returns NULL and writes the reason into error on failure.
 void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int32_t fps,
-                          char *error, size_t error_length) {
+                          bool pointer, char *error, size_t error_length) {
     @autoreleasepool {
         SCDisplay *display = shareable_display(display_id, error, error_length);
         if (display == nil) return NULL;
@@ -189,7 +189,7 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
         config.height = height;
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
-        config.showsCursor = YES;
+        config.showsCursor = pointer;
         // Shorter than the frames are apart: with exactly their spacing,
         // ScreenCaptureKit holds each frame of a display that refreshes at
         // fps for up to 3 ms and drops about one in ten. At 225 Hz it still

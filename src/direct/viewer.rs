@@ -731,7 +731,9 @@ impl<'a> Viewer<'a> {
     fn set_pointer(&mut self, params: &Value) -> Result<Value, (i32, &'static str)> {
         let pointers = self.threads.pointers.as_ref().ok_or(METHOD_NOT_FOUND)?;
         let drawn = params["drawn"].as_bool().ok_or(INVALID_PARAMS)?;
-        self.pointer = drawn.then(|| Pointer::open(pointers)).flatten();
+        if drawn != self.pointer.is_some() {
+            self.pointer = drawn.then(|| Pointer::open(pointers)).flatten();
+        }
         Ok(Value::Null)
     }
 

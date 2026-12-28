@@ -61,7 +61,7 @@ fn look() -> Look {
     if !unsafe { guest_pointer_shows() } {
         return Look::Hidden;
     }
-    shape().map_or(Look::Unknown, Look::Shape)
+    shape().map_or(Look::Unknown, Look::of)
 }
 
 fn shape() -> Option<Shape> {

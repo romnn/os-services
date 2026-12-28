@@ -73,6 +73,7 @@ impl Source {
             self.layout.width,
             self.layout.height,
             FPS,
+            true,
         )?);
         Ok(())
     }

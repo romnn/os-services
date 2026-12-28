@@ -94,8 +94,8 @@ trait Capture {
     fn encoder_name(&self) -> String;
     /// Changes the bitrate of the running encoder. False when it cannot.
     fn set_rate(&mut self, kbps: i32) -> bool;
-    /// Draws the pointer into the pictures from now on, as at first, or leaves it
-    /// out. One that cannot leave it out goes on as before.
+    /// Draws the pointer into the pictures from now on, or leaves it out. One that
+    /// cannot leave it out goes on as before.
     fn draw_pointer(&mut self, _drawn: bool) {}
     /// Waits a moment for the next picture and appends it to `pictures`: none
     /// when nothing came, and one from before it when the encoder held that
@@ -202,7 +202,7 @@ impl Stream {
         // changes before it.
         let mut deadline = None;
         loop {
-            let captured = match self.open(order.kbps) {
+            let captured = match self.open(order) {
                 Ok(Some((mut capture, began))) => {
                     let deadline = *deadline.get_or_insert_with(due);
                     self.fill(&mut order, &mut capture, began, deadline, waker)
@@ -239,16 +239,16 @@ impl Stream {
         self.orders.try_recv() == Err(mpsc::TryRecvError::Disconnected)
     }
 
-    /// Opens the display with the first codec that this computer has an
-    /// encoder for, and says what to send with the first picture. None when
-    /// the viewer is gone.
-    fn open(&self, kbps: i32) -> Result<Option<(impl Capture, Output)>, Failure> {
+    /// Opens the display as `order` wants it, with the first codec that this
+    /// computer has an encoder for, and says what to send with the first picture.
+    /// None when the viewer is gone.
+    fn open(&self, order: Order) -> Result<Option<(impl Capture, Output)>, Failure> {
         let mut missing = Failure::NoEncoder(String::new());
         for &codec in &self.codecs {
             if self.abandoned() {
                 return Ok(None);
             }
-            match platform::open(codec, kbps) {
+            match platform::open(codec, order) {
                 Ok((display, capture)) => {
                     let (width, height) = capture.size();
                     let (name, encoder) = (display.name(), capture.encoder_name());
@@ -263,10 +263,9 @@ impl Stream {
         Err(missing)
     }
 
-    /// Fills orders from a capture that was opened at the bitrate of the
-    /// first, and sends `began` with its first picture. An order that the
-    /// capture did not fill stays in `order`, for the next capture. An error
-    /// when it gave no picture at all.
+    /// Fills orders from a capture that was opened for the first, and sends `began`
+    /// with its first picture. An order that the capture did not fill stays in
+    /// `order`, for the next capture. An error when it gave no picture at all.
     fn fill(
         &self,
         order: &mut Order,
@@ -276,7 +275,7 @@ impl Stream {
         waker: &Waker,
     ) -> Result<Filled, Failure> {
         let mut kbps = order.kbps;
-        let mut pointer = true;
+        let mut pointer = order.pointer;
         let mut began = Some(began);
         loop {
             if order.kbps != kbps && !capture.set_rate(order.kbps) {
@@ -605,10 +604,10 @@ mod tests {
         assert_eq!(capture.asked, asked);
     }
 
-    /// Each capture begins with the pointer, also one that takes over while the
-    /// viewer draws that.
+    /// One that takes over opens without the pointer already while the viewer draws
+    /// that.
     #[test]
-    fn each_capture_leaves_the_pointer_out_that_the_viewer_draws() {
+    fn a_capture_opens_with_the_pointer_as_it_was_ordered() {
         let mut poll = mio::Poll::new().unwrap();
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
         let (mut video, stream) = Video::new(vec![VideoCodec::H265]);
@@ -635,7 +634,7 @@ mod tests {
         });
         let asked = ["picture", "pointer false", "picture", "picture"];
         assert_eq!(first.asked, asked);
-        let asked = ["pointer false", "picture", "pointer true", "picture"];
+        let asked = ["picture", "pointer true", "picture"];
         assert_eq!(second.asked, asked);
     }
 

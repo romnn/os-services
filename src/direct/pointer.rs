@@ -107,6 +107,17 @@ impl Session {
 }
 
 impl Look {
+    /// The look of a pointer with this image. Programs also hide it with one that has
+    /// nothing to see.
+    pub fn of(shape: Shape) -> Self {
+        let is_clear = shape.pixels.chunks_exact(4).all(|pixel| pixel[3] == 0);
+        if is_clear {
+            Self::Hidden
+        } else {
+            Self::Shape(shape)
+        }
+    }
+
     fn message(&self) -> Value {
         match self {
             Self::Hidden => json!({"hidden": true}),
@@ -185,6 +196,18 @@ mod tests {
         let frame = reader.next_frame(&mut pixels).unwrap();
         assert_eq!((frame.width, frame.height), (3, 1));
         assert_eq!(pixels, [255, 0, 0, 255, 255, 0, 0, 128, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_pointer_with_nothing_to_see_is_hidden() {
+        let with = |alpha| Shape {
+            width: 2,
+            height: 1,
+            hot_spot: (0, 0),
+            pixels: vec![0, 0, 0, 0, 0, 0, 0, alpha],
+        };
+        assert_eq!(Look::of(with(0)), Look::Hidden);
+        assert_eq!(Look::of(with(1)), Look::Shape(with(1)));
     }
 
     #[test]
