@@ -6,6 +6,18 @@
     windows_subsystem = "windows"
 )]
 
+/// Stands in for the macro of the standard library in all modules below. That one
+/// panics when it cannot write, as to the log of a service on a full disk. The unit
+/// tests keep it, because their runner shows its messages only for a failed test.
+#[cfg(not(test))]
+macro_rules! eprintln {
+    ($($message:tt)*) => {{
+        use std::io::Write as _;
+        // There is no other place to say that a message is lost.
+        let _ = writeln!(std::io::stderr(), $($message)*);
+    }};
+}
+
 mod approval;
 mod direct;
 #[cfg(target_os = "macos")]
