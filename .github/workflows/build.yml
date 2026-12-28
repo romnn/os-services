@@ -28,7 +28,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       # Only the dependency stage is cached: FFmpeg, the compiled crates and
       # libdrmtap. It changes with the files that the Dockerfile copies into
@@ -71,7 +71,7 @@ jobs:
     env:
       VCPKG_BINARY_SOURCES: 'clear;files,C:\vcpkg-cache,readwrite'
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # vcpkg rebuilds a library when the compiler changes, so the key names
       # the runner image too: a new image saves a new cache.
       - id: image
@@ -79,7 +79,7 @@ jobs:
         run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
       # Without the binary cache, vcpkg builds FFmpeg from source.
       - id: vcpkg-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: C:\vcpkg-cache
           key: vcpkg-windows-${{ matrix.arch }}-${{ hashFiles('vendor/vcpkg/**') }}-${{ steps.image.outputs.version }}
@@ -100,7 +100,7 @@ jobs:
         run: cargo xtask setup
       # Saved right after setup, so a later failure does not lose the build.
       - if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: C:\vcpkg-cache
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
@@ -119,7 +119,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -160,7 +160,7 @@ jobs:
     env:
       MSYS_NO_PATHCONV: 1
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -226,7 +226,7 @@ jobs:
       # code of a pull request or of another branch does not get the certificate.
       APPLE_SIGNING_IDENTITY: ${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') && vars.MACOS_CERTIFICATE_SHA1 || '' }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # vcpkg lives outside target/, which rust-cache cleans and saves.
       - id: vcpkg-paths
         run: |
@@ -238,7 +238,7 @@ jobs:
       # rebuilds a library when the compiler changes, so the key names the
       # runner image too: a new image saves a new cache.
       - id: vcpkg-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/vcpkg-cache
           key: vcpkg-macos-${{ runner.arch }}-${{ hashFiles('vendor/vcpkg/**') }}-${{ steps.vcpkg-paths.outputs.image }}
@@ -259,7 +259,7 @@ jobs:
         run: cargo xtask setup
       # Saved right after setup, so a later failure does not lose the build.
       - if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/vcpkg-cache
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
