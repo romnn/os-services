@@ -342,7 +342,7 @@ mod tests {
                     let mut server = XServer::open(Some(name)).unwrap();
                     session.control(Desktop::new(&mut server)).unwrap();
                 });
-                input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
+                input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]);
                 observer.expect("+50");
                 drop(input);
                 observer.expect("-50");

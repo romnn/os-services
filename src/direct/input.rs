@@ -33,7 +33,7 @@ use serde::Serialize;
 use std::{
     collections::BTreeSet,
     error::Error,
-    sync::{mpsc, Arc, Weak},
+    sync::{mpsc, Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -67,8 +67,10 @@ const LOOK: Duration = Duration::from_millis(250);
 /// wait for it. A compositor answers in a few milliseconds unless it hangs.
 const ANSWER_LOOK: Duration = Duration::from_millis(2);
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
-/// How many messages can wait. The desktop is stuck when there are more.
-const MOST_WAITING: usize = 64;
+/// The desktop is stuck when it has entered nothing for this long of what waits. How
+/// much waits says nothing about it: after a gap in the network, all that the viewer
+/// sent meanwhile arrives at once.
+const STUCK: Duration = Duration::from_secs(5);
 
 /// The network's end of a viewer's input. Once it is dropped, what the
 /// viewer holds is released, and what still waits is not entered.
@@ -77,13 +79,14 @@ pub struct Input {
     /// hands out what waits in it before it says that its sender is gone.
     /// This goes first when both are dropped.
     _viewer: Arc<()>,
-    orders: mpsc::SyncSender<Order>,
+    orders: mpsc::Sender<(Order, Progress)>,
     reports: mpsc::Receiver<Report>,
+    progress: Progress,
 }
 
 /// The thread's end of a viewer's input.
 pub struct Session {
-    orders: mpsc::Receiver<Order>,
+    orders: mpsc::Receiver<(Order, Progress)>,
     reports: mpsc::Sender<Report>,
     viewer: Weak<()>,
     /// Wakes the network thread that the viewer talks to.
@@ -107,6 +110,11 @@ impl Control {
 /// What the viewer can control from now on, or why that ended.
 type Report = Result<Control, String>;
 
+/// When the thread last entered something, or got something to do after it had
+/// nothing. Each order has a share of this until it is entered, or nobody is left who
+/// would do that, so the shares tell whether something waits.
+type Progress = Arc<Mutex<Instant>>;
+
 enum Order {
     /// Enter what this HID message says.
     Enter(Vec<u8>),
@@ -117,7 +125,7 @@ enum Order {
 
 impl Input {
     pub fn new(waker: Arc<Waker>) -> (Self, Session) {
-        let (sender, orders) = mpsc::sync_channel(MOST_WAITING);
+        let (sender, orders) = mpsc::channel();
         let (reporter, reports) = mpsc::channel();
         let viewer = Arc::new(());
         let session = Session {
@@ -130,35 +138,43 @@ impl Input {
             _viewer: viewer,
             orders: sender,
             reports,
+            progress: Arc::new(Mutex::new(Instant::now())),
         };
         (input, session)
     }
 
-    pub fn enter(&self, message: Vec<u8>) -> Result<(), Box<dyn Error>> {
-        self.send(Order::Enter(message))
+    pub fn enter(&self, message: Vec<u8>) {
+        self.send(Order::Enter(message));
     }
 
     /// What the viewer can control from now on, if that is new; an error once
-    /// the desktop is gone.
+    /// the desktop is gone or stuck.
     pub fn next(&self) -> Result<Option<Control>, String> {
+        if self.something_waits() && self.progress.lock().unwrap().elapsed() >= STUCK {
+            return Err("the desktop takes no input".into());
+        }
         self.reports.try_recv().ok().transpose()
     }
 
     /// The viewer sees this display from now on, or none.
-    pub fn show(&self, source: Option<Source>) -> Result<(), Box<dyn Error>> {
-        self.send(Order::Show(source))
+    pub fn show(&self, source: Option<Source>) {
+        self.send(Order::Show(source));
     }
 
-    pub fn release_all(&self) -> Result<(), Box<dyn Error>> {
-        self.send(Order::ReleaseAll)
+    pub fn release_all(&self) {
+        self.send(Order::ReleaseAll);
     }
 
-    fn send(&self, order: Order) -> Result<(), Box<dyn Error>> {
-        match self.orders.try_send(order) {
-            Err(mpsc::TrySendError::Full(_)) => Err("the desktop takes no input".into()),
-            // The desktop takes no input, and `next` tells the rest.
-            Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => Ok(()),
+    fn send(&self, order: Order) {
+        if !self.something_waits() {
+            *self.progress.lock().unwrap() = Instant::now();
         }
+        // Without the thread the desktop takes no input, and `next` tells the rest.
+        let _ = self.orders.send((order, self.progress.clone()));
+    }
+
+    fn something_waits(&self) -> bool {
+        Arc::strong_count(&self.progress) > 1
     }
 }
 
@@ -205,16 +221,19 @@ impl Session {
     fn control(&self, mut desktop: Desktop<'_>) -> Result<(), Box<dyn Error>> {
         let mut wait = Duration::ZERO;
         loop {
-            let order = self.orders.recv_timeout(wait);
+            let (order, progress) = self.orders.recv_timeout(wait).ok().unzip();
             if self.abandoned() {
                 return Ok(());
             }
             let before = desktop.mouse;
             match order {
-                Ok(Order::Enter(message)) => desktop.enter(&message)?,
-                Ok(Order::Show(source)) => desktop.show(source)?,
-                Ok(Order::ReleaseAll) => desktop.release_all()?,
-                Err(_) => {}
+                Some(Order::Enter(message)) => desktop.enter(&message)?,
+                Some(Order::Show(source)) => desktop.show(source)?,
+                Some(Order::ReleaseAll) => desktop.release_all()?,
+                None => {}
+            }
+            if let Some(progress) = progress {
+                *progress.lock().unwrap() = Instant::now();
             }
             wait = desktop.do_what_is_due()?;
             if let Some(mouse) = desktop.mouse.filter(|_| desktop.mouse != before) {
@@ -735,12 +754,12 @@ mod tests {
         let (input, session) = Input::new(waker);
         thread::scope(|scope| {
             scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
-            input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]).unwrap();
-            input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
+            input.enter(vec![KEYPRESS_REPORT, SHIFT, 1]);
+            input.enter(vec![KEYPRESS_REPORT, A, 1]);
             // It goes silent: the key goes up by itself, Shift does not.
             assert_eq!(wait_for(3, &lines), "+225 +4 -4");
-            input.show(Some(Source::numbered(1))).unwrap();
-            input.enter(pointer_report(0, 0, 1)).unwrap();
+            input.show(Some(Source::numbered(1)));
+            input.enter(pointer_report(0, 0, 1));
             assert_eq!(wait_for(3, &lines), "display 100,0 +b0");
             drop(input);
         });
@@ -752,10 +771,57 @@ mod tests {
         let (desktop, lines) = desktop();
         let (_poll, waker) = waker();
         let (input, session) = Input::new(waker);
-        input.enter(vec![KEYPRESS_REPORT, A, 1]).unwrap();
+        input.enter(vec![KEYPRESS_REPORT, A, 1]);
         drop(input);
         session.control(desktop).unwrap();
         assert_eq!(read(&lines), "");
+    }
+
+    /// As after a gap in the network.
+    #[test]
+    fn much_that_arrives_at_once_is_all_entered() {
+        const TIMES: usize = 200;
+        let (sender, lines) = mpsc::channel();
+        let (_poll, waker) = waker();
+        let (input, session) = Input::new(waker);
+        for _ in 0..TIMES {
+            input.enter(vec![KEYPRESS_REPORT, A, 1]);
+            input.enter(vec![KEYPRESS_REPORT, A, 0]);
+            assert_eq!(input.next(), Ok(None));
+        }
+        // Something still waits after them, but the desktop has moved on.
+        let _waits = input.progress.clone();
+        *input.progress.lock().unwrap() -= STUCK;
+        thread::scope(|scope| {
+            scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
+            assert_eq!(wait_for(2 * TIMES, &lines), ["+4 -4"; TIMES].join(" "));
+            assert_eq!(input.next(), Ok(None));
+            drop(input);
+        });
+    }
+
+    #[test]
+    fn a_desktop_is_stuck_when_it_enters_nothing_of_what_waits() {
+        let (_poll, waker) = waker();
+        let (input, session) = Input::new(waker);
+        let time_passes = || *input.progress.lock().unwrap() -= STUCK;
+        time_passes();
+        assert_eq!(input.next(), Ok(None));
+        // The time without anything to enter does not count.
+        input.enter(vec![KEYPRESS_REPORT, A, 1]);
+        assert_eq!(input.next(), Ok(None));
+        time_passes();
+        // What comes later does not make up for it.
+        input.enter(vec![KEYPRESS_REPORT, A, 0]);
+        let stuck = "the desktop takes no input".to_owned();
+        assert_eq!(input.next(), Err(stuck));
+
+        // Nothing waits where the viewer cannot control the desktop.
+        session.refuse(&*Box::<dyn Error>::from("not allowed"));
+        drop(session);
+        input.enter(vec![KEYPRESS_REPORT, A, 1]);
+        time_passes();
+        assert_eq!(input.next(), Ok(Some(Control::NONE)));
     }
 
     #[test]
@@ -775,8 +841,8 @@ mod tests {
         thread::scope(|scope| {
             scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
             // Nothing is said about the mouse before a display is shown.
-            input.enter(pointer_report(0, 0, 0)).unwrap();
-            input.show(Some(Source::numbered(1))).unwrap();
+            input.enter(pointer_report(0, 0, 0));
+            input.show(Some(Source::numbered(1)));
             let (keyboard, mouse) = (true, true);
             assert_eq!(next(&input), Control { keyboard, mouse });
             // The thread ends once the viewer is gone.

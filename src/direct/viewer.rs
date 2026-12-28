@@ -399,7 +399,7 @@ impl<'a> Viewer<'a> {
             }
             self.order_picture();
             let mut wait = due.saturating_duration_since(Instant::now());
-            wait = wait.min(self.shells_due_in()).min(self.watch_silence()?);
+            wait = wait.min(self.shells_due_in()).min(self.watch_silence());
             // The system's wait for the sockets rounds up to a millisecond,
             // in which a fast connection sends ten packets.
             if more_packets {
@@ -482,7 +482,7 @@ impl<'a> Viewer<'a> {
             Event::ChannelOpen(id, label) if label == "hidrpc" => self.hid = Some(id),
             Event::ChannelClose(id) if self.hid == Some(id) => {
                 self.hid = None;
-                self.release_input()?;
+                self.release_input();
             }
             Event::ChannelData(data) => self.on_message(data)?,
             Event::ChannelOpen(id, label) => {
@@ -597,7 +597,7 @@ impl<'a> Viewer<'a> {
             let answer = ChannelData { data, ..message };
             self.outgoing.push_back(Outgoing::Message(answer));
         } else if let Phase::Showing { input, .. } = &self.phase {
-            input.enter(message.data)?;
+            input.enter(message.data);
         }
         Ok(())
     }
@@ -637,23 +637,22 @@ impl<'a> Viewer<'a> {
 
     /// Releases what the viewer holds once nothing came from it for too long.
     /// Returns how long the next look can wait.
-    fn watch_silence(&mut self) -> Result<Duration, Box<dyn Error>> {
+    fn watch_silence(&mut self) -> Duration {
         let Some(heard) = self.heard else {
-            return Ok(SILENCE);
+            return SILENCE;
         };
         let left = SILENCE.saturating_sub(heard.elapsed());
         if left.is_zero() {
             self.heard = None;
-            self.release_input()?;
-            return Ok(SILENCE);
+            self.release_input();
+            return SILENCE;
         }
-        Ok(left)
+        left
     }
 
-    fn release_input(&self) -> Result<(), Box<dyn Error>> {
-        match &self.phase {
-            Phase::Showing { input, .. } => input.release_all(),
-            _ => Ok(()),
+    fn release_input(&self) {
+        if let Phase::Showing { input, .. } = &self.phase {
+            input.release_all();
         }
     }
 
@@ -935,14 +934,14 @@ impl<'a> Viewer<'a> {
                     height,
                     source,
                 }) => {
-                    input.show(Some(source))?;
+                    input.show(Some(source));
                     self.payload = self.video_payload(codec);
                     self.dark = None;
                     self.size = Some((width, height));
                     self.report_state();
                 }
                 Some(Output::Dark(dark)) => {
-                    input.show(None)?;
+                    input.show(None);
                     self.dark = Some(dark);
                     self.size = None;
                     self.report_state();
