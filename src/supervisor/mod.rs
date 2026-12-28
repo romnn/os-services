@@ -313,7 +313,12 @@ fn about_viewers(
     command: impl FnOnce() -> Result<String, String>,
 ) -> Result<(), Box<dyn Error>> {
     refuse_root(action)?;
-    show(&command()?);
+    let said = command();
+    #[cfg(windows)]
+    if let (Err(error), false) = (&said, console::is_there()) {
+        platform::tell_user(error, true);
+    }
+    show(&said?);
     Ok(())
 }
 
