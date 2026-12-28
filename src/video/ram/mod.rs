@@ -143,7 +143,8 @@ pub struct FrameMailbox {
     /// A command was queued since the worker last waited: the next wait
     /// returns at once instead of missing a wake that came before it.
     woken: AtomicBool,
-    buffers: Mutex<Vec<OwnedImage>>,
+    #[cfg(windows)]
+    buffers: Mutex<Vec<Vec<u8>>>,
     /// Capture passes that produced no frame.
     idle: AtomicU32,
     /// Jobs a newer frame displaced before the worker took them.
@@ -198,12 +199,12 @@ impl FrameMailbox {
         self.buffers.lock().unwrap().pop().unwrap_or_default()
     }
 
+    /// On macOS, the buffer is the capture's, which has it back once it is dropped.
     fn recycle(&self, buffer: Option<OwnedImage>) {
-        // On macOS the buffers are the capture's, which gets one back once it is
-        // dropped.
-        if cfg!(windows) {
-            self.buffers.lock().unwrap().extend(buffer);
-        }
+        #[cfg(windows)]
+        self.buffers.lock().unwrap().extend(buffer);
+        #[cfg(target_os = "macos")]
+        drop(buffer);
     }
 
     pub fn note_idle(&self) {

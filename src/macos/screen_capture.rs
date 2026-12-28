@@ -230,7 +230,7 @@ impl Frame {
         });
         // SAFETY: there is a picture of this size at `pixels`, or it is null.
         let buffer = unsafe { guest_capture_create(width, height, pixels) };
-        (!buffer.is_null()).then_some(Self {
+        (!buffer.is_null()).then(|| Self {
             captured: Captured { buffer },
             shown_us: None,
         })

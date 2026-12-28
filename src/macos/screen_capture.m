@@ -191,9 +191,7 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
         config.width = width;
         config.height = height;
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        // The encoder tells the viewer the same colors (encoder.c).
         config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
-        config.colorSpaceName = kCGColorSpaceSRGB;
         config.showsCursor = pointer;
         // Shorter than the frames are apart: with exactly their spacing,
         // ScreenCaptureKit holds each frame of a display that refreshes at
@@ -317,7 +315,10 @@ void *guest_capture_create(size_t width, size_t height, const uint8_t *nv12) {
         CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                             (__bridge CFDictionaryRef)shared, &pixels);
         if (pixels == NULL) return NULL;
-        CVPixelBufferLockBaseAddress(pixels, 0);
+        if (CVPixelBufferLockBaseAddress(pixels, 0) != kCVReturnSuccess) {
+            CVPixelBufferRelease(pixels);
+            return NULL;
+        }
         for (size_t plane = 0; plane < 2; plane++) {
             uint8_t *row = CVPixelBufferGetBaseAddressOfPlane(pixels, plane);
             for (size_t rows = height >> plane; rows > 0; rows--) {

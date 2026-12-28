@@ -202,9 +202,6 @@ static ipkvm_encoder *open_encoder(const char *name, int width, int height, int 
   c->color_trc = AVCOL_TRC_SMPTE170M;
 #ifdef __APPLE__
   c->pix_fmt = AV_PIX_FMT_VIDEOTOOLBOX;
-  // The capture converts to sRGB (screen_capture.m).
-  c->color_primaries = AVCOL_PRI_BT709;
-  c->color_trc = AVCOL_TRC_IEC61966_2_1;
 #endif
   c->profile = named(name, "h264") ? AV_PROFILE_H264_HIGH : AV_PROFILE_HEVC_MAIN;
   if (set_vendor_options(c, name, low_power) < 0)
