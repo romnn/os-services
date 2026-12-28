@@ -198,6 +198,12 @@ fn serve(
     terminal: bool,
     shutdown: &AtomicBool,
 ) -> Result<(), Box<dyn Error>> {
+    // This thread has the network, and the one for video raises itself too.
+    #[cfg(windows)]
+    {
+        crate::session::raise_thread_priority();
+        crate::session::raise_gpu_priority();
+    }
     let mut poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
     let packets = poll.registry().try_clone()?;

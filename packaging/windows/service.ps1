@@ -34,7 +34,9 @@ if ($env:OS_SERVICES_INSTALL -eq '1') {
     $action = New-ScheduledTaskAction -Execute $env:OS_SERVICES_EXECUTABLE -Argument $env:OS_SERVICES_ARGUMENTS
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    # Windows runs a task below the programs of the user unless it says 4, which
+    # is normal.
+    $settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -RestartCount 255 -RestartInterval (New-TimeSpan -Minutes 1) `
         -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger `
