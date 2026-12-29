@@ -83,8 +83,8 @@ With these devices a newer viewer takes over the output and microphone while it
 uses the direct connection, even when muted and regardless of `keep-speakers-on`.
 An older viewer takes them when its direct connection starts. Programs hear the
 viewer's voice when the microphone is on and silence when it is off. When the
-viewer gives the devices back, existing recordings stay silent until reopened.
-New recordings hear the local microphone if present. With `allow-sound = false` or
+viewer gives the devices back, programs hear the local microphone again at once,
+also in a recording that goes on. With `allow-sound = false` or
 `allow-microphone = false`, that direction stays local. A connection without
 audio claims neither device. The client leaves after four seconds without a claim
 renewal from a newer viewer or without contact from an older one. The server
