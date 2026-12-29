@@ -2,7 +2,17 @@
 
 use crate::direct::input::{self, key_map, Bounds, Device, Source};
 use crate::video::{display::CaptureTarget, x11};
-use std::{collections::BTreeSet, error::Error};
+use std::{
+    collections::BTreeSet,
+    error::Error,
+    io::{self, Read, Write},
+    net::Shutdown,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
+    process::{Child, Command, Stdio},
+};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -23,7 +33,13 @@ const BUTTONS: [u8; input::BUTTONS] = [1, 3, 2, 8, 9];
 /// The X buttons that turn the wheel: up, down, right and left.
 const WHEEL: [[u8; 2]; 2] = [[4, 5], [7, 6]];
 
+/// XTEST keeps a press after the connection closes. A separate process sees
+/// the socket close even when the kernel kills the service.
+pub const WATCH_INPUT: &str = "--watch-x11-input";
+
 pub struct XServer {
+    watcher: Child,
+    presses: UnixStream,
     connection: RustConnection,
     root: Window,
     /// The whole X screen, as large as it was when the viewer came.
@@ -34,19 +50,27 @@ pub struct XServer {
     bounds: Option<Bounds>,
 }
 
+fn connect(name: Option<&str>) -> Result<(RustConnection, usize), Box<dyn Error>> {
+    let (connection, screen) = x11rb::connect(name)?;
+    // A window manager can hold the server for itself while it moves a
+    // window. Input goes on all the same, or the move would never end.
+    connection.xtest_grab_control(true)?.check()?;
+    Ok((connection, screen))
+}
+
 impl XServer {
     /// Connects to the X server of this name, or else to the one that
     /// DISPLAY names.
     pub fn open(name: Option<&str>) -> Result<Self, Box<dyn Error>> {
-        let (connection, screen) = x11rb::connect(name)?;
-        // A window manager can hold the server for itself while it moves a
-        // window. Input goes on all the same, or the move would never end.
-        connection.xtest_grab_control(true)?.check()?;
+        let (connection, screen) = connect(name)?;
         let screen = &connection.setup().roots[screen];
         x11::watch_outputs(&connection, screen.root)?;
         let size = (screen.width_in_pixels, screen.height_in_pixels);
         let whole = Bounds::new((0, 0), (size.0.into(), size.1.into()));
+        let (watcher, presses) = start_watcher(name)?;
         Ok(Self {
+            watcher,
+            presses,
             root: screen.root,
             whole,
             connection,
@@ -57,9 +81,21 @@ impl XServer {
 
     /// Hands one event to the server.
     fn fake(&mut self, event: u8, detail: u8, x: i16, y: i16) -> Result<(), Box<dyn Error>> {
-        self.connection
+        // The watcher must know of a press before X does. Forget it only
+        // once X has answered, as it can discard unread requests on exit.
+        if matches!(event, KEY_PRESS_EVENT | BUTTON_PRESS_EVENT) {
+            self.presses.write_all(&[event, detail])?;
+        }
+        let sent = self
+            .connection
             .xtest_fake_input(event, detail, 0, self.root, x, y, 0)?;
-        self.connection.flush()?;
+        if matches!(event, KEY_RELEASE_EVENT | BUTTON_RELEASE_EVENT) {
+            sent.check()?;
+            self.presses.write_all(&[event, detail])?;
+        } else {
+            drop(sent);
+            self.connection.flush()?;
+        }
         self.take_events()
     }
 
@@ -85,12 +121,74 @@ impl XServer {
     }
 }
 
+fn start_watcher(name: Option<&str>) -> io::Result<(Child, UnixStream)> {
+    let (mut presses, other) = UnixStream::pair()?;
+    let mut command = Command::new("/proc/self/exe");
+    #[cfg(not(test))]
+    command.arg(WATCH_INPUT);
+    #[cfg(test)]
+    command.args(["--ignored", "x11::tests::watch_input_for_test"]);
+    if let Some(name) = name {
+        command.env("DISPLAY", name);
+    }
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::from(OwnedFd::from(other)))
+        .spawn()?;
+    drop(command);
+    // A window manager can grab the server as soon as the viewer presses a
+    // button. The watcher needs its own exempt connection by then.
+    if let Err(error) = presses.read_exact(&mut [0]) {
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok((child, presses))
+}
+
+/// Runs in the child until the service closes the socket or dies.
+pub fn watch_input() -> Result<(), Box<dyn Error>> {
+    // systemd asks the whole group to stop. Only the end of the stream
+    // tells us that no more presses can follow.
+    // SAFETY: SIG_IGN installs no handler and lasts until this child exits.
+    unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+    let mut presses = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let (connection, screen) = connect(None)?;
+    presses.write_all(&[1])?;
+    let held = read_presses(presses);
+    if !held.is_empty() {
+        release(&connection, screen, |event| held.contains(event))?;
+    }
+    Ok(())
+}
+
+fn read_presses(mut presses: UnixStream) -> BTreeSet<(u8, u8)> {
+    let mut held = BTreeSet::new();
+    let mut pair = [0; 2];
+    while presses.read_exact(&mut pair).is_ok() {
+        let [event, code] = pair;
+        match event {
+            KEY_PRESS_EVENT => held.insert((KEY_RELEASE_EVENT, code)),
+            BUTTON_PRESS_EVENT => held.insert((BUTTON_RELEASE_EVENT, code)),
+            _ => held.remove(&(event, code)),
+        };
+    }
+    held
+}
+
 /// Releases only what is still down on the XTEST devices. Each restart
 /// asks again, so even a crash halfway through leaves only the rest to do.
 /// XTEST cannot tell which program pressed a key.
 pub fn release_leftovers(name: Option<&str>) -> Result<(), Box<dyn Error>> {
-    let mut server = XServer::open(name)?;
-    let connection = &server.connection;
+    let (connection, screen) = connect(name)?;
+    release(&connection, screen, |_| true)
+}
+
+fn release(
+    connection: &RustConnection,
+    screen: usize,
+    ours: impl Fn(&(u8, u8)) -> bool,
+) -> Result<(), Box<dyn Error>> {
+    let root = connection.setup().roots[screen].root;
     connection.xinput_xi_query_version(2, 0)?.reply()?;
     let devices = connection
         .xinput_xi_query_device(xinput::Device::ALL)?
@@ -100,8 +198,10 @@ pub fn release_leftovers(name: Option<&str>) -> Result<(), Box<dyn Error>> {
         let state = connection.xinput_query_device_state(id)?.reply()?;
         Ok(state.classes.into_iter().map(|class| class.data))
     })?;
-    for (event, code) in releases {
-        server.fake(event, code, 0, 0)?;
+    for (event, code) in releases.into_iter().filter(ours) {
+        connection
+            .xtest_fake_input(event, code, 0, root, 0, 0, 0)?
+            .check()?;
     }
     Ok(())
 }
@@ -158,6 +258,8 @@ impl Drop for XServer {
         // A server that sees the connection end does not read what is left
         // in it, so this waits for an answer.
         let _ = self.connection.sync();
+        let _ = self.presses.shutdown(Shutdown::Write);
+        let _ = self.watcher.wait();
     }
 }
 
@@ -506,20 +608,55 @@ mod tests {
         assert!(restart(0).is_empty());
     }
 
-    /// The input connection ends without the viewer's usual releases. The
-    /// next service releases everything once, even a button beyond the first
-    /// five that the core pointer reports.
+    #[test]
+    #[ignore = "the watcher process for the X server test"]
+    fn watch_input_for_test() {
+        let name = std::env::var("IPKVM_TEST_DISPLAY").unwrap();
+        assert_eq!(std::env::var("DISPLAY").unwrap(), name);
+        watch_input().unwrap();
+    }
+
+    #[test]
+    fn the_socket_closes_with_a_key_and_a_button_still_down() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        for pair in [
+            [KEY_PRESS_EVENT, 9],
+            [BUTTON_PRESS_EVENT, 9],
+            [KEY_RELEASE_EVENT, 9],
+            [KEY_PRESS_EVENT, 50],
+            [BUTTON_PRESS_EVENT, 4],
+            [BUTTON_RELEASE_EVENT, 4],
+        ] {
+            writer.write_all(&pair).unwrap();
+        }
+        drop(writer);
+        assert_eq!(
+            read_presses(reader),
+            BTreeSet::from([(KEY_RELEASE_EVENT, 50), (BUTTON_RELEASE_EVENT, 9)])
+        );
+    }
+
+    /// The input connection ends without the viewer's usual releases. Even
+    /// a button beyond the first five comes up before the next start.
     fn check_crash(observer: &Observer, name: &str) {
+        // Another XTEST client holds Control throughout the crash.
+        let mut other = XServer::open(Some(name)).unwrap();
+        other.key(0xE0, true).unwrap();
+        observer.expect("+37");
         let mut server = XServer::open(Some(name)).unwrap();
+        observer.connection.grab_server().unwrap().check().unwrap();
         server.key(SHIFT, true).unwrap();
         server.key(A, true).unwrap();
         server.button(0, true).unwrap();
         server.button(4, true).unwrap();
         observer.expect("+50 +38 +b1 +b9");
-        drop(server);
-        observer.expect("");
-        release_leftovers(Some(name)).unwrap();
+        server.presses.shutdown(Shutdown::Write).unwrap();
         observer.expect("-38 -50 -b1 -b9");
+        drop(server);
+        other.key(0xE0, false).unwrap();
+        observer.expect("-37");
+        let ungrab = observer.connection.ungrab_server().unwrap();
+        ungrab.check().unwrap();
         release_leftovers(Some(name)).unwrap();
         observer.expect("");
     }

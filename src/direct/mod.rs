@@ -62,6 +62,8 @@ mod viewer;
 #[cfg(windows)]
 use crate::supervisor::Service;
 use access::{Look, Place};
+#[cfg(target_os = "linux")]
+pub use input::{watch_input, WATCH_INPUT};
 use jetkvm_desktop_pairing::{KeyPair, Name};
 use mio::{
     net::{TcpListener, UdpSocket},
