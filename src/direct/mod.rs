@@ -15,7 +15,8 @@
 //! (`pointer`). On Linux one asks the desktop to stay awake (`awake`). When
 //! the viewer asks, a thread measures CPU usage (`load`). Each shell of the
 //! viewer (`shells`) has threads of its own, and each connection has one
-//! until it is a viewer's (`newcomer`).
+//! until it is a viewer's (`newcomer`). At the sign-in screen only the network,
+//! video, input and pairing watch run.
 
 mod access;
 #[cfg(target_os = "linux")]
@@ -29,7 +30,7 @@ mod files;
 mod input;
 mod load;
 #[cfg(target_os = "linux")]
-mod logind;
+pub mod logind;
 mod microphone;
 mod newcomer;
 pub mod pairing;
@@ -76,7 +77,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use viewer::{Threads, Viewer};
+use viewer::{Desktop, Threads, Viewer};
 
 /// The port without a port in the arguments. Viewers look for the service here.
 const PORT: u16 = 8080;
@@ -90,6 +91,39 @@ const MOST_NEWCOMERS: usize = 8;
 /// The longest that a thread waits before it looks for a shutdown.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 
+/// What a run of the service is for, from its start to its end: it starts anew when
+/// this changes. So one run never has to notice that a desktop came or went, and
+/// keeps nothing of the one before.
+///
+/// Only desktop runs can accept pairing codes and start the threads in
+/// [`Desktop`]. A run that starts at boot keeps the seat file that was
+/// checked against logind's live sessions. A change stops input and capture
+/// before the next check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// An ordinary service, started with the desktop.
+    Ordinary,
+    /// The service that starts with the computer, on its user's active desktop.
+    #[cfg(target_os = "linux")]
+    SignedIn(String),
+    /// The sign-in screen, even if a desktop is still running behind it.
+    /// No screen is available while another user is signed in.
+    #[cfg(any(target_os = "linux", test))]
+    SignIn(Option<String>),
+}
+
+impl Stage {
+    pub(crate) fn has_desktop(&self) -> bool {
+        match self {
+            Self::Ordinary => true,
+            #[cfg(target_os = "linux")]
+            Self::SignedIn(_) => true,
+            #[cfg(any(target_os = "linux", test))]
+            Self::SignIn(_) => false,
+        }
+    }
+}
+
 const WAKE: Token = Token(0);
 const PACKETS: Token = Token(1);
 const SIGNALS: Token = Token(2);
@@ -101,6 +135,20 @@ const CALLERS: Token = Token(3);
 /// desktop, which can be before the networks, and each of them can go, come back or
 /// change the address at any time.
 pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
+    run_until(address, Stage::Ordinary, || false)
+}
+
+/// Does the same for one stage of the computer, until that `is_over`.
+#[cfg(target_os = "linux")]
+pub fn run_stage(stage: Stage, is_over: impl Fn() -> bool + Sync) -> Result<(), Box<dyn Error>> {
+    run_until(None, stage, is_over)
+}
+
+fn run_until(
+    address: Option<SocketAddr>,
+    stage: Stage,
+    is_over: impl Fn() -> bool + Sync,
+) -> Result<(), Box<dyn Error>> {
     if let Some(ip) = address.map(|address| address.ip()) {
         if !access::may_listen_on(ip) {
             return Err(format!("{ip} is not this computer's address in a tailnet").into());
@@ -108,7 +156,7 @@ pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
     }
     let store = Store::of_user()?;
     let settings = Settings::of_user();
-    if settings.allow_terminal {
+    if settings.allow_terminal && stage.has_desktop() {
         eprintln!("direct: viewers can open a shell");
     }
     #[cfg(target_os = "macos")]
@@ -120,26 +168,34 @@ pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
     ctrlc::set_handler(move || asked.store(true, Ordering::Relaxed))?;
     #[cfg(windows)]
     crate::supervisor::windows::watch_stop_requests(Service::Direct, &shutdown);
-    let Some(house) = try_until(&shutdown, || House::open(&store)) else {
+    let done = || shutdown.load(Ordering::Relaxed) || is_over();
+    let Some(house) = try_until(done, || House::open(&store, stage.clone())) else {
         return Ok(());
     };
     let port = address.map_or(PORT, |address| address.port());
-    let look = || match address {
-        Some(address) => access::look_at(address.ip()),
-        None => access::look(settings.reachable_from_local_network),
+    // Asked for as often as the networks are looked at.
+    let look = || {
+        if is_over() {
+            shutdown.store(true, Ordering::Relaxed);
+            return Ok(Look::default());
+        }
+        match address {
+            Some(address) => access::look_at(address.ip()),
+            None => access::look(settings.reachable_from_local_network),
+        }
     };
     let house = Arc::new(house);
     serve(look, port, &house, &settings, &shutdown)
 }
 
 /// Tries again and again until it works, and says each reason once. None after
-/// `shutdown`.
+/// the run ends.
 fn try_until<T>(
-    shutdown: &AtomicBool,
+    done: impl Fn() -> bool,
     mut attempt: impl FnMut() -> Result<T, Box<dyn Error>>,
 ) -> Option<T> {
     let mut told = String::new();
-    while !shutdown.load(Ordering::Relaxed) {
+    while !done() {
         match attempt() {
             Ok(done) => return Some(done),
             Err(error) => {
@@ -157,16 +213,16 @@ fn try_until<T>(
 
 /// What all doors have in common: who this computer is, and whom it lets in.
 struct House {
+    stage: Stage,
     key: Arc<KeyPair>,
     name: Name,
     store: Store,
-    codes: Codes,
-    /// Tells the commands that the service runs.
-    _runs: std::fs::File,
+    /// The file tells `--pair` that a service can take a code.
+    pairing: Option<(Codes, std::fs::File)>,
 }
 
 impl House {
-    fn open(store: &Store) -> Result<Self, Box<dyn Error>> {
+    fn open(store: &Store, stage: Stage) -> Result<Self, Box<dyn Error>> {
         // On some systems, the name goes on with that of the network.
         let name = gethostname::gethostname();
         let name = name.to_string_lossy();
@@ -176,15 +232,19 @@ impl House {
             name: Name::new(name)
                 .map_err(|error| format!("this computer has no usable name: {error}"))?,
             store: store.clone(),
-            codes: Codes::default(),
-            _runs: store.say_that_the_service_runs()?,
+            pairing: if stage.has_desktop() {
+                Some((Codes::default(), store.say_that_the_service_runs()?))
+            } else {
+                None
+            },
+            stage,
         })
     }
 
     /// One whose files are all in this folder, for a test.
     #[cfg(test)]
     fn in_folder(folder: &std::path::Path) -> Self {
-        Self::open(&Store::in_folder(folder)).unwrap()
+        Self::open(&Store::in_folder(folder), Stage::Ordinary).unwrap()
     }
 }
 
@@ -241,8 +301,6 @@ fn serve(
     // with it the last capture.
     let (streams, wanted) = mpsc::channel();
     let (inputs, sessions) = mpsc::channel();
-    let (clipboards, shared) = mpsc::channel();
-    let (files, received) = mpsc::channel();
     let (seats, taken) = mpsc::channel();
     let mut doors = Doors {
         port,
@@ -255,35 +313,55 @@ fn serve(
     };
     thread::scope(|scope| {
         scope.spawn(move || doors.keep(look, shutdown));
-        scope.spawn(|| video::run(wanted, &waker));
+        scope.spawn(|| video::run(wanted, &house.stage, &waker));
+        #[cfg(target_os = "linux")]
+        scope.spawn(|| input::run(sessions, &house.stage));
+        #[cfg(not(target_os = "linux"))]
         scope.spawn(|| input::run(sessions));
-        scope.spawn(|| clipboard::run(shared, &waker));
-        let copies = settings.allow_file_copy.then(|| {
-            let (copies, requests) = mpsc::sync_channel(1);
-            scope.spawn(|| copied::run(requests, &waker));
-            copies
-        });
-        scope.spawn(|| files::run(received, &waker));
         scope.spawn(|| watch::run(taken, &house.store, &waker));
         let threads = Threads {
-            #[cfg(target_os = "linux")]
-            awake: awake::start(scope),
             streams,
             inputs,
-            clipboards,
-            copies,
-            files,
             seats,
-            displays: displays::start(scope, &waker),
-            sounds: sound::start(scope, &waker, settings.keep_speakers_on),
-            microphones: microphone::start(scope, &waker),
-            pointers: pointer::start(scope, &waker),
-            terminal: settings.allow_terminal,
+            desktop: house
+                .stage
+                .has_desktop()
+                .then(|| Desktop::start(scope, &waker, settings)),
             waker: waker.clone(),
         };
         serve_viewers(&mut poll, &arrivals, &threads, shutdown);
     });
     Ok(())
+}
+
+impl Desktop {
+    fn start<'scope>(
+        scope: &'scope thread::Scope<'scope, '_>,
+        waker: &'scope Arc<Waker>,
+        settings: &Settings,
+    ) -> Self {
+        let (clipboards, shared) = mpsc::channel();
+        let (files, received) = mpsc::channel();
+        scope.spawn(|| clipboard::run(shared, waker));
+        scope.spawn(|| files::run(received, waker));
+        let copies = settings.allow_file_copy.then(|| {
+            let (copies, requests) = mpsc::sync_channel(1);
+            scope.spawn(|| copied::run(requests, waker));
+            copies
+        });
+        Self {
+            #[cfg(target_os = "linux")]
+            awake: awake::start(scope),
+            clipboards,
+            copies,
+            displays: displays::start(scope, waker),
+            files,
+            sounds: sound::start(scope, waker, settings.keep_speakers_on),
+            microphones: microphone::start(scope, waker),
+            pointers: pointer::start(scope, waker),
+            terminal: settings.allow_terminal,
+        }
+    }
 }
 
 fn serve_viewers(

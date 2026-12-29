@@ -44,13 +44,18 @@ fn cards() -> Vec<String> {
 }
 
 impl Display {
-    /// The displays of all cards, and why those of a card are missing.
-    pub fn all() -> (Vec<Self>, Option<KmsFailure>) {
+    /// The displays of all cards, and why those of a card are missing. It opens only
+    /// those cards that `may_open` allows.
+    pub fn all(mut may_open: impl FnMut(&str) -> bool) -> (Vec<Self>, Option<KmsFailure>) {
         let mut displays = Vec::new();
         let cards = cards();
         let mut failure = cards.is_empty().then_some(KmsFailure::DeviceUnavailable);
         for name in cards {
-            let device = CString::new(format!("/dev/dri/{name}")).unwrap();
+            let device = format!("/dev/dri/{name}");
+            if !may_open(&device) {
+                continue;
+            }
+            let device = CString::new(device).unwrap();
             let mut outputs = [RawDisplay::default(); 64];
             let count = unsafe {
                 kms_list_displays(device.as_ptr(), outputs.as_mut_ptr(), outputs.len() as i32)

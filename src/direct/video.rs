@@ -21,6 +21,7 @@ use macos as platform;
 #[cfg(windows)]
 use windows as platform;
 
+use super::Stage;
 use crate::protocol::VideoCodec;
 use crate::video::display::Display;
 use crate::video::FIRST_FRAME_TIMEOUT;
@@ -258,11 +259,11 @@ impl Video {
 
 /// Serves the streams one after the other. `waker` tells the network of
 /// what there is for the viewer, and of the end of a stream.
-pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
+pub fn run(streams: mpsc::Receiver<Stream>, stage: &Stage, waker: &Waker) {
     #[cfg(windows)]
     crate::session::raise_thread_priority();
     for mut stream in streams {
-        if let Err(error) = stream.serve(waker) {
+        if let Err(error) = stream.serve(stage, waker) {
             let _ = stream.output.send(Err(error));
             let _ = waker.wake();
         }
@@ -312,7 +313,7 @@ impl Stream {
     /// Captures the display until the viewer is gone. While none shows a
     /// picture it waits for one, since the viewer can wake it. An error when
     /// there will be no picture.
-    fn serve(&mut self, waker: &Waker) -> Result<(), String> {
+    fn serve(&mut self, _stage: &Stage, waker: &Waker) -> Result<(), String> {
         let Ok(mut order) = self.orders.recv() else {
             return Ok(());
         };
@@ -333,7 +334,7 @@ impl Stream {
                 self.open(order, &mut feed)
             };
             #[cfg(not(target_os = "macos"))]
-            let opened = self.open(order);
+            let opened = self.open(order, _stage);
             let captured = match opened {
                 Ok(Some((mut capture, began))) => {
                     deadline = deadline.or_else(due);
@@ -384,8 +385,20 @@ impl Stream {
     /// and prepares the announcement for its first picture.
     /// None when the viewer is gone.
     #[cfg(not(target_os = "macos"))]
-    fn open(&mut self, order: Order) -> Result<Option<(impl Capture, Began)>, Failure> {
-        let opened = self.first_codec(|codec| platform::open(codec, order, &self.choice.target))?;
+    fn open(
+        &mut self,
+        order: Order,
+        _stage: &Stage,
+    ) -> Result<Option<(impl Capture, Began)>, Failure> {
+        let opened = self.first_codec(|codec| {
+            platform::open(
+                codec,
+                order,
+                &self.choice.target,
+                #[cfg(target_os = "linux")]
+                _stage.clone(),
+            )
+        })?;
         Ok(opened.map(|(codec, (display, capture))| {
             let id = display.monitor_id();
             if matches!(&self.choice.target, Target::Wanted(wanted) if Some(wanted) != id.as_ref())

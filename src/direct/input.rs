@@ -354,14 +354,17 @@ impl Input {
 
 /// Serves the sessions one after the other, each with a device of its own.
 #[cfg(not(windows))]
-pub fn run(sessions: mpsc::Receiver<Session>) {
+pub fn run(sessions: mpsc::Receiver<Session>, #[cfg(target_os = "linux")] stage: &super::Stage) {
     #[cfg(target_os = "linux")]
-    platform::release_leftovers();
+    platform::release_leftovers(stage);
     for session in sessions {
         if session.abandoned() {
             continue;
         }
-        match platform::open() {
+        match platform::open(
+            #[cfg(target_os = "linux")]
+            stage.clone(),
+        ) {
             Ok(mut device) => session.serve(&mut *device),
             Err(error) => session.refuse(&*error),
         }
@@ -1195,6 +1198,38 @@ mod tests {
             assert_eq!(wait_for(8, &lines), entered);
             drop(input);
         });
+    }
+
+    /// At sign-in, a new capture replaces the mapping under a held button.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_capture_of_the_same_display_keeps_a_drag_at_sign_in() {
+        let folder = tempfile::tempdir().unwrap();
+        let (panel, capture, _) = Source::sign_in_panel(folder.path());
+        let (mut desktop, lines, screen) = desktop_and_screen();
+        screen.lock().unwrap().place = panel.sign_in_bounds();
+        desktop.show(Some(first(panel.clone()))).unwrap();
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        assert_eq!(read(&lines), "display 100,0 +b0");
+
+        drop(capture);
+        screen.lock().unwrap().place = panel.sign_in_bounds();
+        let (again, _capture, _) = Source::sign_in_panel(folder.path());
+        desktop.show(Some(first(again.clone()))).unwrap();
+        // The device gets the new mapping without a button release.
+        assert_eq!(read(&lines), "display");
+        let control = |mouse| {
+            Some(Control {
+                keyboard: true,
+                mouse,
+                fine_wheel: mouse,
+            })
+        };
+        assert_eq!(desktop.control(), control(false));
+        screen.lock().unwrap().place = again.sign_in_bounds();
+        desktop.enter(&pointer_report(LAST, 0, 0)).unwrap();
+        assert_eq!(desktop.control(), control(true));
+        assert_eq!(read(&lines), "299,0 -b0");
     }
 
     #[test]

@@ -51,11 +51,11 @@ const INSTALLED_HELPER_VERSION: &str = "/usr/local/libexec/drmtap-helper.version
 const HELPER_VERSION: u32 = 4;
 /// A file capability applies to everyone who can execute the file, so the
 /// mode and group are what keep other local accounts from reading the screen.
-const CAPTURE_GROUP: &str = "ipkvm-capture";
+pub const CAPTURE_GROUP: &str = "ipkvm-capture";
 /// Who may enter input, which every program of such a user then can. Not
 /// everyone who captures the screen needs that: a KVM has a keyboard and a
 /// mouse of its own.
-const INPUT_GROUP: &str = "ipkvm-input";
+pub const INPUT_GROUP: &str = "ipkvm-input";
 /// The library directory of the AppImage's files, relative to the program.
 const BUNDLE_DIR: &str = "../lib/ipkvm-os-services";
 
@@ -79,7 +79,7 @@ pub fn install_usb_access() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn install_rule(path: &str, rule: &str) -> Result<(), Box<dyn Error>> {
+pub fn install_rule(path: &str, rule: &str) -> Result<(), Box<dyn Error>> {
     std::fs::write(path, rule).map_err(|error| format!("could not write {path}: {error}"))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
         .map_err(|error| format!("could not set permissions on {path}: {error}"))?;
@@ -298,7 +298,7 @@ pub fn announce_bundled_paths() {
     }
 }
 
-fn require_root() -> Result<(), &'static str> {
+pub fn require_root() -> Result<(), &'static str> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("administrator privileges are required");
     }
