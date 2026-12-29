@@ -1,0 +1,75 @@
+# Compares the encryption for the pictures of a direct connection on GitHub's
+# computers. For a trial branch only.
+name: Encryption trial
+
+on:
+  push:
+    branches:
+      - trial/encryption-on-windows
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: trial/encryption
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux on ARM can also leave out the processor's instructions for AES.
+        runner: [windows-2025, windows-11-arm, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      # Without nasm, openssl-src would build without assembly and not fail.
+      OPENSSL_RUST_USE_NASM: ${{ matrix.runner == 'windows-2025' && '1' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Build
+        run: cargo build --release --locked
+      # Each run starts anew, with keys, memory and perhaps a core of its own.
+      - name: Measure
+        run: |
+          {
+            echo "## ${{ matrix.runner }}"
+            echo '```'
+            if [ "$RUNNER_OS" = Windows ]; then
+              powershell -NoProfile -Command '(Get-CimInstance Win32_Processor).Name; [Environment]::OSVersion.VersionString'
+            else
+              lscpu | grep -E 'Model name|Flags'
+            fi
+            for run in 1 2 3; do
+              echo "=== run $run"
+              target/release/encryption-trial 60
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # 1 is NEON alone, as in the Cortex-A72 of a Raspberry Pi 4. It counts for
+      # OpenSSL, so only those lines say something.
+      - name: Measure without the processor's instructions for AES
+        if: runner.os == 'Linux'
+        run: |
+          {
+            echo '```'
+            for instructions in all none; do
+              if [ "$instructions" = none ]; then export OPENSSL_armcap=1; fi
+              echo "=== openssl, instructions for encryption: $instructions"
+              for cipher in aes-128-gcm aes-128-ctr sha1 chacha20-poly1305; do
+                openssl speed -seconds 2 -bytes 1088 -evp "$cipher" 2>&1 | tail -1
+              done
+              target/release/encryption-trial 30 | grep -E '^[a-z]|openssl '
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

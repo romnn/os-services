@@ -1,0 +1,33 @@
+# Compares the encryption that str0m can use. For a trial branch only.
+[package]
+name = "encryption-trial"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not a part of the service's workspace.
+[workspace]
+
+[dependencies]
+str0m = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351", default-features = false }
+str0m-aws-lc-rs = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351" }
+
+# On Windows on ARM, openssl-src builds OpenSSL without assembly, and so without
+# the processor's instructions for AES.
+[target.'cfg(not(all(windows, target_arch = "aarch64")))'.dependencies]
+str0m-openssl = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351", features = ["vendored"] }
+
+[target.'cfg(windows)'.dependencies]
+str0m-wincrypto = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351" }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[patch.crates-io]
+dimpl = { git = "https://github.com/romnn/dimpl", rev = "8527a98032b76c3ccc6f455bc5256162b44d32a0" }
+
+# As the service.
+[profile.release]
+lto = true
+codegen-units = 1
