@@ -5,6 +5,7 @@
 pub mod driver;
 
 use super::{Voice, BLOCK};
+use crate::macos::sound_tap::SoundTap;
 use core_foundation::{
     base::TCFType,
     string::{CFString, CFStringRef},
@@ -25,6 +26,7 @@ use std::{
     path::Path,
     ptr::{self, NonNull},
     slice,
+    sync::atomic::Ordering,
     thread::{self, Thread},
     time::{Duration, Instant},
 };
@@ -37,6 +39,18 @@ const OUTPUT: &str = "com.jetkvm.os-services.voice";
 const VERSION: &str = "1";
 /// The longest that the driver takes nothing, also right after it was started.
 const PATIENCE: Duration = Duration::from_millis(500);
+
+const SWITCHED: &str = "Your desktop is no longer on the screen of that Mac";
+
+impl Voice {
+    pub(super) fn check_screen(&self) -> Result<(), &'static str> {
+        if !self.lost_screen.load(Ordering::Relaxed) && SoundTap::is_the_users() {
+            return Ok(());
+        }
+        self.lost_screen.store(true, Ordering::Relaxed);
+        Err(SWITCHED)
+    }
+}
 
 /// What someone has to do before programs can hear a viewer, if anything. This
 /// asks nothing of the sound system, which may just be starting.
@@ -154,9 +168,26 @@ struct Feed {
     writer: Thread,
 }
 
+impl Feed {
+    fn fill(&mut self, samples: &mut [f32]) {
+        // Drain the queue even when the viewer turns the microphone off,
+        // so the writer wakes up and closes the device.
+        samples.fill_with(|| self.voice.pop().unwrap_or(0.0));
+        // Looking up the session can block. The writer tells this callback
+        // once the user loses the screen, even if the user switches back.
+        if !self.lifetime.is_on()
+            || self.lifetime.lost_screen.load(Ordering::Relaxed)
+            || self.voice.is_abandoned()
+        {
+            samples.fill(0.0);
+        }
+    }
+}
+
 impl Output {
     /// Only the thread that opened it can wait for it.
     pub fn open(voice: &Voice) -> Result<Self, Box<dyn Error>> {
+        voice.check_screen()?;
         let device = output()?.ok_or_else(|| {
             missing().unwrap_or("That Mac has not loaded the microphone, which a restart may solve")
         })?;
@@ -185,6 +216,7 @@ impl Output {
         })?;
         expect_ours(device)?;
         voice.still_wanted()?;
+        voice.check_screen()?;
         // SAFETY: the procedure is the one of this device.
         check(unsafe { AudioDeviceStart(device, output.procedure) })?;
         Ok(output)
@@ -255,8 +287,36 @@ unsafe extern "C-unwind" fn take(
     // SAFETY: programs give a driver samples of 32-bit floating point, whatever it has
     // itself, and the one of the driver has one channel.
     let samples = unsafe { slice::from_raw_parts_mut(buffer.mData.cast::<f32>(), length) };
-    let is_on = feed.lifetime.is_on() && !feed.voice.is_abandoned();
-    samples.fill_with(|| feed.voice.pop().ok().filter(|_| is_on).unwrap_or(0.0));
+    feed.fill(samples);
     feed.writer.unpark();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::direct::microphone::Microphone;
+
+    #[test]
+    fn switching_users_silences_even_the_samples_waiting_for_the_driver() {
+        let (mut microphone, session) = Microphone::new();
+        microphone.turn(true, true, 1.into());
+        let lifetime = session.requests.recv().unwrap().voice.unwrap();
+        let (mut writer, voice) = rtrb::RingBuffer::new(2);
+        let mut feed = Feed {
+            voice,
+            lifetime: lifetime.clone(),
+            writer: thread::current(),
+        };
+        writer.push(0.25).unwrap();
+        writer.push(0.5).unwrap();
+        let mut samples = [0.0];
+        feed.fill(&mut samples);
+        assert_eq!(samples, [0.25]);
+
+        lifetime.lost_screen.store(true, Ordering::Relaxed);
+        feed.fill(&mut samples);
+        assert_eq!(samples, [0.0]);
+        assert_eq!(lifetime.check_screen(), Err(SWITCHED));
+    }
 }
