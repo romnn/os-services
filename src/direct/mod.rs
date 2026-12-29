@@ -37,6 +37,8 @@ pub mod permissions;
 )]
 mod pointer;
 #[cfg(target_os = "linux")]
+mod power;
+#[cfg(target_os = "linux")]
 mod pulse;
 #[cfg(windows)]
 mod screen;

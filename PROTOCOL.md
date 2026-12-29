@@ -841,3 +841,26 @@ A picture of the screen with its controls, while the sender sends the video:
 → sender  accessibility.get  { request_id=8, picture 1280x720, max_elements=500 }
 → KVM     accessibility.tree { request_id=8, status=0, more=0 }
 ```
+
+## Power over a direct connection
+
+This extension belongs to the authenticated WebRTC connection between a viewer and OS Services.
+It changes no USB service, flag or version above.
+
+On Linux, when the desktop user allows a terminal, OS Services includes `guestPower` in
+`videoInputState` and the result of `getVideoState`.
+The value is an object with `mac` equal to the six bytes of the local network interface as an
+array of numbers, or `null` without such an address, including over Tailscale.
+An older viewer ignores the extra member.
+Its absence in a complete report withdraws the offer, even when `guestCreditTerminal` is true.
+
+After confirmation the viewer sends one JSON-RPC call on `rpc`, with method `guestPower` and
+`params` of the form `{"action":"restart"}`.
+The actions are `restart`, `sleep` and `shutdown`.
+Only a viewer in the active session with the offer can use the method.
+An unavailable method returns -32601, invalid parameters -32602, and a busy or failed request -32000.
+A null result means the system accepted the request.
+The connection may end before the reply, so the viewer never repeats the call on reconnect.
+
+Wake uses no call.
+After a local connection ends the viewer can broadcast a Wake-on-LAN packet on that network.
