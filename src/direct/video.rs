@@ -176,8 +176,8 @@ pub(super) struct Choice {
 pub(super) enum Target {
     #[default]
     Automatic,
-    /// X11 keeps the same output when the desktop is rearranged, even if
-    /// another monitor becomes primary.
+    /// Until the viewer chooses, X11 keeps the same output when the desktop
+    /// is rearranged, even if another monitor becomes primary.
     #[cfg(target_os = "linux")]
     LastX11(String),
     Wanted(String),
@@ -505,7 +505,9 @@ impl Stream {
                 }
                 self.told = None;
                 #[cfg(target_os = "linux")]
-                if let crate::video::display::CaptureTarget::X11 { .. } = _first.source.target {
+                if let (None, crate::video::display::CaptureTarget::X11 { .. }) =
+                    (self.choice.number, &_first.source.target)
+                {
                     self.choice.target = Target::LastX11(_first.source.name.clone());
                 }
             }
@@ -795,6 +797,7 @@ mod tests {
                 let deadline = Some(Instant::now() + FIRST_FRAME_TIMEOUT);
                 let filled = stream.fill(&mut order, first, first_began(), deadline, &waker);
                 assert_eq!(filled, Ok(Filled::UntilCaptureEnded));
+                assert_eq!(stream.choice.target, Target::Wanted("studio".into()));
                 let (kbps, keyframe) = (20_000, false);
                 let expected = Order {
                     kbps,
@@ -806,6 +809,9 @@ mod tests {
                 assert_eq!(filled, Ok(Filled::ViewerLeft));
             });
             assert!(get_picture(&mut video, &mut poll, 7_000, false).is_some());
+            // The first picture prompts another list of displays. The same
+            // choice must leave the capture running.
+            video.choose(1, Some("studio"));
             assert!(get_picture(&mut video, &mut poll, 28_000, true).is_none());
             assert!(get_picture(&mut video, &mut poll, 28_000, false).is_none());
             assert!(get_picture(&mut video, &mut poll, 20_000, false).is_some());

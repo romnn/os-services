@@ -148,22 +148,14 @@ impl Displays {
     }
 }
 
-/// X11 has no display chooser yet.
-pub fn start<'a>(
-    scope: &'a std::thread::Scope<'a, '_>,
-    waker: &'a Waker,
-) -> Option<mpsc::Sender<Session>> {
-    #[cfg(target_os = "linux")]
-    if crate::services::accessibility::on_x11() {
-        return None;
-    }
+pub fn start<'a>(scope: &'a std::thread::Scope<'a, '_>, waker: &'a Waker) -> mpsc::Sender<Session> {
     let (sessions, choosers) = mpsc::channel::<Session>();
     scope.spawn(move || {
         for session in choosers {
             session.serve(waker);
         }
     });
-    Some(sessions)
+    sessions
 }
 
 impl Session {
@@ -182,8 +174,17 @@ impl Session {
 
 /// The displays that have a picture of their own.
 fn list() -> io::Result<Vec<Listed>> {
-    let displays = Display::all()?.into_iter();
-    let shown = displays.filter(Display::is_online);
+    #[cfg(target_os = "linux")]
+    let displays = {
+        let (displays, failure) = Display::on_desktop(|_| true);
+        if let Some(error) = failure.filter(|_| displays.is_empty()) {
+            return Err(io::Error::other(error));
+        }
+        displays
+    };
+    #[cfg(not(target_os = "linux"))]
+    let displays = Display::all()?;
+    let shown = displays.into_iter().filter(Display::is_online);
     #[cfg(target_os = "macos")]
     let shown = shown.filter(|display| !display.is_mirror());
     let listed = shown.filter_map(|display| {
