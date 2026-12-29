@@ -3,23 +3,35 @@
 //! as they are. A thread of its own looks, as a look can take longer than a picture
 //! may.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod absent;
+#[cfg(any(windows, test))]
+mod inverting;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(not(target_os = "linux"))]
+mod polled;
+#[cfg(windows)]
+mod windows;
 
-#[cfg(not(target_os = "macos"))]
-use absent as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
+#[cfg(windows)]
+use windows as platform;
+
+#[cfg(target_os = "linux")]
+use absent as watch;
+#[cfg(not(target_os = "linux"))]
+use polled as watch;
 
 use super::viewer::LARGEST_MESSAGE;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-/// Starts the thread. None on a system whose pictures always have the pointer, and
-/// then no viewer can ask for anything else.
-pub use platform::start;
 use serde_json::{json, Value};
 use std::sync::{mpsc, Arc, Weak};
+
+/// Starts the thread. None on a system whose pictures always have the pointer, and
+/// then no viewer can ask for anything else.
+pub use watch::start;
 
 /// The network's end for a viewer that draws the pointer. The looks end once it is
 /// dropped.

@@ -1,4 +1,4 @@
-//! The captures of Linux and Windows draw the pointer into each picture.
+//! The captures of Linux draw the pointer into each picture.
 
 use super::Session;
 use mio::Waker;

@@ -13,13 +13,16 @@ use std::{
     ptr, slice,
 };
 use winapi::{
-    shared::windef::{HBITMAP, HCURSOR, HDC, HGDIOBJ},
+    shared::windef::{HBITMAP, HCURSOR, HDC, HGDIOBJ, POINT},
     um::{
         wingdi::{
-            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetObjectW, SelectObject,
-            BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetObjectW,
+            SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         },
-        winuser::{DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, ICONINFO},
+        winuser::{
+            DrawIconEx, GetCursorInfo, GetIconInfo, GetMonitorInfoW, MonitorFromPoint, CURSORINFO,
+            CURSOR_SHOWING, ICONINFO, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        },
     },
 };
 
@@ -154,6 +157,81 @@ impl Drop for Surface {
     }
 }
 
+/// The pointer as Windows draws it on black and on white, in rows of blue, green, red
+/// and an unused byte.
+pub struct Drawn {
+    pub width: usize,
+    pub height: usize,
+    /// The pixel that points.
+    pub hot_spot: (u32, u32),
+    pub on_black: Vec<u8>,
+    pub on_white: Vec<u8>,
+}
+
+/// The pointer now, in the size that `CursorCompositor` gives it on the display where
+/// it is. None while it is hidden.
+pub fn on_black_and_white() -> io::Result<Option<Drawn>> {
+    let info = cursor_info()?;
+    if !is_shown(&info) {
+        return Ok(None);
+    }
+    let shape = read_shape(info.hCursor)?.for_frame_height(height_at(info.ptScreenPos)?);
+    draw_on_both(shape).map(Some)
+}
+
+fn draw_on_both(shape: CursorShape) -> io::Result<Drawn> {
+    let (width, height) = (shape.width as usize, shape.height as usize);
+    let mut surface = Surface::new()?;
+    surface.resize(width, height)?;
+    let mut on = |background| {
+        surface.pixels().fill(background);
+        surface.draw_icon(0, 0, shape)?;
+        // GDI can draw later than it is told to.
+        // SAFETY: it only waits for that.
+        unsafe { GdiFlush() };
+        Ok::<_, io::Error>(surface.pixels().to_vec())
+    };
+    Ok(Drawn {
+        width,
+        height,
+        hot_spot: (shape.hotspot_x as u32, shape.hotspot_y as u32),
+        on_black: on(0)?,
+        on_white: on(255)?,
+    })
+}
+
+/// The height of the display at this place of the desktop.
+fn height_at(place: POINT) -> io::Result<usize> {
+    // SAFETY: a MONITORINFO is plain numbers, and the call gets one with its size.
+    let (found, info) = unsafe {
+        let mut info: MONITORINFO = mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as _;
+        let monitor = MonitorFromPoint(place, MONITOR_DEFAULTTONEAREST);
+        (GetMonitorInfoW(monitor, &mut info), info)
+    };
+    if found == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.rcMonitor.bottom - info.rcMonitor.top) as usize)
+}
+
+fn cursor_info() -> io::Result<CURSORINFO> {
+    // SAFETY: a CURSORINFO is plain numbers, and the call gets one with its size.
+    let (found, info) = unsafe {
+        let mut info: CURSORINFO = mem::zeroed();
+        info.cbSize = size_of::<CURSORINFO>() as _;
+        (GetCursorInfo(&mut info), info)
+    };
+    if found == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+fn is_shown(info: &CURSORINFO) -> bool {
+    info.flags & CURSOR_SHOWING != 0 && !info.hCursor.is_null()
+}
+
 pub struct CursorCompositor {
     surface: Surface,
     /// A fresh frame has been seen since the last reset, so an idle pass has
@@ -259,23 +337,20 @@ impl CursorCompositor {
     }
 
     fn cursor_state(&mut self, origin: (i32, i32), frame_height: usize) -> io::Result<CursorState> {
-        let mut info: CURSORINFO = unsafe { mem::zeroed() };
-        info.cbSize = size_of::<CURSORINFO>() as _;
         // The secure desktop hides the pointer from this session.
-        if unsafe { GetCursorInfo(&mut info) } == 0 {
+        let Ok(info) = cursor_info() else {
             return Ok(CursorState {
                 handle: ptr::null_mut(),
                 x: 0,
                 y: 0,
                 shape: None,
             });
-        }
+        };
         // A hidden pointer keeps its handle and position in the state, so an
         // idle pass still sends a frame when it moves. A fullscreen game's
         // hardware pointer cannot be read from another process; the game
         // draws that pointer into the frame itself.
-        let showing = info.flags & CURSOR_SHOWING != 0 && !info.hCursor.is_null();
-        let shape = showing
+        let shape = is_shown(&info)
             .then(|| self.cursor_shape(info.hCursor).ok())
             .flatten()
             .map(|shape| shape.for_frame_height(frame_height));
@@ -291,33 +366,38 @@ impl CursorCompositor {
         if let Some(shape) = self.shape.filter(|shape| shape.handle == handle) {
             return Ok(shape);
         }
-        let mut info: ICONINFO = unsafe { mem::zeroed() };
-        if unsafe { GetIconInfo(handle, &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // A monochrome pointer stacks its AND and XOR masks in one bitmap of
-        // twice the height.
-        let dimensions = if info.hbmColor.is_null() {
-            bitmap_dimensions(info.hbmMask).map(|(width, height)| (width, height / 2))
-        } else {
-            bitmap_dimensions(info.hbmColor)
-        };
-        for bitmap in [info.hbmColor, info.hbmMask] {
-            if !bitmap.is_null() {
-                unsafe { DeleteObject(bitmap as HGDIOBJ) };
-            }
-        }
-        let (width, height) = dimensions?;
-        let shape = CursorShape {
-            handle,
-            hotspot_x: info.xHotspot as i32,
-            hotspot_y: info.yHotspot as i32,
-            width,
-            height,
-        };
+        let shape = read_shape(handle)?;
         self.shape = Some(shape);
         Ok(shape)
     }
+}
+
+/// The size and the hot spot of a pointer, as its program made it.
+fn read_shape(handle: HCURSOR) -> io::Result<CursorShape> {
+    let mut info: ICONINFO = unsafe { mem::zeroed() };
+    if unsafe { GetIconInfo(handle, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // A monochrome pointer stacks its AND and XOR masks in one bitmap of
+    // twice the height.
+    let dimensions = if info.hbmColor.is_null() {
+        bitmap_dimensions(info.hbmMask).map(|(width, height)| (width, height / 2))
+    } else {
+        bitmap_dimensions(info.hbmColor)
+    };
+    for bitmap in [info.hbmColor, info.hbmMask] {
+        if !bitmap.is_null() {
+            unsafe { DeleteObject(bitmap as HGDIOBJ) };
+        }
+    }
+    let (width, height) = dimensions?;
+    Ok(CursorShape {
+        handle,
+        hotspot_x: info.xHotspot as i32,
+        hotspot_y: info.yHotspot as i32,
+        width,
+        height,
+    })
 }
 
 /// A top-down 32-bit BGRA DIB section for `dc`, and its pixels.
@@ -369,6 +449,27 @@ mod tests {
         let cursor = shape(32).for_frame_height(2160);
         assert_eq!((cursor.width, cursor.height), (64, 64));
         assert_eq!((cursor.hotspot_x, cursor.hotspot_y), (8, 16));
+    }
+
+    /// The arrow and the text pointer that every Windows has.
+    #[test]
+    fn a_pointer_is_drawn_on_both_backgrounds() {
+        use winapi::um::winuser::{LoadCursorW, IDC_ARROW, IDC_IBEAM};
+        for name in [IDC_ARROW, IDC_IBEAM] {
+            // SAFETY: the name is one of Windows itself.
+            let handle = unsafe { LoadCursorW(ptr::null_mut(), name) };
+            let drawn = draw_on_both(read_shape(handle).unwrap()).unwrap();
+            let (x, y) = drawn.hot_spot;
+            assert!((x as usize) < drawn.width && (y as usize) < drawn.height);
+            let mut both = drawn
+                .on_black
+                .chunks_exact(BGRA_BYTES)
+                .zip(drawn.on_white.chunks_exact(BGRA_BYTES));
+            assert_eq!(both.len(), drawn.width * drawn.height);
+            let is_clear =
+                |(black, white): (&[u8], &[u8])| black[..3] == [0; 3] && white[..3] == [255; 3];
+            assert!(both.clone().any(is_clear) && !both.all(is_clear));
+        }
     }
 
     #[test]

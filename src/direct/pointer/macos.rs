@@ -1,17 +1,8 @@
 //! The pointer of a Mac, whichever program has it.
 
-use super::{Look, Session, Shape};
+use super::{Look, Shape};
 use core_graphics::display::CGDisplay;
-use mio::Waker;
-use std::{
-    sync::mpsc,
-    thread::{self, Scope},
-    time::Duration,
-};
 
-/// How often to look: macOS tells nobody of a change. A shape comes about as fast
-/// as a picture then, and an animated pointer has hardly more images in a second.
-const PAUSE: Duration = Duration::from_millis(33);
 /// The longest side of an image in pixels. The arrow has 80 on a Retina display,
 /// and a user can make it four times as large.
 const MOST_PIXELS: u32 = 512;
@@ -29,34 +20,7 @@ extern "C" {
     ) -> bool;
 }
 
-pub fn start<'scope>(
-    scope: &'scope Scope<'scope, '_>,
-    waker: &'scope Waker,
-) -> Option<mpsc::Sender<Session>> {
-    let (sessions, wanted) = mpsc::channel();
-    scope.spawn(move || {
-        for session in wanted {
-            tell(&session, waker);
-        }
-    });
-    Some(sessions)
-}
-
-/// Tells of each change until the viewer is gone.
-fn tell(session: &Session, waker: &Waker) {
-    let mut last = None;
-    while !session.abandoned() {
-        let now = look();
-        if last.as_ref() != Some(&now) {
-            session.tell(&now);
-            let _ = waker.wake();
-            last = Some(now);
-        }
-        thread::sleep(PAUSE);
-    }
-}
-
-fn look() -> Look {
+pub fn look() -> Look {
     // SAFETY: it only asks the system.
     if !unsafe { guest_pointer_shows() } {
         return Look::Hidden;
