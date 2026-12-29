@@ -1,0 +1,14 @@
+--- a/libavutil/hwcontext_d3d11va.c
++++ b/libavutil/hwcontext_d3d11va.c
+@@ -454,8 +454,10 @@
+     if (!s->staging_texture) {
+         ID3D11Texture2D_GetDesc((ID3D11Texture2D *)texture, &desc);
+         res = d3d11va_create_staging_texture(ctx, desc.Format);
+-        if (res < 0)
++        if (res < 0) {
++            device_hwctx->unlock(device_hwctx->lock_ctx);
+             return res;
++        }
+     }
+ 
+     staging = (ID3D11Resource *)s->staging_texture;

@@ -1,6 +1,6 @@
 // The hardware encoders of Windows and macOS through FFmpeg, for encoder.rs:
-// NV12 frames in, H.264 or H.265 packets out. On Windows a frame is in memory,
-// and on macOS it is a CMSampleBuffer. Each vendor's encoder gets the
+// NV12 frames in, H.264 or H.265 packets out. Windows supplies D3D11 textures or
+// rows in memory, macOS a CMSampleBuffer. Each vendor's encoder gets the
 // options that keep it low-latency. The bitrate changes in place, and the
 // next frame can be forced to an IDR. The encoders schedule no IDR.
 
@@ -9,6 +9,9 @@
 #endif
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
+#ifdef _WIN32
+#include <libavutil/hwcontext_d3d11va.h>
+#endif
 #include <libavutil/opt.h>
 #include <libavutil/time.h>
 #include <limits.h>
@@ -24,8 +27,6 @@ typedef struct ipkvm_encoder {
   AVCodecContext *codec;
   // The caller's frame. One in memory has the layout that open returns.
   AVFrame *frame;
-  // NVENC on Windows encodes from a D3D11 frame that frame is uploaded to.
-  AVFrame *upload;
   AVPacket *packet;
   int qsv;
   // AMF: encode waits for the packet of each frame (see ipkvm_encoder_encode).
@@ -100,10 +101,23 @@ void ipkvm_encoder_set_bitrate(ipkvm_encoder *e, int kbps) {
 }
 
 #ifdef _WIN32
-// NVENC on Windows encodes from D3D11 frames on the first NVIDIA adapter.
-static int open_upload(ipkvm_encoder *e) {
+AVFrame *ipkvm_texture(AVBufferRef *pool, ID3D11Texture2D **texture) {
+  AVFrame *frame = av_frame_alloc();
+  if (!frame || av_hwframe_get_buffer(pool, frame, 0) < 0) {
+    av_frame_free(&frame);
+    return NULL;
+  }
+  if (texture)
+    *texture = (ID3D11Texture2D *)frame->data[0];
+  return frame;
+}
+
+// Capture and transfers share the device and its context lock.
+// The pool hands out individual textures so a frame held by the encoder or
+// kept for a repeat cannot be overwritten by the next conversion.
+static int open_textures(ipkvm_encoder *e, UINT bind_flags) {
   AVDictionary *options = NULL;
-  av_dict_set(&options, "vendor_id", "0x10de", 0);
+  av_dict_set(&options, "vendor_id", e->amf ? "0x1002" : "0x10de", 0);
   AVBufferRef *hw_device = NULL;
   int ret = av_hwdevice_ctx_create(&hw_device, AV_HWDEVICE_TYPE_D3D11VA, NULL, options, 0);
   av_dict_free(&options);
@@ -118,16 +132,76 @@ static int open_upload(ipkvm_encoder *e) {
   context->sw_format = AV_PIX_FMT_NV12;
   context->width = e->codec->width;
   context->height = e->codec->height;
-  context->initial_pool_size = 1;
+  AVD3D11VAFramesContext *d3d = context->hwctx;
+  d3d->BindFlags = bind_flags;
   if ((ret = av_hwframe_ctx_init(frames)) < 0) {
     av_buffer_unref(&frames);
     return ret;
   }
+  // A dynamic pool creates its first texture only when asked. Find out now
+  // whether the driver accepts the binding, before choosing the codec input.
+  AVFrame *probe = ipkvm_texture(frames, NULL);
+  if (!probe) {
+    av_buffer_unref(&frames);
+    return AVERROR(ENOMEM);
+  }
+  av_frame_free(&probe);
   e->codec->hw_frames_ctx = frames;
   e->codec->pix_fmt = AV_PIX_FMT_D3D11;
-  if (!(e->upload = av_frame_alloc()))
+  return 0;
+}
+
+static AVD3D11VADeviceContext *pool_device(AVBufferRef *pool) {
+  AVHWFramesContext *frames = (AVHWFramesContext *)pool->data;
+  return frames->device_ctx->hwctx;
+}
+
+AVBufferRef *ipkvm_encoder_pool(ipkvm_encoder *e, ID3D11Device **device) {
+  AVBufferRef *frames = e->codec->hw_frames_ctx;
+  if (!frames)
+    return NULL;
+  AVHWFramesContext *context = (AVHWFramesContext *)frames->data;
+  AVD3D11VAFramesContext *d3d = context->hwctx;
+  if (!(d3d->BindFlags & D3D11_BIND_RENDER_TARGET))
+    return NULL;
+  *device = pool_device(frames)->device;
+  return av_buffer_ref(frames);
+}
+
+void ipkvm_lock_device(AVBufferRef *pool) {
+  AVD3D11VADeviceContext *device = pool_device(pool);
+  device->lock(device->lock_ctx);
+}
+
+void ipkvm_unlock_device(AVBufferRef *pool) {
+  AVD3D11VADeviceContext *device = pool_device(pool);
+  device->unlock(device->lock_ctx);
+}
+
+static void borrowed_pixels(void *opaque, uint8_t *pixels) {
+  (void)opaque;
+  (void)pixels;
+}
+
+// The snapshot borrows packed NV12 rows for the duration of the transfer.
+int ipkvm_read_texture(const AVFrame *frame, uint8_t *pixels, size_t size) {
+  int stride = frame->width, height = frame->height;
+  if (size != (size_t)stride * height * 3 / 2)
+    return AVERROR(EINVAL);
+  AVFrame *out = av_frame_alloc();
+  if (!out)
     return AVERROR(ENOMEM);
-  return av_hwframe_get_buffer(frames, e->upload, 0);
+  out->format = AV_PIX_FMT_NV12;
+  out->width = stride;
+  out->height = height;
+  out->data[0] = pixels;
+  out->data[1] = pixels + stride * height;
+  out->linesize[0] = out->linesize[1] = stride;
+  // FFmpeg allocates a different destination unless it sees a buffer.
+  out->buf[0] = av_buffer_create(pixels, size, borrowed_pixels, NULL, 0);
+  int ret = out->buf[0] ? av_hwframe_transfer_data(out, frame, 0) : AVERROR(ENOMEM);
+  av_frame_free(&out);
+  return ret;
 }
 #endif
 
@@ -163,13 +237,12 @@ void ipkvm_encoder_close(ipkvm_encoder *e) {
     return;
   av_packet_free(&e->packet);
   av_frame_free(&e->frame);
-  av_frame_free(&e->upload);
   avcodec_free_context(&e->codec);
   av_free(e);
 }
 
 static ipkvm_encoder *open_encoder(const char *name, int width, int height, int fps, int kbps,
-                                   int low_power) {
+                                   int preferred) {
   const AVCodec *codec = avcodec_find_encoder_by_name(name);
   ipkvm_encoder *e = av_mallocz(sizeof *e);
   if (!codec || !e || width % 2 || height % 2)
@@ -184,8 +257,12 @@ static ipkvm_encoder *open_encoder(const char *name, int width, int height, int 
   c->pix_fmt = AV_PIX_FMT_NV12;
   c->sw_pix_fmt = AV_PIX_FMT_NV12;
 #ifdef _WIN32
-  if (named(name, "nvenc") && open_upload(e) < 0)
+  if (preferred && (named(name, "nvenc") || e->amf)) {
+    if (open_textures(e, D3D11_BIND_RENDER_TARGET) < 0)
+      goto fail;
+  } else if (named(name, "nvenc") && open_textures(e, 0) < 0) {
     goto fail;
+  }
 #endif
   c->max_b_frames = 0;
   // Quick Sync counts its IDR interval in 16 bits.
@@ -207,7 +284,7 @@ static ipkvm_encoder *open_encoder(const char *name, int width, int height, int 
   c->pix_fmt = AV_PIX_FMT_VIDEOTOOLBOX;
 #endif
   c->profile = named(name, "h264") ? AV_PROFILE_H264_HIGH : AV_PROFILE_HEVC_MAIN;
-  if (set_vendor_options(c, name, low_power) < 0)
+  if (set_vendor_options(c, name, preferred) < 0)
     goto fail;
   int ret = avcodec_open2(c, codec, NULL);
   if (ret < 0) {
@@ -222,7 +299,9 @@ static ipkvm_encoder *open_encoder(const char *name, int width, int height, int 
   e->frame->format = AV_PIX_FMT_VIDEOTOOLBOX;
 #else
   e->frame->format = AV_PIX_FMT_NV12;
-  if (av_frame_get_buffer(e->frame, 0) < 0)
+  if (c->hw_frames_ctx)
+    e->frame->linesize[0] = e->frame->linesize[1] = width;
+  else if (av_frame_get_buffer(e->frame, 0) < 0)
     goto fail;
 #endif
   return e;
@@ -243,7 +322,9 @@ ipkvm_encoder *ipkvm_encoder_open(const char *name, int width, int height, int f
                                   int *y_stride, int *uv_offset, int *uv_stride) {
   av_log_set_level(AV_LOG_ERROR);
   ipkvm_encoder *e = open_encoder(name, width, height, fps, kbps, 1);
-  if (!e && named(name, "qsv"))
+  // Without render targets NVENC can still upload to plain textures and
+  // AMF accepts NV12 in memory.
+  if (!e && (named(name, "qsv") || named(name, "nvenc") || named(name, "amf")))
     e = open_encoder(name, width, height, fps, kbps, 0);
   if (!e)
     return NULL;
@@ -256,23 +337,39 @@ ipkvm_encoder *ipkvm_encoder_open(const char *name, int width, int height, int f
 // Encodes one frame and hands each packet the encoder has ready to
 // `packet`; on AMF, up to and including the packet of this frame. Returns 0
 // or a negative AVERROR.
-int ipkvm_encoder_encode(ipkvm_encoder *e, const void *picture, int64_t pts,
-                         ipkvm_packet_fn packet, void *context) {
+int ipkvm_encoder_encode(ipkvm_encoder *e, const void *picture, const AVFrame *texture,
+                         int64_t pts, ipkvm_packet_fn packet, void *context) {
   AVFrame *frame = e->frame;
-  int ret = set_picture(frame, picture);
-  if (ret < 0)
-    return ret;
-  if (e->upload) {
-    if ((ret = av_hwframe_transfer_data(e->upload, frame, 0)) < 0)
+  int ret;
+  if (texture) {
+    // A repeat has its own timestamp and picture type.
+    frame = av_frame_clone(texture);
+    if (!frame)
+      return AVERROR(ENOMEM);
+  } else {
+    if ((ret = set_picture(frame, picture)) < 0)
       return ret;
-    frame = e->upload;
+#ifdef _WIN32
+    // A picture in memory needs an upload to the encoder device.
+    if (e->codec->hw_frames_ctx) {
+      frame = ipkvm_texture(e->codec->hw_frames_ctx, NULL);
+      if (!frame)
+        return AVERROR(ENOMEM);
+      if ((ret = av_hwframe_transfer_data(frame, e->frame, 0)) < 0) {
+        av_frame_free(&frame);
+        return ret;
+      }
+    }
+#endif
   }
   frame->pict_type = e->force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
   frame->pts = pts;
   e->force_idr = 0;
   ret = avcodec_send_frame(e->codec, frame);
-  // The codec has its own reference to a sample buffer.
-  if (frame->format == AV_PIX_FMT_VIDEOTOOLBOX)
+  // The codec holds its own reference until it finishes with the picture.
+  if (frame != e->frame)
+    av_frame_free(&frame);
+  else if (frame->format == AV_PIX_FMT_VIDEOTOOLBOX)
     av_buffer_unref(&frame->buf[0]);
   if (ret < 0)
     return ret;

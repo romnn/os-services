@@ -411,18 +411,12 @@ impl KmsPipeline {
     /// Answers the snapshot request whose wait is over, from a read of the
     /// scanout with the pointer. A read that fails ends the request.
     fn serve_snapshot(&mut self) {
-        let mut failed = false;
-        let live = self.live.as_mut();
-        self.snapshots.serve(|| {
-            let capture = &mut live?.capture;
+        self.snapshots.serve(self.live.as_mut(), |live| {
+            let capture = &mut live.capture;
             let (width, height) = capture.snapshot_size();
-            let pixels = capture.snapshot(true);
-            failed = pixels.is_none();
-            Picture::bgrx(pixels?, (width, height), width * 4, capture.size())
+            let pixels = capture.snapshot(true)?;
+            Picture::bgrx(pixels, (width, height), width * 4, capture.size())
         });
-        if failed {
-            self.snapshots.read_failed();
-        }
     }
 }
 

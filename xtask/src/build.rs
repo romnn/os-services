@@ -57,7 +57,8 @@ pub fn test(options: Options) -> Result {
     for executable in build()? {
         let mut command = Command::new(executable);
         if options.hardware {
-            command.arg("--include-ignored");
+            // The D3D11 tests each require a specific graphics card.
+            command.args(["--include-ignored", "--skip", "dxgi::hardware::"]);
         }
         process::run(&mut command)?;
     }

@@ -5,6 +5,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 ## Unreleased
 
 - **On Linux, the screen stays on and the computer stays awake** while a viewer is connected directly. You can still lock the screen or put the computer to sleep yourself.
+- **On Windows, the picture stays on the graphics card** when the same NVIDIA or AMD card can capture and encode it with NVENC or AMF. The service reuses a copy in main memory while a pointer that inverts colors moves over a still desktop. Switching who draws the pointer takes at most one new copy. When a KVM limits the frame rate, the encoder takes the newest picture and sends the last change even if capture is waiting for the next refresh. If a snapshot fails, the KVM can ask again immediately.
 - **On Windows, a busy computer delays the picture less:** the service runs at normal priority, where Windows had put it below that, and the direct connection asks for the processor and the graphics card as early as the one for a KVM. The setup takes care of it. If you replace the program by hand, run `ipkvm-os-services --install-service` once, with `--serve` for the direct connection.
 - **On Windows, the viewer hears when it cannot control the computer:** while a program that runs as an administrator is in front, such as Task Manager, it says so and changes to your JetKVM if there is one.
 - **On Windows, no key stays held when the service crashes:** it is released as soon as the service runs again, after about two seconds.

@@ -1,8 +1,8 @@
-//! The pointer overlay for Windows captures. The duplication API delivers
-//! frames without the hardware pointer, so the pointer is drawn with GDI into
-//! a small BGRA surface over the pixels beneath it, written into the NV12
-//! frame, and removed again once the frame is handed on.
+//! The pointer overlay for Windows captures. The video processor blends a
+//! small BGRA image into its output. For pictures in memory GDI draws over
+//! the pixels beneath the pointer and we restore them after encoding.
 
+use crate::video::desktop::Image;
 use crate::video::nv12::{
     pixels::{self, Rect, SavedRegion, BGRA_BYTES},
     Nv12Layout,
@@ -13,7 +13,7 @@ use std::{
     ptr, slice,
 };
 use winapi::{
-    shared::windef::{HBITMAP, HCURSOR, HDC, HGDIOBJ},
+    shared::windef::{HBITMAP, HCURSOR, HDC, HGDIOBJ, RECT},
     um::{
         wingdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetObjectW,
@@ -35,7 +35,7 @@ struct CursorState {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct CursorShape {
+pub(super) struct CursorShape {
     handle: HCURSOR,
     hotspot_x: i32,
     hotspot_y: i32,
@@ -161,7 +161,7 @@ pub struct Drawn<'a> {
     pub height: usize,
     /// The pixel that points.
     pub hot_spot: (u32, u32),
-    pub on_black: &'a [u8],
+    pub on_black: &'a mut [u8],
     pub on_white: &'a [u8],
 }
 
@@ -198,7 +198,7 @@ impl Surface {
         // reused, even if the second draw failed.
         unsafe { GdiFlush() };
         second?;
-        let (on_black, on_white) = self.pixels().split_at(bytes);
+        let (on_black, on_white) = self.pixels().split_at_mut(bytes);
         Ok(Drawn {
             width,
             height,
@@ -233,12 +233,11 @@ fn is_shown(info: &CURSORINFO) -> bool {
 }
 
 pub struct CursorCompositor {
-    surface: Surface,
+    cursor: Cursor,
     /// A fresh frame has been seen since the last reset, so an idle pass has
     /// a background to draw on.
     has_background: bool,
     last_state: Option<CursorState>,
-    shape: Option<CursorShape>,
     saved: SavedRegion,
     /// A draw failure is logged once per run of failures.
     draw_error_logged: bool,
@@ -247,10 +246,9 @@ pub struct CursorCompositor {
 impl CursorCompositor {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
-            surface: Surface::new()?,
+            cursor: Cursor::new()?,
             has_background: false,
             last_state: None,
-            shape: None,
             saved: SavedRegion::default(),
             draw_error_logged: false,
         })
@@ -264,15 +262,19 @@ impl CursorCompositor {
         fresh: bool,
         layout: Nv12Layout,
         origin: (i32, i32),
-        frame: &mut [u8],
-        callback: impl FnOnce(&[u8]) -> R,
+        frame: &mut Image,
+        callback: impl FnOnce(&Image) -> R,
     ) -> io::Result<Option<R>> {
+        let Image::Memory(bytes) = frame else {
+            // The video processor already drew this pointer.
+            return Ok(fresh.then(|| callback(frame)));
+        };
         if fresh {
             self.has_background = true;
         } else if !self.has_background {
             return Ok(None);
         }
-        let state = self.cursor_state(origin, layout.height)?;
+        let state = self.cursor.state(origin, layout.height)?;
         if !fresh && self.last_state == Some(state) {
             return Ok(None);
         }
@@ -280,7 +282,7 @@ impl CursorCompositor {
         // Pointer handles owned by other processes can become invalid between
         // the state read and the draw. A failed draw skips the pointer for
         // this frame and never fails the capture.
-        match self.overlay(state, &layout, frame) {
+        match self.overlay(state, &layout, bytes) {
             Ok(()) => self.draw_error_logged = false,
             Err(error) => {
                 self.last_state = None;
@@ -294,7 +296,9 @@ impl CursorCompositor {
             }
         }
         let result = callback(frame);
-        self.saved.restore(frame, &layout);
+        if let Image::Memory(bytes) = frame {
+            self.saved.restore(bytes, &layout);
+        }
         Ok(Some(result))
     }
 
@@ -306,7 +310,7 @@ impl CursorCompositor {
     pub fn reset(&mut self) {
         self.has_background = false;
         self.last_state = None;
-        self.shape = None;
+        self.cursor.shape = None;
         self.saved.clear();
     }
 
@@ -326,17 +330,61 @@ impl CursorCompositor {
         let Some(rect) = Rect::clipped(x, y, shape.width, shape.height, layout) else {
             return Ok(());
         };
-        self.surface.resize(rect.width, rect.height)?;
-        pixels::nv12_to_bgra(frame, layout, rect, self.surface.pixels());
-        self.surface
-            .draw_icon(x - rect.left as i32, y - rect.top as i32, shape)?;
+        let surface = &mut self.cursor.surface;
+        surface.resize(rect.width, rect.height)?;
+        pixels::nv12_to_bgra(frame, layout, rect, surface.pixels());
+        surface.draw_icon(x - rect.left as i32, y - rect.top as i32, shape)?;
         self.saved.save(frame, layout, rect);
+        // SAFETY: Finish drawing into this thread's bitmap before reading it.
+        unsafe { GdiFlush() };
         let stride = rect.width * BGRA_BYTES;
-        pixels::bgra_to_nv12(self.surface.pixels(), stride, frame, layout, rect);
+        pixels::bgra_to_nv12(surface.pixels(), stride, frame, layout, rect);
         Ok(())
     }
+}
 
-    fn cursor_state(&mut self, origin: (i32, i32), frame_height: usize) -> io::Result<CursorState> {
+pub(super) struct Cursor {
+    surface: Surface,
+    shape: Option<CursorShape>,
+}
+
+impl Cursor {
+    pub(super) fn new() -> io::Result<Self> {
+        Ok(Self {
+            surface: Surface::new()?,
+            shape: None,
+        })
+    }
+
+    pub(super) fn pointer(
+        &mut self,
+        layout: &Nv12Layout,
+        origin: (i32, i32),
+    ) -> Option<(CursorShape, RECT)> {
+        let state = self.state(origin, layout.height).ok()?;
+        let shape = state.shape?;
+        let left = state.x - shape.hotspot_x;
+        let top = state.y - shape.hotspot_y;
+        Rect::clipped(left, top, shape.width, shape.height, layout)?;
+        Some((
+            shape,
+            RECT {
+                left,
+                top,
+                right: left + shape.width,
+                bottom: top + shape.height,
+            },
+        ))
+    }
+
+    /// An inverted pointer needs the pixels beneath it. Only a pointer
+    /// that blends over any background has a BGRA image of its own.
+    pub(super) fn icon(&mut self, shape: CursorShape) -> io::Result<Option<&[u8]>> {
+        let drawn = self.surface.draw_on_both(shape)?;
+        Ok(pixels::pointer_bgra(drawn.on_black, drawn.on_white))
+    }
+
+    fn state(&mut self, origin: (i32, i32), frame_height: usize) -> io::Result<CursorState> {
         // The secure desktop hides the pointer from this session.
         let Ok(info) = cursor_info() else {
             return Ok(CursorState {

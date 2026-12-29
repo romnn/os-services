@@ -18,6 +18,8 @@ vcpkg_from_github(
         0024-fix-osx-host-c11.patch
         ffmpeg-videotoolbox-low-delay.patch
         ffmpeg-amf-bitrate.patch
+        ffmpeg-amf-attached-frames.patch
+        ffmpeg-d3d11-transfer.patch
         ffmpeg-videotoolbox-bitrate.patch
         ffmpeg-videotoolbox-submitted-frames.patch
         ffmpeg-nvenc-bitrate.patch

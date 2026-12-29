@@ -5,6 +5,37 @@
 use crate::protocol::VideoSchedule;
 use std::time::{Duration, Instant};
 
+/// The rate of pictures sent to a KVM, independent of its capture slots.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) struct FrameRate {
+    interval: Duration,
+    next_emit: Option<Instant>,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl FrameRate {
+    pub(super) fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            next_emit: None,
+        }
+    }
+
+    /// An early picture waits one interval for a newer one. If motion
+    /// stops, the last picture goes at that deadline. A display at the
+    /// stream's rate can be a little early even without pointer moves.
+    pub(super) fn deadline(&self, now: Instant) -> Option<Instant> {
+        self.next_emit
+            .filter(|&next| now + self.interval / 4 < next)
+            .map(|_| now + self.interval)
+    }
+
+    pub(super) fn sent(&mut self, now: Instant) {
+        let scheduled = self.next_emit.unwrap_or(now) + self.interval;
+        self.next_emit = Some(scheduled.max(now));
+    }
+}
+
 /// One time to capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
@@ -83,6 +114,25 @@ mod tests {
     use super::*;
 
     const PERIOD: Duration = Duration::from_micros(10_000);
+
+    #[test]
+    fn a_stream_at_half_the_refresh_rate_keeps_the_last_change() {
+        let start = Instant::now();
+        let mut rate = FrameRate::new(2 * PERIOD);
+        assert_eq!(rate.deadline(start), None);
+        rate.sent(start);
+        assert_eq!(rate.deadline(start + PERIOD), Some(start + 3 * PERIOD));
+        // A slightly early refresh takes the place of the waiting picture.
+        assert_eq!(rate.deadline(start + 2 * PERIOD - PERIOD / 4), None);
+        rate.sent(start + 2 * PERIOD - PERIOD / 4);
+
+        // Motion stops on the next refresh. Sending it late leaves the
+        // following refresh on the original schedule.
+        let last = rate.deadline(start + 3 * PERIOD).unwrap();
+        assert_eq!(last, start + 5 * PERIOD);
+        rate.sent(last);
+        assert_eq!(rate.deadline(start + 6 * PERIOD), None);
+    }
 
     fn schedule(start: Instant) -> Schedule {
         let mut schedule = Schedule::default();

@@ -340,22 +340,20 @@ impl Snapshots {
         Some(if left.is_zero() { FRAME_POLL } else { left })
     }
 
-    /// Answers the request when its wait is over, from the picture that
-    /// `newest` gives. A stream without a first frame is given time to
-    /// produce one.
-    pub fn serve(&mut self, newest: impl FnOnce() -> Option<Picture>) {
+    /// Waits for the first frame and for the picture to settle. Once a
+    /// frame is available, a failed read ends the request immediately.
+    pub fn serve<T>(&mut self, newest: Option<T>, read: impl FnOnce(T) -> Option<Picture>) {
         let Some(waiting) = self.waiting.take() else {
             return;
         };
         let (end, still) = waiting.wait.end(self.changed);
         let now = Instant::now();
-        if now < end {
+        if now < end || (newest.is_none() && now < waiting.wait.since + LONGEST_WAIT) {
             self.waiting = Some(waiting);
             return;
         }
-        match newest() {
+        match newest.and_then(read) {
             Some(picture) => self.make(waiting, still, picture),
-            None if now < waiting.wait.since + LONGEST_WAIT => self.waiting = Some(waiting),
             None => waiting.refuse(SnapshotStatus::Failed),
         }
     }

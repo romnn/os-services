@@ -1,15 +1,15 @@
-//! Windows display capture into NV12. DXGI desktop duplication delivers the
-//! desktop as a GPU texture, which the D3D11 video processor converts to
-//! NV12 before the CPU reads it back: 1.5 bytes per pixel instead of 4. A
-//! GPU without the video processor reads BGRA back and converts on the CPU.
-//! GDI capture (BitBlt) is the fallback when duplication is unavailable or
-//! invalidated, and always converts on the CPU.
-//! `video::desktop` decides which of the two reads a display.
+//! DXGI duplicates the desktop on the display's adapter. Its video processor
+//! converts BGRA to NV12 directly into an encoder texture when the two share
+//! a device. Otherwise capture reads back NV12, or BGRA for CPU conversion
+//! on a GPU without a video processor. GDI always converts on the CPU.
 
-use super::cursor::Surface;
+use super::{
+    cursor::{Cursor, CursorShape, Surface},
+    texture::{Pool, Texture},
+};
 use crate::video::{
     clock::{now_us, us_of},
-    desktop::{self, Bitmap, Duplicator, Grab, Monitor, Pointer, Target},
+    desktop::{self, Bitmap, Duplicator, Grab, Image, Monitor, Pointer, Target},
     display::{Com, Display, Output},
     nv12::{
         pixels::{bgra_to_nv12, Rect, BGRA_BYTES},
@@ -19,6 +19,7 @@ use crate::video::{
 };
 use std::{
     io, mem, ptr, slice,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use winapi::{
@@ -41,9 +42,11 @@ use winapi::{
             ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
             ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-            D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-            D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_VPIV, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+            D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ALPHA_STREAM,
+            D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION,
             D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
             D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
             D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
@@ -77,6 +80,7 @@ pub type Desktop = desktop::Desktop<Display>;
 impl Monitor for Display {
     type Gdi = Gdi;
     type Dxgi = Duplication;
+    type Pool = Option<Arc<Pool>>;
 
     fn target(&self) -> Target {
         Target {
@@ -94,13 +98,16 @@ impl Monitor for Display {
         Gdi::new(target)
     }
 
-    fn duplicate(&self) -> io::Result<Duplication> {
+    fn duplicate(&self, pool: Self::Pool) -> io::Result<Duplication> {
         let output = self
             .dxgi
             .as_ref()
             .ok_or_else(|| io::Error::other(format!("DXGI does not list {}", self.name())))?;
-        Duplication::new(output, self.width(), self.height())
-            .map_err(|err| io::Error::other(format!("DXGI duplication failed ({err})")))
+        let pool = pool.filter(|pool| same_adapter(&pool.device(), output));
+        Pool::with_lock(pool.as_deref(), || {
+            Duplication::new(output, self, pool.clone())
+        })
+        .map_err(|err| io::Error::other(format!("DXGI duplication failed ({err})")))
     }
 }
 
@@ -125,7 +132,10 @@ pub struct Duplication {
     rotation: DXGI_MODE_ROTATION,
     /// The size of the desktop texture, before rotation.
     source: (u32, u32),
+    // The device stays shared even if capture stops writing encoder textures.
+    pool: Option<Arc<Pool>>,
     converter: Option<Converter>,
+    direct: Option<Direct>,
     /// CPU-readable copies of the NV12 output or of the BGRA desktop.
     nv12_readback: Option<Com<ID3D11Texture2D>>,
     bgra_readback: Option<Com<ID3D11Texture2D>>,
@@ -141,8 +151,9 @@ pub struct Duplication {
 }
 
 impl Duplication {
-    fn new(output: &Output, width: usize, height: usize) -> io::Result<Self> {
-        let (device, context) = create_device(output)?;
+    fn new(output: &Output, display: &Display, pool: Option<Arc<Pool>>) -> io::Result<Self> {
+        let (width, height) = (display.width(), display.height());
+        let (device, context) = capture_device(output, pool.as_deref())?;
         let duplication = created(|out| unsafe {
             output
                 .output
@@ -162,9 +173,10 @@ impl Duplication {
         } else {
             (width as u32, height as u32)
         };
-        let converter = match Converter::new(&device, &context, source, (width, height), rotation) {
+        let size = (width & !1, height & !1);
+        let converter = match Converter::new(&device, &context, source, size, rotation) {
             Ok(converter) => Some(converter),
-            // The CPU conversion does not rotate; GDI captures a rotated
+            // The CPU conversion does not rotate. GDI captures a rotated
             // display upright.
             Err(err) if rotation >= DXGI_MODE_ROTATION_ROTATE90 => {
                 return Err(io::Error::other(format!(
@@ -176,13 +188,19 @@ impl Duplication {
                 None
             }
         };
+        let direct = pool
+            .as_ref()
+            .and(converter.as_ref())
+            .and_then(|converter| converter.direct(display.origin()));
         Ok(Self {
             device,
             context,
             duplication,
             rotation,
             source,
+            pool,
             converter,
+            direct,
             nv12_readback: None,
             bgra_readback: None,
             due: Instant::now(),
@@ -193,17 +211,28 @@ impl Duplication {
             pointer: Pointer::Unknown,
         })
     }
+}
 
-    /// The next frame: the first image once it is due, which has the newest
-    /// input in it. A display faster than the stream has images before that;
-    /// the last one is kept, and is the frame when no other follows soon.
-    fn frame(
+impl Duplicator for Duplication {
+    fn frame_due(&mut self) {
+        self.due = Instant::now();
+    }
+
+    fn pointer(&self) -> Pointer {
+        self.pointer
+    }
+
+    /// Take the first picture at or after the deadline for the newest input.
+    /// On a faster display, keep the last early picture in case no other follows.
+    fn grab(
         &mut self,
         timeout: Duration,
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
+        with_pointer: bool,
         mut accept: impl FnMut(Pointer) -> bool,
     ) -> io::Result<Option<Grab>> {
+        let pool = self.pool.clone();
         let deadline = Instant::now() + timeout;
         loop {
             let until = if self.early_waits {
@@ -214,6 +243,8 @@ impl Duplication {
             let wait = until.saturating_duration_since(Instant::now());
             let mut info: DXGI_OUTDUPL_FRAME_INFO = unsafe { mem::zeroed() };
             let mut resource: *mut IDXGIResource = ptr::null_mut();
+            // Leave the device free for uploads and snapshots while DXGI waits.
+            // SAFETY: The duplication is live and both output pointers are writable.
             let acquired = unsafe {
                 self.duplication.AcquireNextFrame(
                     wait.as_micros().div_ceil(1000) as u32,
@@ -224,17 +255,19 @@ impl Duplication {
             match acquired {
                 DXGI_ERROR_WAIT_TIMEOUT if self.early_waits => {
                     let early = self.early.clone().expect("an early image waits");
-                    return self
-                        .deliver(&early, self.early_shown_us, layout, nv12)
-                        .map(Some);
+                    return Pool::with_lock(pool.as_deref(), || {
+                        self.deliver(&early, self.early_shown_us, layout, nv12, with_pointer)
+                            .map(Some)
+                    });
                 }
                 DXGI_ERROR_WAIT_TIMEOUT => return Ok(Some(Grab::Unchanged)),
                 result => check(result)?,
             }
             let resource = Com::new(resource);
-            let grab = self.take_image(&info, resource, layout, nv12, &mut accept);
-            // SAFETY: Every acquisition ends here, even if the image was
-            // declined or failed to convert.
+            let grab = Pool::with_lock(pool.as_deref(), || {
+                self.take_image(&info, resource, layout, nv12, with_pointer, &mut accept)
+            });
+            // SAFETY: Each successful acquisition needs one release, even on error.
             unsafe { self.duplication.ReleaseFrame() };
             let grab = grab?;
             if !self.early_waits {
@@ -242,7 +275,9 @@ impl Duplication {
             }
         }
     }
+}
 
+impl Duplication {
     /// An early image waits for a newer one. A declined image ends the
     /// wait too, since the caller will read the desktop another way.
     fn take_image(
@@ -251,11 +286,12 @@ impl Duplication {
         resource: Option<Com<IDXGIResource>>,
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
+        with_pointer: bool,
         accept: &mut impl FnMut(Pointer) -> bool,
     ) -> io::Result<Option<Grab>> {
         // SAFETY: DXGI initialized both timestamps. Only a mouse update
         // supplies a new visibility report for this output.
-        let (mouse, presented) = unsafe {
+        let (mouse, shown) = unsafe {
             (
                 *info.LastMouseUpdateTime.QuadPart(),
                 *info.LastPresentTime.QuadPart(),
@@ -268,9 +304,13 @@ impl Duplication {
                 Pointer::Separate
             };
         }
-        if presented == 0 {
+        let presented = if shown != 0 {
+            shown
+        } else if mouse != 0 && with_pointer && self.redraws_pointer(layout) {
+            mouse
+        } else {
             return Ok(Some(Grab::Unchanged));
-        }
+        };
         if !accept(self.pointer) {
             self.early_waits = false;
             return Ok(None);
@@ -286,7 +326,20 @@ impl Duplication {
             self.early_shown_us = shown_us;
             return Ok(None);
         }
-        self.deliver(&texture, shown_us, layout, nv12).map(Some)
+        self.deliver(&texture, shown_us, layout, nv12, with_pointer)
+            .map(Some)
+    }
+
+    /// A texture needs a new conversion on a mouse move. An inverted
+    /// pointer can still be drawn over the last background in memory.
+    fn redraws_pointer(&mut self, layout: &Nv12Layout) -> bool {
+        self.direct
+            .as_mut()
+            .zip(self.converter.as_ref())
+            .is_some_and(|(direct, converter)| {
+                self.pointer == Pointer::InFrame
+                    || !direct.reuses_background(converter, &self.device, layout)
+            })
     }
 
     fn keep_early(&mut self, texture: &Com<ID3D11Texture2D>) -> io::Result<()> {
@@ -323,6 +376,7 @@ impl Duplication {
         shown_us: u64,
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
+        with_pointer: bool,
     ) -> io::Result<Grab> {
         self.early_waits = false;
         let desc = describe(texture);
@@ -331,56 +385,88 @@ impl Duplication {
         }
         let started = Instant::now();
         self.due = (self.due + FRAME_STEP).clamp(started, started + FRAME_SPACING);
-        nv12.resize(layout.buffer_len(), 0);
-        let on_gpu = self.converter.is_some()
-            && self
-                .convert_on_gpu(texture, layout, nv12)
-                .map_err(|err| {
-                    eprintln!("GPU NV12 conversion failed ({err}); converting on the CPU");
-                    self.converter = None;
-                })
-                .is_ok();
-        if !on_gpu {
-            if self.rotation >= DXGI_MODE_ROTATION_ROTATE90 {
-                return Err(io::Error::other(
-                    "a rotated display needs the GPU NV12 conversion",
-                ));
-            }
-            self.convert_on_cpu(texture, &desc, layout, nv12)?;
-        }
+        let picture = self.convert(texture, &desc, layout, nv12, with_pointer)?;
         Ok(Grab::Frame {
+            nv12: picture,
             shown_us,
             convert: started.elapsed(),
         })
     }
 
-    fn convert_on_gpu(
+    fn convert(
         &mut self,
         texture: &Com<ID3D11Texture2D>,
+        desc: &D3D11_TEXTURE2D_DESC,
+        layout: &Nv12Layout,
+        nv12: &mut Vec<u8>,
+        with_pointer: bool,
+    ) -> io::Result<Image> {
+        if let (Some(converter), Some(pool), Some(direct)) =
+            (&self.converter, &self.pool, &mut self.direct)
+        {
+            match direct.convert(
+                converter,
+                pool,
+                &self.device,
+                texture,
+                layout,
+                with_pointer && self.pointer != Pointer::InFrame,
+            ) {
+                Ok(Some(frame)) => return Ok(Image::Texture(Arc::new(frame))),
+                // GDI needs the background only while this pointer is visible.
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("encoder texture failed ({err}), reading back the desktop");
+                    self.direct = None;
+                }
+            }
+        }
+
+        // Try the same desktop image with just the desktop stream.
+        nv12.resize(layout.buffer_len(), 0);
+        if let Some(converter) = &mut self.converter {
+            let converted = converter
+                .render_for_readback(&self.device, texture, layout)
+                .and_then(|output| self.read_nv12(&output, layout, nv12));
+            match converted {
+                Ok(()) => return Ok(Image::Memory(mem::take(nv12))),
+                Err(err) => {
+                    eprintln!("GPU NV12 conversion failed ({err}), converting on the CPU");
+                    self.converter = None;
+                    self.direct = None;
+                }
+            }
+        }
+        if self.rotation >= DXGI_MODE_ROTATION_ROTATE90 {
+            return Err(io::Error::other(
+                "a rotated display needs the GPU NV12 conversion",
+            ));
+        }
+        self.convert_on_cpu(texture, desc, layout, nv12)?;
+        Ok(Image::Memory(mem::take(nv12)))
+    }
+
+    fn read_nv12(
+        &mut self,
+        output: &Com<ID3D11Texture2D>,
         layout: &Nv12Layout,
         nv12: &mut [u8],
     ) -> io::Result<()> {
-        let converter = self.converter.as_ref().expect("checked by the caller");
-        converter.convert(texture)?;
-        let readback = readback(
-            &self.device,
-            &mut self.nv12_readback,
-            &converter.output_desc,
-        )?;
+        let readback = readback(&self.device, &mut self.nv12_readback, &describe(output))?;
         unsafe {
             self.context.CopyResource(
                 readback.as_ptr() as *mut ID3D11Resource,
-                converter.output.as_ptr() as *mut ID3D11Resource,
+                output.as_ptr() as *mut ID3D11Resource,
             )
         };
         let mapped = Mapped::new(&self.context, &readback)?;
         let (width, height) = (layout.width, layout.height);
         let pitch = mapped.pitch();
-        let planes = mapped.bytes(pitch * converter.output_desc.Height as usize * 3 / 2);
+        let planes = mapped.bytes(pitch * height * 3 / 2);
         for row in 0..height {
             nv12[row * layout.y_stride..][..width].copy_from_slice(&planes[row * pitch..][..width]);
         }
-        let uv = &planes[pitch * converter.output_desc.Height as usize..];
+        let uv = &planes[pitch * height..];
         for row in 0..height / 2 {
             nv12[layout.uv_offset + row * layout.uv_stride..][..width]
                 .copy_from_slice(&uv[row * pitch..][..width]);
@@ -416,28 +502,54 @@ impl Duplication {
     }
 }
 
-impl Duplicator for Duplication {
-    fn grab(
-        &mut self,
-        wait: Duration,
-        layout: &Nv12Layout,
-        nv12: &mut Vec<u8>,
-        accept: impl FnMut(Pointer) -> bool,
-    ) -> io::Result<Option<Grab>> {
-        self.frame(wait, layout, nv12, accept)
-    }
-
-    fn frame_due(&mut self) {
-        self.due = Instant::now();
-    }
-
-    fn pointer(&self) -> Pointer {
-        self.pointer
-    }
-}
-
 /// The highest priority of IDXGIDevice::SetGPUThreadPriority.
 const GPU_THREAD_PRIORITY_MAX: i32 = 7;
+
+fn immediate_context(device: &Com<ID3D11Device>) -> Com<ID3D11DeviceContext> {
+    let mut context = ptr::null_mut();
+    // SAFETY: The live device returns an owned immediate context.
+    unsafe { device.GetImmediateContext(&mut context) };
+    Com::new(context).unwrap()
+}
+
+fn capture_device(
+    output: &Output,
+    pool: Option<&Pool>,
+) -> io::Result<(Com<ID3D11Device>, Com<ID3D11DeviceContext>)> {
+    let (device, context) = match pool {
+        Some(pool) => {
+            let device = pool.device();
+            let context = immediate_context(&device);
+            (device, context)
+        }
+        None => create_device(output)?,
+    };
+    if let Some(dxgi) = device.cast::<IDXGIDevice>() {
+        // SAFETY: This changes only the priority of this device's work.
+        unsafe { dxgi.SetGPUThreadPriority(GPU_THREAD_PRIORITY_MAX) };
+    }
+    Ok((device, context))
+}
+
+/// Two adapters from the same vendor can be different cards.
+fn same_adapter(device: &Com<ID3D11Device>, output: &Output) -> bool {
+    let Some(dxgi) = device.cast::<IDXGIDevice>() else {
+        return false;
+    };
+    // SAFETY: Both adapters are live and GetDesc initializes each descriptor
+    // before its locally unique identifier is compared.
+    unsafe {
+        let Ok(adapter) = created(|out| dxgi.GetAdapter(out)) else {
+            return false;
+        };
+        let mut encoder = mem::zeroed();
+        let mut display = mem::zeroed();
+        adapter.GetDesc(&mut encoder) == S_OK
+            && output.adapter.GetDesc(&mut display) == S_OK
+            && encoder.AdapterLuid.LowPart == display.AdapterLuid.LowPart
+            && encoder.AdapterLuid.HighPart == display.AdapterLuid.HighPart
+    }
+}
 
 /// A device on the display's adapter, with video support when the driver
 /// offers it.
@@ -460,11 +572,6 @@ fn create_device(output: &Output) -> io::Result<(Com<ID3D11Device>, Com<ID3D11De
             )
         };
         if let (S_OK, Some(device), Some(context)) = (last, Com::new(device), Com::new(context)) {
-            if let Some(dxgi) = device.cast::<IDXGIDevice>() {
-                // A game keeps the queue of the graphics card full; the
-                // conversion of a frame is short and goes first.
-                unsafe { dxgi.SetGPUThreadPriority(GPU_THREAD_PRIORITY_MAX) };
-            }
             return Ok((device, context));
         }
     }
@@ -604,6 +711,132 @@ fn create_processor(
     Ok((enumerator, processor))
 }
 
+fn render_target(width: usize, height: usize, format: DXGI_FORMAT) -> D3D11_TEXTURE2D_DESC {
+    D3D11_TEXTURE2D_DESC {
+        Width: width as u32,
+        Height: height as u32,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    }
+}
+
+struct Memory {
+    texture: Com<ID3D11Texture2D>,
+    view: Com<ID3D11VideoProcessorOutputView>,
+}
+
+type Overlay<'a> = (&'a Com<ID3D11VideoProcessorInputView>, RECT);
+
+enum Icon {
+    Blend(Com<ID3D11VideoProcessorInputView>),
+    Invert,
+}
+
+struct Direct {
+    cursor: Cursor,
+    origin: (i32, i32),
+    /// The latest pointer shape. Only an inverted pointer leaves the
+    /// desktop with a clean background in memory for idle redraws.
+    icon: Option<(CursorShape, Icon)>,
+}
+
+impl Direct {
+    fn reuses_background(
+        &mut self,
+        converter: &Converter,
+        device: &Com<ID3D11Device>,
+        layout: &Nv12Layout,
+    ) -> bool {
+        if !matches!(self.icon, Some((_, Icon::Invert))) {
+            return false;
+        }
+        let Some((shape, rect)) = self.cursor.pointer(layout, self.origin) else {
+            return false;
+        };
+        matches!(self.icon(converter, device, shape, rect), Ok(Icon::Invert))
+    }
+
+    fn convert(
+        &mut self,
+        converter: &Converter,
+        pool: &Pool,
+        device: &Com<ID3D11Device>,
+        desktop: &Com<ID3D11Texture2D>,
+        layout: &Nv12Layout,
+        draw_pointer: bool,
+    ) -> io::Result<Option<Texture>> {
+        let pointer = if draw_pointer {
+            self.cursor.pointer(layout, self.origin)
+        } else {
+            None
+        };
+        let overlay = match pointer {
+            Some((shape, rect)) => {
+                let Icon::Blend(view) = self.icon(converter, device, shape, rect)? else {
+                    return Ok(None);
+                };
+                Some((view, rect))
+            }
+            None => {
+                self.icon = None;
+                None
+            }
+        };
+        converter.render_texture(pool, desktop, overlay).map(Some)
+    }
+
+    /// The view retains the texture. A move changes only the destination
+    /// rectangle, and an inverted shape needs no further sampling either.
+    fn icon(
+        &mut self,
+        converter: &Converter,
+        device: &Com<ID3D11Device>,
+        shape: CursorShape,
+        rect: RECT,
+    ) -> io::Result<&Icon> {
+        if self.icon.as_ref().is_none_or(|(last, _)| shape != *last) {
+            let icon = match self.cursor.icon(shape)? {
+                Some(pixels) => {
+                    let width = (rect.right - rect.left) as usize;
+                    let height = (rect.bottom - rect.top) as usize;
+                    let texture = bgra_texture(device, width, height, pixels)?;
+                    Icon::Blend(converter.input(&texture)?)
+                }
+                None => Icon::Invert,
+            };
+            self.icon = Some((shape, icon));
+        }
+        let (_, icon) = self.icon.as_ref().unwrap();
+        Ok(icon)
+    }
+}
+
+fn bgra_texture(
+    device: &Com<ID3D11Device>,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+) -> io::Result<Com<ID3D11Texture2D>> {
+    assert_eq!(pixels.len(), width * height * BGRA_BYTES);
+    let desc = render_target(width, height, DXGI_FORMAT_B8G8R8A8_UNORM);
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(),
+        SysMemPitch: desc.Width * 4,
+        SysMemSlicePitch: 0,
+    };
+    // SAFETY: The bitmap covers the whole texture in packed BGRA rows.
+    created(|out| unsafe { device.CreateTexture2D(&desc, &data, out) })
+}
+
 /// The D3D11 video processor set up to turn the BGRA desktop into BT.601
 /// limited-range NV12, rotated upright.
 struct Converter {
@@ -611,9 +844,8 @@ struct Converter {
     video_context: Com<ID3D11VideoContext>,
     enumerator: Com<ID3D11VideoProcessorEnumerator>,
     processor: Com<ID3D11VideoProcessor>,
-    output: Com<ID3D11Texture2D>,
-    output_desc: D3D11_TEXTURE2D_DESC,
-    output_view: Com<ID3D11VideoProcessorOutputView>,
+    can_blend_pointer: bool,
+    memory: Option<Memory>,
 }
 
 impl Converter {
@@ -631,40 +863,25 @@ impl Converter {
             .cast()
             .ok_or_else(|| io::Error::other("no video context"))?;
         let (enumerator, processor) = create_processor(&video_device, source, (width, height))?;
-        let output_desc = D3D11_TEXTURE2D_DESC {
-            Width: width as u32,
-            Height: height as u32,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let output = create_texture(device, &output_desc)?;
-        let mut view_desc: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC = unsafe { mem::zeroed() };
-        view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        let output_view = created(|out| unsafe {
-            video_device.CreateVideoProcessorOutputView(
-                output.as_ptr() as *mut ID3D11Resource,
-                enumerator.as_ptr(),
-                &view_desc,
-                out,
-            )
-        })?;
+        // SAFETY: The enumerator fills the capability record on success.
+        let mut caps = unsafe { mem::zeroed() };
+        let known = unsafe { enumerator.GetVideoProcessorCaps(&mut caps) } == S_OK;
+        if processor_rotation(rotation).is_some()
+            && (!known || caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION == 0)
+        {
+            return Err(io::Error::other(
+                "the video processor cannot rotate the desktop",
+            ));
+        }
         let converter = Self {
             video_device,
             video_context,
             enumerator,
             processor,
-            output,
-            output_desc,
-            output_view,
+            can_blend_pointer: known
+                && caps.MaxInputStreams >= 2
+                && caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ALPHA_STREAM != 0,
+            memory: None,
         };
         converter.configure(source, (width, height), rotation);
         Ok(converter)
@@ -714,8 +931,60 @@ impl Converter {
         }
     }
 
-    /// Converts the desktop texture into the NV12 output texture.
-    fn convert(&self, texture: &Com<ID3D11Texture2D>) -> io::Result<()> {
+    fn direct(&self, origin: (i32, i32)) -> Option<Direct> {
+        if !self.can_blend_pointer {
+            return None;
+        }
+        let cursor = Cursor::new()
+            .inspect_err(|err| {
+                eprintln!("no GPU pointer overlay ({err}), reading back the desktop");
+            })
+            .ok()?;
+        // SAFETY: This processor supports two streams and per-stream alpha.
+        unsafe {
+            self.video_context
+                .VideoProcessorSetStreamAlpha(self.processor.as_ptr(), 1, TRUE, 1.0);
+        }
+        Some(Direct {
+            cursor,
+            origin,
+            icon: None,
+        })
+    }
+
+    fn render_texture(
+        &self,
+        pool: &Pool,
+        desktop: &Com<ID3D11Texture2D>,
+        cursor: Option<Overlay<'_>>,
+    ) -> io::Result<Texture> {
+        let mut frame = pool.take()?;
+        let output = self.output(frame.output())?;
+        self.convert(desktop, &output, cursor)?;
+        Ok(frame)
+    }
+
+    fn render_for_readback(
+        &mut self,
+        device: &Com<ID3D11Device>,
+        desktop: &Com<ID3D11Texture2D>,
+        layout: &Nv12Layout,
+    ) -> io::Result<Com<ID3D11Texture2D>> {
+        if self.memory.is_none() {
+            let desc = render_target(layout.width, layout.height, DXGI_FORMAT_NV12);
+            let texture = create_texture(device, &desc)?;
+            let view = self.output(texture.as_ptr())?;
+            self.memory = Some(Memory { texture, view });
+        }
+        let memory = self.memory.as_ref().unwrap();
+        self.convert(desktop, &memory.view, None)?;
+        Ok(memory.texture.clone())
+    }
+
+    fn input(
+        &self,
+        texture: &Com<ID3D11Texture2D>,
+    ) -> io::Result<Com<ID3D11VideoProcessorInputView>> {
         let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -724,26 +993,66 @@ impl Converter {
                 ArraySlice: 0,
             },
         };
-        let input_view: Com<ID3D11VideoProcessorInputView> = created(|out| unsafe {
+        // SAFETY: Both interfaces belong to the same device as the enumerator.
+        created(|out| unsafe {
             self.video_device.CreateVideoProcessorInputView(
                 texture.as_ptr() as *mut ID3D11Resource,
                 self.enumerator.as_ptr(),
                 &view_desc,
                 out,
             )
-        })?;
-        let mut stream: D3D11_VIDEO_PROCESSOR_STREAM = unsafe { mem::zeroed() };
-        stream.Enable = TRUE;
-        stream.pInputSurface = input_view.as_ptr();
-        check(unsafe {
-            self.video_context.VideoProcessorBlt(
-                self.processor.as_ptr(),
-                self.output_view.as_ptr(),
-                0,
-                1,
-                &stream,
-            )
         })
+    }
+
+    fn output(
+        &self,
+        texture: *mut ID3D11Texture2D,
+    ) -> io::Result<Com<ID3D11VideoProcessorOutputView>> {
+        // SAFETY: Both destinations supply a live NV12 render target on this device.
+        unsafe {
+            let mut desc: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC = mem::zeroed();
+            desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            created(|out| {
+                self.video_device.CreateVideoProcessorOutputView(
+                    texture.cast(),
+                    self.enumerator.as_ptr(),
+                    &desc,
+                    out,
+                )
+            })
+        }
+    }
+
+    fn convert(
+        &self,
+        desktop: &Com<ID3D11Texture2D>,
+        view: &Com<ID3D11VideoProcessorOutputView>,
+        cursor: Option<Overlay<'_>>,
+    ) -> io::Result<()> {
+        let desktop = self.input(desktop)?;
+        let processor = self.processor.as_ptr();
+        // SAFETY: The views retain their textures through the blit.
+        unsafe {
+            let mut streams: [D3D11_VIDEO_PROCESSOR_STREAM; 2] = mem::zeroed();
+            streams[0].Enable = TRUE;
+            streams[0].pInputSurface = desktop.as_ptr();
+            let count = if let Some((icon, rect)) = cursor {
+                self.video_context
+                    .VideoProcessorSetStreamDestRect(processor, 1, TRUE, &rect);
+                streams[1].Enable = TRUE;
+                streams[1].pInputSurface = icon.as_ptr();
+                2
+            } else {
+                1
+            };
+            check(self.video_context.VideoProcessorBlt(
+                processor,
+                view.as_ptr(),
+                0,
+                count,
+                streams.as_ptr(),
+            ))
+        }
     }
 }
 
@@ -848,6 +1157,7 @@ impl Bitmap for Gdi {
         nv12.resize(layout.buffer_len(), 0);
         bgra_to_nv12(&self.last, stride, nv12, layout, Rect::whole(layout));
         Ok(Grab::Frame {
+            nv12: Image::Memory(mem::take(nv12)),
             shown_us,
             convert: converted.elapsed(),
         })
@@ -857,5 +1167,88 @@ impl Bitmap for Gdi {
 impl Drop for Gdi {
     fn drop(&mut self) {
         unsafe { DeleteDC(self.screen) };
+    }
+}
+
+#[cfg(test)]
+mod hardware {
+    use super::*;
+    use crate::protocol::VideoCodec;
+    use crate::video::{ram::VideoEncoder, QualityTarget};
+
+    #[test]
+    #[ignore = "requires NVENC and a D3D11 video processor"]
+    fn nvenc_keeps_the_pointer_on_repeats() {
+        check_repeat("h264_nvenc");
+    }
+
+    #[test]
+    #[ignore = "requires AMF and a D3D11 video processor"]
+    fn amf_keeps_the_pointer_on_repeats() {
+        check_repeat("h264_amf");
+    }
+
+    fn check_repeat(name: &'static str) {
+        let size = (1920, 1080);
+        let mut encoder =
+            VideoEncoder::with(name, VideoCodec::H264, size, QualityTarget::default())
+                .expect("encoder encodes a blank picture");
+        let layout = encoder.nv12_layout();
+        let pool = encoder.texture_pool().expect("a renderable D3D11 pool");
+        let device = pool.device();
+        let context = immediate_context(&device);
+        let source = (size.0 as u32, size.1 as u32);
+        let converter = Converter::new(&device, &context, source, size, 0).unwrap();
+        converter.direct((0, 0)).unwrap();
+
+        let black = bgra_texture(&device, size.0, size.1, &vec![0; size.0 * size.1 * 4]).unwrap();
+        // A white pointer with a transparent top half over a black desktop.
+        let mut pixels = [255; 32 * 32 * 4];
+        for pixel in pixels[..32 * 16 * 4].chunks_exact_mut(4) {
+            pixel[3] = 0;
+        }
+        let white = bgra_texture(&device, 32, 32, &pixels).unwrap();
+        let white = converter.input(&white).unwrap();
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 32,
+            bottom: 32,
+        };
+        let first = converter
+            .render_texture(&pool, &black, Some((&white, rect)))
+            .unwrap();
+        let first = Arc::new(first);
+        let picture = Image::Texture(Arc::clone(&first));
+        // The viewer never saw the probe. Its first texture needs an IDR too.
+        let keyframe = |encoder: &mut VideoEncoder, pts| {
+            let mut packets = encoder.encode(Some(&picture), pts).unwrap();
+            assert_eq!(packets.len(), 1);
+            let unit = encoder.unit(packets.pop().unwrap()).unwrap();
+            assert!(unit.idr && unit.has_parameter_sets);
+        };
+        keyframe(&mut encoder, 0);
+        let (next, snapshot) = std::thread::scope(|scope| {
+            let snapshot = scope.spawn(|| first.snapshot(layout).unwrap());
+            let next = Pool::with_lock(Some(&pool), || {
+                converter.render_texture(&pool, &black, None).unwrap()
+            });
+            (next, snapshot.join().unwrap())
+        });
+        let inside = 24 * layout.y_stride + 16;
+        assert!(snapshot[inside] > 220 && snapshot[16] < 30);
+        let background = next.snapshot(layout).unwrap();
+        assert!(background[inside] < 30);
+        encoder.request_keyframe();
+        keyframe(&mut encoder, 17);
+
+        // A memory picture uses the same encoder after the GPU repeat.
+        assert_eq!(
+            encoder
+                .encode(Some(&Image::Memory(background)), 34)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
