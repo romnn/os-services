@@ -1,4 +1,4 @@
-//! Encoding of RAM frames: in hardware with FFmpeg's AMF, NVENC, QSV and
+//! Encoding the desktop: in hardware with FFmpeg's AMF, NVENC, QSV and
 //! VideoToolbox encoders (`ffmpeg`), or else on the CPU (`software`).
 
 use super::{
@@ -182,6 +182,14 @@ impl VideoEncoder {
         }
     }
 
+    #[cfg(windows)]
+    pub fn texture_pool(&self) -> Option<std::sync::Arc<super::texture::Pool>> {
+        match &self.inner {
+            Inner::Hardware(codec) => codec.texture_pool(),
+            Inner::Software(_) => None,
+        }
+    }
+
     /// Whether it takes a pass of the capture without a change too, and decides
     /// itself whether a still screen is worth another picture.
     pub fn takes_idle(&self) -> bool {
@@ -206,6 +214,12 @@ impl VideoEncoder {
             }
             (Inner::Hardware(_), None) => Vec::new(),
             (Inner::Software(codec), picture) => {
+                #[cfg(windows)]
+                let picture = match picture {
+                    Some(Image::Memory(bytes)) => Some(bytes.as_slice()),
+                    Some(Image::Texture(_)) => return Err("OpenH264 needs pixels in memory".into()),
+                    None => None,
+                };
                 #[cfg(target_os = "macos")]
                 let picture = match picture {
                     Some(frame) => {
@@ -311,6 +325,8 @@ mod tests {
     fn encode(encoder: &mut VideoEncoder, pixels: &[u8], pts_ms: i64) -> Vec<Packet> {
         #[cfg(target_os = "macos")]
         let pixels = &Image::new((1280, 720), Some(pixels)).expect("a frame");
+        #[cfg(windows)]
+        let pixels = &Image::Memory(pixels.to_vec());
         encoder.encode(Some(pixels), pts_ms).expect("frame encodes")
     }
 

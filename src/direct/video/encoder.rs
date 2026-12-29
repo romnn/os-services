@@ -47,6 +47,11 @@ impl Encoder {
         self.encoder.name.to_owned()
     }
 
+    #[cfg(windows)]
+    pub fn texture_pool(&self) -> Option<std::sync::Arc<crate::video::ram::texture::Pool>> {
+        self.encoder.texture_pool()
+    }
+
     /// How `encode` reads a picture.
     #[cfg(windows)]
     pub fn layout(&self) -> crate::video::nv12::Nv12Layout {

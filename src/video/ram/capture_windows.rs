@@ -4,9 +4,10 @@
 //! DXGI delivers nothing while the desktop does not change, so an idle
 //! desktop sends its last frame again every `IDLE_REPEAT`.
 
-use super::{cursor::CursorCompositor, dxgi::Desktop, FrameClock, FrameJob};
+use super::{cursor::CursorCompositor, dxgi::Desktop, FrameClock, FrameJob, FrameMailbox};
 use crate::protocol::VideoSchedule;
 use crate::session::worker::Worker;
+pub use crate::video::desktop::Image;
 use crate::video::{
     desktop::{Frame, Pass},
     display::Display,
@@ -15,6 +16,8 @@ use crate::video::{
 };
 use std::{
     error::Error,
+    io,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -23,16 +26,20 @@ use std::{
 /// request, and the worker keys it.
 const IDLE_DESKTOP: Duration = Duration::from_secs(1);
 
-/// A picture as the encoders take it: NV12 in their layout.
-pub type Image = [u8];
-/// A picture on its way to an encoder.
-pub type OwnedImage = Vec<u8>;
+pub type OwnedImage = Image;
 
-/// A frame an idle desktop sends.
-struct IdleFrame {
-    nv12: Vec<u8>,
-    /// The frame is the re-send that answers a keyframe request.
-    resend: bool,
+impl FrameMailbox {
+    /// Keep the picture while capture restores the pixels under the pointer.
+    fn keep(&self, picture: &Image) -> Image {
+        match picture {
+            Image::Texture(texture) => Image::Texture(Arc::clone(texture)),
+            Image::Memory(bytes) => {
+                let mut copy = self.buffers.lock().unwrap().pop().unwrap_or_default();
+                copy.clone_from(bytes);
+                Image::Memory(copy)
+            }
+        }
+    }
 }
 
 pub struct Source {
@@ -100,10 +107,11 @@ impl Source {
     }
 
     /// `Desktop::try_dxgi`.
-    pub fn try_dxgi(&mut self, display: &Display) -> bool {
+    pub fn try_dxgi(&mut self, display: &Display, worker: &Worker) -> bool {
+        let pool = worker.frames().pool.lock().unwrap().clone();
         self.desktop
             .as_mut()
-            .is_some_and(|desktop| desktop.try_dxgi(display))
+            .is_some_and(|desktop| desktop.try_dxgi(display, pool))
     }
 
     pub fn keyframe_requested(&mut self) {
@@ -144,46 +152,48 @@ impl Source {
             .map_err(|err| format!("capture failed: {err}"))?;
         let frames = &mut self.frames;
         let (capture_us, capture_wait) = frames.clock.pass(started);
-        let idle = FrameJob::idle(capture_us, capture_wait);
-        match pass {
+        let mut job = FrameJob::idle(capture_us, capture_wait);
+        let mailbox = worker.frames();
+        let captured = match pass {
             Pass::Fresh {
                 mut frame,
                 shown_us,
                 convert,
             } => {
-                worker.submit(FrameJob {
-                    shown_us: Some(shown_us),
-                    nv12: Some(frames.fresh_frame(&mut frame, worker)?),
-                    capture_wait: capture_wait.saturating_sub(convert),
-                    convert,
-                    fresh: true,
-                    ..idle
-                });
-                Ok(Captured::Frame)
+                let nv12 = frame
+                    .draw(&mut frames.cursor, true, |picture| mailbox.keep(picture))?
+                    .ok_or("the pointer overlay did not accept a fresh frame")?;
+                job.nv12 = Some(nv12);
+                job.shown_us = Some(shown_us);
+                job.capture_wait = capture_wait.saturating_sub(convert);
+                job.convert = convert;
+                job.fresh = true;
+                frames.last_fresh_capture = Instant::now();
+                Captured::Frame
             }
-            Pass::Changed => Ok(Captured::DisplayChanged),
+            Pass::Changed => return Ok(Captured::DisplayChanged),
             Pass::Unchanged(mut frame) => {
                 frames.clock.check_first_frame(frame.is_some())?;
-                let again = match &mut frame {
-                    Some(frame) => frames.idle_frame(frame, worker)?,
+                job.nv12 = match &mut frame {
+                    Some(frame) => frames.idle_frame(frame, mailbox)?,
                     None => None,
                 };
-                match again {
-                    Some(IdleFrame { nv12, resend }) => worker.submit(FrameJob {
-                        nv12: Some(nv12),
-                        keyframe_resend: resend,
-                        ..idle
-                    }),
-                    None => {
-                        worker.note_idle();
-                        if frames.takes_idle {
-                            worker.submit(idle);
-                        }
+                if job.nv12.is_none() {
+                    worker.note_idle();
+                    if frames.takes_idle {
+                        worker.submit(job);
                     }
+                    return Ok(Captured::Idle);
                 }
-                Ok(Captured::Idle)
+                job.keyframe_resend =
+                    frames.keyframe_pending && frames.last_fresh_capture.elapsed() >= IDLE_DESKTOP;
+                Captured::Idle
             }
-        }
+        };
+        worker.submit(job);
+        frames.keyframe_pending = false;
+        frames.clock.sent();
+        Ok(captured)
     }
 }
 
@@ -195,59 +205,21 @@ impl Frames {
         self.cursor.reset();
     }
 
-    /// The fresh frame of the capture, with the pointer drawn, in a recycled
-    /// buffer.
-    fn fresh_frame(
-        &mut self,
-        frame: &mut Frame,
-        worker: &Worker,
-    ) -> Result<Vec<u8>, Box<dyn Error>> {
-        let mut nv12 = worker.take_buffer();
-        nv12.clear();
-        frame
-            .draw(&mut self.cursor, true, |picture| {
-                nv12.extend_from_slice(picture)
-            })?
-            .ok_or("the pointer overlay did not accept a fresh frame")?;
-        self.last_fresh_capture = Instant::now();
-        self.keyframe_pending = false;
-        self.clock.sent();
-        Ok(nv12)
-    }
-
-    /// The frame an idle desktop sends, if any: the cached frame with the
-    /// pointer redrawn after it moved, and a frame for each pending keyframe
-    /// request and each due repeat.
+    /// A keyframe request or a repeat needs a picture even when Windows
+    /// already drew the pointer or the redraw failed.
     fn idle_frame(
         &mut self,
         frame: &mut Frame,
-        worker: &Worker,
-    ) -> Result<Option<IdleFrame>, Box<dyn Error>> {
+        mailbox: &FrameMailbox,
+    ) -> io::Result<Option<Image>> {
         let repeat = self.clock.repeat_due();
         if repeat {
-            // The repeat is a redraw of a pointer that did not move.
             self.cursor.invalidate();
         }
-        // A keyframe request and a repeat get a frame also without a redraw:
-        // the cached frame as it is, when Windows drew the pointer into it
-        // or the redraw failed. A fresh frame whose pointer cannot be drawn
-        // goes out without the pointer too.
-        let owed = self.keyframe_pending || repeat;
-        // A buffer leaves the worker's pool only for a frame that goes out.
-        let copy = |picture: &[u8]| {
-            let mut nv12 = worker.take_buffer();
-            nv12.clear();
-            nv12.extend_from_slice(picture);
-            nv12
-        };
-        let nv12 = match frame.draw(&mut self.cursor, false, copy)? {
-            Some(nv12) => nv12,
-            None if owed => copy(frame.nv12()),
-            None => return Ok(None),
-        };
-        let resend = self.keyframe_pending && self.last_fresh_capture.elapsed() >= IDLE_DESKTOP;
-        self.keyframe_pending = false;
-        self.clock.sent();
-        Ok(Some(IdleFrame { nv12, resend }))
+        let drawn = frame.draw(&mut self.cursor, false, |picture| mailbox.keep(picture))?;
+        Ok(match drawn {
+            None if self.keyframe_pending || repeat => Some(mailbox.keep(frame.nv12())),
+            _ => drawn,
+        })
     }
 }

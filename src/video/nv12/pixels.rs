@@ -44,6 +44,32 @@ impl Rect {
 
 pub const BGRA_BYTES: usize = 4;
 
+/// With alpha blending, white adds the same amount to all three channels.
+/// An XOR mask can subtract or change just one channel.
+pub(crate) fn pointer_alpha(black: &[u8], white: &[u8]) -> Option<u8> {
+    let added = |i: usize| white[i].checked_sub(black[i]);
+    let through = added(0)?;
+    (added(1) == Some(through) && added(2) == Some(through)).then_some(255 - through)
+}
+
+/// Recovers straight alpha from a pointer drawn on black and on white.
+/// GDI draws XOR masks on the desktop pixels instead.
+pub fn pointer_bgra<'a>(black: &'a mut [u8], white: &[u8]) -> Option<&'a [u8]> {
+    for (pixel, light) in black
+        .chunks_exact_mut(BGRA_BYTES)
+        .zip(white.chunks_exact(BGRA_BYTES))
+    {
+        let alpha = pointer_alpha(pixel, light)?;
+        pixel[3] = alpha;
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = (u16::from(*channel) * 255 / u16::from(alpha)).min(255) as u8;
+            }
+        }
+    }
+    Some(black)
+}
+
 /// Converts the rectangle of an NV12 frame into BGRA in `out`, rows packed.
 pub fn nv12_to_bgra(nv12: &[u8], layout: &Nv12Layout, rect: Rect, out: &mut [u8]) {
     for row in 0..rect.height {
@@ -171,6 +197,25 @@ mod tests {
 
     fn frame() -> Vec<u8> {
         (0..LAYOUT.buffer_len()).map(|value| value as u8).collect()
+    }
+
+    #[test]
+    fn pointer_inversion_needs_the_background() {
+        // One inverted pixel anywhere in the shape rules out blending it.
+        let mut black = [0, 0, 0, 0, 255, 255, 255, 0];
+        let white = [255, 255, 255, 255, 0, 0, 0, 255];
+        assert!(pointer_bgra(&mut black, &white).is_none());
+        assert!(pointer_bgra(&mut [0, 255, 0, 0], &[255, 0, 255, 0]).is_none());
+        // A red XOR mask lightens every channel, but by different amounts.
+        assert!(pointer_bgra(&mut [0, 0, 64, 0], &[255, 255, 191, 0]).is_none());
+
+        // Transparent, opaque white and half-transparent red still blend.
+        let mut black = [0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 128, 0];
+        let white = [255, 255, 255, 255, 255, 255, 255, 255, 127, 127, 255, 255];
+        assert_eq!(
+            pointer_bgra(&mut black, &white).unwrap(),
+            [0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 128]
+        );
     }
 
     #[test]

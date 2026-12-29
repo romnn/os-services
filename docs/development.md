@@ -59,6 +59,8 @@ These options change the commands:
 - `--skip-go` removes the Go tools from `test`, `lint` and `ci`.
 - `--hardware` adds the tests that need a hardware encoder to `test` and `ci`.
 
+On Windows, test D3D11 pointer blending, snapshots and uploads separately with `cargo test --release dxgi::hardware::nvenc -- --ignored` on NVIDIA or `cargo test --release dxgi::hardware::amf -- --ignored` on AMD. Each test requires its encoder to open a renderable texture pool.
+
 ## Run a build
 
 If two copies of the service run, they take the USB session of the KVM from each other. Stop the installed service before you run a build.

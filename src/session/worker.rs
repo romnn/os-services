@@ -612,8 +612,8 @@ impl Worker {
     }
 
     #[cfg(windows)]
-    pub fn take_buffer(&self) -> Vec<u8> {
-        self.replier.frames.take_buffer()
+    pub fn frames(&self) -> &FrameMailbox {
+        &self.replier.frames
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -730,6 +730,38 @@ mod tests {
         ) -> Result<(), Box<dyn Error>> {
             self.sent.send(capture_us)?;
             Ok(())
+        }
+    }
+
+    #[test]
+    fn a_snapshot_waits_for_a_frame_but_a_failed_read_frees_the_next_request() {
+        use crate::protocol::SnapshotStatus;
+        use crate::video::snapshot::Snapshots;
+
+        let (sent, _) = mpsc::channel();
+        let (wire, replier) = Wire::with_replier(Frames {
+            sent,
+            cancelled: Arc::default(),
+        });
+        let mut snapshots = Snapshots::new();
+        for request_id in [1, 2] {
+            let request = SnapshotRequest {
+                request_id,
+                area: None,
+                max_size: (0, 0),
+                settle_ms: 0,
+            };
+            snapshots.request(request, replier.clone(), true);
+            snapshots.serve(None::<()>, |_| panic!("no frame yet"));
+            assert!(wire.commands.try_recv().is_err());
+
+            snapshots.serve(Some(()), |_| None);
+            let Ok(Command::Reply(ServiceReply::VideoImage(reply))) = wire.commands.try_recv()
+            else {
+                panic!("expected an immediate snapshot reply");
+            };
+            assert_eq!(reply.request_id, request_id);
+            assert_eq!(reply.status, SnapshotStatus::Failed);
         }
     }
 

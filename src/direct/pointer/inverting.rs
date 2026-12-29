@@ -7,21 +7,21 @@
 //! An image cannot invert, so such a pixel gets black here, with white around it. That
 //! is seen on light and on dark.
 
+use crate::video::nv12::pixels::pointer_alpha;
+
 /// The pixels of a `Shape`, from blue, green, red and an unused byte of each pixel on
 /// both backgrounds.
 pub fn image(on_black: &[u8], on_white: &[u8], width: usize) -> Vec<u8> {
     let both = on_black.chunks_exact(4).zip(on_white.chunks_exact(4));
     let mut pixels = vec![[0; 4]; both.len()];
     for (at, (black, white)) in both.enumerate() {
-        // With alpha the white background adds the same amount to each
-        // channel. An XOR mask can subtract or change just one channel.
-        let added = |i: usize| i16::from(white[i]) - i16::from(black[i]);
-        let through = added(0);
-        if through < 0 || through != added(1) || through != added(2) {
-            pixels[at] = [0, 0, 0, 255];
-            outline(&mut pixels, width, at);
-        } else if through < 255 {
-            pixels[at] = [black[2], black[1], black[0], 255 - through as u8];
+        match pointer_alpha(black, white) {
+            Some(0) => {}
+            Some(alpha) => pixels[at] = [black[2], black[1], black[0], alpha],
+            None => {
+                pixels[at] = [0, 0, 0, 255];
+                outline(&mut pixels, width, at);
+            }
         }
     }
     pixels.into_flattened()

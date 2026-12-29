@@ -7,7 +7,7 @@ use std::ffi::{c_char, c_int, c_void, CString};
 use std::slice;
 
 #[repr(C)]
-struct RawEncoder {
+pub(super) struct RawEncoder {
     _private: [u8; 0],
 }
 
@@ -27,6 +27,7 @@ extern "C" {
     fn ipkvm_encoder_encode(
         encoder: *mut RawEncoder,
         picture: *const c_void,
+        texture: *const c_void,
         pts: i64,
         packet: PacketFn,
         context: *mut c_void,
@@ -85,10 +86,12 @@ impl Codec {
         })
     }
 
-    /// Some encoders open at a size they cannot encode.
+    /// Some encoders open at a size they cannot encode. On Windows the
+    /// first picture comes from GDI, so this also tests the upload to the
+    /// encoder's texture pool when it has one.
     pub fn encode_blank(&mut self) -> Result<Vec<Packet>, Box<dyn Error>> {
         #[cfg(windows)]
-        let blank = vec![0; self.layout.buffer_len()];
+        let blank = Image::Memory(vec![0; self.layout.buffer_len()]);
         #[cfg(target_os = "macos")]
         let blank = Image::new((self.layout.width, self.layout.height), None)
             .ok_or("macOS gives no memory for a picture")?;
@@ -102,6 +105,11 @@ impl Codec {
         Ok(packets)
     }
 
+    #[cfg(windows)]
+    pub fn texture_pool(&self) -> Option<std::sync::Arc<super::texture::Pool>> {
+        super::texture::Pool::new(self.raw)
+    }
+
     /// Encodes one picture and returns the packets the encoder has ready.
     pub fn encode(&mut self, picture: &Image, pts_ms: i64) -> Result<Vec<Packet>, i32> {
         extern "C" fn collect(context: *mut c_void, data: *const u8, size: c_int, _key: c_int) {
@@ -111,16 +119,22 @@ impl Codec {
             });
         }
         #[cfg(windows)]
-        if picture.len() < self.layout.buffer_len() {
-            // AVERROR(EINVAL)
-            return Err(-22);
-        }
+        let (pixels, texture) = match picture {
+            Image::Memory(bytes) if bytes.len() >= self.layout.buffer_len() => {
+                (bytes.as_ptr().cast(), std::ptr::null())
+            }
+            Image::Memory(_) => return Err(-22),
+            Image::Texture(texture) => (std::ptr::null(), texture.frame()),
+        };
+        #[cfg(target_os = "macos")]
+        let (pixels, texture) = (picture.as_ptr().cast(), std::ptr::null());
         self.last_pts_ms = pts_ms.max(self.last_pts_ms + 1);
         let mut packets = Vec::new();
         let result = unsafe {
             ipkvm_encoder_encode(
                 self.raw,
-                picture.as_ptr().cast(),
+                pixels,
+                texture,
                 self.last_pts_ms,
                 collect,
                 &mut packets as *mut Vec<Packet> as *mut c_void,

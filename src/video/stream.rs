@@ -227,7 +227,8 @@ impl VideoStream<'_, '_> {
         let same = !reconfigure && display.as_ref().map(Shown::by) == Some(self.shown);
         // A display that moved looks the same to the encoder.
         #[cfg(windows)]
-        let same = same && display.is_some_and(|display| self.source.try_dxgi(&display));
+        let same =
+            same && display.is_some_and(|display| self.source.try_dxgi(&display, self.worker));
         if same {
             return Ok(true);
         }
