@@ -13,6 +13,7 @@ use crate::video::{
     message::Reach,
     schedule::Slot,
 };
+use std::collections::VecDeque;
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
@@ -301,9 +302,26 @@ pub struct KmsEncoder {
 // The handle is used only from the worker thread that owns the pipeline.
 unsafe impl Send for KmsEncoder {}
 
+/// When the pointer setting changed in the stream's `pts_us` timeline.
+#[derive(Clone, Copy)]
+pub(super) struct PointerChange {
+    pub(super) pts_us: u64,
+    pub(super) drawn: bool,
+}
+
+/// Without B frames packets come in order, even when the encoder holds one
+/// back or drops the first picture after a change.
+pub(super) fn pointer_at(changes: &mut VecDeque<PointerChange>, pts_us: u64) -> bool {
+    while changes.get(1).is_some_and(|next| next.pts_us <= pts_us) {
+        changes.pop_front();
+    }
+    changes.front().is_none_or(|change| change.drawn)
+}
+
 pub(super) struct CallbackState<'a> {
     pub(super) callback: &'a mut dyn FnMut(AccessUnit<'_>),
     pub(super) reach: Option<Reach>,
+    pub(super) pointers: Option<&'a mut VecDeque<PointerChange>>,
 }
 
 pub(super) extern "C" fn trampoline(
@@ -315,11 +333,16 @@ pub(super) extern "C" fn trampoline(
 ) {
     let state = unsafe { &mut *(obj as *mut CallbackState) };
     let data = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    let pointer = state
+        .pointers
+        .as_deref_mut()
+        .is_none_or(|changes| pointer_at(changes, pts_us));
     (state.callback)(AccessUnit {
         data,
         keyframe: key != 0,
         captured_us: pts_us,
         reach: state.reach,
+        pointer,
     });
 }
 
@@ -407,6 +430,7 @@ impl Capture for KmsEncoder {
         let mut state = CallbackState {
             callback,
             reach: None,
+            pointers: None,
         };
         let code = unsafe {
             (self.functions.next)(
@@ -504,7 +528,29 @@ pub fn h265_enabled(target: &CaptureTarget) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::probe_order;
+    use super::{pointer_at, probe_order, PointerChange};
+    use std::collections::VecDeque;
+
+    #[test]
+    fn a_late_packet_keeps_its_pointer_even_across_a_dropped_frame() {
+        let mut changes = VecDeque::from([
+            PointerChange {
+                pts_us: 0,
+                drawn: true,
+            },
+            PointerChange {
+                pts_us: 20,
+                drawn: false,
+            },
+            PointerChange {
+                pts_us: 40,
+                drawn: true,
+            },
+        ]);
+        assert!(pointer_at(&mut changes, 10));
+        assert!(!pointer_at(&mut changes, 30));
+        assert!(pointer_at(&mut changes, 40));
+    }
 
     #[test]
     fn the_capture_card_is_probed_first_and_once() {

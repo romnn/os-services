@@ -321,8 +321,10 @@ int32_t submit(NvencPipeline *self, uint64_t pts_us, bool force_idr,
     return -7;
   }
   while ((ret = avcodec_receive_packet(self->encoder, self->packet)) >= 0) {
+    const uint64_t packet_pts =
+        self->packet->pts >= 0 ? uint64_t(self->packet->pts) : pts_us;
     callback(self->packet->data, self->packet->size,
-             (self->packet->flags & AV_PKT_FLAG_KEY) ? 1 : 0, pts_us, obj);
+             (self->packet->flags & AV_PKT_FLAG_KEY) ? 1 : 0, packet_pts, obj);
     av_packet_unref(self->packet);
   }
   self->stages.mark("encode");

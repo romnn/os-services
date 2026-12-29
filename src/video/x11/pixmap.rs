@@ -69,7 +69,7 @@ impl Pixmap {
         connection.sync_trigger_fence(self.fence)?;
         connection.sync_await_fence(&[self.fence])?;
         connection.sync_reset_fence(self.fence)?;
-        screen.finish_copy()
+        screen.finish_copy(true, screen.draws_pointer)
     }
 
     fn buffer(&self, screen: &Screen) -> Result<Buffer, Box<dyn Error>> {

@@ -153,9 +153,9 @@ impl Memory {
         self.size
     }
 
-    /// Copies what the output shows into the memory. False as
-    /// `Screen::finish_copy` says.
-    pub fn copy(&mut self, screen: &mut Screen) -> Result<bool, Box<dyn Error>> {
+    /// Copies what the output shows into the memory, and notes the pointer and
+    /// cursor when `pointer` is true. False as `Screen::finish_copy` says.
+    pub fn copy(&mut self, screen: &mut Screen, pointer: bool) -> Result<bool, Box<dyn Error>> {
         let connection = &screen.connection;
         let (width, height) = (self.size.0 as u16, self.size.1 as u16);
         let (from, x, y) = match &self.converted {
@@ -198,7 +198,7 @@ impl Memory {
         };
         // The server refuses a part that is no longer on the screen, and has told
         // before that the output changed.
-        let shown = screen.finish_copy()?;
+        let shown = screen.finish_copy(false, pointer)?;
         if shown && copied? != length(self.size) {
             return Err("the X server did not send four bytes per pixel".into());
         }

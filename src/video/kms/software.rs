@@ -57,6 +57,12 @@ pub(super) trait Pixels {
     fn reach(&self) -> Option<Reach> {
         None
     }
+    /// Whether the last picture read included the pointer, even if hidden.
+    fn pointer(&self) -> bool {
+        true
+    }
+    /// Asks the source to include or omit the pointer in later reads.
+    fn draw_pointer(&mut self, _drawn: bool) {}
     /// Waits until the display changes, from `start` on and until `deadline`
     /// at the latest, and tells whether it did. An error is the pull to report.
     fn change_between(&mut self, start: Instant, deadline: Instant) -> Result<bool, Pull>;
@@ -241,6 +247,10 @@ impl<P: Pixels> Capture for SoftwareEncoder<P> {
         self.pace.set_slot(slot);
     }
 
+    fn draw_pointer(&mut self, drawn: bool) {
+        self.picture.draw_pointer(drawn);
+    }
+
     fn next(
         &mut self,
         force_idr: bool,
@@ -294,6 +304,7 @@ impl<P: Pixels> Capture for SoftwareEncoder<P> {
             keyframe: picture.keyframe,
             captured_us,
             reach: self.picture.reach(),
+            pointer: self.picture.pointer(),
         });
         Pull::Encoded
     }

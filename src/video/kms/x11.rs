@@ -1,7 +1,7 @@
 //! The captures under X11: copies of the X screen (`video::x11`), encoded on the
 //! GPU that drew them, or on the CPU.
 
-use super::capture::{Backend, CallbackState, KmsFailure, Pull};
+use super::capture::{Backend, CallbackState, KmsFailure, PointerChange, Pull};
 use super::pace::{Pace, REST_AFTER, REST_PERIOD};
 use super::refresh::DisplayWatch;
 use super::software::{Pixels, SoftwareEncoder};
@@ -18,6 +18,7 @@ use crate::video::{
     x11::{Cursor, Memory, Pixmap, Screen},
 };
 use std::{
+    collections::VecDeque,
     error::Error,
     mem, ptr,
     time::{Duration, Instant},
@@ -132,6 +133,10 @@ struct X11Encoder {
     pace: Pace,
     /// When the X server last reported a change, for OpenH264 only.
     last_change: Option<Instant>,
+    /// Strictly increasing timestamp of the last submitted frame.
+    last_us: u64,
+    /// When the pointer changed hands, until those pictures come back.
+    pointers: VecDeque<PointerChange>,
 }
 
 impl X11Encoder {
@@ -164,6 +169,11 @@ impl X11Encoder {
             memory: None,
             pace: Pace::new(framerate),
             last_change,
+            last_us: 0,
+            pointers: VecDeque::from([PointerChange {
+                pts_us: 0,
+                drawn: true,
+            }]),
         })
     }
 }
@@ -209,6 +219,10 @@ impl Capture for X11Encoder {
         self.pace.set_slot(slot);
     }
 
+    fn draw_pointer(&mut self, drawn: bool) {
+        self.screen.set_draws_pointer(drawn);
+    }
+
     fn next(
         &mut self,
         force_idr: bool,
@@ -234,15 +248,34 @@ impl Capture for X11Encoder {
                 self.pace.rest_until(now + REST_PERIOD);
             }
         }
-        let captured_us = now_us();
+        let captured_us = now_us().max(self.last_us + 1);
         if let Some(pull) = without_copy(self.pixmap.copy(&mut self.screen)) {
             return pull;
         }
+        self.last_us = captured_us;
+        self.screen.clear_redraw();
+        let pointer = self.screen.draws_pointer();
+        if self
+            .pointers
+            .back()
+            .is_none_or(|last| last.drawn != pointer)
+        {
+            self.pointers.push_back(PointerChange {
+                pts_us: captured_us,
+                drawn: pointer,
+            });
+        }
         let area = self.screen.shown().area;
-        let cursor = self.screen.cursor((area.width, area.height));
+        let cursor = pointer
+            .then(|| self.screen.cursor((area.width, area.height)))
+            .flatten();
         let cursor = cursor.as_ref().map(RawCursor::from);
         let reach = self.screen.reach();
-        let mut state = CallbackState { callback, reach };
+        let mut state = CallbackState {
+            callback,
+            reach,
+            pointers: Some(&mut self.pointers),
+        };
         self.encoder
             .encode(cursor.as_ref(), captured_us, force_idr, &mut state)
     }
@@ -268,11 +301,13 @@ struct Reads {
     last: Memory,
     /// The positions of the KVM's mouse that went with it.
     reach: Option<Reach>,
+    /// Whether `last` was captured with the pointer; None before the first copy.
+    pointer: Option<bool>,
 }
 
 impl Reads {
     fn open(output: &str) -> Result<Self, KmsFailure> {
-        let (screen, size) = open_screen(output)?;
+        let (mut screen, size) = open_screen(output)?;
         screen.follow_pointer();
         let (memory, last) = made(Memory::pair(&screen, as_u32(size)))?;
         Ok(Self {
@@ -280,6 +315,7 @@ impl Reads {
             memory,
             last,
             reach: None,
+            pointer: None,
         })
     }
 }
@@ -302,24 +338,41 @@ impl Pixels for Reads {
         self.screen.reach()
     }
 
+    fn pointer(&self) -> bool {
+        self.pointer.unwrap_or(true)
+    }
+
+    fn draw_pointer(&mut self, drawn: bool) {
+        self.screen.set_draws_pointer(drawn);
+    }
+
     fn change_between(&mut self, start: Instant, deadline: Instant) -> Result<bool, Pull> {
         logged(self.screen.change_between(start, deadline), "wait for").ok_or(Pull::GrabFailed)
     }
 
     fn read(&mut self) -> (Pull, &[u8]) {
-        if let Some(pull) = without_copy(self.memory.copy(&mut self.screen)) {
+        let pointer = self.screen.draws_pointer();
+        if let Some(pull) = without_copy(self.memory.copy(&mut self.screen, pointer)) {
             return (pull, &[]);
         }
+        self.screen.clear_redraw();
         let size = self.memory.size();
-        let cursor = self.screen.cursor(size);
-        draw(cursor.as_ref(), self.memory.pixels(), size);
-        // Another monitor beside this one changes where the mouse goes, and only a
-        // picture tells the KVM. The first copy has a reach even on a black screen.
+        if pointer {
+            let cursor = self.screen.cursor(size);
+            draw(cursor.as_ref(), self.memory.pixels(), size);
+        }
+        // Another monitor beside this one changes where the mouse goes, and a
+        // pointer switch changes who draws it; only a picture tells the viewer.
+        // The first copy has a reach even on a black screen.
         let reach = self.screen.reach();
-        if self.reach == reach && self.last.pixels() == self.memory.pixels() {
+        if self.reach == reach
+            && self.pointer == Some(pointer)
+            && self.last.pixels() == self.memory.pixels()
+        {
             return (Pull::Idle, &[]);
         }
         self.reach = reach;
+        self.pointer = Some(pointer);
         mem::swap(&mut self.memory, &mut self.last);
         (Pull::Encoded, self.last.pixels())
     }
@@ -331,12 +384,14 @@ impl Pixels for Reads {
 
 /// Reads what the output shows now, with the cursor on top when `pointer` is true.
 fn snapshot(memory: &mut Memory, screen: &mut Screen, pointer: bool) -> Option<Vec<u8>> {
-    if without_copy(memory.copy(screen)).is_some() {
+    if without_copy(memory.copy(screen, pointer)).is_some() {
         return None;
     }
     let size = memory.size();
-    let cursor = screen.cursor(size).filter(|_| pointer);
-    draw(cursor.as_ref(), memory.pixels(), size);
+    if pointer {
+        let cursor = screen.cursor(size);
+        draw(cursor.as_ref(), memory.pixels(), size);
+    }
     Some(memory.pixels().to_vec())
 }
 
@@ -358,6 +413,62 @@ fn draw(cursor: Option<&Cursor<'_>>, pixels: &mut [u8], (width, height): (u32, u
 mod tests {
     use super::*;
     use crate::video::{display::CaptureTarget, x11::outputs};
+
+    /// One frame in memory, which needs no X server or GPU.
+    struct Frame {
+        draws_pointer: bool,
+        pointer: bool,
+    }
+
+    impl Pixels for Frame {
+        fn size(&self) -> (usize, usize) {
+            (320, 240)
+        }
+
+        fn watch_display(&self) -> DisplayWatch {
+            DisplayWatch::fixed(60)
+        }
+
+        fn pointer(&self) -> bool {
+            self.pointer
+        }
+
+        fn draw_pointer(&mut self, drawn: bool) {
+            self.draws_pointer = drawn;
+        }
+
+        fn change_between(&mut self, _: Instant, _: Instant) -> Result<bool, Pull> {
+            Ok(false)
+        }
+
+        fn read(&mut self) -> (Pull, &[u8]) {
+            self.pointer = self.draws_pointer;
+            (Pull::Encoded, &[0; 320 * 240 * 4])
+        }
+
+        fn snapshot(&mut self, _: bool) -> Option<Vec<u8>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_pointer_switch_updates_the_flag_even_on_identical_pixels() {
+        let frame = Frame {
+            draws_pointer: true,
+            pointer: true,
+        };
+        let mut encoder = SoftwareEncoder::new(frame, 60, 2000).unwrap();
+        let mut capture = |drawn| {
+            encoder.draw_pointer(drawn);
+            let mut seen = Vec::new();
+            let pull = encoder.next(true, Duration::ZERO, &mut |unit| seen.push(unit.pointer));
+            assert_eq!(pull, Pull::Encoded);
+            seen
+        };
+        assert_eq!(capture(false), [false]);
+        assert_eq!(capture(true), [true]);
+        assert_eq!(capture(false), [false]);
+    }
 
     /// Ask for NVENC on an X server without it, as on a card without an
     /// encoder or when another program has taken its last session.

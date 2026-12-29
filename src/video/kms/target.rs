@@ -23,6 +23,8 @@ pub struct AccessUnit<'a> {
     /// None when they all do, and when the capture does not know them, as a
     /// scanout does not.
     pub reach: Option<Reach>,
+    /// Whether this picture was captured with the pointer, even if hidden.
+    pub pointer: bool,
 }
 
 /// An open capture of one display, and its encoder.
@@ -40,6 +42,9 @@ pub trait Capture {
     /// Changes the frame rate and bitrate of the running encoder and keeps
     /// its stream. False when the encoder cannot change them in place.
     fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool;
+    /// Asks the capture to include or omit the pointer. Each access unit says
+    /// which setting the capture used.
+    fn draw_pointer(&mut self, _drawn: bool) {}
     /// The next pull waits for `slot`, and can be idle when that has no new
     /// picture.
     fn set_slot(&mut self, slot: Slot);

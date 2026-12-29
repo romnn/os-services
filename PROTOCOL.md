@@ -382,7 +382,7 @@ The fields form an SEI message of the type `user_data_unregistered` (5), directl
 | 28 | 2 | `choice_low` | Lower 15 bits of the choice number. |
 
 - Each field after `uuid` is big-endian. Bit 15 is always set except in `first_x`. Even a zero `first_x` needs no emulation prevention because it follows `0x95` and the next byte is at least `0x80`. Older viewers mask off bit 15 of every field. Older senders and streams through a KVM always set it.
-- On a direct connection, `guestPointerSet` with `{"drawn":true}` asks to draw the pointer in the viewer. With `{"drawn":false}` it asks for the pointer in the picture, for example while a TV shares the video. Pictures already in flight keep their own bit.
+- On a direct connection, `guestPointerSet` with `{"drawn":true}` asks to draw the pointer in the viewer. With `{"drawn":false}` it asks for the pointer in the picture, for example while a TV shares the video. Pictures already in flight keep their own bit. macOS, Windows and Linux under X11 accept the call; Wayland and the sign-in screen return `METHOD_NOT_FOUND`.
 - The message applies to the picture of its access unit only. With the encode time it adds 34 bytes to a picture in H.264 and 35 in H.265. A choice adds four more bytes.
 - A viewer reads as many fields as the payload size of the message says, since later versions can add some at the end. Senders up to version 1.0.0 have none for `encode_time`, and add the message only when not all positions reach the display.
 - The positions are 0 to 32767 on both axes when all of them reach the display, or when the sender does not know which ones do. On Linux, it names others under X11 and Wayland. Through a KVM, the ranges cannot describe a rotation or reflection of the Wayland scanout.
