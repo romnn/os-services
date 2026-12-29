@@ -13,8 +13,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   # Lint, unit tests and the AppImage, in the Linux build container.
@@ -226,6 +226,14 @@ jobs:
         image: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-15"]' || '["macos-15", "macos-26-intel"]') }}
     runs-on: ${{ matrix.image }}
     timeout-minutes: 120
+    # GitHub runs only five macOS jobs at once for a whole account, so a newer
+    # push to main cancels that of the commit before it. A run that is started
+    # by hand or again cancels none.
+    concurrency:
+      group: >-
+        macos-${{ matrix.image }}-${{ startsWith(matrix.image, 'macos') && github.run_attempt == 1
+        && github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: true
     env:
       # The fingerprint of the certificate that signs what a user can install, so
       # that macOS keeps the permissions of the app (docs/development.md). The
