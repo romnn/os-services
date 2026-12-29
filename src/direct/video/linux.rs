@@ -7,6 +7,7 @@ use crate::direct::{
     logind,
 };
 use crate::protocol::VideoCodec;
+use crate::services::accessibility::on_x11;
 use crate::video::display::{CaptureTarget, Display};
 use crate::video::kms::{self, KmsFailure, Pull, GOP_FRAMES};
 use std::time::Duration;
@@ -48,7 +49,10 @@ impl Source {
         let output = format!("DP-{number}");
         Self {
             name: format!("x11-{output}"),
-            target: CaptureTarget::X11 { output },
+            target: CaptureTarget::X11 {
+                output,
+                nvidia: false,
+            },
             bounds: Some(bounds),
         }
     }
@@ -56,7 +60,7 @@ impl Source {
 
 /// An open capture of a display, and its encoder.
 struct Screen {
-    /// Tells when the desktop moves the display.
+    /// Tells when Wayland moves the display. An X11 capture ends on its own.
     place: Option<Place>,
     source: Source,
     capture: Box<dyn kms::Capture>,
@@ -70,15 +74,21 @@ fn is_shared(display: &Display) -> bool {
     matches!(display.target(), CaptureTarget::Drm { .. })
 }
 
-/// Opens the capture of the display to show, and its encoder.
-pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), Failure> {
+/// Opens the capture and its encoder. Under X11, a capture that ends when a
+/// monitor moves reopens on the same monitor if it is still there.
+pub fn open(
+    codec: VideoCodec,
+    order: Order,
+    last: Option<&str>,
+) -> Result<(Display, impl Capture), Failure> {
     let (mut displays, failure) = Display::probe();
     let anothers = logind::can_show_anothers();
     if anothers {
         displays.retain(|display| !is_shared(display));
     }
     let dark = if displays.is_empty() { NONE } else { ASLEEP };
-    let display = super::choose(displays).ok_or(match failure {
+    let last = last.filter(|_| on_x11());
+    let display = super::choose(displays, last).ok_or(match failure {
         // A user can have no right to the graphics card meanwhile.
         _ if anothers => Failure::Dark(ANOTHERS),
         Some(failure) => Failure::Fatal(failure),
@@ -89,8 +99,14 @@ pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), 
     match display.target().open(codec, fps, order.kbps, GOP_FRAMES) {
         Ok(capture) => {
             let (name, target) = (display.name(), display.target().clone());
-            let mut place = Place::follow(&name, &target);
-            let bounds = place.as_mut().and_then(Place::wait);
+            let (bounds, place) = match capture.area() {
+                Some(area) => (Some(Bounds::on_the_x_screen(area)), None),
+                None => {
+                    let mut place = Place::follow(&name);
+                    let bounds = place.as_mut().and_then(Place::wait);
+                    (bounds, place)
+                }
+            };
             let source = Source {
                 name,
                 target,
@@ -161,5 +177,22 @@ impl Capture for Screen {
                 "the capture failed ({ended:?}); the log has why"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Another monitor can be primary by the time the capture reopens.
+    #[test]
+    fn the_monitor_that_was_shown_stays_for_as_long_as_it_is_there() {
+        let office = || Display::named("card0-DP-1", false);
+        let studio = || Display::named("card0-HDMI-A-1", true);
+        let shown = |displays, last| super::super::choose(displays, last).map(|one| one.name());
+        let (first, primary) = (Some(office().name()), Some(studio().name()));
+        assert_eq!(shown(vec![office(), studio()], None), primary);
+        assert_eq!(shown(vec![office(), studio()], first.as_deref()), first);
+        assert_eq!(shown(vec![studio()], first.as_deref()), primary);
     }
 }

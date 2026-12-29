@@ -1,8 +1,7 @@
 //! Input for an X server, through its XTEST extension.
 
-use super::place::on_the_x_screen;
 use crate::direct::input::{self, key_map, Bounds, Device, Source};
-use crate::video::x11::Place;
+use crate::video::{display::CaptureTarget, x11};
 use std::error::Error;
 use x11rb::{
     connection::Connection,
@@ -28,8 +27,10 @@ pub struct XServer {
     root: Window,
     /// The whole X screen, as large as it was when the viewer came.
     whole: Bounds,
-    /// The place of the display that the viewer sees.
-    place: Option<Place>,
+    /// The RandR name of the output the viewer sees.
+    output: Option<String>,
+    /// Where it is now, until the server reports a change.
+    bounds: Option<Bounds>,
 }
 
 impl XServer {
@@ -41,13 +42,15 @@ impl XServer {
         // window. Input goes on all the same, or the move would never end.
         connection.xtest_grab_control(true)?.check()?;
         let screen = &connection.setup().roots[screen];
+        x11::watch_outputs(&connection, screen.root)?;
         let size = (screen.width_in_pixels, screen.height_in_pixels);
         let whole = Bounds::new((0, 0), (size.0.into(), size.1.into()));
         Ok(Self {
             root: screen.root,
             whole,
             connection,
-            place: None,
+            output: None,
+            bounds: None,
         })
     }
 
@@ -62,11 +65,9 @@ impl XServer {
     /// Takes what the server sent.
     fn take_events(&mut self) -> Result<(), Box<dyn Error>> {
         while let Some(event) = self.connection.poll_for_event()? {
-            match (event, &mut self.place) {
-                (Event::Error(error), _) => {
-                    eprintln!("direct: the X server refused input: {error:?}");
-                }
-                (Event::RandrNotify(event), Some(place)) => place.take(&event),
+            match event {
+                Event::Error(error) => eprintln!("direct: the X server refused input: {error:?}"),
+                Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => self.bounds = None,
                 _ => {}
             }
         }
@@ -93,7 +94,11 @@ impl Drop for XServer {
 
 impl Device for XServer {
     fn show(&mut self, source: &Source) -> Result<(), Box<dyn Error>> {
-        self.place = Place::follow(&self.connection, self.root, &source.target)?;
+        self.output = match &source.target {
+            CaptureTarget::X11 { output, .. } => Some(output.clone()),
+            CaptureTarget::Drm { .. } => None,
+        };
+        self.bounds = None;
         Ok(())
     }
 
@@ -103,10 +108,16 @@ impl Device for XServer {
 
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
         self.take_events()?;
-        let Some(place) = &mut self.place else {
+        let Some(output) = &self.output else {
             return Ok(None);
         };
-        Ok(place.area(&self.connection)?.map(on_the_x_screen))
+        if self.bounds.is_none() {
+            // The server can lose the output during the lookup.
+            let shown = x11::shown_by_name(&self.connection, self.root, output).unwrap_or(None);
+            self.bounds = shown.map(|shown| Bounds::on_the_x_screen(shown.area));
+            self.take_events()?;
+        }
+        Ok(self.bounds)
     }
 
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
@@ -146,7 +157,6 @@ mod tests {
         tests::{first, pointer_report, waker, LAST},
         Desktop, Input, KEYPRESS_REPORT,
     };
-    use crate::video::display::CaptureTarget;
     use std::{
         thread,
         time::{Duration, Instant},
@@ -308,27 +318,35 @@ mod tests {
         };
         let target = CaptureTarget::X11 {
             output: String::from_utf8(output.name.clone()).unwrap(),
+            nvidia: false,
         };
         let (width, height) = (i32::from(crtc.width), i32::from(crtc.height));
-        let source = Source {
+        let bounds = Bounds::new((crtc.x.into(), crtc.y.into()), (width, height));
+        let mut source = Source {
             name: String::new(),
             target,
-            bounds: Some(Bounds::new((crtc.x.into(), crtc.y.into()), (width, height))),
+            bounds: Some(bounds),
         };
-        desktop.show(Some(first(source))).unwrap();
+        desktop.show(Some(first(source.clone()))).unwrap();
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         observer.expect("+b1");
+        assert_eq!(observer.pointer(), (crtc.x, crtc.y));
         connection.grab_server().unwrap().check().unwrap();
         turn(Rotation::ROTATE180);
         desktop.enter(&pointer_report(LAST, LAST, 0)).unwrap();
         observer.expect("-b1");
-        let corner = (
-            crtc.x + crtc.width as i16 - 1,
-            crtc.y + crtc.height as i16 - 1,
-        );
+        let corner = (bounds.x.1 as i16, bounds.y.1 as i16);
         assert_eq!(observer.pointer(), corner);
         connection.ungrab_server().unwrap().check().unwrap();
         turn(Rotation::ROTATE0);
+
+        // A picture from before a move of the output is still on its way.
+        source.bounds = Some(Bounds::new((bounds.x.0 + 1, bounds.y.0), bounds.size));
+        desktop.show(Some(first(source))).unwrap();
+        assert_eq!(desktop.device.bounds().unwrap(), Some(bounds));
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        observer.expect("");
+        assert_eq!(observer.pointer(), corner);
     }
 
     /// The last releases arrive although the connection ends after them. The

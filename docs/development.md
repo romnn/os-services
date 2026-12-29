@@ -98,6 +98,29 @@ The test also writes the time of each stage of a frame every 5 seconds, in a lin
 - Intel and AMD: `pace` (the wait for the next frame), `grab`, `map`, `cursor`, `compose`, `submit`, `encode` and `write`.
 - NVIDIA: `pace`, `grab`, `cursor`, `draw`, `copy` and `encode`.
 
+## Test the monitors of an X11 session
+
+This test arranges two monitors of an X server in several ways, with other sizes, turned, scaled and in each other's place. It checks that each copy of the screen is of one monitor, pixel by pixel, and that a capture from before a new arrangement gives no copy any more. Run it in a virtual machine, never on your own desktop. The machine needs `xrandr` and two monitors that have the modes 1280x720 and 1024x768, such as those of QEMU's `virtio-vga,max_outputs=2`. A window manager must not run.
+
+```sh
+echo on | sudo tee /sys/class/drm/card*-Virtual-2/status
+sudo Xorg :7 vt3 &
+IPKVM_TEST_DISPLAY=:7 cargo test a_copy_is_always_of_the_chosen_monitor -- --ignored
+```
+
+Repeat with `-extension MIT-SHM` on the Xorg command line to check copies sent in the server's reply.
+
+### On a real AMD or Intel card
+
+A virtual machine has no VAAPI encoder, so nobody has seen what one makes of an X11 screen. If you have such a computer, sign in to an X11 session with two monitors, and tell us what you find in an issue. `NAME` is a display such as `card0-DP-1`, as `ls /sys/class/drm` shows it.
+
+1. **The encoder:** run `--capture-test out.h264 30 --capture-test-display NAME`, as above. The first lines have to name `h264_vaapi`, and those that start with `kms vaapi stages` have the time that each stage takes.
+2. **The picture:** show red, green, blue and gray areas and small text meanwhile, and move the pointer onto that monitor and away from it. Play `out.h264`. Look for wrong colors, for blocks out of place, and for a picture that changes with the pointer.
+3. **New arrangements:** connect with a viewer. Swap the monitors, turn one, scale one up and down, make the other one primary, and pull and plug a cable. The viewer must never show a part of another monitor.
+4. **The mouse:** after each of these, click in the four corners and in the middle, directly and through a KVM.
+5. **Other users:** switch to another user and back. The viewer must show nothing of the other desktop.
+6. **Speed.** Compare CPU use by the service and Xorg and the times from step 1 with the previous release. Measure at rest, while scrolling and while playing a video. Repeat the idle measurement with a driver that converts pictures but lacks an H.264 encoder. With the OpenH264 library installed, look for `openh264` and `kms vaapi stages` in the same log.
+
 ## Release
 
 A pushed tag such as `1.0.0` starts [release.yml](../.github/workflows/release.yml). It runs the jobs of [build.yml](../.github/workflows/build.yml) for every system, and then one job publishes all files on GitHub and the cask in `romnn/homebrew-tap`. Until the release is public, a job that fails or a file that is missing stops it. If only the cask fails after that, run the failed job again, and only that one: it replaces the files with equal ones, while a new build would change the checksums of files that are public already.

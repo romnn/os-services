@@ -190,7 +190,7 @@ mod platform {
     fn output_name<'a>(properties: &'a str, display: &'a Display) -> Option<&'a str> {
         match display.target() {
             CaptureTarget::Drm { connector, .. } => xrandr_output(properties, *connector),
-            CaptureTarget::X11 { output } => Some(output),
+            CaptureTarget::X11 { output, .. } => Some(output),
         }
     }
 

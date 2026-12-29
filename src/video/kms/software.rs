@@ -1,14 +1,16 @@
 //! Capture and encoding on the CPU, for a display whose GPU has no encoder
-//! that takes its scanout. Most virtual machines have such a one.
+//! that takes its picture. Most virtual machines have such a one.
 //!
 //! A picture costs a good part of the processor here, so what does not change
 //! is not encoded.
 
 use super::capture::{KmsFailure, Pull};
-use super::pace::Pace;
+use super::pace::{Pace, REST_AFTER, REST_PERIOD};
 use super::target::{AccessUnit, Capture};
 use crate::video::{
     clock::now_us,
+    display::Area,
+    message::Reach,
     openh264::{self, OpenH264, MOST_FPS},
     schedule::Slot,
 };
@@ -23,10 +25,6 @@ use yuv::{
     YuvStandardMatrix,
 };
 
-/// How long a screen has not changed when it is read less often, and the time
-/// from one read to the next then.
-const REST_AFTER: Duration = Duration::from_secs(1);
-const REST_PERIOD: Duration = Duration::from_millis(50);
 /// The time from one look for a change to the next.
 const LOOK_PERIOD: Duration = Duration::from_millis(1);
 
@@ -45,8 +43,30 @@ extern "C" {
     fn kms_memory_close(handle: *mut c_void);
 }
 
-/// The scanout of a DRM connector, read into memory.
-struct Scanout {
+/// What a display shows, read into memory.
+pub(super) trait Pixels {
+    fn size(&self) -> (usize, usize);
+    /// `Capture::area`.
+    fn area(&self) -> Option<Area> {
+        None
+    }
+    /// `AccessUnit::reach` of the last read.
+    fn reach(&self) -> Option<Reach> {
+        None
+    }
+    /// Waits until the display changes, from `start` on and until `deadline`
+    /// at the latest, and tells whether it did. An error is the pull to report.
+    fn change_between(&mut self, start: Instant, deadline: Instant) -> Result<bool, Pull>;
+    /// Reads what the display shows now. `Pull::Encoded` comes with a picture
+    /// that is not the last one, or has another reach, in XRGB8888 rows without a
+    /// gap, and `Pull::Idle` when nothing changed.
+    fn read(&mut self) -> (Pull, &[u8]);
+    /// `Capture::snapshot`.
+    fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>>;
+}
+
+/// The scanout of a DRM connector.
+pub(super) struct Scanout {
     handle: *mut c_void,
     width: usize,
     height: usize,
@@ -55,7 +75,7 @@ struct Scanout {
 }
 
 impl Scanout {
-    fn open(device: &str, connector: u32) -> Result<Self, KmsFailure> {
+    pub(super) fn open(device: &str, connector: u32) -> Result<Self, KmsFailure> {
         let device = CString::new(device).expect("device path has no NUL");
         let (mut width, mut height, mut watched, mut failure) = (0, 0, 0, 0);
         // SAFETY: the device is a C string, and the rest are places to write
@@ -81,9 +101,19 @@ impl Scanout {
         })
     }
 
-    /// Waits until the display changes, from `start` on and until `deadline`
-    /// at the latest, and tells whether it did.
-    fn change_between(&mut self, start: Instant, deadline: Instant) -> bool {
+    /// Whether the kernel tells of a change since the last call.
+    fn changed(&mut self) -> bool {
+        // SAFETY: the handle is live until drop.
+        unsafe { kms_memory_changed(self.handle) != 0 }
+    }
+}
+
+impl Pixels for Scanout {
+    fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    fn change_between(&mut self, start: Instant, deadline: Instant) -> Result<bool, Pull> {
         let rest = start.saturating_duration_since(Instant::now());
         if !rest.is_zero() {
             thread::sleep(rest);
@@ -93,11 +123,11 @@ impl Scanout {
         }
         loop {
             if self.changed() {
-                return true;
+                return Ok(true);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return false;
+                return Ok(false);
             }
             thread::sleep(if self.watched {
                 left.min(LOOK_PERIOD)
@@ -107,15 +137,6 @@ impl Scanout {
         }
     }
 
-    /// Whether the kernel tells of a change since the last call.
-    fn changed(&mut self) -> bool {
-        // SAFETY: the handle is live until drop.
-        unsafe { kms_memory_changed(self.handle) != 0 }
-    }
-
-    /// Reads what the display shows now. `Pull::Encoded` comes with a picture
-    /// that is not the last one, in XRGB8888 rows without a gap, and
-    /// `Pull::Idle` when nothing changed.
     fn read(&mut self) -> (Pull, &[u8]) {
         let mut pixels = ptr::null();
         // SAFETY: the handle is live until drop.
@@ -147,9 +168,9 @@ impl Drop for Scanout {
     }
 }
 
-/// An open capture of a scanout, and its encoder.
-pub struct SoftwareEncoder {
-    scanout: Scanout,
+/// An open capture that reads `picture`, and its encoder.
+pub(super) struct SoftwareEncoder<P> {
+    picture: P,
     /// The last picture, as the encoder takes it.
     planes: YuvPlanarImageMut<'static, u8>,
     encoder: OpenH264,
@@ -158,24 +179,18 @@ pub struct SoftwareEncoder {
     changed: Instant,
 }
 
-impl SoftwareEncoder {
-    /// Opens the display behind `connector` of `device`, for H.264.
-    pub fn new(
-        device: &str,
-        connector: u32,
-        framerate: i32,
-        kbps: i32,
-    ) -> Result<Self, KmsFailure> {
+impl<P: Pixels> SoftwareEncoder<P> {
+    /// Opens an H.264 encoder.
+    pub(super) fn new(picture: P, framerate: i32, kbps: i32) -> Result<Self, KmsFailure> {
         let framerate = framerate.min(MOST_FPS);
-        let scanout = Scanout::open(device, connector)?;
-        let (width, height) = even(scanout.width, scanout.height);
+        let (width, height) = even(picture.size());
         let encoder =
             OpenH264::new((width, height), framerate, kbps).ok_or(KmsFailure::PipelineFailed)?;
         let subsampling = YuvChromaSubsampling::Yuv420;
         Ok(Self {
             planes: YuvPlanarImageMut::alloc(width as u32, height as u32, subsampling),
             encoder,
-            scanout,
+            picture,
             pace: Pace::new(framerate),
             changed: Instant::now(),
         })
@@ -184,13 +199,17 @@ impl SoftwareEncoder {
 
 /// The size of the stream: a pixel of color covers two on each axis, so the
 /// last row or column of an odd size is left out.
-fn even(width: usize, height: usize) -> (usize, usize) {
+fn even((width, height): (usize, usize)) -> (usize, usize) {
     (width & !1, height & !1)
 }
 
-impl Capture for SoftwareEncoder {
+impl<P: Pixels> Capture for SoftwareEncoder<P> {
     fn size(&self) -> (usize, usize) {
-        even(self.scanout.width, self.scanout.height)
+        even(self.picture.size())
+    }
+
+    fn area(&self) -> Option<Area> {
+        self.picture.area()
     }
 
     fn encoder_name(&self) -> String {
@@ -213,32 +232,22 @@ impl Capture for SoftwareEncoder {
     fn next(
         &mut self,
         force_idr: bool,
-        _: Duration,
+        longest_wait: Duration,
         callback: &mut dyn FnMut(AccessUnit<'_>),
     ) -> Pull {
-        let Some((from, until)) = self.pace.window() else {
-            return Pull::Idle;
-        };
-        let told = if force_idr {
-            // A viewer that asks for a keyframe sees nothing until it comes.
-            // It shows all changes until now, so they start no other read.
-            self.scanout.changed();
-            self.pace.restart(Instant::now());
-            false
-        } else {
-            let told = self.scanout.change_between(from, until);
-            let now = Instant::now();
-            // A slot at rest can end before the next read is due.
-            if !told && now < self.pace.due && now >= self.changed + REST_AFTER {
-                return Pull::Idle;
-            }
-            self.pace.copied(now, told);
-            told
+        let wait = |from, until| self.picture.change_between(from, until);
+        let told = match self
+            .pace
+            .wait(force_idr, longest_wait, Some(self.changed), wait)
+        {
+            Ok(told) => told,
+            Err(pull) => return pull,
         };
         let started = Instant::now();
         let captured_us = now_us();
-        let stride = self.scanout.width as u32 * 4;
-        let (pull, pixels) = self.scanout.read();
+        let (width, _) = self.picture.size();
+        let stride = width as u32 * 4;
+        let (pull, pixels) = self.picture.read();
         let changed = pull == Pull::Encoded;
         if !changed && pull != Pull::Idle {
             return pull;
@@ -272,16 +281,16 @@ impl Capture for SoftwareEncoder {
             data: picture.data,
             keyframe: picture.keyframe,
             captured_us,
-            reach: None,
+            reach: self.picture.reach(),
         });
         Pull::Encoded
     }
 
     fn snapshot_size(&self) -> (usize, usize) {
-        (self.scanout.width, self.scanout.height)
+        self.picture.size()
     }
 
     fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
-        self.scanout.snapshot(pointer)
+        self.picture.snapshot(pointer)
     }
 }

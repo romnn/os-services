@@ -4,11 +4,11 @@
 //! here, so what a source needs is asked in one place.
 
 use super::capture::{probe_order, Backend, KmsEncoder, KmsFailure, Pull};
-use super::software::SoftwareEncoder;
-use super::x11_nvenc::X11Encoder;
+use super::software::{Scanout, SoftwareEncoder};
+use super::x11::{self, Wanted};
 use crate::protocol::VideoCodec;
 use crate::supervisor::linux::{helper, Helper};
-use crate::video::display::{find_online, CaptureTarget, Display, DisplaySelector};
+use crate::video::display::{find_online, Area, CaptureTarget, Display, DisplaySelector};
 use crate::video::message::Reach;
 use crate::video::schedule::Slot;
 use std::{error::Error, fmt, path::Path, time::Duration};
@@ -29,6 +29,10 @@ pub struct AccessUnit<'a> {
 pub trait Capture {
     /// The size of the stream.
     fn size(&self) -> (usize, usize);
+    /// The part of the X screen that every picture of this capture shows, which
+    /// is where a click in the picture belongs. None for a scanout, whose place
+    /// only the compositor knows.
+    fn area(&self) -> Option<Area>;
     /// The encoder the pipeline opened: `Backend::encoder`, or openh264.
     fn encoder_name(&self) -> String;
     /// Changes the frame rate and bitrate of the running encoder and keeps
@@ -64,8 +68,8 @@ impl CaptureTarget {
     pub fn backend(&self) -> Backend {
         match self {
             Self::Drm { device, .. } => Backend::for_card(device),
-            // NVENC reads the copies of the X screen.
-            Self::X11 { .. } => Backend::Nvenc,
+            Self::X11 { nvidia: true, .. } => Backend::Nvenc,
+            Self::X11 { nvidia: false, .. } => Backend::Vaapi,
         }
     }
 
@@ -88,14 +92,20 @@ impl CaptureTarget {
                     Ok(encoder) => Ok(Box::new(encoder)),
                     Err(failure) => {
                         cpu_replaces_gpu(failure, codec)?;
-                        let encoder = SoftwareEncoder::new(device, connector, framerate, kbps)?;
+                        let picture = Scanout::open(device, connector)?;
+                        let encoder = SoftwareEncoder::new(picture, framerate, kbps)?;
                         Ok(Box::new(encoder))
                     }
                 }
             }
-            Self::X11 { output } => {
-                let encoder = X11Encoder::new(output, codec, framerate, kbps, gop)?;
-                Ok(Box::new(encoder))
+            Self::X11 { output, .. } => {
+                let wanted = Wanted {
+                    codec,
+                    framerate,
+                    kbps,
+                    gop,
+                };
+                x11::open(output, self.backend(), wanted)
             }
         }
     }
@@ -105,7 +115,7 @@ impl CaptureTarget {
 /// the failure to report. It does so for good, so only when the GPU has no
 /// encoder for the display, and not after a failure that can pass. It encodes
 /// H.264 only.
-fn cpu_replaces_gpu(failure: KmsFailure, codec: VideoCodec) -> Result<(), KmsFailure> {
+pub(super) fn cpu_replaces_gpu(failure: KmsFailure, codec: VideoCodec) -> Result<(), KmsFailure> {
     match (failure, codec) {
         (KmsFailure::EncoderUnavailable | KmsFailure::FormatUnsupported, VideoCodec::H264) => {
             Ok(())
@@ -121,7 +131,7 @@ impl fmt::Display for CaptureTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Drm { device, .. } => f.write_str(device),
-            Self::X11 { output } => write!(f, "the X output {output}"),
+            Self::X11 { output, .. } => write!(f, "the X output {output}"),
         }
     }
 }
@@ -174,6 +184,7 @@ mod tests {
         // output needs no helper that could fail the probe.
         let output = CaptureTarget::X11 {
             output: "HDMI-0".into(),
+            nvidia: true,
         };
         assert_eq!(targets_for(Some(&output)), [output]);
     }

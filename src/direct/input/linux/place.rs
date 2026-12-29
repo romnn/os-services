@@ -1,46 +1,24 @@
-//! Where the desktop has a display, for the capture, which ends when that changes.
+//! Where a picture lies in the desktop. An X11 capture knows the area it
+//! copied. Only the Wayland compositor knows where it put a scanout.
 
 use crate::direct::input::{Bounds, ANSWER_LOOK, ANSWER_TIMEOUT};
-use crate::services::accessibility::on_x11;
-use crate::video::{
-    display::{Area, CaptureTarget},
-    wayland, x11,
-};
-use std::{error::Error, thread, time::Instant};
-use x11rb::{connection::Connection as _, protocol::Event, rust_connection::RustConnection};
+use crate::video::{display::Area, wayland};
+use std::{thread, time::Instant};
 
-/// Follows the place of one display.
-pub enum Place {
-    X11(Box<RustConnection>, x11::Place),
-    Wayland(wayland::Place),
-}
+/// Follows a scanout while the compositor can move it.
+pub struct Place(wayland::Place);
 
 impl Place {
-    /// None without a desktop that has the display.
-    pub fn follow(name: &str, target: &CaptureTarget) -> Option<Self> {
-        if !on_x11() {
-            return wayland::Place::follow(name).map(Self::Wayland);
-        }
-        let place = Self::follow_on_x11(target);
-        place.unwrap_or_else(|error| {
-            eprintln!("direct: the X server does not say where {name} is: {error}");
-            None
-        })
-    }
-
-    fn follow_on_x11(target: &CaptureTarget) -> Result<Option<Self>, Box<dyn Error>> {
-        let (connection, screen) = x11rb::connect(None)?;
-        let root = connection.setup().roots[screen].root;
-        let place = x11::Place::follow(&connection, root, target)?;
-        Ok(place.map(|place| Self::X11(Box::new(connection), place)))
+    pub fn follow(name: &str) -> Option<Self> {
+        wayland::Place::follow(name).map(Self)
     }
 
     /// Where the display is, once the desktop has said so.
     pub fn wait(&mut self) -> Option<Bounds> {
         let deadline = Instant::now() + ANSWER_TIMEOUT;
         loop {
-            let bounds = self.bounds();
-            if self.answered() || Instant::now() >= deadline {
+            let bounds = on_wayland(&mut self.0);
+            if self.0.answered() || Instant::now() >= deadline {
                 return bounds;
             }
             thread::sleep(ANSWER_LOOK);
@@ -49,35 +27,16 @@ impl Place {
 
     /// Whether the display is somewhere else now.
     pub fn is_no_longer(&mut self, bounds: Option<Bounds>) -> bool {
-        let now = self.bounds();
-        self.answered() && now != bounds
-    }
-
-    fn answered(&self) -> bool {
-        match self {
-            Self::X11(..) => true,
-            Self::Wayland(place) => place.answered(),
-        }
-    }
-
-    fn bounds(&mut self) -> Option<Bounds> {
-        match self {
-            Self::X11(connection, place) => {
-                while let Some(event) = connection.poll_for_event().ok()? {
-                    if let Event::RandrNotify(event) = event {
-                        place.take(&event);
-                    }
-                }
-                place.area(connection).ok()?.map(on_the_x_screen)
-            }
-            Self::Wayland(place) => on_wayland(place),
-        }
+        let now = on_wayland(&mut self.0);
+        self.0.answered() && now != bounds
     }
 }
 
-/// In the pixels of the X screen.
-pub fn on_the_x_screen(area: Area) -> Bounds {
-    Bounds::new((area.x, area.y), (area.width as i32, area.height as i32))
+impl Bounds {
+    /// In the pixels of the X screen.
+    pub fn on_the_x_screen(area: Area) -> Self {
+        Self::new((area.x, area.y), (area.width as i32, area.height as i32))
+    }
 }
 
 /// In the positions of a mouse that a compositor spreads over all displays.
