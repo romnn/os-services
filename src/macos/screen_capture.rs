@@ -318,8 +318,16 @@ impl Frame {
 }
 
 /// A stream of what all programs on the Mac play. Their sound goes on to the
-/// speakers.
+/// speakers, unlike with a `SoundTap`.
 pub struct SoundCapture(Stream);
+
+impl Drop for SoundCapture {
+    fn drop(&mut self) {
+        // The tap can already be running. ScreenCaptureKit owns the stream
+        // until it stops, so the sound thread can read the tap right away.
+        drop(self.0.begin_stop());
+    }
+}
 
 impl SoundCapture {
     /// Whether this macOS has the sound for a stream.
@@ -376,7 +384,7 @@ fn interleave(captured: &[f32], samples: &mut Vec<f32>) {
     );
 }
 
-fn message(error: &[u8]) -> String {
+pub fn message(error: &[u8]) -> String {
     CStr::from_bytes_until_nul(error)
         .map(|text| text.to_string_lossy().into_owned())
         .unwrap_or_default()

@@ -101,6 +101,10 @@ pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
     if settings.allow_terminal {
         eprintln!("direct: viewers can open a shell");
     }
+    #[cfg(target_os = "macos")]
+    if !settings.keep_speakers_on {
+        permissions::ask_for_the_sound();
+    }
     let shutdown = Arc::new(AtomicBool::new(false));
     let asked = shutdown.clone();
     ctrlc::set_handler(move || asked.store(true, Ordering::Relaxed))?;
@@ -115,7 +119,7 @@ pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
         None => access::look(settings.reachable_from_local_network),
     };
     let house = Arc::new(house);
-    serve(look, port, &house, settings.allow_terminal, &shutdown)
+    serve(look, port, &house, &settings, &shutdown)
 }
 
 /// Tries again and again until it works, and says each reason once. None after
@@ -210,7 +214,7 @@ fn serve(
     look: impl Fn() -> io::Result<Look> + Send,
     port: u16,
     house: &Arc<House>,
-    terminal: bool,
+    settings: &Settings,
     shutdown: &AtomicBool,
 ) -> Result<(), Box<dyn Error>> {
     // This thread has the network, and the one for video raises itself too.
@@ -252,10 +256,10 @@ fn serve(
             clipboards,
             files,
             seats,
-            sounds: sound::start(scope, &waker),
+            sounds: sound::start(scope, &waker, settings.keep_speakers_on),
             microphones: microphone::start(scope, &waker),
             pointers: pointer::start(scope, &waker),
-            terminal,
+            terminal: settings.allow_terminal,
             waker: waker.clone(),
         };
         serve_viewers(&mut poll, &arrivals, &threads, shutdown);

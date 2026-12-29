@@ -1,9 +1,10 @@
 //! macOS support: the AppKit event loop, the Screen Recording grant, display
-//! capture through ScreenCaptureKit, and the Objective-C helpers in this
-//! directory.
+//! capture through ScreenCaptureKit, the tap of the sound, and the Objective-C
+//! helpers in this directory.
 
 pub mod screen_capture;
 pub mod screen_recording;
+pub mod sound_tap;
 
 use std::sync::OnceLock;
 

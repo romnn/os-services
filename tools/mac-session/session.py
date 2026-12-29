@@ -8,8 +8,8 @@ SERVICE is the program, EXAMPLES the folder with the built examples of the
 viewer's client, and MAC the program from mac.swift. FOLDER gets the results,
 the logs, the recordings and the pictures.
 
-It uses the screen, the keyboard, the mouse and the clipboard, and locks the
-Mac at the end. So it is for a Mac that nobody uses, like GitHub's.
+It uses the screen, the keyboard, the mouse, the clipboard and the speakers, and
+locks the Mac at the end. So it is for a Mac that nobody uses, like GitHub's.
 
 Each check waits for a fact and never for a time, with a limit that is far more
 than it needs. What this Mac cannot do is not tested, and the line says why.
@@ -26,9 +26,10 @@ import sys
 import tempfile
 import threading
 import time
-import wave
 from contextlib import contextmanager
 from pathlib import Path
+
+import tone
 
 SERVICE, EXAMPLES, MAC, FOLDER = (Path(argument).resolve() for argument in sys.argv[1:])
 ADDRESS = "127.0.0.1:8080"
@@ -81,7 +82,8 @@ class Program:
         self.process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
         )
-        threading.Thread(target=self.read, daemon=True).start()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
 
     def read(self):
         with open(FOLDER / f"{self.name}.log", "a", buffering=1) as log:
@@ -91,18 +93,39 @@ class Program:
 
     def says(self, pattern, since=0):
         """Waits for a line with this pattern, from number `since` on."""
+
+        def look():
+            if self.process.poll() is not None:
+                self.reader.join(LIMIT)
+                raise Failed(f"{self.name} ended: {self.lines[-5:]}")
+            return self.lines[since:]
+
         until(
             f"{self.name} should say {pattern!r}",
-            lambda: self.lines[since:],
+            look,
             lambda lines: any(re.search(pattern, line) for line in lines),
         )
 
     def tell(self, line):
         self.process.stdin.write(line + "\n")
 
+    def wait(self):
+        try:
+            return self.process.wait(LIMIT)
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait(LIMIT)
+            self.reader.join(LIMIT)
+
     def end(self):
         self.process.terminate()
-        self.process.wait(LIMIT)
+        self.wait()
+
+    def crash(self):
+        self.process.kill()
+        if self.wait() != -signal.SIGKILL:
+            raise Failed(f"{self.name} ended before it could be killed")
 
 
 @contextmanager
@@ -272,24 +295,179 @@ def open_a_shell_and_drop_a_file():
         raise Failed(f"{dropped[1]} is not the file that was sent")
 
 
-def hear_the_mac():
+@contextmanager
+def playing():
+    """Plays for as long as a check takes."""
     if "Default Output Device: Yes" not in run("system_profiler", "SPAudioDataType"):
         raise NotTested("this Mac has no sound device")
-    tone = FOLDER / "tone.wav"
-    with wave.open(str(tone), "wb") as file:
-        file.setparams((1, 2, 8000, 0, "NONE", ""))
-        # 500 Hz for longer than the limit.
-        file.writeframes((b"\0\x10" * 8 + b"\0\xf0" * 8) * 500 * 2 * LIMIT)
-
-    def packets():
-        heard = re.search(r"audio: Opus, (\d+) packets", run(EXAMPLES / "probe", ADDRESS, "5"))
-        return int(heard[1]) if heard else 0
-
-    player = Program("afplay", "afplay", tone)
+    sound = FOLDER / "tone.wav"
+    tone.write(sound, 5 * LIMIT)
+    player = Program("afplay", "afplay", sound)
     try:
-        until("a tone should be hundreds of packets, and silence is ten at most", packets, lambda count: count > 50)
+        yield
     finally:
         player.end()
+
+
+def receive_packets():
+    """Also runs with an older client, which can count packets but cannot play them."""
+    with playing():
+        said = run(EXAMPLES / "probe", ADDRESS, "5")
+        heard = re.search(r"audio: Opus, (\d+) packets, (\d+) after a gap", said)
+        if not heard or int(heard[1]) < 300 or int(heard[2]) > 5:
+            raise Failed(f"expected a steady stream of Opus packets: {said}")
+
+
+@contextmanager
+def listener():
+    """A viewer that decodes the sound and tells the Mac when it plays it."""
+    viewer = Program("listener", EXAMPLES / "sound", ADDRESS)
+    try:
+        viewer.says("^ready$")
+        yield viewer
+        if viewer.process.returncode is None and service.process.poll() is None:
+            viewer.process.stdin.close()
+            if viewer.wait() != 0:
+                raise Failed(f"the viewer failed: {viewer.lines[-5:]}")
+    finally:
+        if viewer.process.returncode is None:
+            viewer.process.kill()
+            viewer.wait()
+
+
+def play(viewer, on):
+    """The viewer plays the sound from now on, or stops."""
+    since = len(viewer.lines)
+    viewer.tell("on" if on else "off")
+    viewer.says("^on$" if on else "^off$", since)
+
+
+def save(viewer):
+    """Starts a fresh recording and returns the previous one."""
+    file, since = FOLDER / "heard.raw", len(viewer.lines)
+    viewer.tell(f"save {file}")
+    viewer.says("^began ", since)
+    return file.read_bytes()
+
+
+def hears(viewer):
+    def listen():
+        save(viewer)
+        time.sleep(4)
+        return tone.continuous(save(viewer))
+
+    until("the viewer should hear the tone", listen, bool)
+
+
+# An output that programs can record from, which says what the speakers would play.
+SPEAKERS = "BlackHole 2ch"
+
+
+def loudness():
+    """Measures the loudest sample at the speakers over four seconds."""
+    record = ["sox", "-t", "coreaudio", SPEAKERS, "-n", "trim", "0", "4", "stat"]
+    done = subprocess.run(record, capture_output=True, text=True, timeout=LIMIT)
+    found = re.search(r"Maximum amplitude:\s+([\d.]+)", done.stderr)
+    if done.returncode or not found:
+        raise NotTested(f"cannot record the output of this Mac: {done.stderr}")
+    return float(found[1])
+
+
+def speakers_play():
+    until("the speakers should play", loudness, lambda loudest: loudest > 0.1)
+
+
+def listen_together(viewer, silent):
+    """Measure the same interval at both ends while the viewer is connected."""
+
+    def listen():
+        save(viewer)
+        speakers = loudness()
+        return speakers, tone.continuous(save(viewer))
+
+    until(
+        "the tone should reach only the viewer" if silent else "the tone should reach both",
+        listen,
+        lambda found: found[1] and (found[0] == 0 if silent else found[0] > 0.1),
+    )
+
+
+@contextmanager
+def recorded_speakers():
+    """Has the Mac play on the output that can be recorded, and returns the one before."""
+    if not (EXAMPLES / "sound").exists():
+        raise NotTested("this viewer's client has no example that listens")
+    if SPEAKERS not in run("system_profiler", "SPAudioDataType"):
+        raise NotTested(f"{SPEAKERS} is not installed")
+    before = run("SwitchAudioSource", "-c", "-t", "output").strip()
+    try:
+        play_on(SPEAKERS)
+        yield before
+    finally:
+        play_on(before)
+
+
+def play_on(output):
+    run("SwitchAudioSource", "-t", "output", "-s", output)
+    until(
+        f"the default output should be {output}",
+        lambda: run("SwitchAudioSource", "-c", "-t", "output").strip(),
+        lambda current: current == output,
+    )
+
+
+def restart_service(keep_speakers_on):
+    global service
+    service.end()
+    write_settings(keep_speakers_on)
+    service = start_service()
+
+
+def keep_the_speakers_on():
+    with recorded_speakers(), listener() as viewer, playing():
+        play(viewer, True)
+        listen_together(viewer, silent=False)
+
+
+def move_the_sound():
+    """The speakers are silent while the viewer plays the sound of the Mac."""
+    with recorded_speakers() as others, playing():
+        try:
+            restart_service(keep_speakers_on=False)
+            with listener() as viewer:
+                # The connection only stands by.
+                listen_together(viewer, silent=False)
+                since = len(service.lines)
+                play(viewer, True)
+                service.says("whose speakers are silent|the speakers play too", since)
+                if any("does not let this program record the sound" in line for line in service.lines[since:]):
+                    listen_together(viewer, silent=False)
+                    raise NotTested("the speakers stayed on without permission to record system audio")
+                listen_together(viewer, silent=True)
+                if others != SPEAKERS:
+                    play_on(others)
+                    hears(viewer)
+                    play_on(SPEAKERS)
+                    listen_together(viewer, silent=True)
+                play(viewer, False)
+                listen_together(viewer, silent=False)
+
+                # The viewer disappears without telling the Mac.
+                play(viewer, True)
+                listen_together(viewer, silent=True)
+                viewer.crash()
+            speakers_play()
+
+            # The speakers come back before any service runs again.
+            with listener() as viewer:
+                play(viewer, True)
+                listen_together(viewer, silent=True)
+                if viewer.process.poll() is not None:
+                    raise Failed("the viewer left before the service")
+                service.crash()
+                speakers_play()
+        finally:
+            restart_service(keep_speakers_on=True)
 
 
 def let_the_display_sleep():
@@ -520,10 +698,12 @@ CHECKS = {
     "it gets the clipboard": get_the_clipboard,
     "it sets the clipboard": set_the_clipboard,
     "it opens a shell and drops a file": open_a_shell_and_drop_a_file,
-    "it hears the Mac": hear_the_mac,
+    "it receives sound packets from the Mac": receive_packets,
+    "it hears the Mac with the speakers left on": keep_the_speakers_on,
     "the display stays on for it and only for it": let_the_display_sleep,
     "it stays while the Mac has no display": stay_without_a_display,
     "it wakes the display": wake_the_display,
+    "the sound moves to it and back": move_the_sound,
     "it sees the lock screen": see_the_lock_screen,
 }
 # These need no right of a program on this Mac.
@@ -540,16 +720,25 @@ def make_key(home):
     return run("/usr/bin/env", f"HOME={home}", SERVICE, "--print-key").strip()
 
 
+def write_settings(keep_speakers_on):
+    settings = HOME / ".config/ipkvm-os-services/config.toml"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(
+        f"allow-terminal = true\nkeep-speakers-on = {str(keep_speakers_on).lower()}\n\n"
+        f'[viewers]\nsession = "{VIEWER}"\n'
+    )
+
+
 def introduce():
-    """Lets the service and the viewer's client know each other's key."""
+    """Lets the service and the viewer's client know each other's key. The speakers stay on, as macOS
+    could ask about them in the middle of the screen."""
+    global VIEWER
     viewer = HOMES / "viewer"
     # The key file of a viewer is like the one of the service.
     os.environ["VIEWER_KEY"] = str(viewer / "Library/Application Support/ipkvm-os-services/key")
-    key = make_key(viewer)
+    VIEWER = make_key(viewer)
     os.environ["COMPUTER_KEY"] = make_key(HOME)
-    settings = HOME / ".config/ipkvm-os-services/config.toml"
-    settings.parent.mkdir(parents=True)
-    settings.write_text(f'allow-terminal = true\n\n[viewers]\nsession = "{key}"\n')
+    write_settings(keep_speakers_on=True)
 
 
 def start_service():

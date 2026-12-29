@@ -1,6 +1,9 @@
 //! Captures what the default output of Windows plays, which Windows calls loopback.
 //! That is also what the programs of other users who are signed in play. So there is
 //! no sound while one of them is at the screen.
+//!
+//! The speakers go on playing. Only a mute would silence them, and Windows keeps
+//! that: after a crash or a power cut the computer would stay silent.
 
 use super::{CHANNELS, RATE};
 use crate::direct::screen;
@@ -85,7 +88,7 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn open() -> Result<Self, Box<dyn Error>> {
+    pub fn open(_silent: bool, _wanted: &dyn Fn() -> bool) -> Result<Self, Box<dyn Error>> {
         for_the_user()?;
         // The first of these, since the last one drops first.
         let com = Com::start()?;

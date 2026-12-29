@@ -1,10 +1,7 @@
 //! The microphone itself. The sound server makes it, with the module that it
 //! has for the microphone of another computer: that module connects to the
 //! sound server there and records from it. Here it connects to this service,
-//! which speaks just enough of the protocol to be recorded.
-//!
-//! So the microphone is gone as soon as the connection is, also when the
-//! service is killed.
+//! which speaks just enough of the protocol to be recorded (`pulse::Module`).
 //!
 //! PipeWire's module keeps a buffer, and plays a little faster or slower to
 //! keep it as full as it is asked to. PulseAudio's hands on what comes when it
@@ -12,39 +9,23 @@
 //! as much of it as time has passed.
 
 use super::{BLOCK, RATE};
-use crate::direct::pulse::{Connection, PATIENCE};
-use nix::{
-    poll::{PollFd, PollFlags, PollTimeout},
-    sys::socket::{getsockopt, sockopt::PeerCredentials},
-};
+use crate::direct::pulse::{Call, Connection, Module, PATIENCE};
 use pulseaudio::protocol::{
-    self, AuthReply, ChannelMap, ChannelVolume, Command, CommandReply, CreateRecordStreamReply,
-    LoadModuleParams, LookupReply, ProtocolError, PulseError, RecordLatency, RecordStreamParams,
-    SampleFormat, SampleSpec, ServerInfo, SetClientNameReply, SourceInfo, SourceOutputInfo,
-    SubscriptionEvent, SubscriptionEventFacility, SubscriptionEventType, Volume,
+    ChannelMap, ChannelVolume, Command, CreateRecordStreamReply, LookupReply, ProtocolError,
+    RecordLatency, RecordStreamParams, SampleFormat, SampleSpec, ServerInfo, SetClientNameReply,
+    SourceInfo, SourceOutputInfo, SubscriptionEvent, SubscriptionEventFacility,
+    SubscriptionEventType, Volume,
 };
-use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
     error::Error,
-    ffi::CString,
-    fs,
-    io::{self, BufReader, Read as _},
-    os::{
-        fd::AsFd as _,
-        unix::{fs::MetadataExt as _, net::UnixStream},
-    },
-    path::{Path, PathBuf},
+    io,
     time::{Instant, SystemTime},
 };
 
 /// The name of the microphone, which programs show.
 const NAME: &str = "jetkvm-desktop";
-/// The channel of the messages that carry no sound.
-const COMMANDS: u32 = u32::MAX;
 /// The number of the only recording there is.
 const RECORDING: u32 = 0;
-/// The largest request, which is one that describes the program that asks.
-const MOST_REQUEST: u32 = 64 * 1024;
 /// How many requests are answered before the voice goes on.
 const REQUESTS_AT_ONCE: usize = 16;
 /// How much of the voice PipeWire keeps, in milliseconds. It takes a block at a
@@ -61,8 +42,7 @@ const FORMAT: SampleSpec = SampleSpec {
 
 /// The connection of the sound server, which records from it.
 pub struct Tunnel {
-    server: BufReader<UnixStream>,
-    version: u16,
+    module: Module,
     state: State,
     /// How many bytes it has got.
     sent: i64,
@@ -73,8 +53,6 @@ pub struct Tunnel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// It has not said yet what it is.
-    New,
     /// It has not asked for the voice yet.
     Connected,
     /// No program records.
@@ -88,27 +66,16 @@ impl Tunnel {
     pub fn open(wanted: impl Fn() -> bool) -> Result<Self, Box<dyn Error>> {
         let still_wanted = || wanted().then_some(()).ok_or("the viewer turned it off");
         let mut control = Connection::open()?;
-        let ServerInfo { server_name, .. } = control.ask(&Command::GetServerInfo)?;
-        let is_pipewire =
-            server_name.is_some_and(|name| name.to_string_lossy().contains("PipeWire"));
+        let is_pipewire = control.is_pipewire()?;
 
-        let path = socket_path()?;
-        let module = load_module(&path, is_pipewire)?;
         still_wanted()?;
-        let listener = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-        listener.bind(&SockAddr::unix(&path)?)?;
-        listener.listen(1)?;
-        // An old PipeWire answers this only once it records.
-        let invited = control.tell(0, &module);
-        let accepted = invited.and_then(|()| accept(&listener));
-        fs::remove_file(&path)?;
-        let mut tunnel = match accepted {
-            Ok(socket) => Self::new(socket)?,
-            // The sound server says why it did not come, if it knows.
-            Err(error) => return Err(control.answer::<LookupReply>().err().unwrap_or(error)),
-        };
+        let socket = control.load_module(c"module-tunnel-source", |address| {
+            arguments(address, is_pipewire)
+        })?;
         let deadline = Instant::now() + 2 * PATIENCE;
-        while matches!(tunnel.state, State::New | State::Connected) {
+        still_wanted()?;
+        let mut tunnel = Self::new(Module::start(socket)?)?;
+        while tunnel.state == State::Connected {
             still_wanted()?;
             if Instant::now() > deadline {
                 return Err("the sound server takes too long".into());
@@ -120,14 +87,11 @@ impl Tunnel {
         Ok(tunnel)
     }
 
-    fn new(socket: Socket) -> io::Result<Self> {
-        socket.set_read_timeout(Some(PATIENCE))?;
-        socket.set_write_timeout(Some(PATIENCE))?;
-        socket.set_send_buffer_size(MOST_UNREAD)?;
+    fn new(module: Module) -> io::Result<Self> {
+        module.set_most_unread(MOST_UNREAD)?;
         Ok(Self {
-            server: BufReader::new(socket.into()),
-            version: protocol::MAX_VERSION,
-            state: State::New,
+            module,
+            state: State::Connected,
             sent: 0,
             volume: Volume::NORM,
             muted: false,
@@ -150,7 +114,7 @@ impl Tunnel {
             .iter()
             .flat_map(|&sample| ((f32::from(sample) * volume) as i16).to_le_bytes())
             .collect();
-        protocol::write_memblock(self.server.get_mut(), RECORDING, &encoded, 0)?;
+        self.module.send(RECORDING, &encoded)?;
         self.sent += encoded.len() as i64;
         Ok(())
     }
@@ -158,7 +122,7 @@ impl Tunnel {
     /// Answers what the sound server has asked, without waiting for more.
     pub fn answer_waiting(&mut self) -> Result<(), Box<dyn Error>> {
         for _ in 0..REQUESTS_AT_ONCE {
-            if self.server.buffer().is_empty() && !self.has_request()? {
+            if !self.module.has_message()? {
                 break;
             }
             self.answer()?;
@@ -166,45 +130,26 @@ impl Tunnel {
         Ok(())
     }
 
-    fn has_request(&self) -> io::Result<bool> {
-        let socket = self.server.get_ref().as_fd();
-        let mut ready = [PollFd::new(socket, PollFlags::POLLIN)];
-        Ok(nix::poll::poll(&mut ready, PollTimeout::ZERO)? > 0)
-    }
-
     /// Waits for the next request, and answers it.
     fn answer(&mut self) -> Result<(), Box<dyn Error>> {
-        let header = protocol::read_descriptor(&mut self.server)?;
-        if header.channel != COMMANDS || header.length > MOST_REQUEST {
-            return Err("the sound server sent something else than a request".into());
-        }
-        let mut message = vec![0; header.length as usize];
-        self.server.read_exact(&mut message)?;
-        let (number, request) = Command::read_tag_prefixed(&mut &message[..], self.version)?;
-        match (request, self.state) {
-            (Command::Auth(theirs), State::New) => {
-                let ours = AuthReply {
-                    version: protocol::MAX_VERSION,
-                    ..AuthReply::default()
-                };
-                self.reply(number, &ours)?;
-                self.version = theirs.version.min(protocol::MAX_VERSION);
-                self.state = State::Connected;
-            }
-            (_, State::New) => return Err("the sound server did not say what it is".into()),
+        let Some(Call { number, command }) = self.module.next()? else {
+            return Err("the sound server sent sound instead of a request".into());
+        };
+        match (command, self.state) {
             (Command::CreateRecordStream(wanted), State::Connected) => {
                 self.record(number, wanted)?;
             }
             (Command::SetClientName(_), _) => {
-                self.reply(number, &SetClientNameReply { client_id: 0 })?;
+                self.module
+                    .reply(number, &SetClientNameReply { client_id: 0 })?;
             }
-            (Command::GetServerInfo, _) => self.reply(number, &server())?,
-            (Command::GetSourceInfo(_), _) => self.reply(number, &source())?,
-            (Command::Subscribe(_), _) => self.acknowledge(number)?,
+            (Command::GetServerInfo, _) => self.module.reply(number, &server())?,
+            (Command::GetSourceInfo(_), _) => self.module.reply(number, &source())?,
+            (Command::Subscribe(_), _) => self.module.acknowledge(number)?,
             (request, State::Paused | State::Recording) => {
                 self.serve(number, request)?;
             }
-            _ => self.refuse(number)?,
+            _ => self.module.refuse(number)?,
         }
         Ok(())
     }
@@ -222,7 +167,7 @@ impl Tunnel {
             sink_name: wanted.source_name,
             ..CreateRecordStreamReply::default()
         };
-        self.reply(number, &recording)?;
+        self.module.reply(number, &recording)?;
         self.pause(wanted.flags.start_corked);
         Ok(())
     }
@@ -230,23 +175,25 @@ impl Tunnel {
     /// Answers a request about the recording.
     fn serve(&mut self, number: u32, request: Command) -> Result<(), Box<dyn Error>> {
         match request {
-            Command::GetRecordLatency(asked) => self.reply(number, &self.latency(asked.now))?,
+            Command::GetRecordLatency(asked) => {
+                self.module.reply(number, &self.latency(asked.now))?
+            }
             Command::CorkRecordStream(recording) => {
-                self.acknowledge(number)?;
+                self.module.acknowledge(number)?;
                 self.pause(recording.cork);
             }
             Command::SetSourceOutputVolume(wanted) => {
-                self.acknowledge(number)?;
+                self.module.acknowledge(number)?;
                 if let Some(volume) = wanted.volume.channels().first() {
                     self.set_volume(*volume, self.muted)?;
                 }
             }
             Command::SetSourceOutputMute(wanted) => {
-                self.acknowledge(number)?;
+                self.module.acknowledge(number)?;
                 self.set_volume(self.volume, wanted.mute)?;
             }
-            Command::GetSourceOutputInfo(_) => self.reply(number, &self.recording())?,
-            _ => self.refuse(number)?,
+            Command::GetSourceOutputInfo(_) => self.module.reply(number, &self.recording())?,
+            _ => self.module.refuse(number)?,
         }
         Ok(())
     }
@@ -303,53 +250,16 @@ impl Tunnel {
             event_type: SubscriptionEventType::Changed,
             index: Some(RECORDING),
         });
-        // An event answers no request, so it has no number.
-        protocol::write_command_message(self.server.get_mut(), u32::MAX, &change, self.version)
-    }
-
-    fn reply(&mut self, number: u32, answer: &impl CommandReply) -> Result<(), ProtocolError> {
-        protocol::write_reply_message(self.server.get_mut(), number, answer, self.version)
-    }
-
-    fn acknowledge(&mut self, number: u32) -> Result<(), ProtocolError> {
-        protocol::write_ack_message(self.server.get_mut(), number)
-    }
-
-    fn refuse(&mut self, number: u32) -> Result<(), ProtocolError> {
-        protocol::write_error(self.server.get_mut(), number, &PulseError::NotSupported)
+        self.module.say(&change)
     }
 }
 
-/// Waits for the sound server to connect.
-fn accept(listener: &Socket) -> Result<Socket, Box<dyn Error>> {
-    // This is how long it waits for a connection too.
-    listener.set_read_timeout(Some(PATIENCE))?;
-    let (socket, _) = listener.accept()?;
-    // The sound server of another user gets no voice.
-    let myself = fs::metadata("/proc/self")?.uid();
-    if getsockopt(&socket, PeerCredentials)?.uid() != myself {
-        return Err("another user connected".into());
-    }
-    Ok(socket)
-}
-
-/// Where the sound server connects to: under a name that nobody can guess, in
-/// the folder of this user.
-fn socket_path() -> Result<PathBuf, Box<dyn Error>> {
-    let folder = std::env::var_os("XDG_RUNTIME_DIR").ok_or("the session has no runtime folder")?;
-    let name = getrandom::u64()?;
-    Ok(Path::new(&folder).join(format!("ipkvm-os-services-microphone-{name:016x}")))
-}
-
-/// Has the sound server make the microphone, which it records from the socket
-/// at `path`. `node.latency` is for PipeWire: it then works in steps of a block,
-/// or a program that asks for longer ones would empty the buffer at once.
-fn load_module(path: &Path, is_pipewire: bool) -> Result<Command, Box<dyn Error>> {
-    let path = path
-        .to_str()
-        .ok_or("the runtime folder has a strange name")?;
+/// What the module needs to make the microphone, which it records from the sound
+/// server at `address`. `node.latency` is for PipeWire: it then works in steps of a
+/// block, or a program that asks for longer ones would empty the buffer at once.
+fn arguments(address: &str, is_pipewire: bool) -> String {
     let mut arguments = format!(
-        "server=unix:{path} source={NAME} source_name={NAME} format=s16le rate={RATE} \
+        "server={address} source={NAME} source_name={NAME} format=s16le rate={RATE} \
          channels=1 \
          source_properties='device.description={NAME} node.latency={BLOCK}/{RATE}'"
     );
@@ -357,10 +267,7 @@ fn load_module(path: &Path, is_pipewire: bool) -> Result<Command, Box<dyn Error>
     if is_pipewire {
         arguments += &format!(" latency_msec={PIPEWIRE_BUFFER}");
     }
-    Ok(Command::LoadModule(LoadModuleParams {
-        name: c"module-tunnel-source".into(),
-        arguments: Some(CString::new(arguments)?),
-    }))
+    arguments
 }
 
 /// This service, as a sound server.
@@ -386,9 +293,15 @@ fn source() -> SourceInfo {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::direct::pulse::{COMMANDS, MOST_REQUEST};
     use pulseaudio::protocol::{
-        stream::StreamFlags, AuthParams, CorkStreamParams, Props, SetStreamMuteParams,
-        SetStreamVolumeParams,
+        self, stream::StreamFlags, AuthParams, AuthReply, CommandReply, CorkStreamParams, Props,
+        SetStreamMuteParams, SetStreamVolumeParams,
+    };
+    use socket2::{Domain, Socket, Type};
+    use std::{
+        io::{BufReader, Read as _},
+        os::unix::net::UnixStream,
     };
 
     const VERSION: u16 = protocol::MAX_VERSION;
@@ -423,21 +336,25 @@ pub mod tests {
         })
     }
 
-    /// A tunnel, and the sound server at its other end, which has said nothing
-    /// yet.
+    /// A tunnel, and the sound server at its other end, which has only said what
+    /// it is.
     fn connect() -> (Tunnel, Recorder) {
         let (ours, theirs) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
         // A read of what never comes ends the test.
         ours.set_read_timeout(Some(PATIENCE)).unwrap();
-        let socket = BufReader::new(ours.into());
-        (Tunnel::new(theirs).unwrap(), Recorder { socket })
+        let mut recorder = Recorder {
+            socket: BufReader::new(ours.into()),
+        };
+        recorder.tell(&introduction());
+        let tunnel = Tunnel::new(Module::start(theirs).unwrap()).unwrap();
+        let AuthReply { version, .. } = recorder.answer();
+        assert_eq!(version, VERSION);
+        (tunnel, recorder)
     }
 
     /// The same, while a program records.
     pub fn record() -> (Tunnel, Recorder) {
         let (mut tunnel, mut recorder) = connect();
-        let AuthReply { version, .. } = recorder.ask(&mut tunnel, &introduction());
-        assert_eq!(version, VERSION);
         let name = Command::SetClientName(Props::new());
         let _: SetClientNameReply = recorder.ask(&mut tunnel, &name);
         assert_eq!(tunnel.state, State::Connected);
@@ -455,6 +372,10 @@ pub mod tests {
         fn ask<Answer: CommandReply>(&mut self, tunnel: &mut Tunnel, request: &Command) -> Answer {
             self.tell(request);
             tunnel.answer_waiting().unwrap();
+            self.answer()
+        }
+
+        fn answer<Answer: CommandReply>(&mut self) -> Answer {
             let (_, answer) = protocol::read_reply_message(&mut self.socket, VERSION).unwrap();
             answer
         }
@@ -502,7 +423,6 @@ pub mod tests {
     fn programs_start_and_stop_recording() {
         for start_corked in [true, false] {
             let (mut tunnel, mut recorder) = connect();
-            let _: AuthReply = recorder.ask(&mut tunnel, &introduction());
             let wanted = recording(FORMAT, start_corked);
             let _: CreateRecordStreamReply = recorder.ask(&mut tunnel, &wanted);
             assert_eq!(tunnel.is_recording(), !start_corked);
@@ -573,31 +493,29 @@ pub mod tests {
             channels: 2,
             ..FORMAT
         };
-        let (mut tunnel, mut recorder) = connect();
+        let (ours, theirs) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
+        let mut recorder = Recorder {
+            socket: BufReader::new(ours.into()),
+        };
         recorder.tell(&recording(FORMAT, false));
-        assert!(
-            tunnel.answer_waiting().is_err(),
-            "before it said what it is"
-        );
+        assert!(Module::start(theirs).is_err(), "before it said what it is");
 
         let (mut tunnel, mut recorder) = connect();
-        let _: AuthReply = recorder.ask(&mut tunnel, &introduction());
         recorder.tell(&recording(stereo, false));
         assert!(tunnel.answer_waiting().is_err(), "another format");
 
-        for (channel, length) in [(COMMANDS, MOST_REQUEST + 1), (RECORDING, 4)] {
-            let (mut tunnel, mut recorder) = record();
-            let header = protocol::Descriptor {
-                length,
-                channel,
-                offset: 0,
-                flags: protocol::DescriptorFlags::empty(),
-            };
-            protocol::write_descriptor(recorder.socket.get_mut(), &header).unwrap();
-            assert!(
-                tunnel.answer_waiting().is_err(),
-                "{length} bytes for {channel}"
-            );
-        }
+        let (mut tunnel, mut recorder) = record();
+        let header = protocol::Descriptor {
+            length: MOST_REQUEST + 1,
+            channel: COMMANDS,
+            offset: 0,
+            flags: protocol::DescriptorFlags::empty(),
+        };
+        protocol::write_descriptor(recorder.socket.get_mut(), &header).unwrap();
+        assert!(tunnel.answer_waiting().is_err(), "a request without an end");
+
+        let (mut tunnel, mut recorder) = record();
+        protocol::write_memblock(recorder.socket.get_mut(), RECORDING, &[0; 4], 0).unwrap();
+        assert!(tunnel.answer_waiting().is_err(), "sound");
     }
 }
