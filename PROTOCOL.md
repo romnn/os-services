@@ -907,3 +907,29 @@ viewer offered to receive it, and receives only when the microphone is allowed a
 offered to send. With neither allowed the answer rejects the audio line.
 On the desktop, a denied direction returns `{"enabled":false}` from its query and error -32601
 from `guestSoundSet` or `guestMicrophoneSet`, respectively.
+
+### Audio claim
+
+A viewer that can claim audio includes `a=x-guest-audio` as a session attribute in its
+SDP offer. On the desktop, it calls `guestAudioSet` on `rpc` with `{"active":true}`
+as soon as it starts using the direct connection, even if its own playback is muted.
+The service starts the capture with the speakers taken over where possible, before
+sending any sound. The result `{"sound":true}` says that a capture session was
+started, even if the sound system has yet to reply. With `false` there is no capture
+session, for example when sound is denied or no Opus receive direction was negotiated.
+
+Repeat the call within four seconds to renew the claim without restarting capture.
+Other traffic does not renew it. `{"active":false}` releases the claim, as does losing
+or replacing the `rpc` channel or losing the connection. When the claim expires with
+the channel still open, the service sends `guestAudioExpired` with empty `params`.
+A later call can make a fresh claim.
+
+`guestSpeakers` with `{"playing":false}` says the service took over the speakers.
+With `true`, the speakers remain available for local playback, for example because
+the platform cannot take them over or because the silent capture failed. Reports
+arrive on `rpc` even when there are no sound packets.
+
+Without the SDP attribute the service keeps the `guestSoundSet` playback handshake.
+The playback handshake also remains in use with the PipeWire devices.
+An older service ignores the attribute and returns -32601 for `guestAudioSet`.
+The viewer then uses `guestSoundSet` for that connection.

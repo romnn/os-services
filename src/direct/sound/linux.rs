@@ -174,7 +174,8 @@ fn is_timeout(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::direct::pulse::PATIENCE;
+    use crate::direct::{pulse::PATIENCE, sound::Sound};
+    use mio::{Poll, Token, Waker};
     use pulseaudio::protocol::{
         self, read_command_message, write_memblock, write_reply_message, AuthReply, CommandReply,
         RecordStreamMovedParams, SetClientNameReply, SubscriptionEvent, SubscriptionEventFacility,
@@ -345,6 +346,23 @@ mod tests {
         assert_eq!(end, "another output is the default");
         drop(capture);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn ordinary_capture_leaves_the_speakers_on() {
+        let poll = Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), Token(0)).unwrap();
+        let (sound, session) = Sound::new();
+        sound.set_played(true);
+        let mut viewer = Some(sound);
+        session
+            .serve(&waker, false, |silent, _| {
+                assert!(!silent);
+                assert_eq!(viewer.take().unwrap().speakers(), Some(true));
+                Err("the viewer left".into())
+            })
+            .unwrap();
+        assert!(viewer.is_none());
     }
 
     #[test]
