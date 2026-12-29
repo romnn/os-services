@@ -8,11 +8,12 @@ use windows::{
         Foundation::HANDLE,
         System::{
             RemoteDesktop::{
-                WTSActive, WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx,
-                WTSINFOEXW, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+                ProcessIdToSessionId, WTSActive, WTSDisconnected, WTSEnumerateSessionsW,
+                WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+                WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSION_INFOW,
             },
             StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO},
-            Threading::GetCurrentThreadId,
+            Threading::{GetCurrentProcessId, GetCurrentThreadId},
         },
     },
 };
@@ -35,9 +36,28 @@ pub fn hides_the_desktop() -> Option<Dark> {
     })
 }
 
-/// Whether this user is the one at the screen, who may have locked it.
-pub fn is_the_users() -> bool {
-    Session::own().at_the_screen
+/// Whether this user has the screen, possibly locked, and nobody else is signed in.
+pub fn only_user() -> windows::core::Result<bool> {
+    let (mut own, mut sessions, mut count) = (0, std::ptr::null_mut(), 0);
+    // SAFETY: Windows fills the session ID and gives us `count` entries that
+    // stay valid until we free the list.
+    unsafe {
+        ProcessIdToSessionId(GetCurrentProcessId(), &mut own)?;
+        WTSEnumerateSessionsW(None, 0, 1, &mut sessions, &mut count)?;
+        let alone =
+            count > 0 && alone_at_screen(own, std::slice::from_raw_parts(sessions, count as usize));
+        WTSFreeMemory(sessions.cast());
+        Ok(alone)
+    }
+}
+
+fn alone_at_screen(own: u32, sessions: &[WTS_SESSION_INFOW]) -> bool {
+    // Session zero belongs to services. A disconnected user can still play sound.
+    sessions
+        .iter()
+        .filter(|s| s.SessionId != 0 && (s.State == WTSActive || s.State == WTSDisconnected))
+        .map(|s| (s.SessionId, s.State))
+        .eq([(own, WTSActive)])
 }
 
 /// The sign-in that this program belongs to.
@@ -96,6 +116,30 @@ mod tests {
     #[ignore = "needs a user at an unlocked screen"]
     fn the_desktop_is_there() {
         assert_eq!(hides_the_desktop(), None);
-        assert!(is_the_users());
+    }
+
+    #[test]
+    fn only_a_sign_out_gives_the_user_the_sound_back() {
+        use windows::Win32::System::RemoteDesktop::{WTSConnected, WTSListen};
+
+        let session = |id, state| WTS_SESSION_INFOW {
+            SessionId: id,
+            State: state,
+            ..Default::default()
+        };
+        let mut sessions = [
+            session(0, WTSDisconnected),
+            session(1, WTSActive),
+            session(65_536, WTSListen),
+            session(2, WTSConnected),
+        ];
+        assert!(alone_at_screen(1, &sessions));
+        assert!(!alone_at_screen(2, &sessions));
+        sessions[3].State = WTSActive;
+        assert!(!alone_at_screen(1, &sessions));
+        sessions[3].State = WTSDisconnected;
+        assert!(!alone_at_screen(1, &sessions));
+        assert!(alone_at_screen(1, &sessions[..3]));
+        assert!(!alone_at_screen(2, &sessions[2..]));
     }
 }

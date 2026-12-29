@@ -80,6 +80,12 @@ If two copies of the service run, they take the USB session of the KVM from each
 
 On macOS, a service that you start manually does not offer updates to the KVM.
 
+## Test sound with two Windows users
+
+1. As a standard user, install the service with `--install-service --serve` so it runs with the scheduled task's permissions. Connect a viewer and play sound on the computer. Both the speakers and the viewer should play it.
+2. Switch to a second test account, then switch back without signing it out. Play sound again. The speakers should play it and the viewer should hear silence. Check this also with a viewer that connects while both users are signed in.
+3. Keep the sound playing. In Task Manager, sign out the disconnected test account with administrator rights. Sound should return to the viewer without reconnecting or switching users again.
+
 ## What encoding on the processor costs
 
 These are the pictures a second of a direct connection while the screen scrolls, measured in a virtual machine with Linux on a processor of 2017:

@@ -1,14 +1,17 @@
 //! Captures what the default output of Windows plays, which Windows calls loopback.
-//! That is also what the programs of other users who are signed in play. So there is
-//! no sound while one of them is at the screen.
+//! Windows mixes in the sound of every signed-in user, even one who disconnected.
+//! The viewer gets silence while anyone else is signed in.
 //!
 //! The speakers go on playing. Only a mute would silence them, and Windows keeps
 //! that: after a crash or a power cut the computer would stay silent.
 
 use super::{CHANNELS, RATE};
-use crate::direct::{
-    com::{Com, DefaultOutput},
-    screen,
+use crate::{
+    direct::{
+        com::{Com, DefaultOutput},
+        screen,
+    },
+    supervisor::windows::SessionChanges,
 };
 use std::{
     collections::VecDeque,
@@ -26,8 +29,6 @@ const PATIENCE_MS: u32 = 500;
 /// The sound that waits at most until it is read, in steps of 100 ns. It is
 /// handed over every 10 ms however long this is.
 const BUFFER: i64 = 1_000_000;
-/// How often to look whether the user is still at the screen.
-const LOOK: Duration = Duration::from_secs(1);
 
 /// Whether there is an output to capture from.
 pub fn is_available() -> bool {
@@ -42,13 +43,10 @@ fn default(all: &DeviceEnumerator) -> Result<Device, WasapiError> {
     all.get_default_device_for_role(Direction::Render, Role::Console)
 }
 
-/// An error while another user is at the screen, or nobody.
-fn for_the_user() -> Result<(), &'static str> {
-    if screen::is_the_users() {
-        Ok(())
-    } else {
-        Err("the user is not at the screen")
-    }
+/// Windows can announce a sign-out before the session disappears from the
+/// list. While the viewer hears silence, look again even without another notice.
+fn check_sessions() -> windows::core::Result<Option<Instant>> {
+    Ok((!screen::only_user()?).then(|| Instant::now() + Duration::from_secs(1)))
 }
 
 /// A stream of what the default output plays.
@@ -60,7 +58,8 @@ pub struct Capture {
     /// Tells that there is sound to read.
     ready: Handle,
     default: DefaultOutput,
-    next_look: Instant,
+    sessions: SessionChanges,
+    recheck_at: Option<Instant>,
     bytes: VecDeque<u8>,
     /// The last field, since the fields drop in their order.
     _com: Com,
@@ -68,9 +67,10 @@ pub struct Capture {
 
 impl Capture {
     pub fn open(_silent: bool, _wanted: &dyn Fn() -> bool) -> Result<Self, Box<dyn Error>> {
-        for_the_user()?;
         // The first of these, since the last one drops first.
         let com = Com::start()?;
+        let sessions = SessionChanges::watch()?;
+        let recheck_at = check_sessions()?;
         let all = DeviceEnumerator::new()?;
         let watch = DefaultOutput::watch(&all, &[Role::Console])?;
         let device = default(&all)?;
@@ -92,7 +92,8 @@ impl Capture {
             sound,
             ready,
             default: watch,
-            next_look: Instant::now() + LOOK,
+            sessions,
+            recheck_at,
             bytes: VecDeque::new(),
             _com: com,
         })
@@ -110,21 +111,27 @@ impl Capture {
         if self.default.has_changed() {
             return Err("another output is the default".into());
         }
-        if self.next_look <= Instant::now() {
-            self.next_look = Instant::now() + LOOK;
-            for_the_user()?;
-        }
-        if ready.is_err() {
+        if ready.is_ok() {
+            while self.sound.get_next_packet_size()?.unwrap_or(0) > 0 {
+                self.sound.read_from_device_to_deque(&mut self.bytes)?;
+            }
+        } else {
             // An output that is gone gives no sound either, but fails here.
             self.client.get_current_padding()?;
-            return Ok(false);
         }
-        while self.sound.get_next_packet_size()?.unwrap_or(0) > 0 {
-            self.sound.read_from_device_to_deque(&mut self.bytes)?;
+        // Even after a sign-out, the sound just drained can include the other user.
+        let changed = self.sessions.changed();
+        let share = !changed && self.recheck_at.is_none();
+        if changed || self.recheck_at.is_some_and(|at| Instant::now() >= at) {
+            self.recheck_at = check_sessions()?;
         }
         let (encoded, _) = self.bytes.make_contiguous().as_chunks();
-        samples.extend(encoded.iter().copied().map(f32::from_le_bytes));
+        if share {
+            samples.extend(encoded.iter().copied().map(f32::from_le_bytes));
+        } else {
+            samples.resize(samples.len() + encoded.len(), 0.0);
+        }
         self.bytes.clear();
-        Ok(true)
+        Ok(ready.is_ok())
     }
 }
