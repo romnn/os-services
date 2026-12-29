@@ -1369,7 +1369,6 @@ fn a_viewer_of_another_version_is_understood() {
 
 /// An invalid action reaches the parser only when the viewer may open a
 /// shell. A loopback connection gives out no hardware address.
-#[cfg(target_os = "linux")]
 #[test]
 fn direct_power_follows_the_terminal_permission() {
     for allowed in [false, true] {

@@ -43,7 +43,6 @@ pub mod permissions;
     expect(dead_code, reason = "no thread looks at the pointer here")
 )]
 mod pointer;
-#[cfg(target_os = "linux")]
 mod power;
 #[cfg(target_os = "linux")]
 mod pulse;

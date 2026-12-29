@@ -224,7 +224,6 @@ struct Shared<'a> {
     #[cfg(target_os = "linux")]
     _awake: super::awake::Awake,
     load: Load,
-    #[cfg(target_os = "linux")]
     power: Option<super::power::Power>,
     clipboard: Clipboard,
     files: Files,
@@ -297,7 +296,6 @@ struct VideoInputState<'a> {
     guest_file: GuestFile,
     /// Not the terminal of a KVM, which asks its viewer for no credit.
     guest_credit_terminal: bool,
-    #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Option::is_none")]
     guest_power: Option<super::power::Controls>,
     /// Empty for a viewer that has not asked for one.
@@ -559,7 +557,6 @@ impl<'a> Viewer<'a> {
         self.send_pictures()?;
         self.serve_input()?;
         self.serve_clipboard();
-        #[cfg(target_os = "linux")]
         if let Some(Shared {
             power: Some(power), ..
         }) = self.phase.desktop_mut()
@@ -710,10 +707,9 @@ impl<'a> Viewer<'a> {
                 .and_then(|sounds| self.start_sound(sounds)),
             microphone: desktop.microphones.open(),
             load: Load::default(),
-            #[cfg(target_os = "linux")]
             power: desktop
                 .terminal
-                .then(|| super::power::Power::new(self.door.place.ip)),
+                .then(|| super::power::Power::new(self.door.place.wake_address())),
             #[cfg(target_os = "linux")]
             _awake: super::awake::Awake::new(&desktop.awake),
         })
@@ -925,7 +921,6 @@ impl<'a> Viewer<'a> {
                 }
                 Err(INVALID_PARAMS)
             }
-            #[cfg(target_os = "linux")]
             (
                 "guestPower",
                 Some(Shared {
@@ -1033,7 +1028,6 @@ impl<'a> Viewer<'a> {
             },
             guest_credit_terminal: desktop.is_some_and(|all| all.shells.are_allowed()),
             before_sign_in,
-            #[cfg(target_os = "linux")]
             guest_power: desktop.and_then(|all| all.power.as_ref().map(|power| power.controls)),
             guest_displays: self
                 .displays

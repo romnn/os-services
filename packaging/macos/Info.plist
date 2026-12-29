@@ -8,5 +8,7 @@
     <true/>
     <key>NSAudioCaptureUsageDescription</key>
     <string>So that a connected viewer hears this Mac while its speakers are silent.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>OS Services asks macOS to restart, sleep or shut down this Mac at a paired viewer’s request.</string>
 </dict>
 </plist>

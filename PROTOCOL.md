@@ -859,7 +859,7 @@ A picture of the screen with its controls, while the sender sends the video:
 This extension belongs to the authenticated WebRTC connection between a viewer and OS Services.
 It changes no USB service, flag or version above.
 
-On Linux, when the desktop user allows a terminal, OS Services includes `guestPower` in
+When the desktop user allows a terminal, OS Services includes `guestPower` in
 `videoInputState` and the result of `getVideoState`.
 The value is an object with `mac` equal to the six bytes of the local network interface as an
 array of numbers, or `null` without such an address, including over Tailscale.
@@ -871,7 +871,7 @@ After confirmation the viewer sends one JSON-RPC call on `rpc`, with method `gue
 The actions are `restart`, `sleep` and `shutdown`.
 Only a viewer in the active session with the offer can use the method.
 An unavailable method returns -32601, invalid parameters -32602, and a busy or failed request -32000.
-A null result means the system accepted the request.
+A null result means the system accepted the request. An application can still cancel a restart or shutdown.
 The connection may end before the reply, so the viewer never repeats the call on reconnect.
 
 Wake uses no call.

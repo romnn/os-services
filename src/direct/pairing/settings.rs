@@ -14,7 +14,8 @@ use toml::Spanned;
 /// Without a file, or without a line for it, nothing here is allowed.
 #[derive(Debug, Default)]
 pub struct Settings {
-    /// Whether a viewer or a KVM can open a shell.
+    /// Whether a viewer or a KVM can open a shell. A viewer with this
+    /// permission can also restart the computer, put it to sleep or shut it down.
     pub allow_terminal: bool,
     /// Whether a viewer can get files and folders from the clipboard.
     pub allow_file_copy: bool,
