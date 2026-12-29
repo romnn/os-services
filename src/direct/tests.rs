@@ -642,6 +642,28 @@ fn a_viewer_gets_its_own_place_back() {
     });
 }
 
+/// One that comes back by itself leaves the place to another viewer of the same
+/// computer, which has the same key, and gets it once that one is gone.
+#[test]
+fn who_asks_for_a_free_place_replaces_nobody() {
+    with_service(|service| {
+        let key = service.knows("laptop");
+        let mut first = Client::connect(service, &key);
+        let come_back = || {
+            let peer = Peer::new();
+            let (socket, introduction) = open(service.address);
+            let computer = introduction.recognize(&service.key).unwrap();
+            let sent = computer.offer_if_free(&key, &peer.sdp);
+            peer.send(socket, sent)
+        };
+        assert!(come_back().take_answer().is_some());
+        assert!(first.is_served());
+
+        drop(first);
+        until(|| come_back().take_answer().is_none());
+    });
+}
+
 #[test]
 fn another_viewer_takes_over_only_from_the_one_it_names() {
     with_service(|service| {
