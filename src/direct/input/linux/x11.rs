@@ -137,6 +137,14 @@ impl Device for XServer {
         }
         Ok(())
     }
+
+    fn fine_wheel(&self) -> bool {
+        false
+    }
+
+    fn scroll(&mut self, _: i32, _: i32) -> Result<(), Box<dyn Error>> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +282,7 @@ mod tests {
         }
         observer.expect("+b1 +b2 -b1 -b2");
         assert_eq!(observer.pointer(), (100, 349));
+        assert!(!server.fine_wheel());
         server.turn_wheel(2, -1).unwrap();
         observer.expect("+b4 -b4 +b4 -b4 +b6 -b6");
     }

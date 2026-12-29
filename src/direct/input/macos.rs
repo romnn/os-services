@@ -4,13 +4,13 @@
 //! and a mouse: the modifiers that are down, how many clicks came in a row, and
 //! that a key repeats.
 
-use super::{key_map, Bounds, Device, Repeat, Source, FIRST_MODIFIER};
+use super::{key_map, whole_steps, Bounds, Device, Repeat, Source, FIRST_MODIFIER};
 use crate::direct::permissions;
 use core_graphics::{
     display::CGDisplay,
     event::{
         CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton,
-        EventField, KeyCode, ScrollEventUnit,
+        CGScrollEventUnit, EventField, KeyCode, ScrollEventUnit,
     },
     event_source::{CGEventSource, CGEventSourceStateID},
     geometry::{CGPoint, CGRect},
@@ -55,6 +55,8 @@ const MODIFIERS: [(CGEventFlags, u64); 8] = [
 const SAME_PLACE: f64 = 4.0;
 /// The lines that a notch of the wheel scrolls.
 const LINES: i32 = 3;
+/// The parts of a notch that a viewer sends for each point that a touchpad scrolls.
+const POINT: i32 = 3;
 
 /// kKeyboardISO, a keyboard with a key between the left Shift and Z.
 const ISO_KEYBOARD: u32 = u32::from_be_bytes(*b"ISO ");
@@ -140,6 +142,8 @@ struct Quartz {
     /// The buttons that are down, as a pointer report has them.
     buttons: u8,
     click: Option<Click>,
+    /// What was scrolled of the next point, up and to the right.
+    left: [i32; 2],
 }
 
 /// The last press of a button.
@@ -171,6 +175,7 @@ impl Quartz {
             at: event.location(),
             buttons: 0,
             click: None,
+            left: [0; 2],
         })
     }
 
@@ -222,6 +227,21 @@ impl Quartz {
         ] {
             event.set_integer_value_field(field, value);
         }
+        (self.post)(&event);
+        Ok(())
+    }
+
+    /// Posts that the content moves up and to the left, which is how macOS counts.
+    fn post_scroll(
+        &self,
+        unit: CGScrollEventUnit,
+        up: i32,
+        left: i32,
+    ) -> Result<(), Box<dyn Error>> {
+        let event = CGEvent::new_scroll_event(self.source.clone(), unit, 2, up, left, 0);
+        let event = event.map_err(|()| NO_EVENT)?;
+        event.set_location(self.at);
+        event.set_flags(self.flags());
         (self.post)(&event);
         Ok(())
     }
@@ -318,21 +338,27 @@ impl Device for Quartz {
     }
 
     fn turn_wheel(&mut self, up: i8, right: i8) -> Result<(), Box<dyn Error>> {
-        // macOS counts up and to the left.
+        // As a wheel does, whose lines applications bring in smoothly themselves.
         for (notches, [up, left]) in [(up, [LINES, 0]), (right, [0, -LINES])] {
             let sign = i32::from(notches.signum());
             let (up, left) = (sign * up, sign * left);
             // Apple warns of large steps, so each notch is an event.
             for _ in 0..notches.unsigned_abs() {
-                let (source, lines) = (self.source.clone(), ScrollEventUnit::LINE);
-                let event = CGEvent::new_scroll_event(source, lines, 2, up, left, 0);
-                let event = event.map_err(|()| NO_EVENT)?;
-                event.set_location(self.at);
-                event.set_flags(self.flags());
-                (self.post)(&event);
+                self.post_scroll(ScrollEventUnit::LINE, up, left)?;
             }
         }
         Ok(())
+    }
+
+    /// As a touchpad does, whose points applications follow one to one.
+    fn scroll(&mut self, up: i32, right: i32) -> Result<(), Box<dyn Error>> {
+        let [up_left, right_left] = &mut self.left;
+        let up = whole_steps(up_left, up, POINT);
+        let right = whole_steps(right_left, right, POINT);
+        if (up, right) == (0, 0) {
+            return Ok(());
+        }
+        self.post_scroll(ScrollEventUnit::PIXEL, up, -right)
     }
 }
 
@@ -673,5 +699,27 @@ mod tests {
                 "ScrollWheel up 0 left -3 [0]",
             ]
         );
+    }
+
+    #[test]
+    fn a_touchpad_scrolls_by_points() {
+        let (sender, lines) = mpsc::channel();
+        let post = move |event: &CGEvent| {
+            let field = |field| event.get_integer_value_field(field);
+            let scrolled = [
+                field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS),
+                field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1),
+                field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2),
+            ];
+            sender.send(scrolled).unwrap();
+        };
+        let (mut quartz, _) = quartz();
+        quartz.post = Box::new(post);
+        // Less than a point waits for the rest.
+        for (up, right) in [(15, 0), (2, 0), (2, -30), (-1, 0)] {
+            quartz.scroll(up, right).unwrap();
+        }
+        let scrolled: Vec<_> = lines.try_iter().collect();
+        assert_eq!(scrolled, [[1, 5, 0], [1, 1, 10]]);
     }
 }

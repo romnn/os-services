@@ -56,6 +56,10 @@ const POINTER_REPORT: u8 = 0x03;
 const WHEEL_REPORT: u8 = 0x04;
 const KEYPRESS_REPORT: u8 = 0x05;
 const KEYPRESS_KEEP_ALIVE: u8 = 0x09;
+/// One that a KVM does not have, for a wheel or a touchpad that scrolls by less than
+/// a notch. It has the distance up and to the right, each a signed number of two bytes
+/// in parts of a notch.
+const SCROLL_REPORT: u8 = 0x80;
 
 /// The USB usage page of the keys.
 const KEYBOARD_PAGE: u16 = 0x07;
@@ -65,6 +69,8 @@ const FIRST_MODIFIER: u8 = 0xE0;
 /// The buttons that a pointer report has a bit for: left, right, middle, back
 /// and forward.
 const BUTTONS: usize = 5;
+/// The parts of a notch, as Linux and Windows count them.
+const NOTCH: i32 = 120;
 
 /// The positions that one display after the other gets. The fifth one gets those of the
 /// first again.
@@ -133,15 +139,19 @@ struct Shown {
 
 /// What the viewer can control.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Control {
     pub keyboard: bool,
     pub mouse: bool,
+    /// Whether it can scroll by less than a notch.
+    pub fine_wheel: bool,
 }
 
 impl Control {
     pub const NONE: Self = Self {
         keyboard: false,
         mouse: false,
+        fine_wheel: false,
     };
 }
 
@@ -454,7 +464,15 @@ trait Device {
     /// Presses or releases the button with this bit in a pointer report.
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>>;
     /// Turns the wheel by these notches, up and to the right.
-    fn turn_wheel(&mut self, up: i8, right: i8) -> Result<(), Box<dyn Error>>;
+    fn turn_wheel(&mut self, up: i8, right: i8) -> Result<(), Box<dyn Error>> {
+        self.scroll(i32::from(up) * NOTCH, i32::from(right) * NOTCH)
+    }
+    /// Whether the viewer can send parts of a notch.
+    fn fine_wheel(&self) -> bool {
+        true
+    }
+    /// Scrolls by these parts of a notch, up and to the right.
+    fn scroll(&mut self, up: i32, right: i32) -> Result<(), Box<dyn Error>>;
 }
 
 /// The desktop and what the viewer holds on it, which is released when this
@@ -528,7 +546,11 @@ impl<'a> Desktop<'a> {
         let reachable = self.mouse?;
         let keyboard = self.device.takes_input();
         let mouse = keyboard && reachable;
-        Some(Control { keyboard, mouse })
+        Some(Control {
+            keyboard,
+            mouse,
+            fine_wheel: mouse && self.device.fine_wheel(),
+        })
     }
 
     /// Looks where the display is. While that is not known the mouse clicks and
@@ -621,6 +643,13 @@ impl<'a> Desktop<'a> {
                 }
                 _ => Ok(()),
             },
+            [SCROLL_REPORT, y0, y1, x0, x1] => match self.place()? {
+                Some(_) if self.is_pointer_there => self.device.scroll(
+                    i16::from_be_bytes([y0, y1]).into(),
+                    i16::from_be_bytes([x0, x1]).into(),
+                ),
+                _ => Ok(()),
+            },
             _ => Ok(()),
         }
     }
@@ -680,6 +709,16 @@ impl<'a> Desktop<'a> {
     }
 }
 
+/// Takes whole steps and keeps the signed fraction for the next scroll.
+/// Even on a reversal the positions differ by less than one step.
+#[cfg(not(windows))]
+fn whole_steps(left: &mut i32, more: i32, size: i32) -> i32 {
+    *left += more;
+    let steps = *left / size;
+    *left %= size;
+    steps
+}
+
 /// A key that repeats while it is held, on a system that leaves the repeats to
 /// the keyboard.
 #[cfg(not(target_os = "linux"))]
@@ -727,6 +766,7 @@ mod tests {
         lines: mpsc::Sender<String>,
         shows: bool,
         answered: bool,
+        fine_wheel: bool,
         screen: Arc<Mutex<Screen>>,
         checks: VecDeque<bool>,
         takes_input: bool,
@@ -865,6 +905,14 @@ mod tests {
             }
             Ok(())
         }
+
+        fn fine_wheel(&self) -> bool {
+            self.fine_wheel
+        }
+
+        fn scroll(&mut self, up: i32, right: i32) -> Result<(), Box<dyn Error>> {
+            self.write(format!("scroll {up} {right}"))
+        }
     }
 
     fn desktop() -> (Desktop<'static>, mpsc::Receiver<String>) {
@@ -882,7 +930,7 @@ mod tests {
         Desktop::new(paper(lines, answered))
     }
 
-    fn paper(lines: mpsc::Sender<String>, answered: bool) -> &'static mut dyn Device {
+    fn paper(lines: mpsc::Sender<String>, answered: bool) -> &'static mut Paper {
         let (paper, _) = paper_and_screen(lines, answered);
         Box::leak(paper)
     }
@@ -899,6 +947,7 @@ mod tests {
             lines,
             shows: false,
             answered,
+            fine_wheel: true,
             screen: screen.clone(),
             checks: VecDeque::new(),
             takes_input: true,
@@ -925,6 +974,24 @@ mod tests {
         report.extend(y.to_be_bytes());
         report.push(buttons);
         report
+    }
+
+    /// The report of a scroll by 15 parts up and 300 to the left.
+    const SCROLLED: [u8; 5] = [SCROLL_REPORT, 0, 15, 0xFE, 0xD4];
+
+    /// However a scroll is cut into parts, all that is missing after each of them is less
+    /// than a step.
+    #[cfg(not(windows))]
+    #[test]
+    fn less_than_a_step_is_left_after_each_scroll() {
+        let (mut left, mut scrolled, mut stepped) = (0, 0, 0);
+        for part in [30, 30, -20, 80, 1, 700, -119, -1, -1, -500, 15, 0, 240] {
+            scrolled += part;
+            stepped += whole_steps(&mut left, part, NOTCH) * NOTCH;
+            assert_eq!(scrolled, stepped + left, "{part}");
+            assert!(left.abs() < NOTCH, "{part}");
+        }
+        assert_eq!(stepped, 360);
     }
 
     #[test]
@@ -984,19 +1051,29 @@ mod tests {
         let mut desktop = desktop_on(sender.clone(), true);
         let left = (-1_i8).to_be_bytes()[0];
         desktop.show(Some(first(Source::numbered(1)))).unwrap();
+        desktop.enter(&SCROLLED).unwrap();
         desktop.enter(&pointer_report(0, 0, 0b101)).unwrap();
         desktop.enter(&pointer_report(LAST, 0, 0b100)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
-        let entered = "100,0 +b0 +b2 299,0 -b0 up 2 right -1";
+        desktop.enter(&SCROLLED).unwrap();
+        let entered = "100,0 +b0 +b2 299,0 -b0 up 2 right -1 scroll 15 -300";
         assert_eq!(read(&lines), format!("display {entered}"));
 
         // The desktop loses the display.
         desktop.device = paper(sender, true);
         desktop.enter(&pointer_report(0, 0, 0b101)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
+        desktop.enter(&SCROLLED).unwrap();
         assert_eq!(read(&lines), "");
         let (keyboard, mouse) = (true, false);
-        assert_eq!(desktop.control(), Some(Control { keyboard, mouse }));
+        assert_eq!(
+            desktop.control(),
+            Some(Control {
+                keyboard,
+                mouse,
+                fine_wheel: mouse
+            })
+        );
         desktop.enter(&pointer_report(0, 0, 0)).unwrap();
         assert_eq!(read(&lines), "-b2");
     }
@@ -1223,6 +1300,7 @@ mod tests {
         // The viewer comes while the display sleeps, and wakes it with a click.
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 1, 0]).unwrap();
+        desktop.enter(&SCROLLED).unwrap();
         assert_eq!(read(&lines), "0,0");
         desktop.show(Some(first(Source::numbered(1)))).unwrap();
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
@@ -1342,9 +1420,7 @@ mod tests {
 
     #[test]
     fn the_network_learns_what_the_viewer_can_control() {
-        let (sender, _lines) = mpsc::channel();
         let (mut poll, waker) = waker();
-        let (mut input, session) = Input::new(waker);
         let mut events = mio::Events::with_capacity(1);
         let mut next = |input: &Input| loop {
             if let Some(control) = input.next().unwrap() {
@@ -1354,16 +1430,30 @@ mod tests {
             poll.poll(&mut events, timeout).unwrap();
             assert!(!events.is_empty(), "nothing is reported");
         };
-        thread::scope(|scope| {
-            scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
-            // Nothing is said about the mouse before a display is shown.
-            input.enter(pointer_report(0, 0, 0));
-            input.show(Source::numbered(1));
-            let (keyboard, mouse) = (true, true);
-            assert_eq!(next(&input), Control { keyboard, mouse });
-            // The thread ends once the viewer is gone.
-            drop(input);
-        });
+        for fine_wheel in [false, true] {
+            let (sender, _lines) = mpsc::channel();
+            let (mut input, session) = Input::new(waker.clone());
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    let device = paper(sender, true);
+                    device.fine_wheel = fine_wheel;
+                    session.control(Desktop::new(device)).unwrap();
+                });
+                // Nothing is said about the mouse before a display is shown.
+                input.enter(pointer_report(0, 0, 0));
+                input.show(Source::numbered(1));
+                assert_eq!(
+                    next(&input),
+                    Control {
+                        keyboard: true,
+                        mouse: true,
+                        fine_wheel,
+                    }
+                );
+                // The thread ends once the viewer is gone.
+                drop(input);
+            });
+        }
     }
 
     /// Each move or scroll checks the foreground once. When the viewer switches
@@ -1379,13 +1469,27 @@ mod tests {
             desktop.show(Some(first(Source::numbered(1)))).unwrap();
             // The wheel only turns after a move onto this display.
             desktop.enter(&pointer_report(0, 0, 0)).unwrap();
-            assert_eq!(desktop.control(), Some(Control { keyboard, mouse }));
+            assert_eq!(
+                desktop.control(),
+                Some(Control {
+                    keyboard,
+                    mouse,
+                    fine_wheel: mouse
+                })
+            );
             desktop.enter(&report).unwrap();
             assert_eq!(desktop.control(), Some(Control::NONE));
             assert_eq!(read(&lines), "display 100,0");
             desktop.next_look = Instant::now();
             desktop.do_what_is_due(Instant::now()).unwrap();
-            assert_eq!(desktop.control(), Some(Control { keyboard, mouse }));
+            assert_eq!(
+                desktop.control(),
+                Some(Control {
+                    keyboard,
+                    mouse,
+                    fine_wheel: mouse
+                })
+            );
         }
     }
 
