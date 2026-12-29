@@ -48,7 +48,7 @@ use windows::{
                 GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
                 SystemParametersInfoW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
                 SM_YVIRTUALSCREEN, SPI_GETKEYBOARDDELAY, SPI_GETKEYBOARDSPEED,
-                SYSTEM_PARAMETERS_INFO_ACTION, WHEEL_DELTA, XBUTTON1, XBUTTON2,
+                SYSTEM_PARAMETERS_INFO_ACTION, XBUTTON1, XBUTTON2,
             },
         },
     },
@@ -477,10 +477,9 @@ impl Device for Injector<'_> {
         Ok(())
     }
 
-    fn turn_wheel(&mut self, up: i8, right: i8) -> Result<(), Box<dyn Error>> {
-        for (notches, wheel) in [(up, MOUSEEVENTF_WHEEL), (right, MOUSEEVENTF_HWHEEL)] {
-            if notches != 0 {
-                let turned = i32::from(notches) * WHEEL_DELTA as i32;
+    fn scroll(&mut self, up: i32, right: i32) -> Result<(), Box<dyn Error>> {
+        for (turned, wheel) in [(up, MOUSEEVENTF_WHEEL), (right, MOUSEEVENTF_HWHEEL)] {
+            if turned != 0 {
                 self.windows.enter(mouse(MOUSEINPUT {
                     mouseData: turned.cast_unsigned(),
                     dwFlags: wheel,

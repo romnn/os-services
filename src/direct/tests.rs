@@ -1268,9 +1268,15 @@ fn a_viewer_learns_whether_its_input_can_bring_the_picture_back() {
         let mut client = Client::connect(service, &service.knows("laptop"));
         let capture = service.threads.streams.try_recv().unwrap();
         let input = service.threads.inputs.try_recv().unwrap();
-        let controls = |keyboard, mouse| input.report(Ok(input::Control { keyboard, mouse }));
+        let controls = |keyboard, mouse| {
+            input.report(Ok(input::Control {
+                keyboard,
+                mouse,
+                fine_wheel: mouse,
+            }))
+        };
         controls(true, true);
-        let all = json!({"keyboard": true, "mouse": true});
+        let all = json!({"keyboard": true, "mouse": true, "fineWheel": true});
         client.hear(|message| message["params"]["guestInput"] == all);
         client.told.clear();
 
@@ -1278,7 +1284,7 @@ fn a_viewer_learns_whether_its_input_can_bring_the_picture_back() {
         let mut hears = |error: Value, keyboard: bool, mouse: bool| {
             let state = client.hear(|message| message["method"] == "videoInputState");
             assert_eq!(state["params"]["error"], error);
-            let expected = json!({"keyboard": keyboard, "mouse": mouse});
+            let expected = json!({"keyboard": keyboard, "mouse": mouse, "fineWheel": mouse});
             assert_eq!(state["params"]["guestInput"], expected, "{state}");
         };
         let is_dark = |reason, takes_input| {

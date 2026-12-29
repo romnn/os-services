@@ -8,7 +8,7 @@
 
 use super::place::on_wayland;
 use crate::direct::{
-    input::{self, key_map, Bounds, Device, Source},
+    input::{self, key_map, whole_steps, Bounds, Device, Source, NOTCH},
     logind,
 };
 use crate::supervisor::linux::INPUT_ACCESS_FLAG;
@@ -38,6 +38,19 @@ const BUTTONS: [KeyCode; input::BUTTONS] = [
     KeyCode::BTN_EXTRA,
 ];
 
+/// The axes of the wheel, up and to the right: the one that counts the parts of a notch,
+/// and the one for programs that only know whole ones.
+const WHEELS: [[RelativeAxisCode; 2]; 2] = [
+    [
+        RelativeAxisCode::REL_WHEEL_HI_RES,
+        RelativeAxisCode::REL_WHEEL,
+    ],
+    [
+        RelativeAxisCode::REL_HWHEEL_HI_RES,
+        RelativeAxisCode::REL_HWHEEL,
+    ],
+];
+
 /// Keyboard and mouse are one device: a desktop reads each device by itself,
 /// so a click could overtake the Ctrl before it when both come at once.
 pub struct Uinput {
@@ -46,6 +59,8 @@ pub struct Uinput {
     released: [Option<Instant>; input::BUTTONS],
     /// The place of the display that the viewer sees.
     place: Option<Place>,
+    /// What was scrolled of the next notch, up and to the right.
+    left: [i32; 2],
 }
 
 impl Uinput {
@@ -64,20 +79,20 @@ impl Uinput {
             let range = AbsInfo::new(0, 0, POINTER_RANGE, 0, 0, 0);
             UinputAbsSetup::new(axis, range)
         };
-        let wheel = [RelativeAxisCode::REL_WHEEL, RelativeAxisCode::REL_HWHEEL];
-        let wheel: AttributeSet<RelativeAxisCode> = wheel.into_iter().collect();
+        let wheels: AttributeSet<RelativeAxisCode> = WHEELS.into_iter().flatten().collect();
         let device = VirtualDevice::builder()?
             .name("IP-KVM OS Services")
             .input_id(InputId::new(BusType::BUS_VIRTUAL, 0, 0, 0))
             .with_keys(&keys)?
             .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_X))?
             .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_Y))?
-            .with_relative_axes(&wheel)?
+            .with_relative_axes(&wheels)?
             .build()?;
         Ok(Self {
             device,
             released: [None; input::BUTTONS],
             place: None,
+            left: [0; 2],
         })
     }
 
@@ -156,19 +171,30 @@ impl Device for Uinput {
         Ok(())
     }
 
-    fn turn_wheel(&mut self, up: i8, right: i8) -> Result<(), Box<dyn Error>> {
-        let wheels = [
-            (RelativeAxisCode::REL_WHEEL, up),
-            (RelativeAxisCode::REL_HWHEEL, right),
-        ];
-        // GNOME takes several notches at once for a single one.
-        for (axis, notches) in wheels {
-            let notch = RelativeAxisEvent::new(axis, notches.signum().into());
-            for _ in 0..notches.unsigned_abs() {
-                self.emit(&[notch.into()])?;
+    fn scroll(&mut self, up: i32, right: i32) -> Result<(), Box<dyn Error>> {
+        for (at, mut distance) in [up, right].into_iter().enumerate() {
+            let turned = |axis, by| -> InputEvent { RelativeAxisEvent::new(axis, by).into() };
+            let [fine, whole] = WHEELS[at];
+            while distance != 0 {
+                let (part, notch) = wheel_step(&mut self.left[at], distance);
+                distance -= part;
+                // The kernel drops the one that is 0.
+                self.emit(&[turned(fine, part), turned(whole, notch)])?;
             }
         }
         Ok(())
+    }
+}
+
+/// One event for each axis, in parts and in whole notches. GNOME takes
+/// several notches at once for a single one. A whole notch goes through
+/// even if the touchpad last scrolled the other way.
+fn wheel_step(left: &mut i32, distance: i32) -> (i32, i32) {
+    if distance.abs() >= NOTCH {
+        let notch = distance.signum();
+        (notch * NOTCH, notch)
+    } else {
+        (distance, whole_steps(left, distance, NOTCH))
     }
 }
 
@@ -182,6 +208,14 @@ fn key(usage: u8) -> Option<KeyCode> {
 mod tests {
     use super::*;
     use evdev::{Device as Node, EventSummary};
+
+    #[test]
+    fn a_whole_notch_leaves_the_touchpad_remainder_alone() {
+        let mut left = 0;
+        assert_eq!(wheel_step(&mut left, -30), (-30, 0));
+        assert_eq!(wheel_step(&mut left, 120), (120, 1));
+        assert_eq!(wheel_step(&mut left, -90), (-90, -1));
+    }
 
     /// The kernel's side of a device, for this test alone.
     fn node(device: &mut VirtualDevice) -> Node {
@@ -216,14 +250,19 @@ mod tests {
         assert_eq!(arrived(&mut node), [(x, 32_766), (x, 32_767)]);
         input.button(4, true).unwrap();
         input.turn_wheel(-2, 1).unwrap();
-        let (up, right) = (
-            RelativeAxisCode::REL_WHEEL.0,
-            RelativeAxisCode::REL_HWHEEL.0,
-        );
+        let [[up, up_whole], [right, right_whole]] = WHEELS.map(|axes| axes.map(|axis| axis.0));
         let button = KeyCode::BTN_EXTRA.0;
+        let notch_down = [(up, -120), (up_whole, -1)];
+        let notch_right = [(right, 120), (right_whole, 1)];
+        let turned = [notch_down, notch_down, notch_right].concat();
+        assert_eq!(arrived(&mut node), [vec![(button, 1)], turned].concat());
+        // A notch in parts, of which the last one completes it
+        for part in [50, 60, 30] {
+            input.scroll(part, 0).unwrap();
+        }
         assert_eq!(
             arrived(&mut node),
-            [(button, 1), (up, -1), (up, -1), (right, 1)]
+            [(up, 50), (up, 60), (up, 30), (up_whole, 1)]
         );
 
         // The button is still down. Pressed again at once, it waits until that
