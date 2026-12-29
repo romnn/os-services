@@ -4,13 +4,10 @@
 
 use super::{
     encoder::Encoder,
-    feed::{self, Next, System},
-    Capture, Dark, Failure, Order, Picture, FPS,
+    feed::{self, Next, Selection, System},
+    Capture, Dark, Failure, Order, Picture, Target, FPS,
 };
-use crate::direct::{
-    input::{self, Bounds},
-    permissions,
-};
+use crate::direct::input::{self, Bounds};
 use crate::macos::screen_capture::{self, Frame, Refusal, ScreenCapture};
 use crate::protocol::VideoCodec;
 use crate::video::{clock::now_us, display::Display};
@@ -44,10 +41,6 @@ const NONE: Dark = Dark {
 const ANOTHERS: Dark = Dark {
     reason: "another user has the screen, or nobody; the picture comes back with your own desktop",
     takes_input: false,
-};
-const NOT_ENCODED: Dark = Dark {
-    reason: "the Mac could not encode the picture",
-    takes_input: true,
 };
 
 /// How often to tell macOS that the user is active, for the display to stay on.
@@ -92,22 +85,8 @@ impl Source {
 
 pub type Feed = feed::Feed<Mac>;
 
-/// The display to show now, whose picture `feed` has then.
-pub fn first(feed: &mut Feed, order: Order) -> Result<Shown, Failure> {
-    permissions::screen().map_err(Failure::Fatal)?;
-    feed.first(order.pointer)
-}
-
 pub fn encoder(codec: VideoCodec, shown: Shown, order: Order) -> Result<Encoder, Failure> {
     Encoder::open(codec, shown.size, FPS as u64, order.kbps)
-}
-
-/// A change of resolution can leave every codec without an encoder for a moment.
-pub fn not_encoded(failure: Failure) -> Failure {
-    match failure {
-        Failure::NoEncoder(_) => Failure::Dark(NOT_ENCODED),
-        other => other,
-    }
 }
 
 /// An open capture of a display, and its encoder. It ends with the picture that it
@@ -157,9 +136,7 @@ impl Capture for Screen<'_> {
     }
 
     fn draw_pointer(&mut self, drawn: bool) {
-        if let Some(Stream::Runs(Running(Some(screen)))) = self.feed.stream() {
-            screen.draw_pointer(drawn);
-        }
+        self.feed.draw_pointer(drawn);
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
@@ -175,12 +152,16 @@ impl Capture for Screen<'_> {
             Some(now_us())
         };
         let picture = frame.filter(|_| is_new || !self.encoder.keeps_picture());
-        // VideoToolbox may drop the picture.
         let encoded = self.encoder.encode(picture, shown_us, keyframe, pictures);
-        encoded.map_err(|failure| {
-            eprintln!("direct: {failure:?}");
-            Failure::Dark(NOT_ENCODED)
-        })
+        encoded.map_err(|err| {
+            eprintln!("direct: {err:?}");
+            self.feed.not_encoded(err, Instant::now())
+        })?;
+        // VideoToolbox can drop a frame even when encoding succeeds.
+        if !pictures.is_empty() {
+            self.feed.reset_encoder_deadline();
+        }
+        Ok(())
     }
 }
 
@@ -229,7 +210,7 @@ impl System for Mac {
     }
 
     /// A display that sleeps does not stand in the way of another that is on.
-    fn shown(&mut self) -> Result<Shown, Dark> {
+    fn shown(&mut self, target: &Target) -> Result<Selection<Shown>, Dark> {
         let previous = self.refresh.take();
         if !has_the_screen() {
             return Err(ANOTHERS);
@@ -239,11 +220,14 @@ impl System for Mac {
         self.power.keep_on();
         let displays = Display::all().unwrap_or_default();
         let none = if displays.is_empty() { NONE } else { ASLEEP };
+        let mut active = 0;
         let on = displays.into_iter().filter_map(|display| {
             let mode = Mode::current(display.id())?;
-            Some((!display.is_primary(), mode))
+            let rank = target.rank(&display)?;
+            active += 1;
+            Some((rank, mode))
         });
-        let (_, mode) = on.min_by_key(|(secondary, _)| *secondary).ok_or(none)?;
+        let (_, mode) = on.min_by_key(|(rank, _)| *rank).ok_or(none)?;
         let shown = mode.shown;
         // AppKit may not have the display yet just after it woke.
         self.refresh = Some(match previous {
@@ -253,7 +237,14 @@ impl System for Mac {
                 fixed: fixed_rate(shown.id),
             },
         });
-        Ok(shown)
+        Ok(Selection {
+            shown,
+            has_alternative: active > 1,
+        })
+    }
+
+    fn monitor_id(shown: Shown) -> Option<String> {
+        Display::from(shown.id).monitor_id()
     }
 
     fn start(&mut self, shown: Shown, pointer: bool) -> Stream {
@@ -268,6 +259,12 @@ impl System for Mac {
             let _ = sender.send(started.map(|screen| Running(Some(screen))));
         });
         Stream::Starts(started)
+    }
+
+    fn draw_pointer(stream: &mut Stream, drawn: bool) {
+        if let Stream::Runs(Running(Some(screen))) = stream {
+            screen.draw_pointer(drawn);
+        }
     }
 
     fn next(&mut self, stream: &mut Stream, wait: Duration) -> Next<Frame> {
@@ -307,9 +304,9 @@ impl Mac {
     fn ended(&mut self, reason: String) -> Next<Frame> {
         if reason != self.told {
             eprintln!("direct: macOS does not capture the display: {reason}");
-            self.told = reason;
+            self.told.clone_from(&reason);
         }
-        Next::Ended
+        Next::Failed(reason)
     }
 }
 

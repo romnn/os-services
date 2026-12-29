@@ -22,7 +22,6 @@ use macos as platform;
 use windows as platform;
 
 use crate::protocol::VideoCodec;
-#[cfg(not(target_os = "macos"))]
 use crate::video::display::Display;
 use crate::video::FIRST_FRAME_TIMEOUT;
 use mio::Waker;
@@ -74,6 +73,8 @@ pub enum Output {
         refresh_hz: u32,
         pictures: Vec<Picture>,
     },
+    /// The display requested by this choice could not be captured.
+    Refused(u32),
 }
 
 /// What the pictures of a capture are.
@@ -82,6 +83,9 @@ pub struct Began {
     pub width: usize,
     pub height: usize,
     pub source: Source,
+    /// The monitor ID that the viewer can save.
+    pub display: Option<String>,
+    pub choice: Option<u32>,
 }
 
 /// One encoded picture.
@@ -104,6 +108,10 @@ trait Capture {
     /// The display that the pictures show, and where it is. The capture ends when
     /// that changes.
     fn source(&self) -> Source;
+    /// True only when the desktop has ruled out a mouse mapping.
+    fn mouse_unreachable(&self) -> bool {
+        false
+    }
     fn encoder_name(&self) -> String;
     /// Changes the bitrate of the running encoder. False when it cannot.
     fn set_rate(&mut self, kbps: i32) -> bool;
@@ -135,6 +143,7 @@ enum Failure {
 pub struct Video {
     orders: mpsc::Sender<Order>,
     output: mpsc::Receiver<Result<Output, String>>,
+    choices: mpsc::Sender<Choice>,
     /// Whether the last order still waits for its answer.
     pub ordered: bool,
 }
@@ -143,9 +152,6 @@ pub struct Video {
 pub struct Stream {
     #[cfg(target_os = "macos")]
     refusal: std::sync::Arc<crate::macos::screen_capture::Refusal>,
-    /// The display the viewer saw last, even if the next capture gave no picture.
-    #[cfg(not(target_os = "macos"))]
-    last: Option<String>,
     /// Why there is no picture, as the viewer knows it.
     told: Option<Dark>,
     /// What the viewer can decode, the better codec first.
@@ -153,6 +159,45 @@ pub struct Stream {
     pub(super) orders: mpsc::Receiver<Order>,
     /// An error is the last one, and says why the capture ended.
     pub(super) output: mpsc::Sender<Result<Output, String>>,
+    pub(super) choices: mpsc::Receiver<Choice>,
+    choice: Choice,
+}
+
+/// A choice belongs to the capture that answers it, even when the viewer asks
+/// for another display before the first picture arrives.
+#[derive(Default, Debug, PartialEq)]
+pub(super) struct Choice {
+    pub number: Option<u32>,
+    pub target: Target,
+}
+
+#[derive(Clone, Default, Debug, PartialEq)]
+pub(super) enum Target {
+    #[default]
+    Automatic,
+    /// X11 keeps the same output when the desktop is rearranged, even if
+    /// another monitor becomes primary.
+    #[cfg(target_os = "linux")]
+    LastX11(String),
+    Wanted(String),
+    Failed(String),
+}
+
+impl Target {
+    /// Prefer the chosen display, then the main one, then the first with a
+    /// picture. A failed display stays out even when it is the main one.
+    fn rank(&self, display: &Display) -> Option<(bool, bool)> {
+        let matches = |id: &str| display.monitor_id().as_deref() == Some(id);
+        let wanted = match self {
+            Self::Automatic => false,
+            #[cfg(target_os = "linux")]
+            Self::LastX11(name) => display.name() == *name,
+            Self::Wanted(id) => matches(id),
+            Self::Failed(id) if matches(id) => return None,
+            Self::Failed(_) => false,
+        };
+        Some((!wanted, !display.is_primary()))
+    }
 }
 
 impl Video {
@@ -164,22 +209,33 @@ impl Video {
     ) -> (Self, Stream) {
         let (orders, ordered) = mpsc::channel();
         let (sender, output) = mpsc::channel();
+        let (choices, chosen) = mpsc::channel();
         let video = Self {
             orders,
             output,
+            choices,
             ordered: false,
         };
         let stream = Stream {
             #[cfg(target_os = "macos")]
             refusal,
-            #[cfg(not(target_os = "macos"))]
-            last: None,
             told: None,
             codecs,
             orders: ordered,
             output: sender,
+            choices: chosen,
+            choice: Choice::default(),
         };
         (video, stream)
+    }
+
+    /// Unlike orders, choices can arrive while a display is still opening.
+    pub fn choose(&self, number: u32, display: Option<&str>) {
+        let target = display.map_or(Target::Automatic, |id| Target::Wanted(id.into()));
+        let _ = self.choices.send(Choice {
+            number: Some(number),
+            target,
+        });
     }
 
     pub fn order(&mut self, order: Order) {
@@ -214,6 +270,45 @@ pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
 }
 
 impl Stream {
+    /// Each new choice needs a fresh picture, even on the same still display.
+    /// A new list can also bring a missing display back for the same choice.
+    fn follow(&mut self) -> bool {
+        let Some(mut next) = self.choices.try_iter().last() else {
+            return false;
+        };
+        if next.number == self.choice.number && matches!(self.choice.target, Target::Failed(_)) {
+            // The same monitor can be back at a different connector.
+            let Target::Wanted(id) = next.target else {
+                return false;
+            };
+            next.target = Target::Failed(id);
+        }
+        if next == self.choice {
+            return false;
+        }
+        self.choice = next;
+        true
+    }
+
+    fn fallback(&mut self, reason: String, waker: &Waker) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if let Some(refused) = self.refusal.reason() {
+            return Err(refused);
+        }
+        // An open can take seconds. Its failure belongs to that choice alone.
+        if self.follow() {
+            return Ok(());
+        }
+        let (Some(number), Target::Wanted(id)) = (self.choice.number, &self.choice.target) else {
+            return Err(reason);
+        };
+        eprintln!("direct: the chosen display cannot be shown: {reason}");
+        self.choice.target = Target::Failed(id.clone());
+        let _ = self.output.send(Ok(Output::Refused(number)));
+        let _ = waker.wake();
+        Ok(())
+    }
+
     /// Captures the display until the viewer is gone. While none shows a
     /// picture it waits for one, since the viewer can wake it. An error when
     /// there will be no picture.
@@ -229,8 +324,14 @@ impl Stream {
         #[cfg(target_os = "macos")]
         let mut feed = platform::Feed::new(platform::Mac::new(self.refusal.clone()));
         loop {
+            if self.follow() {
+                deadline = None;
+            }
             #[cfg(target_os = "macos")]
-            let opened = self.open(order, &mut feed);
+            let opened = {
+                super::permissions::screen()?;
+                self.open(order, &mut feed)
+            };
             #[cfg(not(target_os = "macos"))]
             let opened = self.open(order);
             let captured = match opened {
@@ -253,7 +354,11 @@ impl Stream {
                     deadline = None;
                     self.tell(dark, waker);
                 }
-                Err(Failure::NoEncoder(reason) | Failure::Fatal(reason)) => return Err(reason),
+                Err(Failure::NoEncoder(reason) | Failure::Fatal(reason)) => {
+                    self.fallback(reason, waker)?;
+                    deadline = None;
+                    continue;
+                }
             }
             thread::sleep(REOPEN_DELAY);
         }
@@ -275,15 +380,19 @@ impl Stream {
         self.orders.try_recv() == Err(mpsc::TryRecvError::Disconnected)
     }
 
-    /// Opens the display as `order` wants it, with the first codec that this
-    /// computer has an encoder for, and says what to send with the first picture.
+    /// Opens the display with the first codec that this computer can encode
+    /// and prepares the announcement for its first picture.
     /// None when the viewer is gone.
     #[cfg(not(target_os = "macos"))]
-    fn open(&self, order: Order) -> Result<Option<(impl Capture, Began)>, Failure> {
-        let opened =
-            self.first_codec(|codec| platform::open(codec, order, self.last.as_deref()))?;
+    fn open(&mut self, order: Order) -> Result<Option<(impl Capture, Began)>, Failure> {
+        let opened = self.first_codec(|codec| platform::open(codec, order, &self.choice.target))?;
         Ok(opened.map(|(codec, (display, capture))| {
-            let began = began(codec, &display.name(), &capture);
+            let id = display.monitor_id();
+            if matches!(&self.choice.target, Target::Wanted(wanted) if Some(wanted) != id.as_ref())
+            {
+                self.choice.target = Target::Automatic;
+            }
+            let began = began(codec, &display.name(), id, &capture, self.choice.number);
             (capture, began)
         }))
     }
@@ -298,13 +407,20 @@ impl Stream {
         if self.abandoned() {
             return Ok(None);
         }
-        let shown = platform::first(feed, order)?;
+        feed.target.clone_from(&self.choice.target);
+        let shown = feed.first(order.pointer)?;
         let opened = self.first_codec(|codec| platform::encoder(codec, shown, order));
         Ok(opened
-            .map_err(platform::not_encoded)?
+            .map_err(|err| feed.not_encoded(err, Instant::now()))?
             .map(|(codec, encoder)| {
                 let capture = platform::Screen::new(feed, shown, encoder);
-                let began = began(codec, &shown.id.to_string(), &capture);
+                let began = began(
+                    codec,
+                    &shown.id.to_string(),
+                    Display::from(shown.id).monitor_id(),
+                    &capture,
+                    self.choice.number,
+                );
                 (capture, began)
             }))
     }
@@ -344,7 +460,8 @@ impl Stream {
         let mut pointer = order.pointer;
         let mut began = Some(began);
         loop {
-            if order.kbps != kbps && !capture.set_rate(order.kbps) {
+            // A choice can overtake even the first picture of this capture.
+            if self.follow() || (order.kbps != kbps && !capture.set_rate(order.kbps)) {
                 return Ok(Filled::UntilCaptureEnded);
             }
             kbps = order.kbps;
@@ -353,9 +470,10 @@ impl Stream {
                 pointer = order.pointer;
             }
             let pictures = match self.take(capture, order.keyframe, deadline) {
-                // A Mac already knows why the picture is gone. The other systems
-                // find out when they reopen the display.
-                Err(failure @ (Failure::Dark(_) | Failure::Fatal(_))) if deadline.is_none() => {
+                // A Mac knows why the picture is gone. Other systems reopen a
+                // working capture to find out, also after a rejected bitrate.
+                Err(failure @ Failure::Dark(_)) => return Err(failure),
+                Err(failure @ Failure::Fatal(_)) if deadline.is_none() => {
                     return Err(failure);
                 }
                 Err(failure) if began.is_none() => {
@@ -373,9 +491,9 @@ impl Stream {
                     continue;
                 }
                 self.told = None;
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.last = Some(_first.source.name.clone());
+                #[cfg(target_os = "linux")]
+                if let crate::video::display::CaptureTarget::X11 { .. } = _first.source.target {
+                    self.choice.target = Target::LastX11(_first.source.name.clone());
                 }
             }
             // The encoder can still hold a picture from before the keyframe.
@@ -413,26 +531,40 @@ impl Stream {
                 return Err(Failure::Fatal("the display gave no picture".into()));
             }
             capture.next(keyframe, &mut pictures)?;
+            // The desktop can answer while the first picture is being captured.
+            if matches!(self.choice.target, Target::Wanted(_)) && capture.mouse_unreachable() {
+                return Err(Failure::Fatal(
+                    "the mouse cannot reach the chosen display".into(),
+                ));
+            }
         }
         Ok(pictures)
     }
 }
 
 /// Logs the capture now and prepares the announcement for its first picture.
-fn began(codec: VideoCodec, display: &str, capture: &impl Capture) -> Began {
+fn began(
+    codec: VideoCodec,
+    name: &str,
+    display: Option<String>,
+    capture: &impl Capture,
+    choice: Option<u32>,
+) -> Began {
     let (width, height) = capture.size();
     let encoder = capture.encoder_name();
-    eprintln!("direct: capturing {display} at {width}x{height} with {encoder}");
+    eprintln!("direct: capturing {name} at {width}x{height} with {encoder}");
     Began {
         codec,
         width,
         height,
         source: capture.source(),
+        display,
+        choice,
     }
 }
 
-/// When a picture that is ordered now has to be there. A Mac has all the time, as
-/// it says why there is none.
+/// When a picture ordered now has to be there. A Mac can wait indefinitely
+/// for a display. Its feed times encoder failures at a single resolution.
 fn due() -> Option<Instant> {
     (!cfg!(target_os = "macos")).then(|| Instant::now() + FIRST_FRAME_TIMEOUT)
 }
@@ -440,20 +572,20 @@ fn due() -> Option<Instant> {
 /// How far a capture got with the orders.
 #[derive(Debug, PartialEq)]
 enum Filled {
-    /// It gave pictures until it ended.
+    /// The capture ended or a newer choice replaced it.
     UntilCaptureEnded,
     ViewerLeft,
 }
 
-/// The one of these displays to show: the one with the name `last`, which the
-/// viewer saw before, or else the primary one, or else the first with a picture.
 #[cfg(not(target_os = "macos"))]
-fn choose(displays: Vec<Display>, last: Option<&str>) -> Option<Display> {
-    let online = displays.into_iter().filter(Display::is_online);
-    online.min_by_key(|display| {
-        let is_last = last == Some(display.name().as_str());
-        (!is_last, !display.is_primary())
-    })
+fn choose(displays: Vec<Display>, target: &Target, dark: Failure) -> Result<Display, Failure> {
+    let mut online = displays.into_iter().filter(Display::is_online).peekable();
+    online.peek().ok_or(dark)?;
+    online
+        .filter_map(|display| Some((target.rank(&display)?, display)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, display)| display)
+        .ok_or_else(|| Failure::Fatal("no other display can be captured".into()))
 }
 
 #[cfg(test)]
@@ -490,6 +622,7 @@ mod tests {
         /// The number of the display it shows.
         display: u8,
         refresh_hz: u32,
+        mouse_unreachable: bool,
         answers: std::vec::IntoIter<Answer>,
         asked: Vec<String>,
     }
@@ -499,6 +632,7 @@ mod tests {
             Self {
                 display: 1,
                 refresh_hz: 60,
+                mouse_unreachable: false,
                 answers: answers.into_iter(),
                 asked: Vec::new(),
             }
@@ -525,6 +659,10 @@ mod tests {
 
         fn source(&self) -> Source {
             Source::numbered(self.display.into())
+        }
+
+        fn mouse_unreachable(&self) -> bool {
+            self.mouse_unreachable
         }
 
         fn encoder_name(&self) -> String {
@@ -557,7 +695,7 @@ mod tests {
     }
 
     fn first_began() -> Began {
-        began(VideoCodec::H265, "fake", &Fake::new(Vec::new()))
+        began(VideoCodec::H265, "fake", None, &Fake::new(Vec::new()), None)
     }
 
     /// What an order got.
@@ -591,6 +729,7 @@ mod tests {
                     };
                 }
                 Some(Output::Dark(dark)) => panic!("{dark:?}"),
+                Some(Output::Refused(number)) => panic!("{number}"),
                 None => continue,
             }
         }
@@ -624,12 +763,15 @@ mod tests {
         let mut poll = mio::Poll::new().unwrap();
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
         let (mut video, mut stream) = video();
+        video.choose(1, Some("studio"));
+        assert!(stream.follow());
         let mut first = Fake::new(vec![
             Answer::Picture,
             Answer::Idle,
             Answer::OldPicture,
             Answer::Picture,
-            Answer::Ended,
+            // The encoder rejected the new rate after accepting the request.
+            Answer::Failed,
         ]);
         let mut second = Fake::new(vec![Answer::Picture]);
 
@@ -637,7 +779,8 @@ mod tests {
             let (first, second) = (&mut first, &mut second);
             scope.spawn(move || {
                 let mut order = stream.orders.recv().unwrap();
-                let filled = stream.fill(&mut order, first, first_began(), due(), &waker);
+                let deadline = Some(Instant::now() + FIRST_FRAME_TIMEOUT);
+                let filled = stream.fill(&mut order, first, first_began(), deadline, &waker);
                 assert_eq!(filled, Ok(Filled::UntilCaptureEnded));
                 let (kbps, keyframe) = (20_000, false);
                 let expected = Order {
@@ -692,10 +835,13 @@ mod tests {
             keyframe: false,
             pointer: true,
         };
+        let hidden = Order {
+            pointer: false,
+            ..picture
+        };
         let keyframe = Order {
-            kbps,
             keyframe: true,
-            pointer: true,
+            ..hidden
         };
         thread::scope(|scope| {
             let capture = &mut capture;
@@ -707,7 +853,7 @@ mod tests {
             // The first answer waits for a picture.
             let first = order(&mut video, &mut poll, picture);
             assert!(first.began.is_some() && first.keyframes == [false]);
-            for (next, expected) in [(picture, vec![]), (keyframe, vec![]), (picture, vec![true])] {
+            for (next, expected) in [(hidden, vec![]), (keyframe, vec![]), (picture, vec![true])] {
                 let answer = order(&mut video, &mut poll, next);
                 assert!(answer.began.is_none());
                 assert_eq!(answer.keyframes, expected);
@@ -715,42 +861,16 @@ mod tests {
             drop(video);
         });
 
-        let asked = ["picture", "picture", "picture", "keyframe", "keyframe"];
+        let asked = [
+            "picture",
+            "picture",
+            "pointer false",
+            "picture",
+            "keyframe",
+            "pointer true",
+            "keyframe",
+        ];
         assert_eq!(capture.asked, asked);
-    }
-
-    /// One that takes over opens without the pointer already while the viewer draws
-    /// that.
-    #[test]
-    fn a_capture_opens_with_the_pointer_as_it_was_ordered() {
-        let mut poll = mio::Poll::new().unwrap();
-        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
-        let (mut video, mut stream) = video();
-        let mut first = Fake::new(vec![Answer::Picture, Answer::Picture, Answer::Ended]);
-        let mut second = Fake::new(vec![Answer::Picture, Answer::Picture]);
-        thread::scope(|scope| {
-            let captures = [&mut first, &mut second];
-            scope.spawn(move || {
-                let mut next = stream.orders.recv().unwrap();
-                for capture in captures {
-                    let filled = stream.fill(&mut next, capture, first_began(), due(), &waker);
-                    assert!(filled.is_ok());
-                }
-            });
-            for pointer in [true, false, false, true] {
-                let next = Order {
-                    kbps: 7_000,
-                    keyframe: false,
-                    pointer,
-                };
-                assert_eq!(order(&mut video, &mut poll, next).keyframes, [false]);
-            }
-            drop(video);
-        });
-        let asked = ["picture", "pointer false", "picture", "picture"];
-        assert_eq!(first.asked, asked);
-        let asked = ["picture", "pointer true", "picture"];
-        assert_eq!(second.asked, asked);
     }
 
     /// The input takes its place from what began, so that comes with the first
@@ -770,12 +890,12 @@ mod tests {
             scope.spawn(move || {
                 let mut order = stream.orders.recv().unwrap();
                 for capture in [first, second] {
-                    let began = began(VideoCodec::H265, "fake", capture);
+                    let began = began(VideoCodec::H265, "fake", None, capture, None);
                     stream
                         .fill(&mut order, capture, began, due(), &waker)
                         .unwrap();
-                    #[cfg(not(target_os = "macos"))]
-                    assert_eq!(stream.last, Some(capture.source().name));
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(stream.choice.target, Target::LastX11(capture.source().name));
                 }
             });
             let mut announced = || get_picture(&mut video, &mut poll, 7_000, false);
@@ -818,6 +938,111 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_chosen_display_comes_first_unless_it_failed() {
+        let office = "card0-DP-1";
+        let studio = "card0-DP-2";
+        let displays = || vec![Display::named(studio, false), Display::named(office, true)];
+        let dark = || Failure::Dark(ASLEEP);
+        let id = |name| format!("@{name}");
+        for (target, expected) in [
+            (Target::Automatic, office),
+            (Target::LastX11(studio.into()), studio),
+            (Target::LastX11("missing".into()), office),
+            (Target::Wanted(id(studio)), studio),
+            (Target::Wanted("missing".into()), office),
+            (Target::Failed(id(office)), studio),
+        ] {
+            let display = choose(displays(), &target, dark()).unwrap();
+            assert_eq!(display.name(), expected);
+        }
+        let target = Target::Failed(id(office));
+        let only = vec![Display::named(office, true)];
+        assert!(matches!(
+            choose(only, &target, dark()),
+            Err(Failure::Fatal(_))
+        ));
+        assert_eq!(choose(vec![], &target, dark()).err(), Some(dark()));
+    }
+
+    /// Even a still screen needs a fresh picture for the newest choice.
+    #[test]
+    fn a_capture_ends_for_the_display_that_the_viewer_chose() {
+        let (video, mut stream) = video();
+        let poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let mut order = Order {
+            kbps: 7_000,
+            keyframe: true,
+            pointer: true,
+        };
+        video.choose(1, Some("office"));
+        video.choose(2, Some("studio"));
+        let mut capture = Fake::new(Vec::new());
+        let filled = stream.fill(&mut order, &mut capture, first_began(), due(), &waker);
+        assert_eq!(filled, Ok(Filled::UntilCaptureEnded));
+        assert!(capture.asked.is_empty() && order.keyframe);
+        assert_eq!(stream.choice.number, Some(2));
+        assert_eq!(stream.choice.target, Target::Wanted("studio".into()));
+
+        for (number, target, changes) in [
+            (2, Some("studio"), false),
+            (3, Some("studio"), true),
+            (3, None, true),
+            (3, Some("studio"), true),
+            (4, None, true),
+        ] {
+            video.choose(number, target);
+            assert_eq!(stream.follow(), changes);
+        }
+    }
+
+    #[test]
+    fn only_a_new_choice_retries_a_failed_capture() {
+        let (mut video, mut stream) = video();
+        let poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        video.choose(1, Some("studio"));
+        assert!(stream.follow());
+        stream.fallback("no encoder".into(), &waker).unwrap();
+        assert!(matches!(video.next(), Ok(Some(Output::Refused(1)))));
+        assert_eq!(stream.choice.number, Some(1));
+        assert_eq!(stream.choice.target, Target::Failed("studio".into()));
+
+        // Neither a reconnect of the monitor nor a retry of the call counts.
+        for target in [None, Some("studio")] {
+            video.choose(1, target);
+            assert!(!stream.follow());
+        }
+        video.choose(1, Some("studio@DP-3"));
+        assert!(stream.follow());
+        assert_eq!(stream.choice.target, Target::Failed("studio@DP-3".into()));
+        assert!(stream.fallback("no fallback".into(), &waker).is_err());
+        video.choose(2, Some("studio"));
+        assert!(stream.follow());
+        assert_eq!(stream.choice.target, Target::Wanted("studio".into()));
+    }
+
+    #[test]
+    fn a_chosen_display_without_a_mouse_fails_before_its_first_picture() {
+        let (mut video, mut stream) = video();
+        let poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        video.choose(1, Some("studio"));
+        assert!(stream.follow());
+        let mut capture = Fake::new(vec![Answer::Picture]);
+        capture.mouse_unreachable = true;
+        let Err(Failure::Fatal(reason)) = stream.take(&mut capture, true, due()) else {
+            panic!("expected the choice to fail");
+        };
+        stream.fallback(reason, &waker).unwrap();
+        assert!(matches!(video.next(), Ok(Some(Output::Refused(1)))));
+        assert!(video.next().unwrap().is_none());
+        let mut fallback = Fake::new(vec![Answer::Picture]);
+        assert_eq!(stream.take(&mut fallback, true, due()).unwrap().len(), 1);
+    }
+
     #[test]
     fn a_capture_without_a_picture_never_began() {
         let poll = mio::Poll::new().unwrap();
@@ -835,8 +1060,7 @@ mod tests {
             let mut capture = Fake::new(vec![Answer::Idle, answer]);
             let filled = stream.fill(&mut order, &mut capture, first_began(), due(), &waker);
             assert_eq!(filled, Err(failure));
-            #[cfg(not(target_os = "macos"))]
-            assert!(stream.last.is_none());
+            assert_eq!(stream.choice.target, Target::Automatic);
             assert!(video.next().unwrap().is_none());
         }
 

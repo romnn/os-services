@@ -2,13 +2,14 @@
 //! WebRTC video, with its sound. The service takes the place of a JetKVM, so a
 //! viewer connects to it the same way, once the two know each other (`pairing`).
 //!
-//! One thread takes connections so that nobody can hold up the current
-//! viewer by connecting. One owns the network connection
+//! One thread accepts connections so that a new arrival cannot hold up
+//! the current viewer. One owns the network connection
 //! of the viewer (`viewer`), one the capture and its encoder (`video`), one
 //! enters keyboard and mouse input (`input`), one reads and writes the
 //! clipboard (`clipboard`), one writes the files that the viewer drops
-//! (`files`), one can send what the user copied (`copied`), and one looks
-//! whether the viewer is still known (`pairing::watch`). On a system where
+//! (`files`), one can send what the user copied (`copied`), one lists the displays
+//! for the viewer (`displays`), and one looks whether the viewer is still
+//! known (`pairing::watch`). On a system where
 //! the service can, one more captures the sound (`sound`), one gives programs
 //! the viewer's microphone (`microphone`), and one tracks the pointer
 //! (`pointer`). On Linux one asks the desktop to stay awake (`awake`). When
@@ -23,6 +24,7 @@ mod awake;
 mod burst;
 mod clipboard;
 mod copied;
+mod displays;
 mod files;
 mod input;
 mod load;
@@ -272,6 +274,7 @@ fn serve(
             copies,
             files,
             seats,
+            displays: displays::start(scope, &waker),
             sounds: sound::start(scope, &waker, settings.keep_speakers_on),
             microphones: microphone::start(scope, &waker),
             pointers: pointer::start(scope, &waker),

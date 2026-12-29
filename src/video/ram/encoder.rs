@@ -242,22 +242,23 @@ impl VideoEncoder {
         }
     }
 
-    /// Writes the encoded packets as access units; returns the bytes written
-    /// and whether one was a keyframe. Every IDR carries its parameter sets
-    /// so a decoder can join at any keyframe, and every picture says how long
-    /// it took since the screen showed it at `shown_us`. A failure here ends the
-    /// session, as a wire failure does.
+    /// Writes the encoded packets as access units and returns the byte count
+    /// and whether one was a keyframe. Every IDR carries its parameter sets so
+    /// a decoder can join at any keyframe. Each picture says where the mouse
+    /// goes and how long it took since the screen showed it at `shown_us`.
+    /// A failure here ends the session, as a wire failure does.
     pub fn write(
         &mut self,
         packets: Vec<Packet>,
         wire: &mut Wire,
+        reach: Reach,
         capture_us: u64,
         shown_us: Option<u64>,
     ) -> Result<(usize, bool), WorkerFailure> {
         let (mut bytes, mut keyframe) = (0, false);
         for packet in packets {
             let unit = self.unit(packet).map_err(|reason| wire.fail(reason))?;
-            let marked = message::mark(self.codec, &unit.data, Reach::ALL, shown_us);
+            let marked = message::mark(self.codec, &unit.data, reach, shown_us, None);
             let data = marked.unwrap_or(unit.data);
             wire.write_access_unit(&data, capture_us, unit.idr, unit.has_parameter_sets)?;
             bytes += data.len();

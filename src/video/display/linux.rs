@@ -2,7 +2,7 @@
 //! the DRM connectors. What reads a display later opens its `CaptureTarget` and
 //! asks no more where the picture is.
 
-use super::{drm, edid_monitor_name};
+use super::{drm, edid_monitor, edid_monitor_name, BUILT_IN};
 use crate::video::x11::{self, Outputs};
 use std::io;
 
@@ -152,6 +152,28 @@ impl Display {
     pub fn monitor(&self) -> Option<String> {
         edid_monitor_name(&self.edid)
     }
+
+    /// The EDID follows the monitor to another connector. The connector
+    /// distinguishes monitors with the same EDID.
+    pub fn monitor_id(&self) -> Option<String> {
+        let monitor = edid_monitor(&self.edid).unwrap_or_default();
+        Some(format!("{monitor}@{}", self.name))
+    }
+
+    pub fn title(&self) -> String {
+        let connector = self
+            .name
+            .split_once('-')
+            .map_or(self.name.as_str(), |(_, name)| name);
+        let mut panels = ["eDP", "LVDS", "DSI"].iter();
+        if panels.any(|panel| connector.starts_with(panel)) {
+            return BUILT_IN.into();
+        }
+        self.monitor()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| connector.into())
+    }
+
     pub fn target(&self) -> &CaptureTarget {
         &self.target
     }
@@ -226,6 +248,15 @@ mod tests {
             |target: &_| matches!(target, CaptureTarget::X11 { output, .. } if output == "HDMI-1");
         assert!(is_output(display.target()));
         display.name()
+    }
+
+    #[test]
+    fn a_display_without_an_edid_uses_its_connector() {
+        let panel = Display::named("card0-eDP-1", true);
+        let external = Display::named("card0-DP-1", false);
+        assert_eq!(panel.title(), BUILT_IN);
+        assert_eq!(external.title(), "DP-1");
+        assert_eq!(external.monitor_id().as_deref(), Some("@card0-DP-1"));
     }
 
     #[test]

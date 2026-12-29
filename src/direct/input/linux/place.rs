@@ -30,6 +30,12 @@ impl Place {
         let now = on_wayland(&mut self.0);
         self.0.answered() && now != bounds
     }
+
+    /// Once the compositor has answered, missing bounds mean that the mouse
+    /// cannot reach this display.
+    pub fn answered(&self) -> bool {
+        self.0.answered()
+    }
 }
 
 impl Bounds {

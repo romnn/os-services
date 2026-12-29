@@ -361,27 +361,39 @@ A frame that breaks these rules faults the video service.
 
 #### What a viewer learns with each picture
 
-Two things about a picture are for the viewer, and the KVM passes them on as a part of the video without a need to know them:
+Each picture carries information for the viewer. A KVM passes it on as part of the video.
 
-- **The reach of the mouse.** The computer spreads the KVM's absolute mouse over its whole desktop. When the video shows one of several displays, the sender names the positions of the mouse that reach this display. A viewer spreads its pointer over these positions only.
+- **The reach of the mouse.** Linux spreads the KVM's absolute mouse over its whole desktop. When the video shows one of several displays, the sender names the positions of the mouse that reach this display. A viewer spreads its pointer over these positions only.
 - **The encode time.** It is the time from the moment that the screen showed the picture to the moment that the sender starts to write the access unit, with waiting, converting and encoding. Where the system does not tell when its screen shows pictures, it starts when the sender starts to read the screen. For a picture that is sent again, it starts when the sender found that the screen still shows it.
+- **The display choice.** On a direct connection a viewer can ask for a display with `guestDisplaySet`. The number of the choice identifies the pictures from the resulting capture, including its first picture.
 
-They are an SEI message of the type `user_data_unregistered` (5), directly before the first VCL NAL unit of the access unit. It is a NAL unit of type 6 in H.264, and of type 39 in H.265:
+The fields form an SEI message of the type `user_data_unregistered` (5), directly before the first VCL NAL unit of the access unit. It is a NAL unit of type 6 in H.264, and of type 39 in H.265:
 
 | Offset | Size | Field | Description |
 |---:|---:|---|---|
 | 0 | 16 | `uuid` | `6b1e0f5d-52a7-4c39-9d84-2fc671e83a95` |
 | 16 | 2 | `first_x` | The leftmost position on the display, 0 to 32767. |
-| 18 | 2 | `last_x` | The rightmost position. |
+| 18 | 2 | `last_x` | The rightmost position. It is less than `first_x` when no position reaches the display. |
 | 20 | 2 | `first_y` | The topmost position. |
 | 22 | 2 | `last_y` | The bottommost position. |
-| 24 | 2 | `encode_time` | In tenths of a millisecond, 0 to 32767. The largest value also stands for every longer time. The message ends before this field when the time is not known. |
+| 24 | 2 | `encode_time` | In tenths of a millisecond. Without a choice, times saturate at 32767 and an unknown time ends the message before this field. With a choice, times saturate at 32766 and `0xffff` means unknown. |
+| 26 | 2 | `choice_high` | Upper 15 bits of the choice number, on a direct connection only. |
+| 28 | 2 | `choice_low` | Lower 15 bits of the choice number. |
 
 - Each field after `uuid` is big-endian, with bit 15 set. So the message contains no two zero bytes in a row, and needs no emulation prevention.
-- The message applies to the picture of its access unit only. With all fields, it adds 34 bytes to a picture in H.264, and 35 in H.265.
+- The message applies to the picture of its access unit only. With the encode time it adds 34 bytes to a picture in H.264 and 35 in H.265. A choice adds four more bytes.
 - A viewer reads as many fields as the payload size of the message says, since later versions can add some at the end. Senders up to version 1.0.0 have none for `encode_time`, and add the message only when not all positions reach the display.
-- The positions are 0 to 32767 on both axes when all of them reach the display, or when the sender does not know which ones do. For a KVM, it names others only on Linux, under X11 and Wayland. It names none for a rotated display under Wayland.
+- The positions are 0 to 32767 on both axes when all of them reach the display, or when the sender does not know which ones do. On Linux, it names others under X11 and Wayland. It does not know them for a rotated display under Wayland.
+- Windows and macOS spread the KVM's mouse over the main display only. So all positions reach the main display and its mirrors, and none reach another display. For another display, a viewer sends no pointer reports, and tells its user why. Viewers up to version 1.0.0 take the positions for all of them then.
 - When a viewer is connected directly to the computer, the positions tell the computer which picture a report of the mouse was made on. The pictures of one display name a quarter of all positions. When another display takes over, or the display gets another place or size in the desktop, the pictures from then on name the next quarter. A report with a position that the current pictures do not name moves and presses nothing. A button that it no longer holds is released. The viewer keeps its positions while it holds a button.
+
+#### Display choice on a direct connection
+
+A viewer sends `guestDisplaySet` with `{"id":null,"choice":0}` to list the displays or `{"id":"…","choice":1}` to select one. The ID is opaque. Each new choice in the connection has a higher number, up to 2³⁰ − 1. Retrying a call with the same number has no further effect. A service that supports the call returns `true` on acceptance. Otherwise it returns `METHOD_NOT_FOUND`.
+
+From then on, `videoInputState.guestDisplays` lists each display's `id`, `name`, pixel `width` and `height`. The display in the pictures has `shown` set. The requested display has `wanted` set while connected, even if its ID changed with its connector. A display that could not be captured has `failed` set until the next choice. This also applies when the Wayland compositor confirms that the mouse cannot be mapped to the chosen display.
+
+A new choice gives a fresh picture even on a still display. Pictures already in flight keep their original number. If the requested display is missing or failed, the pictures of the fallback display carry the new number too. Only presenting a picture with that number confirms the choice to the viewer.
 
 ### `video.snapshot` and `video.image`
 
