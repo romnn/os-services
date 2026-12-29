@@ -58,8 +58,9 @@ const LEAST_KBPS: f64 = 1_000.0;
 const MOST_KBPS: f64 = 50_000.0;
 /// No new picture while the ones before need longer than this to leave.
 const MOST_QUEUED: Duration = Duration::from_millis(20);
-/// How long a viewer has to connect.
-const SETUP: Duration = Duration::from_secs(10);
+/// Leave a second for the reason to reach the viewer before its own
+/// ten-second setup timeout.
+const SETUP: Duration = Duration::from_secs(9);
 /// What the viewer holds is released when nothing came from it for this long.
 /// It sends more often even while nothing happens, and the connection counts
 /// as lost much later.
@@ -392,7 +393,7 @@ impl<'a> Viewer<'a> {
         let mut events = Events::with_capacity(16);
         let mut more_packets = false;
         while !shutdown.load(Ordering::Relaxed) {
-            let due = self.drain()?;
+            let mut due = self.drain()?;
             if !self.rtc.is_alive() {
                 return Err("the connection was lost".into());
             }
@@ -411,8 +412,11 @@ impl<'a> Viewer<'a> {
             if successor.is_some() {
                 return Ok(successor);
             }
-            if matches!(self.phase, Phase::Setup { until } if Instant::now() >= until) {
-                return Err("it did not connect in time".into());
+            if let Phase::Setup { until } = self.phase {
+                if Instant::now() >= until {
+                    return Err(self.setup_timeout().into());
+                }
+                due = due.min(until);
             }
             self.order_picture();
             let mut wait = due.saturating_duration_since(Instant::now());
@@ -442,6 +446,17 @@ impl<'a> Viewer<'a> {
                 .handle_input(str0m::Input::Timeout(Instant::now()))?;
         }
         Ok(None)
+    }
+
+    // macOS lets the viewer in over TCP but may ask for Local Network
+    // access only when we send the first UDP packet (Apple TN3179).
+    fn setup_timeout(&self) -> &'static str {
+        if cfg!(target_os = "macos") && self.door.place.is_local_network() {
+            "connection timed out. On macOS 15 or later, check IP-KVM OS Services in \
+             Privacy & Security > Local Network"
+        } else {
+            "it did not connect in time"
+        }
     }
 
     /// Passes on what the threads have for the viewer.

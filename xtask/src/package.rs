@@ -189,6 +189,9 @@ fn check_app(app: &Path) -> Result {
         )
         .map(|value| value.trim().to_owned())
     };
+    if read("NSLocalNetworkUsageDescription")?.is_empty() {
+        return Err("the app must explain why it needs the local network".into());
+    }
     if read("LSUIElement")? != "true" {
         return Err("the app bundle must run without a Dock icon (LSUIElement)".into());
     }
