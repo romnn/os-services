@@ -132,7 +132,10 @@ static int open_upload(ipkvm_encoder *e) {
 #endif
 
 #ifdef __APPLE__
-static void release_sample(void *sample, uint8_t *pixels) { CFRelease(sample); }
+static void release_sample(void *sample, uint8_t *pixels) {
+  (void)pixels;
+  CFRelease(sample);
+}
 
 // VideoToolbox reads the pixels of the CMSampleBuffer `picture` where they are.
 // The capture writes there again once nobody holds the sample buffer, so FFmpeg
