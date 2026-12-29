@@ -243,6 +243,8 @@ impl Drop for Orders {
 enum Order {
     /// Enter what this HID message says.
     Enter(Vec<u8>),
+    /// Remember the buttons without sending an event to another user's desktop.
+    ObserveButtons(u8),
     /// The viewer gets pictures of this from now on, or none.
     Show(Option<Shown>),
     ReleaseAll,
@@ -262,12 +264,16 @@ impl Order {
     /// The buttons that a report of the pointer holds.
     fn held_buttons(&self) -> Option<u8> {
         match self {
-            Self::Enter(message) => match message[..] {
-                [POINTER_REPORT, _, _, _, _, _, _, _, _, buttons] => Some(buttons),
-                _ => None,
-            },
+            Self::Enter(message) => pointer_buttons(message),
             _ => None,
         }
+    }
+}
+
+fn pointer_buttons(message: &[u8]) -> Option<u8> {
+    match *message {
+        [POINTER_REPORT, _, _, _, _, _, _, _, _, buttons] => Some(buttons),
+        _ => None,
     }
 }
 
@@ -298,6 +304,14 @@ impl Input {
 
     pub fn enter(&self, message: Vec<u8>) {
         self.orders.add(Order::Enter(message));
+    }
+
+    /// A press or release while input is forbidden still counts when deciding
+    /// whether the next report is a new press.
+    pub fn observe_buttons(&self, message: &[u8]) {
+        if let Some(buttons) = pointer_buttons(message) {
+            self.orders.add(Order::ObserveButtons(buttons));
+        }
     }
 
     /// What the viewer can control from now on, if that is new; an error once
@@ -388,6 +402,7 @@ impl Session {
             let order = self.orders.first();
             match &order {
                 Some(Order::Enter(message)) => desktop.enter(message)?,
+                Some(Order::ObserveButtons(buttons)) => desktop.reported = *buttons,
                 Some(Order::Show(shown)) => desktop.show(shown.clone())?,
                 Some(Order::ReleaseAll) => desktop.release_all()?,
                 None => {}
@@ -1111,6 +1126,35 @@ mod tests {
             drop(input);
         });
         assert_eq!(read(&lines), "-b0");
+    }
+
+    #[test]
+    fn only_a_new_press_clicks_when_the_user_returns() {
+        let (sender, lines) = mpsc::channel();
+        let (_poll, waker) = waker();
+        let (mut input, session) = Input::new(waker);
+        thread::scope(|scope| {
+            scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
+            input.show(Source::numbered(1));
+            input.enter(pointer_report(0, 0, 1));
+            input.show_nothing();
+            input.release_all();
+
+            // While another user has the screen, the viewer releases the left
+            // button and holds the right one. Nothing reaches the desktop.
+            input.observe_buttons(&pointer_report(LAST, 0, 0));
+            input.observe_buttons(&pointer_report(LAST, 0, 2));
+            input.observe_buttons(&[KEYPRESS_REPORT, A, 1]);
+            input.observe_buttons(&[WHEEL_REPORT, 1, 0]);
+
+            input.show(Source::numbered(1));
+            input.enter(pointer_report(0, 0, 3));
+            input.enter(pointer_report(0, 0, 0));
+            let entered = "display 100,0 +b0 -b0 display 100,0 +b0 100,0 -b0";
+            assert_eq!(wait_for(9, &lines), entered);
+            drop(input);
+        });
+        assert_eq!(read(&lines), "");
     }
 
     /// A desktop can be slow to say where the display is, just when the encoder begins

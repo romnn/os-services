@@ -62,6 +62,7 @@ pub struct OpenH264 {
 /// An encoded picture.
 pub struct Encoded<'a> {
     pub data: &'a [u8],
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub keyframe: bool,
 }
 

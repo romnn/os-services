@@ -268,7 +268,8 @@ fn stream(
         if let Some((after, kbps)) = retarget.filter(|(after, _)| started.elapsed() >= *after) {
             retarget = None;
             eprintln!("capture-test: {after:?} in, retargeting to {kbps} kbps");
-            let reset = pipeline.apply_quality(quality_config(options.codec, size, kbps), wire)?;
+            let config = quality_config(options.codec, size, kbps);
+            let reset = pipeline.apply_quality(config, wire)?.is_some();
             eprintln!("capture-test: retarget done, stream_reset={reset}");
         }
         pipeline.step(wire, false);

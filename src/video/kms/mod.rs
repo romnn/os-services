@@ -132,14 +132,19 @@ impl KmsPipeline {
         config: VideoConfig,
         quality: QualityTarget,
         wire: &mut Wire,
-    ) -> Result<(), WorkerFailure> {
+    ) -> Result<Configured, WorkerFailure> {
         self.quality = quality;
         self.announce(&*capture, config, wire)?;
+        let encoder = capture.encoder_name();
         self.live = Some(Live { capture, config });
         self.force_idr = false;
         self.reopen_attempts = 0;
         self.expect_frame();
-        Ok(())
+        Ok(Configured {
+            encoder,
+            bitrate: quality.effective_kbps(self.default_kbps),
+            native_fps: quality.native_fps,
+        })
     }
 
     fn announce(
@@ -432,13 +437,7 @@ impl Pipeline for KmsPipeline {
         let capture = self
             .negotiate(quality, wire)
             .map_err(|err| self.fault.record(err.to_string()))?;
-        let encoder = capture.encoder_name();
-        self.start(capture, request.config, quality, wire)?;
-        Ok(Configured {
-            encoder,
-            bitrate: quality.effective_kbps(self.default_kbps),
-            native_fps: quality.native_fps,
-        })
+        self.start(capture, request.config, quality, wire)
     }
 
     /// The running encoder takes a new target in place and keeps the stream.
@@ -447,16 +446,15 @@ impl Pipeline for KmsPipeline {
         &mut self,
         config: VideoConfig,
         wire: &mut Wire,
-    ) -> Result<bool, WorkerFailure> {
+    ) -> Result<Option<Configured>, WorkerFailure> {
         let quality = QualityTarget::from_config(config, self.quality.native_fps);
         if self.retarget_live(config, quality, wire)? {
-            return Ok(false);
+            return Ok(None);
         }
         let capture = self
             .open_capture(quality, wire)
             .map_err(|err| self.fault.record(err.to_string()))?;
-        self.start(capture, config, quality, wire)?;
-        Ok(true)
+        self.start(capture, config, quality, wire).map(Some)
     }
 
     /// Drops the capture, and with it the scanout, before the KVM pulls the
@@ -624,15 +622,13 @@ impl Source {
 
     pub fn close(&mut self) {}
 
-    pub fn set_configured(&mut self, _configured: &Configured) {}
-
     pub fn keyframe_requested(&mut self) {}
 
     pub fn set_schedule(&mut self, schedule: VideoSchedule, worker: &Worker) {
         worker.set_schedule(schedule);
     }
 
-    pub fn stream_reset(&mut self) -> Result<(), Box<dyn Error>> {
+    pub fn stream_reset(&mut self, _configured: &Configured) -> Result<(), Box<dyn Error>> {
         Ok(())
     }
 }

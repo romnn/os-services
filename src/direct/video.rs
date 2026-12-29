@@ -113,7 +113,8 @@ trait Capture {
 enum Failure {
     /// No display shows one now. One that wakes up does.
     Dark(Dark),
-    /// The display is no longer as it was when it was opened.
+    /// The next capture can work: the display is no longer as it was when it was
+    /// opened, or its encoder failed.
     Changed(String),
     /// The computer has no encoder for the codec, but can have one for another.
     NoEncoder(String),
@@ -212,6 +213,8 @@ impl Stream {
         let Ok(mut order) = self.orders.recv() else {
             return Ok(());
         };
+        #[cfg(not(target_os = "linux"))]
+        crate::video::ram::forget_failures();
         // When the first picture has to be there, however often the display
         // changes before it.
         let mut deadline = None;
@@ -379,8 +382,8 @@ impl Stream {
                 Err(_) => return Ok(Filled::ViewerLeft),
             }
             order.keyframe |= keyframe;
-            if !empty {
-                deadline = deadline.map(|_| Instant::now() + FIRST_FRAME_TIMEOUT);
+            if !empty && deadline.is_some() {
+                deadline = due();
             }
         }
     }

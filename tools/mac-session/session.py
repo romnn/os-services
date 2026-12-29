@@ -154,8 +154,10 @@ def record(name, place=0.4):
 
 
 def see_the_screen():
+    """In its own size, and encoded in hardware."""
     colors = {f"{here['size']} red", f"{here['size']} blue"}
     until(f"the window should be {colors} in turn", lambda: set(record("screen")), lambda seen: seen >= colors)
+    service.says(rf"^direct: capturing \S+ at {here['size']} with \w+_videotoolbox$")
 
 
 def point(viewer, x, y):

@@ -324,7 +324,7 @@ void *guest_capture_next(void *handle, int32_t timeout_ms, int32_t *why, char *e
         id captured = *why == kStillRuns ? output->captured.firstObject : nil;
         if (captured != nil) [output->captured removeObjectAtIndex:0];
         [output->condition unlock];
-        if (captured == nil && reason != nil) set_error(error, error_length, reason);
+        if (reason != nil) set_error(error, error_length, reason);
         return (void *)CFBridgingRetain(captured);
     }
 }

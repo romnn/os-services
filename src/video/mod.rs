@@ -110,6 +110,17 @@ impl QualityTarget {
         }
     }
 
+    /// The same for an encoder that keeps up with no more than `fps`.
+    #[cfg(any(not(target_os = "linux"), test))]
+    pub fn limited_to(self, fps: u64) -> Self {
+        let native_fps = self.native_fps.min(fps);
+        Self {
+            max_fps: self.max_fps.filter(|&max| max < native_fps),
+            native_fps,
+            ..self
+        }
+    }
+
     pub fn effective_fps(&self) -> u64 {
         self.max_fps.unwrap_or(self.native_fps)
     }
@@ -163,7 +174,7 @@ pub struct Configured {
 
 /// What one pass of the streaming thread's `Source` did. Each platform's
 /// `Source` has the same methods: `open`, `next`, `reopen`, `close`,
-/// `set_configured`, `keyframe_requested` and `stream_reset`.
+/// `keyframe_requested` and `stream_reset`.
 // A KMS pass is always Idle.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub enum Captured {
@@ -211,13 +222,13 @@ pub trait Pipeline {
         request: EncoderRequest,
         wire: &mut Wire,
     ) -> Result<Configured, WorkerFailure>;
-    /// Applies a new bitrate or frame-rate cap; true when the stream was
-    /// reset for it.
+    /// Applies the target in place or returns the configuration of the new
+    /// stream when the encoder had to be replaced.
     fn apply_quality(
         &mut self,
         config: VideoConfig,
         wire: &mut Wire,
-    ) -> Result<bool, WorkerFailure>;
+    ) -> Result<Option<Configured>, WorkerFailure>;
     /// Drops the encoder and any capture.
     fn stop(&mut self);
     fn keyframe_request(&mut self);
@@ -268,12 +279,16 @@ mod tests {
 
     #[test]
     fn a_frame_rate_cap_at_or_above_native_is_no_cap() {
-        let quality = |maximum_fps| QualityTarget::from_config(config(0, maximum_fps), 60);
-        for maximum_fps in [0, 60, 120] {
-            assert_eq!(quality(maximum_fps).max_fps, None);
-            assert_eq!(quality(maximum_fps).effective_fps(), 60);
+        // A 60 Hz display and a faster display encoded at 60 FPS on the CPU
+        // give the same targets, both at open and on a later change.
+        for (maximum_fps, cap) in [(0, None), (30, Some(30)), (60, None), (120, None)] {
+            let request = config(0, maximum_fps);
+            let display = QualityTarget::from_config(request, 60);
+            let cpu = QualityTarget::from_config(request, FPS).limited_to(60);
+            assert_eq!(cpu, display);
+            assert_eq!(display.max_fps, cap);
+            assert_eq!(display.effective_fps(), cap.unwrap_or(60));
         }
-        assert_eq!(quality(30).effective_fps(), 30);
     }
 
     #[test]

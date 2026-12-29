@@ -333,9 +333,9 @@ impl ProbeSchedule {
     }
 }
 
-/// A capture probe on its own thread. An encoder probe takes seconds (2.2 s
-/// with AMF on Windows), and the session thread must keep answering the
-/// KVM meanwhile: the KVM gives a clipboard request 2 s.
+/// A capture probe on its own thread. To try the encoders can take seconds, and
+/// the session thread must keep answering the KVM meanwhile: the KVM gives a
+/// clipboard request 2 s.
 #[derive(Default)]
 struct Probe(Option<std::thread::JoinHandle<Result<protocol::VideoCapabilities, CaptureFailure>>>);
 
@@ -409,10 +409,9 @@ fn capture_display_present(
 }
 
 /// The capabilities to register, or why there is no capture yet. The answer
-/// changes while the session is open: a grant arrives, a display comes back. On
-/// Linux, the display that the user picked (`pick`) decides where the probe
-/// looks.
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+/// changes while the session is open: a grant arrives, a display comes back. The
+/// display that the user picked (`pick`) decides where the probe looks, and
+/// elsewhere than on Linux how large the pictures are.
 fn probe_capture(pick: Option<String>) -> Result<protocol::VideoCapabilities, CaptureFailure> {
     #[cfg(target_os = "linux")]
     {
@@ -427,8 +426,22 @@ fn probe_capture(pick: Option<String>) -> Result<protocol::VideoCapabilities, Ca
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let codecs = video::ram::probe()?;
-        Ok(protocol::VideoCapabilities::new(codecs.h265.is_some()))
+        // Without a display, H.265 has to work for the largest stream.
+        let largest = (
+            protocol::CAPTURE_MAX_WIDTH as usize,
+            protocol::CAPTURE_MAX_HEIGHT as usize,
+        );
+        let displays = display::Display::all().unwrap_or_default();
+        let selected = display::DisplaySelector::new(pick).select(displays);
+        let (size, fps) = match selected {
+            Ok(Some(display)) => (
+                (display.width(), display.height()),
+                display.shown_fps(video::FPS),
+            ),
+            _ => (largest, video::FPS),
+        };
+        let h265 = video::ram::has_h265(stream::capture_size(size), fps);
+        Ok(protocol::VideoCapabilities::new(h265))
     }
 }
 

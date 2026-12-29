@@ -297,8 +297,8 @@ impl VideoStream<'_, '_> {
     /// A new resolution or layout arrives around the time the KVM re-plugs
     /// the display with that timing preferred; the next pass places the
     /// display and sets its mode once it is the one with that timing. A
-    /// codec change keeps the display and replaces the encoder. A quality
-    /// target changes only the encoder.
+    /// codec change replaces the encoder. The pipeline decides whether it
+    /// can apply a quality change in place.
     fn apply_config(&mut self, config: VideoConfig) -> Result<(), Box<dyn Error>> {
         let current = std::mem::replace(&mut self.config, config);
         if (config.width, config.height, config.layout)
@@ -307,15 +307,17 @@ impl VideoStream<'_, '_> {
             self.reconfigure = true;
             self.mode_due = mode_window(self.sets_mode);
             self.presented = true;
-        } else if config.codec != current.codec {
-            let configured = self.configure_encoder()?;
-            self.source.set_configured(&configured);
-            self.source.stream_reset()?;
-        } else if (config.target_kbps, config.maximum_fps)
-            != (current.target_kbps, current.maximum_fps)
-            && self.worker.apply_quality(config, self.link)?
-        {
-            self.source.stream_reset()?;
+            return Ok(());
+        }
+        let replacement = if config.codec != current.codec {
+            Some(self.configure_encoder()?)
+        } else if config != current {
+            self.worker.apply_quality(config, self.link)?
+        } else {
+            None
+        };
+        if let Some(configured) = replacement {
+            self.source.stream_reset(&configured)?;
         }
         Ok(())
     }
@@ -325,10 +327,11 @@ impl VideoStream<'_, '_> {
 /// video disabled. The KVM can then remove the display or keep it connected
 /// between viewers. Pings and the other services continue while we wait.
 pub(crate) fn wait_for_video_enabled(
-    mut config: VideoConfig,
+    requested: VideoConfig,
     worker: &Worker,
     link: &mut ControlLink,
 ) -> Result<Option<VideoConfig>, Box<dyn Error>> {
+    let mut config = requested;
     let confirmed = if link.capture_stop.pending.is_some() {
         // Clear the encoder, cached picture and pending snapshots before
         // serving requests during the native stop. Only the status waits.
@@ -365,6 +368,12 @@ pub(crate) fn wait_for_video_enabled(
             return Ok(None);
         };
         config = next;
+    }
+    // The next viewer may already have turned video back on while the
+    // previous capture was stopping.
+    #[cfg(not(target_os = "linux"))]
+    if !requested.video_enabled {
+        super::ram::forget_failures();
     }
     Ok(Some(config))
 }

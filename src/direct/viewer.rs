@@ -666,11 +666,11 @@ impl<'a> Viewer<'a> {
             self.outgoing.push_back(Outgoing::Message(answer));
         } else if let Phase::Showing { input, .. } = &self.phase {
             // On a Mac the event would go to another user's desktop.
-            #[cfg(target_os = "macos")]
-            if !self.takes_input() {
-                return Ok(());
+            if cfg!(target_os = "macos") && !self.takes_input() {
+                input.observe_buttons(&message.data);
+            } else {
+                input.enter(message.data);
             }
-            input.enter(message.data);
         }
         Ok(())
     }

@@ -4,7 +4,7 @@ use super::{Failure, Picture, FPS};
 use crate::protocol::VideoCodec;
 use crate::video::{
     clock::now_us,
-    ram::{self, Image, VideoEncoder},
+    ram::{Image, VideoEncoder},
     QualityTarget,
 };
 use std::time::Duration;
@@ -18,7 +18,6 @@ pub const FRAME: Duration = Duration::from_micros(1_000_000 / FPS as u64);
 /// An open encoder for pictures of one size.
 pub struct Encoder {
     encoder: VideoEncoder,
-    name: String,
     /// The time of the last picture, whether the encoder dropped that or not; 0
     /// before the first.
     last_us: u64,
@@ -31,30 +30,21 @@ impl Encoder {
         fps: u64,
         kbps: i32,
     ) -> Result<Self, Failure> {
-        let missing = |error: &dyn ToString| Failure::NoEncoder(error.to_string());
-        let codecs = ram::probe().map_err(|error| missing(&error))?;
-        let name = match codec {
-            VideoCodec::H264 => Some(codecs.h264.clone()),
-            VideoCodec::H265 => codecs.h265.clone(),
-        };
-        let name = name.ok_or_else(|| missing(&"this computer has no H.265 encoder"))?;
         let quality = QualityTarget {
             max_fps: Some(fps),
             ..QualityTarget::default()
         };
-        let opened = codecs.open(codec, size, quality);
-        let mut encoder = opened.map_err(|error| missing(&error))?;
+        let mut encoder = VideoEncoder::open(codec, size, quality).map_err(Failure::NoEncoder)?;
         // `quality` would allow no more than four times the default for a KVM.
         encoder.set_bitrate(kbps as u32);
         Ok(Self {
             encoder,
-            name,
             last_us: 0,
         })
     }
 
     pub fn name(&self) -> String {
-        self.name.clone()
+        self.encoder.name.to_owned()
     }
 
     /// How `encode` reads a picture.
@@ -77,12 +67,7 @@ impl Encoder {
 
     /// Whether `encode` works without a picture of a screen that stayed still.
     pub fn keeps_picture(&self) -> bool {
-        self.has_picture() && self.encoder.takes_idle()
-    }
-
-    /// Whether this encoder has received its first picture.
-    pub fn has_picture(&self) -> bool {
-        self.last_us > 0
+        self.last_us > 0 && self.encoder.takes_idle()
     }
 
     /// Encodes one picture of the screen as it is now, or the last one again, and
@@ -100,7 +85,9 @@ impl Encoder {
         self.last_us = now_us();
         let pts_ms = self.last_us as i64 / 1_000;
         let encoded = self.encoder.encode(picture, pts_ms);
-        for packet in encoded.map_err(failed)? {
+        // The next capture gets another encoder.
+        let encoded = encoded.map_err(|error| Failure::Changed(error.to_string()));
+        for packet in encoded? {
             let unit = self.encoder.unit(packet).map_err(failed)?;
             pictures.push(Picture {
                 data: unit.data,

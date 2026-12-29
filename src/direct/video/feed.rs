@@ -53,6 +53,9 @@ pub struct Feed<S: System> {
     stream: Option<(S::Shown, S::Stream)>,
     /// What the display shows.
     last: Option<S::Frame>,
+    /// A frame can arrive in `first` and wait through several attempts to open
+    /// an encoder before `next` hands it out.
+    fresh: bool,
     next_look: Option<Instant>,
 }
 
@@ -62,6 +65,7 @@ impl<S: System> Feed<S> {
             system,
             stream: None,
             last: None,
+            fresh: false,
             next_look: None,
         }
     }
@@ -87,8 +91,8 @@ impl<S: System> Feed<S> {
         Ok(shown)
     }
 
-    /// Waits for a new frame. False when the display still shows the last one. An
-    /// error when that is no longer valid.
+    /// Waits for a frame. True the first time this frame goes to an encoder.
+    /// An error when the last frame is no longer valid.
     pub fn next(&mut self, wait: Duration, now: Instant) -> Result<bool, Failure> {
         if self.next_look.is_none_or(|look| now >= look) {
             self.next_look = Some(now + LOOK);
@@ -97,7 +101,8 @@ impl<S: System> Feed<S> {
                 return Err(changed());
             }
         }
-        self.wait(wait)
+        self.wait(wait)?;
+        Ok(std::mem::take(&mut self.fresh))
     }
 
     pub fn last(&self) -> Option<&S::Frame> {
@@ -127,7 +132,7 @@ impl<S: System> Feed<S> {
         shown.map_err(Failure::Dark)
     }
 
-    fn wait(&mut self, wait: Duration) -> Result<bool, Failure> {
+    fn wait(&mut self, wait: Duration) -> Result<(), Failure> {
         let Some((_, stream)) = &mut self.stream else {
             return Err(Failure::Dark(SILENT));
         };
@@ -136,9 +141,10 @@ impl<S: System> Feed<S> {
         match next {
             Next::Frame(frame) => {
                 self.last = Some(frame);
-                Ok(true)
+                self.fresh = true;
+                Ok(())
             }
-            Next::Nothing if self.last.is_some() => Ok(false),
+            Next::Nothing if self.last.is_some() => Ok(()),
             Next::Nothing => Err(Failure::Dark(SILENT)),
             Next::Blank => {
                 self.last = None;
@@ -274,10 +280,22 @@ mod tests {
     #[test]
     fn the_next_capture_has_the_picture_of_a_still_display() {
         let mut feed = feed(Ok(1), vec![(Next::Frame('a'), Ok(1))]);
+        let now = Instant::now();
+        // Opening an encoder can take more than one attempt.
         assert_eq!(feed.first(true), Ok(1));
-        assert_eq!(feed.next(FIRST, Instant::now()), Ok(false));
         assert_eq!(feed.first(true), Ok(1));
+        assert_eq!(feed.next(FIRST, now), Ok(true));
+
+        // A replacement encoder needs the pixels again, but the original
+        // display time would count the whole pause as latency.
+        assert_eq!(feed.first(true), Ok(1));
+        assert_eq!(feed.next(FIRST, now), Ok(false));
         assert_eq!(feed.last(), Some(&'a'));
+
+        feed.system.next.push_back((Next::Frame('b'), Ok(1)));
+        assert_eq!(feed.first(true), Ok(1));
+        assert_eq!(feed.next(FIRST, now), Ok(true));
+        assert_eq!(feed.last(), Some(&'b'));
         assert_eq!(feed.system.starts, [1]);
     }
 
@@ -308,7 +326,7 @@ mod tests {
             assert!(matches!(feed.first(true), Err(Failure::Dark(_))));
             assert_eq!(feed.first(true), Ok(2));
             let now = Instant::now();
-            assert_eq!(feed.next(FIRST, now), Ok(false));
+            assert_eq!(feed.next(FIRST, now), Ok(true));
 
             feed.system.refusal = Some(REFUSED.into());
             feed.system.next.push_back((Next::Frame('c'), Ok(2)));
@@ -323,7 +341,7 @@ mod tests {
         let now = Instant::now();
         let mut feed = feed(Ok(1), vec![(Next::Frame('a'), Ok(1))]);
         assert_eq!(feed.first(true), Ok(1));
-        assert_eq!(feed.next(FIRST, now), Ok(false));
+        assert_eq!(feed.next(FIRST, now), Ok(true));
         feed.system.shown = Ok(2);
         let before = now + LOOK - Duration::from_millis(1);
         assert_eq!(feed.next(FIRST, before), Ok(false));
