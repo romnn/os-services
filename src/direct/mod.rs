@@ -78,7 +78,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use viewer::{Desktop, Threads, Viewer};
+use viewer::{Audio, Desktop, Threads, Viewer};
 
 /// The port without a port in the arguments. Viewers look for the service here.
 const PORT: u16 = 8080;
@@ -156,13 +156,9 @@ fn run_until(
         }
     }
     let store = Store::of_user()?;
-    let settings = Settings::of_user();
+    let settings = Settings::load(&store.settings);
     if settings.allow_terminal && stage.has_desktop() {
         eprintln!("direct: viewers can open a shell");
-    }
-    #[cfg(target_os = "macos")]
-    if !settings.keep_speakers_on {
-        permissions::ask_for_the_sound();
     }
     let shutdown = Arc::new(AtomicBool::new(false));
     let asked = shutdown.clone();
@@ -357,8 +353,11 @@ impl Desktop {
             copies,
             displays: displays::start(scope, waker),
             files,
-            sounds: sound::start(scope, waker, settings.keep_speakers_on),
-            microphones: microphone::start(scope, waker),
+            audio: Audio::new(
+                settings,
+                || sound::start(scope, waker, settings.keep_speakers_on),
+                || microphone::start(scope, waker),
+            ),
             pointers: pointer::start(scope, waker),
             terminal: settings.allow_terminal,
         }

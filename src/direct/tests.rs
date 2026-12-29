@@ -17,7 +17,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 use str0m::{
-    change::{SdpAnswer, SdpPendingOffer},
+    change::{SdpAnswer, SdpOffer, SdpPendingOffer},
     channel::{ChannelConfig, ChannelId},
     crypto::{
         dtls::SrtpProfile, CryptoProvider, SrtpProvider, SupportedAeadAes128Gcm,
@@ -170,8 +170,8 @@ fn serve_arrivals<'scope>(
     mut poll: Poll,
     arrivals: mpsc::Receiver<Arrival>,
     shutdown: &'scope AtomicBool,
-    terminal: bool,
 ) -> Unheard {
+    let settings = Settings::load(&house.store.settings);
     let (streams, wanted) = mpsc::channel();
     let (inputs, entered) = mpsc::channel();
     let (clipboards, shared) = mpsc::channel();
@@ -190,16 +190,21 @@ fn serve_arrivals<'scope>(
         copies: None,
         files,
         displays,
-        sounds: Some(Sounds {
-            sessions: sounds,
-            is_available: || true,
-        }),
-        microphones: Microphones {
-            sessions: microphones,
-            missing: || Some("Install the driver"),
-        },
+        audio: Audio::new(
+            &settings,
+            || {
+                Some(Sounds {
+                    sessions: sounds,
+                    is_available: || true,
+                })
+            },
+            || Microphones {
+                sessions: microphones,
+                missing: || Some("Install the driver"),
+            },
+        ),
         pointers: Some(pointers),
-        terminal,
+        terminal: settings.allow_terminal,
     };
     let threads = Threads {
         streams,
@@ -225,10 +230,10 @@ fn serve_arrivals<'scope>(
 }
 
 fn with_service(test: impl FnOnce(&Service)) {
-    with_service_at(Stage::Ordinary, false, test);
+    with_service_at(Stage::Ordinary, "", test);
 }
 
-fn with_service_at(stage: Stage, terminal: bool, test: impl FnOnce(&Service)) {
+fn with_service_at(stage: Stage, settings: &str, test: impl FnOnce(&Service)) {
     with_entrance(stage, |entrance, end| {
         let Entrance {
             house,
@@ -238,13 +243,14 @@ fn with_service_at(stage: Stage, terminal: bool, test: impl FnOnce(&Service)) {
             arrivals,
             is_there: _,
         } = entrance;
+        fs::write(&house.store.settings, settings).unwrap();
         let shutdown = end.0;
         thread::scope(|scope| {
             let _end = end;
             test(&Service {
                 address: door.listener.local_addr().unwrap(),
                 packets: door.address,
-                threads: serve_arrivals(scope, house, waker, poll, arrivals, shutdown, terminal),
+                threads: serve_arrivals(scope, house, waker, poll, arrivals, shutdown),
                 key: house.key.public(),
                 store: house.store.clone(),
             });
@@ -742,7 +748,7 @@ fn a_viewer_that_was_removed_after_its_offer_is_soon_out() {
             let Entrance {
                 house, poll, waker, ..
             } = entrance;
-            let _threads = serve_arrivals(scope, house, waker, poll, arrivals, shutdown, false);
+            let _threads = serve_arrivals(scope, house, waker, poll, arrivals, shutdown);
             assert_eq!(end(&mut socket).0, NOT_KNOWN);
         });
     });
@@ -1123,7 +1129,7 @@ fn with_networks(
         let service = Service {
             address,
             packets,
-            threads: serve_arrivals(scope, &house, &waker, poll, arrivals, shutdown, false),
+            threads: serve_arrivals(scope, &house, &waker, poll, arrivals, shutdown),
             key: house.key.public(),
             store: house.store.clone(),
         };
@@ -1270,7 +1276,7 @@ fn an_offer_at_a_closed_door_gets_no_place() {
             let Entrance {
                 house, poll, waker, ..
             } = entrance;
-            let _threads = serve_arrivals(scope, house, waker, poll, arrivals, shutdown, false);
+            let _threads = serve_arrivals(scope, house, waker, poll, arrivals, shutdown);
             // It gets no answer either.
             let Message::Close(Some(frame)) = socket.read().unwrap() else {
                 panic!("an answer");
@@ -1359,6 +1365,7 @@ fn a_viewer_of_another_version_is_understood() {
             "ready": false, "width": 0, "height": 0, "fps": 0, "source": "guest", "error": null,
             "guestInput": null, "guestClipboard": null, "guestFile": {"receive": true, "send": false},
             "guestCreditTerminal": false, "guestDisplays": [],
+            "guestSoundAllowed": true, "guestMicrophoneAllowed": true,
         });
         assert_eq!(state, whole);
         // Nothing but the state came by itself.
@@ -1372,7 +1379,8 @@ fn a_viewer_of_another_version_is_understood() {
 #[test]
 fn direct_power_follows_the_terminal_permission() {
     for allowed in [false, true] {
-        with_service_at(Stage::Ordinary, allowed, |service| {
+        let settings = format!("allow-terminal = {allowed}");
+        with_service_at(Stage::Ordinary, &settings, |service| {
             let mut client = Client::connect(service, &service.knows("laptop"));
             let reply = client.call(1, "getVideoState", &json!({}));
             let state = &reply["result"];
@@ -1640,6 +1648,59 @@ fn a_viewer_gets_the_cheapest_encryption_that_it_takes() {
     });
 }
 
+/// The viewer asks for both directions even when the computer allows neither.
+#[test]
+fn sound_and_the_microphone_need_separate_permission() {
+    for (settings, direction) in [
+        ("", Direction::SendRecv),
+        ("allow-sound = false", Direction::SendOnly),
+        ("allow-microphone = false", Direction::RecvOnly),
+        (
+            "allow-sound = false\nallow-microphone = false",
+            Direction::Inactive,
+        ),
+        (
+            "allow-sound = true\nallow-microphone = true\ntypo = 1",
+            Direction::Inactive,
+        ),
+    ] {
+        with_service_at(Stage::Ordinary, settings, |service| {
+            let peer = Peer::with(RtcConfig::new(), Some(MediaKind::Audio));
+            let offer = SdpOffer::from_sdp_string(&peer.sdp).unwrap();
+            let mid = offer.media_lines[0].mid();
+            let mut client = peer.arrive(service, &service.knows("laptop"), None);
+            client.take_seat();
+            let audio = client.rtc.media(mid).unwrap();
+            assert_eq!(audio.direction(), direction, "{settings}");
+            assert_eq!(audio.disabled(), direction == Direction::Inactive);
+            let sound = direction.is_receiving();
+            let microphone = direction.is_sending();
+            let state = client.call(1, "getVideoState", &json!({}));
+            let report = client.hear(|message| message["method"] == "videoInputState");
+            assert_eq!(report["params"], state["result"]);
+            assert_eq!(state["result"]["guestSoundAllowed"], sound);
+            assert_eq!(state["result"]["guestMicrophoneAllowed"], microphone);
+
+            let config = client.call(2, "getAudioConfig", &json!({}));
+            assert_eq!(config["result"]["enabled"], sound);
+            if !sound {
+                let set = client.call(3, "guestSoundSet", &json!({"played": true}));
+                assert_eq!(set["error"]["code"], -32601);
+            }
+            let mic = client.call(4, "getMicrophoneState", &json!({}));
+            if microphone {
+                assert_eq!(mic["error"]["message"], "Install the driver");
+            } else {
+                assert_eq!(mic["result"], json!({"enabled": false}));
+                let set = client.call(5, "guestMicrophoneSet", &json!({"enabled": true}));
+                assert_eq!(set["error"]["code"], -32601);
+            }
+            assert_eq!(service.threads.sounds.try_recv().is_ok(), sound);
+            assert_eq!(service.threads.microphones.try_recv().is_ok(), microphone);
+        });
+    }
+}
+
 /// The track stays open when contact returns, but only a new request can
 /// silence the speakers. The request belongs to the channel that made it.
 #[test]
@@ -1903,7 +1964,7 @@ fn a_viewer_hears_what_its_microphone_needs() {
 #[test]
 fn the_service_accepts_a_code_on_the_active_desktop() {
     let stage = Stage::SignedIn("ACTIVE=2".into());
-    with_service_at(stage, true, |service| {
+    with_service_at(stage, "allow-terminal = true", |service| {
         assert!(service.store.service_runs());
         let viewer = KeyPair::generate();
         let code = publish(service);
@@ -1917,7 +1978,7 @@ fn the_service_accepts_a_code_on_the_active_desktop() {
 #[test]
 fn a_viewer_gets_the_screen_alone_before_the_sign_in() {
     let stage = Stage::SignIn(Some("ACTIVE=c1".into()));
-    with_service_at(stage, true, |service| {
+    with_service_at(stage, "allow-terminal = true", |service| {
         // A code from the desktop can still be valid when the user switches away.
         assert!(!service.store.service_runs());
         assert_eq!(
@@ -1930,6 +1991,8 @@ fn a_viewer_gets_the_screen_alone_before_the_sign_in() {
 
         let state = client.call(1, "getVideoState", &json!({}))["result"].clone();
         assert_eq!(state["beforeSignIn"], json!(true), "{state}");
+        assert_eq!(state["guestSoundAllowed"], false);
+        assert_eq!(state["guestMicrophoneAllowed"], false);
         assert_eq!(
             state["guestClipboard"],
             json!({"read": false, "write": false})
