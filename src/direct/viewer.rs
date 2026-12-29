@@ -412,7 +412,7 @@ impl<'a> Viewer<'a> {
                 return Ok(successor);
             }
             if matches!(self.phase, Phase::Setup { until } if Instant::now() >= until) {
-                return Err("it did not connect in time".into());
+                return Err(self.setup_timeout().into());
             }
             self.order_picture();
             let mut wait = due.saturating_duration_since(Instant::now());
@@ -441,6 +441,17 @@ impl<'a> Viewer<'a> {
                 .handle_input(str0m::Input::Timeout(Instant::now()))?;
         }
         Ok(None)
+    }
+
+    // macOS lets the viewer in over TCP but may ask for Local Network
+    // access only when we send the first UDP packet (Apple TN3179).
+    fn setup_timeout(&self) -> &'static str {
+        if cfg!(target_os = "macos") && self.door.place.is_local_network() {
+            "connection timed out. On the Mac, check IP-KVM OS Services in \
+             Privacy & Security > Local Network"
+        } else {
+            "it did not connect in time"
+        }
     }
 
     /// Passes on what the threads have for the viewer.

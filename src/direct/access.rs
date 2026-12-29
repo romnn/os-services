@@ -83,6 +83,10 @@ struct Interface {
 }
 
 impl Place {
+    pub fn is_local_network(&self) -> bool {
+        matches!(self.network, Network::Local { .. })
+    }
+
     /// One in a local network with this prefix, for a test.
     #[cfg(test)]
     pub fn local(ip: IpAddr, prefix: u8) -> Self {
@@ -136,7 +140,7 @@ const LOCAL: &str = "the local network";
 impl Look {
     /// Whether nobody gets to this place any more.
     pub fn is_gone(&self, place: &Place) -> bool {
-        let unknown = self.local_failed.is_some() && matches!(place.network, Network::Local { .. });
+        let unknown = self.local_failed.is_some() && place.is_local_network();
         !unknown && !self.places.contains(place)
     }
 
