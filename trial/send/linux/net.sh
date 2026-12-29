@@ -19,7 +19,9 @@ ip -n a route add default via 192.0.2.2; ip -n b route add default via 192.0.2.6
 ip netns exec r sysctl -qw net.ipv4.ip_forward=1
 # A card gets the packets of UDP cut by the system: the slower of the two ways.
 ip netns exec a ethtool -K va tx-udp-segmentation off gso off > /dev/null
-[ "$rate" = none ] || ip netns exec a tc qdisc add dev va root netem rate $rate limit 100000
+# With so small a burst, tbf cuts what comes in one call before it lets it go, and
+# the packets follow each other as on a line.
+[ "$rate" = none ] || ip netns exec a tc qdisc add dev va root tbf rate $rate burst 3000 limit 10000000
 [ "$buffer" = none ] || ip netns exec r tc qdisc add dev rb root tbf rate 100mbit burst 3000 limit $buffer
 if [ "$wireguard" != none ]; then
   umask 77; wg genkey > /tmp/ka; wg genkey > /tmp/kb
@@ -32,5 +34,7 @@ if [ "$wireguard" != none ]; then
   ip -n a addr add 192.0.2.129/25 dev wga; ip -n b addr add 192.0.2.130/25 dev wgb
   for n in a b; do ip -n $n link set wg$n mtu 1280 up; done
   ip netns exec a ping -c 3 -i 0.2 -q 192.0.2.130 > /dev/null
+  # The end of a was started first.
+  pgrep -o -x wireguard-go > /tmp/wireguard-of-a || true
 fi
 ip netns exec a ping -c 3 -i 0.2 -q 192.0.2.65 > /dev/null

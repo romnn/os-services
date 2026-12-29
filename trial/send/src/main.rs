@@ -191,6 +191,34 @@ fn worked() -> f64 {
     (all - ticks.iter().skip(3).take(2).sum::<f64>()) / 100.0
 }
 
+/// The time that this thread worked, and the end of the tunnel that sends, which
+/// is the process in `WIREGUARD`, in seconds.
+#[cfg(target_os = "linux")]
+fn sender_worked() -> f64 {
+    let mut own = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `own` is valid to write to.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut own) };
+    let own = own.tv_sec as f64 + own.tv_nsec as f64 / 1e9;
+    let Ok(tunnel) = std::env::var("WIREGUARD") else {
+        return own;
+    };
+    let threads = std::fs::read_dir(format!("/proc/{tunnel}/task"));
+    let threads = threads.into_iter().flatten().flatten();
+    let times = threads.filter_map(|thread| {
+        let all = std::fs::read_to_string(thread.path().join("schedstat")).ok()?;
+        all.split_whitespace().next()?.parse::<f64>().ok()
+    });
+    own + times.sum::<f64>() / 1e9
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sender_worked() -> f64 {
+    0.0
+}
+
 /// The time that all processors worked, of the whole computer, in seconds.
 #[cfg(windows)]
 fn worked() -> f64 {
@@ -296,6 +324,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut called = arrived.clone();
         let mut sooner = arrived.clone();
         let mut processors = vec![0.0; WAYS.len()];
+        let mut senders = processors.clone();
         let mut turns = vec![0; WAYS.len()];
         let mut missing = vec![0; WAYS.len()];
         let end = Instant::now() + Duration::from_secs_f64(seconds / 3.0);
@@ -304,7 +333,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let mut times = vec![f64::NAN; WAYS.len()];
             for turn in 0..WAYS.len() {
                 let index = (turn + round) % WAYS.len();
-                let before = worked();
+                let (before, sender_before) = (worked(), sender_worked());
                 for _ in 0..together {
                     number += 1;
                     let mut packets = vec![vec![0x55; PACKET]; count];
@@ -340,6 +369,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     turns[index] += 1;
                 }
                 processors[index] += worked() - before;
+                senders[index] += sender_worked() - sender_before;
             }
             for index in 0..WAYS.len() {
                 if !(times[index] - times[0]).is_nan() {
@@ -350,18 +380,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         println!("\n{name}, {round} rounds");
         println!(
-            "{:<20}{:>12}{:>12}{:>14}{:>12}{:>14}{:>9}",
-            "", "calls µs", "arrived", "slowest 10%", "sooner by", "processor", "lost"
+            "{:<20}{:>12}{:>12}{:>14}{:>12}{:>14}{:>14}{:>9}",
+            "", "calls µs", "arrived", "slowest 10%", "sooner by", "computer", "sender", "lost"
         );
         for (index, way) in WAYS.iter().enumerate() {
             println!(
-                "{:<20}{:>12.0}{:>12.0}{:>14.0}{:>12.0}{:>11.0} µs{:>9}",
+                "{:<20}{:>12.0}{:>12.0}{:>14.0}{:>12.0}{:>11.0} µs{:>11.0} µs{:>9}",
                 way.name(),
                 middle(&mut called[index], 0.5),
                 middle(&mut arrived[index], 0.5),
                 middle(&mut arrived[index], 0.9),
                 middle(&mut sooner[index], 0.5),
                 processors[index] / f64::from(turns[index]) * 1e6,
+                senders[index] / f64::from(turns[index]) * 1e6,
                 missing[index],
             );
         }

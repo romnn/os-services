@@ -56,7 +56,7 @@ jobs:
         run: |
           curl -fsSL -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
           echo '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 *wintun.zip' | sha256sum -c
-          unzip -q wintun.zip -d target
+          powershell -NoProfile -Command 'Expand-Archive wintun.zip target'
           cp "target/wintun/bin/${{ endsWith(matrix.runner, 'arm') && 'arm64' || 'amd64' }}/wintun.dll" target/
           target/wireguard.exe trial > target/wireguard.log 2>&1 &
           tunnel=$!
