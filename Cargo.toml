@@ -80,6 +80,7 @@ base64 = "0.22"
 png = "0.18"
 # The settings of the user, and the list of the viewers that a code let in.
 toml = { version = "1.2", default-features = false, features = ["display", "parse", "serde", "std"] }
+serde_ignored = "0.1"
 # What this computer is called.
 gethostname = "1.1"
 # The codes of the kernel, of X and of macOS for USB key usages.

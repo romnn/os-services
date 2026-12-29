@@ -4,6 +4,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 ## Unreleased
 
+- **An older version can read the settings of a newer one.** It ignores the keys that it does not know and names them when it starts. Until now, nobody from such a file could connect. ([#236](https://github.com/romnn/os-services/pull/236))
 - **After a still screen, the next picture comes without a pause** on a slow line or one with a small buffer. It could take 0.2 seconds, as the service tried for much more bandwidth than the line had. ([#215](https://github.com/romnn/os-services/pull/215))
 - **On Linux, the screen stays on and the computer stays awake** while a viewer is connected directly. You can still lock the screen or put the computer to sleep yourself. ([#183](https://github.com/romnn/os-services/pull/183))
 - **On Windows, the picture stays on the graphics card** when the same NVIDIA or AMD card can capture and encode it with NVENC or AMF. The service reuses a copy in main memory while a pointer that inverts colors moves over a still desktop. Switching who draws the pointer takes at most one new copy. When a KVM limits the frame rate, the encoder takes the newest picture and sends the last change even if capture is waiting for the next refresh. If a snapshot fails, the KVM can ask again immediately. ([#204](https://github.com/romnn/os-services/pull/204))
