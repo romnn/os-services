@@ -6,6 +6,8 @@
     <string>OS Services sends a picture of this Mac’s screen to paired viewers on your local network.</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>OS Services passes this Mac’s microphone to apps recording from jetkvm-desktop while no viewer is connected.</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>So that a connected viewer hears this Mac while its speakers are silent.</string>
     <key>NSAppleEventsUsageDescription</key>
