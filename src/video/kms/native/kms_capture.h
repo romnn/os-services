@@ -224,6 +224,11 @@ struct KmsCapture {
   int32_t snapshot(uint8_t *out, size_t len, const drmtap_cursor_info &cursor);
   // The next wait_for_frame waits `delay_us` for its slot.
   void set_slot(uint32_t delay_us, uint32_t window_us);
+  // Borrows the file descriptor for the CRTC behind this capture.
+  int crtc(uint32_t *id) const {
+    *id = crtc_id;
+    return lib->drm_fd(ctx);
+  }
   // The last grab carries another modifier than the pipeline was built
   // with.
   bool other_modifier() const { return modifier != opened_modifier; }

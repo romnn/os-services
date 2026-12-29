@@ -9,10 +9,11 @@
 //! clipboard (`clipboard`), one writes the files that the viewer drops
 //! (`files`), and one looks whether the viewer is still known
 //! (`pairing::watch`). On a system where the service can, one more captures the
-//! sound (`sound`), and one gives programs the viewer's microphone
-//! (`microphone`). On Linux one asks the desktop to stay awake (`awake`).
-//! Each shell of the viewer (`shells`) has threads of its own, and each
-//! connection has one until it is a viewer's (`newcomer`).
+//! sound (`sound`), one gives programs the viewer's microphone (`microphone`),
+//! and one tracks the pointer (`pointer`). On Linux one asks the desktop to
+//! stay awake (`awake`). When the viewer asks, a thread measures CPU usage
+//! (`load`). Each shell of the viewer (`shells`) has threads of its own, and
+//! each connection has one until it is a viewer's (`newcomer`).
 
 mod access;
 #[cfg(target_os = "linux")]
@@ -22,6 +23,7 @@ mod burst;
 mod clipboard;
 mod files;
 mod input;
+mod load;
 #[cfg(target_os = "linux")]
 mod logind;
 mod microphone;

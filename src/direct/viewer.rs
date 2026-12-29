@@ -6,6 +6,7 @@ use super::{
     clipboard::{self, Clipboard},
     files::{self, Files},
     input::{self, Control, Input},
+    load::Load,
     microphone::{self, Answer, Microphone, Microphones},
     newcomer::{Arrival, Caller, Connection},
     pairing::watch::Seat,
@@ -98,6 +99,7 @@ const CLOSED: &str = "the service no longer listens here";
 const METHOD_NOT_FOUND: (i32, &str) = (-32601, "Method not found");
 const INVALID_PARAMS: (i32, &str) = (-32602, "Invalid params");
 const NO_MICROPHONE: (i32, &str) = (-32000, "The sound server adds no microphone");
+const NO_LOAD: (i32, &str) = (-32000, "The load of the processor cannot be watched");
 
 /// The ways to the other threads, each of which serves one viewer after
 /// another.
@@ -170,6 +172,8 @@ pub struct Viewer<'a> {
     /// The size and the format of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
     format: Option<(VideoCodec, Pt)>,
+    /// The refresh rate of the display, or 0 while there is no picture.
+    refresh_hz: u32,
     /// What it can control, once that is known.
     control: Option<Control>,
     /// What the viewer can do with the clipboard, once that is known.
@@ -193,6 +197,7 @@ enum Phase {
         clipboard: Clipboard,
         files: Files,
         shells: Shells,
+        load: Load,
         /// None while the viewer has no track for it that takes Opus.
         sound: Option<(Pt, Sound)>,
         /// None where the service cannot add a microphone.
@@ -211,6 +216,9 @@ struct VideoInputState {
     ready: bool,
     width: usize,
     height: usize,
+    /// The refresh rate of the display, 0 for none, by the name that a KVM gives to
+    /// the rate of its input.
+    fps: u32,
     source: &'static str,
     /// Why there is no picture now.
     error: Option<&'static str>,
@@ -305,6 +313,7 @@ impl<'a> Viewer<'a> {
             dark: None,
             size: None,
             format: None,
+            refresh_hz: 0,
             control: None,
             clipboard: None,
         }
@@ -477,6 +486,7 @@ impl<'a> Viewer<'a> {
         self.serve_shells();
         self.serve_microphone();
         self.serve_pointer();
+        self.serve_load();
         Ok(())
     }
 
@@ -587,6 +597,7 @@ impl<'a> Viewer<'a> {
             clipboard,
             files,
             shells: Shells::new(self.threads.terminal, self.threads.waker.clone()),
+            load: Load::default(),
             sound: self.start_sound(),
             microphone: microphones.and_then(Microphones::open),
             #[cfg(target_os = "linux")]
@@ -742,7 +753,7 @@ impl<'a> Viewer<'a> {
     }
 
     /// Answers a JSON-RPC call, as a KVM does. None for a message that is no
-    /// call, and for a call that the clipboard answers later.
+    /// call, and for one that another thread answers later.
     fn answer(&mut self, call: &[u8]) -> Option<Vec<u8>> {
         let call: Value = serde_json::from_slice(call).ok()?;
         let id = call.get("id")?;
@@ -777,13 +788,13 @@ impl<'a> Viewer<'a> {
                 None => Err(INVALID_PARAMS),
             },
             ("guestPointerSet", _) => self.set_pointer(&call["params"]),
-            ("guestSoundSet", _) => match call["params"]["played"].as_bool() {
-                Some(played) => {
-                    self.set_played(played);
-                    Ok(Value::Null)
+            ("guestSoundSet", _) => self.set_sound(&call["params"]),
+            ("guestNumbers", Phase::Showing { load, .. }) => {
+                match load.request(id.clone(), &self.threads.waker) {
+                    Ok(()) => return None,
+                    Err(_) => Err(NO_LOAD),
                 }
-                None => Err(INVALID_PARAMS),
-            },
+            }
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
                 clipboard.get(id.clone());
                 return None;
@@ -817,6 +828,12 @@ impl<'a> Viewer<'a> {
         Ok(Value::Null)
     }
 
+    fn set_sound(&self, params: &Value) -> Result<Value, (i32, &'static str)> {
+        let played = params["played"].as_bool().ok_or(INVALID_PARAMS)?;
+        self.set_played(played);
+        Ok(Value::Null)
+    }
+
     fn takes_input(&self) -> bool {
         self.dark.is_none_or(|dark| dark.takes_input)
     }
@@ -841,6 +858,7 @@ impl<'a> Viewer<'a> {
             ready: self.size.is_some() && self.control.is_some(),
             width,
             height,
+            fps: self.refresh_hz,
             source: "guest",
             error: self.dark.map(|dark| dark.reason),
             guest_input: if self.takes_input() {
@@ -953,6 +971,15 @@ impl<'a> Viewer<'a> {
         }
     }
 
+    fn serve_load(&mut self) {
+        let Phase::Showing { load, .. } = &mut self.phase else {
+            return;
+        };
+        if let Some((id, share)) = load.next() {
+            self.tell(&answer(&id, Ok(json!({"load": share}))));
+        }
+    }
+
     /// Reads the packets that arrived. Returns whether there can be more.
     fn read_packets(&mut self) -> Result<bool, Box<dyn Error>> {
         for _ in 0..PACKETS_AT_ONCE {
@@ -1048,21 +1075,6 @@ impl<'a> Viewer<'a> {
         {
             match video.next()? {
                 None => break,
-                Some(Output::Began {
-                    codec,
-                    width,
-                    height,
-                    source,
-                }) => {
-                    input.show(source);
-                    self.format = self.video_payload(codec).map(|payload| (codec, payload));
-                    self.dark = None;
-                    self.size = Some((width, height));
-                    if let Some(pointer) = &self.pointer {
-                        pointer.set_height(height);
-                    }
-                    self.report_state();
-                }
                 Some(Output::Dark(dark)) => {
                     input.show_nothing();
                     #[cfg(target_os = "macos")]
@@ -1071,10 +1083,31 @@ impl<'a> Viewer<'a> {
                     }
                     self.dark = Some(dark);
                     self.size = None;
+                    self.refresh_hz = 0;
                     self.report_state();
                 }
-                Some(Output::Pictures(pictures)) => {
+                Some(Output::Pictures {
+                    began,
+                    refresh_hz,
+                    pictures,
+                }) => {
+                    let codec = began.map(|shown| {
+                        input.show(shown.source);
+                        self.dark = None;
+                        self.size = Some((shown.width, shown.height));
+                        if let Some(pointer) = &self.pointer {
+                            pointer.set_height(shown.height);
+                        }
+                        shown.codec
+                    });
                     let reach = input.reach();
+                    if let Some(codec) = codec {
+                        self.format = self.video_payload(codec).map(|payload| (codec, payload));
+                    }
+                    if codec.is_some() || self.refresh_hz != refresh_hz {
+                        self.refresh_hz = refresh_hz;
+                        self.report_state();
+                    }
                     for picture in pictures {
                         self.send_picture(picture, reach)?;
                     }

@@ -1304,7 +1304,7 @@ fn a_viewer_of_another_version_is_understood() {
         // Every part is there, also what is not known yet.
         let state = client.call(3, "getVideoState", &json!({}))["result"].clone();
         let whole = json!({
-            "ready": false, "width": 0, "height": 0, "source": "guest", "error": null,
+            "ready": false, "width": 0, "height": 0, "fps": 0, "source": "guest", "error": null,
             "guestInput": null, "guestClipboard": null, "guestFile": {"receive": true},
             "guestCreditTerminal": false,
         });
@@ -1350,13 +1350,8 @@ fn a_viewer_learns_whether_its_input_can_bring_the_picture_back() {
             capture.output.send(Ok(video::Output::Dark(dark))).unwrap();
         };
         let has_a_picture = || {
-            let began = video::Output::Began {
-                codec: crate::protocol::VideoCodec::H264,
-                width: 1920,
-                height: 1080,
-                source: video::Source::numbered(1),
-            };
-            capture.output.send(Ok(began)).unwrap();
+            let first = pictures(Some(crate::protocol::VideoCodec::H264), 60, vec![]);
+            capture.output.send(Ok(first)).unwrap();
         };
 
         is_dark("asleep", true);
@@ -1392,13 +1387,6 @@ fn a_viewer_learns_how_long_a_picture_took() {
         let capture = service.threads.streams.try_recv().unwrap();
         let slices = [&[0, 0, 0, 1, 0x65, 0x88][..], &[0, 0, 0, 1, 0x26, 1, 0xaf]];
         for ((codec, head), slice) in [H264, H265].into_iter().zip(HEADS).zip(slices) {
-            let began = video::Output::Began {
-                codec,
-                width: 1920,
-                height: 1080,
-                source: video::Source::numbered(1),
-            };
-            capture.output.send(Ok(began)).unwrap();
             let shown_us = now_us() - 40_000;
             let picture = video::Picture {
                 data: slice.to_vec(),
@@ -1406,7 +1394,7 @@ fn a_viewer_learns_how_long_a_picture_took() {
                 captured_us: now_us(),
                 shown_us: Some(shown_us),
             };
-            let pictures = video::Output::Pictures(vec![picture]);
+            let pictures = pictures(Some(codec), 60, vec![picture]);
             capture.output.send(Ok(pictures)).unwrap();
             client.wait_until(|client| !client.pictures.is_empty());
 
@@ -1431,23 +1419,29 @@ fn a_viewer_can_draw_the_pointer() {
         let mut client = Client::connect(service, &service.knows("laptop"));
         let capture = service.threads.streams.try_recv().unwrap();
         let show = |client: &mut Client, width, height| {
-            let began = video::Output::Began {
+            let began = video::Began {
                 codec: crate::protocol::VideoCodec::H264,
                 width,
                 height,
                 source: video::Source::numbered(1),
             };
-            capture.output.send(Ok(began)).unwrap();
+            let first = video::Output::Pictures {
+                began: Some(began),
+                refresh_hz: 60,
+                pictures: vec![],
+            };
+            let order = capture.orders.recv_timeout(PATIENCE).unwrap();
+            capture.output.send(Ok(first)).unwrap();
             client.hear(|message| message["params"]["height"] == height);
+            order.pointer
         };
-        show(&mut client, 1920, 1080);
+        assert!(show(&mut client, 1920, 1080));
         let is_drawn = || {
             let order = capture.orders.recv_timeout(PATIENCE).unwrap();
-            let pictures = video::Output::Pictures(Vec::new());
+            let pictures = pictures(None, 60, vec![]);
             capture.output.send(Ok(pictures)).unwrap();
             order.pointer
         };
-        assert!(is_drawn());
         let refused = client.call(1, "guestPointerSet", &json!({"drawn": 1}));
         assert_eq!(refused["error"]["code"], -32602);
         assert!(service.threads.pointers.try_recv().is_err());
@@ -1467,7 +1461,7 @@ fn a_viewer_can_draw_the_pointer() {
         }
 
         // A new capture changes the scale of the same pointer.
-        show(&mut client, 3840, 2160);
+        assert!(!show(&mut client, 3840, 2160));
         client.call(3, "guestPointerSet", &json!({"drawn": true}));
         assert!(service.threads.pointers.try_recv().is_err());
         assert_eq!(pointer.height(), Some(2160));
@@ -1540,21 +1534,14 @@ fn a_viewer_gets_the_cheapest_encryption_that_it_takes() {
 
             // It can read the picture too.
             let capture = service.threads.streams.try_recv().unwrap();
-            let began = video::Output::Began {
-                codec: crate::protocol::VideoCodec::H264,
-                width: 1920,
-                height: 1080,
-                source: video::Source::numbered(1),
-            };
             let picture = video::Picture {
                 data: vec![0, 0, 0, 1, 0x65, 0x88],
                 keyframe: true,
                 captured_us: now_us(),
                 shown_us: None,
             };
-            for output in [began, video::Output::Pictures(vec![picture])] {
-                capture.output.send(Ok(output)).unwrap();
-            }
+            let first = pictures(Some(crate::protocol::VideoCodec::H264), 60, vec![picture]);
+            capture.output.send(Ok(first)).unwrap();
             client.wait_until(|client| !client.pictures.is_empty());
         }
     });
@@ -1597,6 +1584,68 @@ fn the_viewer_says_when_it_plays_the_sound() {
             .close_data_channel(client.channels["rpc"]);
         client.wait_until(|_| session.played() == Some(false));
         assert!(sounds.try_recv().is_err());
+    });
+}
+
+/// An answer from the first display, with the codec when the capture begins.
+fn pictures(
+    codec: Option<crate::protocol::VideoCodec>,
+    refresh_hz: u32,
+    pictures: Vec<video::Picture>,
+) -> video::Output {
+    let began = codec.map(|codec| video::Began {
+        codec,
+        width: 1920,
+        height: 1080,
+        source: video::Source::numbered(1),
+    });
+    video::Output::Pictures {
+        began,
+        refresh_hz,
+        pictures,
+    }
+}
+
+/// In one state with the size of the picture, so that it is never that of another
+/// display. An older viewer takes it from there already, as with a KVM.
+#[test]
+fn a_viewer_learns_the_refresh_rate_with_the_picture() {
+    use crate::protocol::VideoCodec::H264;
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let capture = service.threads.streams.try_recv().unwrap();
+        let mut hears = |output, width, refresh_hz| {
+            capture.output.send(Ok(output)).unwrap();
+            let state = client.hear(|message| message["params"]["width"] == width);
+            assert_eq!(state["params"]["fps"], refresh_hz, "{state}");
+        };
+        let asleep = video::Dark {
+            reason: "asleep",
+            takes_input: true,
+        };
+        hears(pictures(Some(H264), 144, vec![]), 1920, 144);
+        // It goes on with a rate that varies.
+        hears(pictures(None, 0, vec![]), 1920, 0);
+        hears(pictures(None, 60, vec![]), 1920, 60);
+        hears(video::Output::Dark(asleep), 0, 0);
+    });
+}
+
+/// That of the computer that runs the test.
+#[test]
+fn a_viewer_that_asks_learns_the_load_of_the_processor() {
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        for id in 1..=2 {
+            let answer = client.call(id, "guestNumbers", &json!({}));
+            let load = &answer["result"]["load"];
+            #[cfg(windows)]
+            if !load::one_group() {
+                assert_eq!(answer["result"], json!({"load": null}));
+                continue;
+            }
+            assert!((0.0..=1.0).contains(&load.as_f64().unwrap()), "{answer}");
+        }
     });
 }
 

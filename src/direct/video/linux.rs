@@ -63,6 +63,7 @@ struct Screen {
     /// Tells when Wayland moves the display. An X11 capture ends on its own.
     place: Option<Place>,
     source: Source,
+    refresh: kms::RefreshRate,
     capture: Box<dyn kms::Capture>,
     fps: i32,
     shared: bool,
@@ -98,6 +99,7 @@ pub fn open(
     let fps = display.shown_fps(FPS as u64) as i32;
     match display.target().open(codec, fps, order.kbps, GOP_FRAMES) {
         Ok(capture) => {
+            let refresh = capture.watch_refresh();
             let (name, target) = (display.name(), display.target().clone());
             let (bounds, place) = match capture.area() {
                 Some(area) => (Some(Bounds::on_the_x_screen(area)), None),
@@ -115,6 +117,7 @@ pub fn open(
             let screen = Screen {
                 place,
                 source,
+                refresh,
                 capture,
                 fps,
                 shared,
@@ -132,6 +135,10 @@ pub fn open(
 impl Capture for Screen {
     fn size(&self) -> (usize, usize) {
         self.capture.size()
+    }
+
+    fn refresh_hz(&self) -> u32 {
+        self.refresh.hz()
     }
 
     fn source(&self) -> Source {

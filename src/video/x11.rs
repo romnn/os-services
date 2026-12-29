@@ -36,7 +36,7 @@ use x11rb::{
     protocol::{
         damage::{self, ConnectionExt as _, ReportLevel},
         randr::{
-            self, ConnectionExt as _, GetScreenResourcesCurrentReply, ModeInfo, Notify,
+            self, ConnectionExt as _, GetScreenResourcesCurrentReply, ModeFlag, ModeInfo, Notify,
             NotifyEvent, NotifyMask, Rotation,
         },
         xfixes::{ConnectionExt as _, CursorNotifyMask},
@@ -329,11 +329,19 @@ fn shown_size(mode: &ModeInfo, rotation: Rotation) -> (u32, u32) {
 
 /// The refresh rate of a mode, rounded: a mode of 59.94 Hz counts as 60.
 fn refresh_hz(mode: &ModeInfo) -> u32 {
-    let pixels = u32::from(mode.htotal) * u32::from(mode.vtotal);
+    let mut clock = u64::from(mode.dot_clock);
+    let mut pixels = u64::from(mode.htotal) * u64::from(mode.vtotal);
+    // A refresh shows every other line, or each line twice.
+    if mode.mode_flags.contains(ModeFlag::INTERLACE) {
+        clock *= 2;
+    }
+    if mode.mode_flags.contains(ModeFlag::DOUBLE_SCAN) {
+        pixels *= 2;
+    }
     if pixels == 0 {
         return 0;
     }
-    (mode.dot_clock + pixels / 2) / pixels
+    ((clock + pixels / 2) / pixels) as u32
 }
 
 /// The cursor's image as the server last gave it: premultiplied ARGB.
@@ -643,6 +651,22 @@ mod tests {
             ..mode()
         };
         assert_eq!(refresh_hz(&ntsc), 60);
+        let television = ModeInfo {
+            dot_clock: 74_250_000,
+            htotal: 2200,
+            vtotal: 1125,
+            mode_flags: ModeFlag::INTERLACE,
+            ..mode()
+        };
+        assert_eq!(refresh_hz(&television), 60);
+        let doubled = ModeInfo {
+            dot_clock: 25_175_000,
+            htotal: 800,
+            vtotal: 262,
+            mode_flags: ModeFlag::DOUBLE_SCAN,
+            ..mode()
+        };
+        assert_eq!(refresh_hz(&doubled), 60);
         assert_eq!(refresh_hz(&ModeInfo::default()), 0);
     }
 

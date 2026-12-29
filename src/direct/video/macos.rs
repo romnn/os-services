@@ -21,9 +21,13 @@ use core_foundation::{
     string::{CFString, CFStringRef},
 };
 use core_graphics::display::{CGDirectDisplayID, CGDisplay};
+use dispatch2::DispatchQueue;
+use objc2::MainThreadMarker;
+use objc2_app_kit::NSScreen;
+use objc2_foundation::{ns_string, NSNumber};
 use std::{
     io,
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -129,6 +133,13 @@ impl Capture for Screen<'_> {
         self.shown.size
     }
 
+    fn refresh_hz(&self) -> u32 {
+        match &self.feed.system.refresh {
+            Some(rate) if rate.fixed.get() == Some(&Some(true)) => rate.mode.hz,
+            _ => 0,
+        }
+    }
+
     fn source(&self) -> Source {
         Source {
             id: self.shown.id,
@@ -202,6 +213,8 @@ impl Drop for Running {
 pub struct Mac {
     power: Power,
     refusal: Arc<Refusal>,
+    /// A change of rate alone leaves the stream and its last picture valid.
+    refresh: Option<Refresh>,
     /// Why ScreenCaptureKit gave no stream the last time, as the log knows it.
     told: String,
 }
@@ -217,6 +230,7 @@ impl System for Mac {
 
     /// A display that sleeps does not stand in the way of another that is on.
     fn shown(&mut self) -> Result<Shown, Dark> {
+        let previous = self.refresh.take();
         if !has_the_screen() {
             return Err(ANOTHERS);
         }
@@ -226,13 +240,20 @@ impl System for Mac {
         let displays = Display::all().unwrap_or_default();
         let none = if displays.is_empty() { NONE } else { ASLEEP };
         let on = displays.into_iter().filter_map(|display| {
-            let id = display.id();
-            let size = size(id)?;
-            let bounds = input::bounds(CGDisplay::new(id));
-            Some((!display.is_primary(), Shown { id, bounds, size }))
+            let mode = Mode::current(display.id())?;
+            Some((!display.is_primary(), mode))
         });
-        let first = on.min_by_key(|(is_secondary, _)| *is_secondary);
-        first.map(|(_, shown)| shown).ok_or(none)
+        let (_, mode) = on.min_by_key(|(secondary, _)| *secondary).ok_or(none)?;
+        let shown = mode.shown;
+        // AppKit may not have the display yet just after it woke.
+        self.refresh = Some(match previous {
+            Some(rate) if rate.mode == mode && rate.fixed.get() != Some(&None) => rate,
+            _ => Refresh {
+                mode,
+                fixed: fixed_rate(shown.id),
+            },
+        });
+        Ok(shown)
     }
 
     fn start(&mut self, shown: Shown, pointer: bool) -> Stream {
@@ -278,6 +299,7 @@ impl Mac {
         Self {
             power: Power::default(),
             refusal,
+            refresh: None,
             told: String::new(),
         }
     }
@@ -351,15 +373,57 @@ impl Drop for Power {
     }
 }
 
-/// The size to capture a display in, or None while it sleeps or only mirrors
-/// another: that of its place in the desktop, at the scale of its mode. The pointer
-/// moves in the same shape, also while the display is rotated.
-fn size(id: CGDirectDisplayID) -> Option<(usize, usize)> {
-    let display = CGDisplay::new(id);
-    let mode = display.display_mode().filter(|_| display.is_active())?;
-    let scale = mode.pixel_width() as f64 / mode.width() as f64;
-    let place = display.bounds().size;
-    pixels((place.width, place.height), scale)
+struct Refresh {
+    mode: Mode,
+    /// A late answer for another mode goes to its own cell.
+    fixed: Arc<OnceLock<Option<bool>>>,
+}
+
+#[derive(PartialEq)]
+struct Mode {
+    shown: Shown,
+    id: i32,
+    hz: u32,
+}
+
+impl Mode {
+    /// The size and rate of the same mode, or None while the display sleeps or
+    /// mirrors another. The picture has the shape of the display's place in the
+    /// desktop, also while rotated, at the scale of the mode.
+    fn current(id: CGDirectDisplayID) -> Option<Self> {
+        let display = CGDisplay::new(id);
+        let mode = display.display_mode().filter(|_| display.is_active())?;
+        let scale = mode.pixel_width() as f64 / mode.width() as f64;
+        let place = display.bounds().size;
+        let size = pixels((place.width, place.height), scale)?;
+        let bounds = input::bounds(display);
+        Some(Self {
+            shown: Shown { id, bounds, size },
+            id: mode.mode_id(),
+            hz: mode.refresh_rate().round() as u32,
+        })
+    }
+}
+
+/// Asks the main thread whether the display has a fixed refresh rate.
+/// A missing screen leaves the question open for the next look.
+fn fixed_rate(id: CGDirectDisplayID) -> Arc<OnceLock<Option<bool>>> {
+    let answer = Arc::new(OnceLock::new());
+    let result = answer.clone();
+    DispatchQueue::main().exec_async(move || {
+        let main = MainThreadMarker::new().unwrap();
+        let fixed = NSScreen::screens(main).iter().find_map(|screen| {
+            let number = screen
+                .deviceDescription()
+                .objectForKey(ns_string!("NSScreenNumber"))?
+                .downcast::<NSNumber>()
+                .ok()?;
+            (number.as_u32() == id)
+                .then(|| screen.minimumRefreshInterval() == screen.maximumRefreshInterval())
+        });
+        let _ = result.set(fixed);
+    });
+    answer
 }
 
 fn pixels((width, height): (f64, f64), scale: f64) -> Option<(usize, usize)> {

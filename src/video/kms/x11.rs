@@ -3,6 +3,7 @@
 
 use super::capture::{Backend, CallbackState, KmsFailure, Pull};
 use super::pace::{Pace, REST_AFTER, REST_PERIOD};
+use super::refresh::RefreshRate;
 use super::software::{Pixels, SoftwareEncoder};
 use super::target::{cpu_replaces_gpu, AccessUnit, Capture};
 use super::{x11_nvenc::Nvenc, x11_vaapi::Vaapi};
@@ -125,7 +126,10 @@ impl Nvidia {
         let opened = open(&self.output, self.wanted);
         self.retry = Some(Instant::now() + NVENC_RETRY);
         let mut gpu = opened.ok()?;
-        if gpu.area() != self.area() || gpu.size() != self.size() {
+        if gpu.area() != self.area()
+            || gpu.size() != self.size()
+            || gpu.watch_refresh().hz() != self.watch_refresh().hz()
+        {
             return Some(Pull::ScanoutChanged);
         }
         let mut switched = false;
@@ -155,6 +159,10 @@ impl Capture for Nvidia {
 
     fn area(&self) -> Option<Area> {
         self.capture.area()
+    }
+
+    fn watch_refresh(&self) -> RefreshRate {
+        self.capture.watch_refresh()
     }
 
     fn encoder_name(&self) -> String {
@@ -286,6 +294,12 @@ impl Capture for X11Encoder {
         Some(self.screen.shown().area)
     }
 
+    /// A change of RandR mode ends the capture. The mode cannot tell us
+    /// whether the driver waits for each picture, as with G-SYNC.
+    fn watch_refresh(&self) -> RefreshRate {
+        RefreshRate::fixed(self.screen.shown().refresh_hz)
+    }
+
     fn encoder_name(&self) -> String {
         self.encoder.name()
     }
@@ -388,6 +402,10 @@ impl Pixels for Reads {
         Some(self.screen.shown().area)
     }
 
+    fn watch_refresh(&self) -> RefreshRate {
+        RefreshRate::fixed(self.screen.shown().refresh_hz)
+    }
+
     fn reach(&self) -> Option<Reach> {
         self.screen.reach()
     }
@@ -452,11 +470,16 @@ mod tests {
     /// One frame in memory, so a change of encoder needs no X server or GPU.
     struct Frame {
         x: i32,
+        hz: u32,
     }
 
     impl Pixels for Frame {
         fn size(&self) -> (usize, usize) {
             (320, 240)
+        }
+
+        fn watch_refresh(&self) -> RefreshRate {
+            RefreshRate::fixed(self.hz)
         }
 
         fn area(&self) -> Option<Area> {
@@ -489,9 +512,9 @@ mod tests {
             kbps: 5000,
             gop: 600,
         };
-        let encoder = |x| SoftwareEncoder::new(Frame { x }, 30, 2000);
+        let encoder = |x, hz| SoftwareEncoder::new(Frame { x, hz }, 30, 2000);
         let mut stream = Nvidia {
-            capture: Box::new(encoder(0).unwrap()),
+            capture: Box::new(encoder(0, 60).unwrap()),
             output: "DP-1".into(),
             wanted,
             retry: Some(Instant::now()),
@@ -500,11 +523,14 @@ mod tests {
         let unexpected = &mut |_: AccessUnit<'_>| panic!("unexpected picture");
         assert_eq!(stream.try_nvenc(busy, unexpected), None);
         assert!(stream.retry.unwrap() > Instant::now());
-        assert_eq!(stream.try_nvenc(|_, _| encoder(0), unexpected), None);
+        assert_eq!(stream.try_nvenc(|_, _| encoder(0, 60), unexpected), None);
 
-        stream.retry = Some(Instant::now());
-        let moved = stream.try_nvenc(|_, _| encoder(320), unexpected);
-        assert_eq!(moved, Some(Pull::ScanoutChanged));
+        // A new mode can keep the same size and place.
+        for (x, hz) in [(320, 60), (0, 120)] {
+            stream.retry = Some(Instant::now());
+            let changed = stream.try_nvenc(|_, _| encoder(x, hz), unexpected);
+            assert_eq!(changed, Some(Pull::ScanoutChanged));
+        }
 
         stream.retry = Some(Instant::now());
         assert!(stream.set_rate(30, 2000));
@@ -514,7 +540,7 @@ mod tests {
                 (wanted.codec, wanted.framerate, wanted.kbps),
                 (VideoCodec::H264, 30, 2000)
             );
-            encoder(0)
+            encoder(0, 60)
         };
         let mut frames = Vec::new();
         let pull = stream.try_nvenc(available, &mut |unit| frames.push(unit.keyframe));

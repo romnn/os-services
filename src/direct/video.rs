@@ -65,18 +65,23 @@ pub struct Dark {
 pub enum Output {
     /// There is no picture, until a capture begins.
     Dark(Dark),
-    /// The capture gives pictures: what those that follow are. One that opens
-    /// can still have none, and the viewer must not count on it.
-    Began {
-        codec: VideoCodec,
-        width: usize,
-        height: usize,
-        source: Source,
+    /// The answer to an order, even while the screen is still and there is no
+    /// new picture.
+    Pictures {
+        /// Only the first picture of a capture announces its display.
+        began: Option<Began>,
+        /// The latest rate of that display, as in `Capture::refresh_hz`.
+        refresh_hz: u32,
+        pictures: Vec<Picture>,
     },
-    /// The answer to an order: one picture, unless the encoder held one back.
-    /// None while the screen is still, so that the network can order a
-    /// keyframe.
-    Pictures(Vec<Picture>),
+}
+
+/// What the pictures of a capture are.
+pub struct Began {
+    pub codec: VideoCodec,
+    pub width: usize,
+    pub height: usize,
+    pub source: Source,
 }
 
 /// One encoded picture.
@@ -93,6 +98,9 @@ pub struct Picture {
 /// An open capture of one display, and its encoder.
 trait Capture {
     fn size(&self) -> (usize, usize);
+    /// The refresh rate of the display, rounded. 0 for one that changes it by itself,
+    /// and when the system does not say for certain.
+    fn refresh_hz(&self) -> u32;
     /// The display that the pictures show, and where it is. The capture ends when
     /// that changes.
     fn source(&self) -> Source;
@@ -187,7 +195,7 @@ impl Video {
             Err(mpsc::TryRecvError::Empty) => return Ok(None),
             Err(mpsc::TryRecvError::Disconnected) => return Err("the capture ended".into()),
         };
-        self.ordered &= !matches!(output, Output::Pictures(_));
+        self.ordered &= !matches!(output, Output::Pictures { .. });
         Ok(Some(output))
     }
 }
@@ -271,7 +279,7 @@ impl Stream {
     /// computer has an encoder for, and says what to send with the first picture.
     /// None when the viewer is gone.
     #[cfg(not(target_os = "macos"))]
-    fn open(&self, order: Order) -> Result<Option<(impl Capture, Output)>, Failure> {
+    fn open(&self, order: Order) -> Result<Option<(impl Capture, Began)>, Failure> {
         let opened =
             self.first_codec(|codec| platform::open(codec, order, self.last.as_deref()))?;
         Ok(opened.map(|(codec, (display, capture))| {
@@ -286,7 +294,7 @@ impl Stream {
         &self,
         order: Order,
         feed: &'feed mut platform::Feed,
-    ) -> Result<Option<(impl Capture + 'feed, Output)>, Failure> {
+    ) -> Result<Option<(impl Capture + 'feed, Began)>, Failure> {
         if self.abandoned() {
             return Ok(None);
         }
@@ -328,7 +336,7 @@ impl Stream {
         &mut self,
         order: &mut Order,
         capture: &mut impl Capture,
-        began: Output,
+        began: Began,
         mut deadline: Option<Instant>,
         waker: &Waker,
     ) -> Result<Filled, Failure> {
@@ -360,20 +368,24 @@ impl Stream {
                 return Ok(Filled::ViewerLeft);
             }
             let empty = pictures.is_empty();
-            if empty && began.is_some() {
-                continue;
-            }
-            if let Some(began) = began.take() {
+            if let Some(_first) = &began {
+                if empty {
+                    continue;
+                }
                 self.told = None;
                 #[cfg(not(target_os = "macos"))]
-                if let Output::Began { source, .. } = &began {
-                    self.last = Some(source.name.clone());
+                {
+                    self.last = Some(_first.source.name.clone());
                 }
-                let _ = self.output.send(Ok(began));
             }
             // The encoder can still hold a picture from before the keyframe.
             let keyframe = order.keyframe && !pictures.iter().any(|picture| picture.keyframe);
-            if self.output.send(Ok(Output::Pictures(pictures))).is_err() {
+            let answer = Output::Pictures {
+                began: began.take(),
+                refresh_hz: capture.refresh_hz(),
+                pictures,
+            };
+            if self.output.send(Ok(answer)).is_err() {
                 return Ok(Filled::ViewerLeft);
             }
             let _ = waker.wake();
@@ -407,11 +419,11 @@ impl Stream {
 }
 
 /// Logs the capture now and prepares the announcement for its first picture.
-fn began(codec: VideoCodec, display: &str, capture: &impl Capture) -> Output {
+fn began(codec: VideoCodec, display: &str, capture: &impl Capture) -> Began {
     let (width, height) = capture.size();
     let encoder = capture.encoder_name();
     eprintln!("direct: capturing {display} at {width}x{height} with {encoder}");
-    Output::Began {
+    Began {
         codec,
         width,
         height,
@@ -462,6 +474,7 @@ mod tests {
         /// A picture from before, without the keyframe that was asked for.
         OldPicture,
         Idle,
+        Rate(u32),
         Ended,
         Failed,
         Dark,
@@ -476,6 +489,7 @@ mod tests {
     struct Fake {
         /// The number of the display it shows.
         display: u8,
+        refresh_hz: u32,
         answers: std::vec::IntoIter<Answer>,
         asked: Vec<String>,
     }
@@ -484,6 +498,7 @@ mod tests {
         fn new(answers: Vec<Answer>) -> Self {
             Self {
                 display: 1,
+                refresh_hz: 60,
                 answers: answers.into_iter(),
                 asked: Vec::new(),
             }
@@ -502,6 +517,10 @@ mod tests {
     impl Capture for Fake {
         fn size(&self) -> (usize, usize) {
             (1920, 1080)
+        }
+
+        fn refresh_hz(&self) -> u32 {
+            self.refresh_hz
         }
 
         fn source(&self) -> Source {
@@ -528,6 +547,7 @@ mod tests {
                 Answer::Picture => pictures.push(picture(keyframe)),
                 Answer::OldPicture => pictures.push(picture(false)),
                 Answer::Idle => {}
+                Answer::Rate(hz) => self.refresh_hz = hz,
                 Answer::Ended => return Err(Failure::Changed("it changed".into())),
                 Answer::Failed => return Err(Failure::Fatal("no encoder left".into())),
                 Answer::Dark => return Err(Failure::Dark(ASLEEP)),
@@ -536,7 +556,7 @@ mod tests {
         }
     }
 
-    fn first_began() -> Output {
+    fn first_began() -> Began {
         began(VideoCodec::H265, "fake", &Fake::new(Vec::new()))
     }
 
@@ -544,31 +564,36 @@ mod tests {
     struct Answered {
         /// The display of a capture that began with it.
         began: Option<Source>,
+        refresh_hz: u32,
         /// For each picture whether it is a keyframe.
         keyframes: Vec<bool>,
     }
 
     /// Orders a picture and waits for the answer, as the network does.
     fn order(video: &mut Video, poll: &mut mio::Poll, order: Order) -> Answered {
-        let (mut began, mut keyframes) = (None, Vec::new());
         let mut events = mio::Events::with_capacity(1);
         assert!(!video.ordered);
         video.order(order);
-        while video.ordered {
+        loop {
             poll.poll(&mut events, Some(Duration::from_secs(5)))
                 .unwrap();
             assert!(!events.is_empty(), "the order has no answer");
-            while let Some(output) = video.next().unwrap() {
-                match output {
-                    Output::Began { source, .. } => began = Some(source),
-                    Output::Pictures(pictures) => {
-                        keyframes.extend(pictures.iter().map(|picture| picture.keyframe));
-                    }
-                    Output::Dark(dark) => panic!("{dark:?}"),
+            match video.next().unwrap() {
+                Some(Output::Pictures {
+                    began,
+                    refresh_hz,
+                    pictures,
+                }) => {
+                    return Answered {
+                        began: began.map(|shown| shown.source),
+                        refresh_hz,
+                        keyframes: pictures.iter().map(|picture| picture.keyframe).collect(),
+                    };
                 }
+                Some(Output::Dark(dark)) => panic!("{dark:?}"),
+                None => continue,
             }
         }
-        Answered { began, keyframes }
     }
 
     /// Orders until there is a picture.
@@ -585,11 +610,11 @@ mod tests {
             pointer: true,
         };
         loop {
-            let Answered { began, keyframes } = order(video, poll, next);
-            if !keyframes.is_empty() {
-                return began;
+            let answer = order(video, poll, next);
+            if !answer.keyframes.is_empty() {
+                return answer.began;
             }
-            assert!(began.is_none());
+            assert!(answer.began.is_none());
             next.keyframe = false;
         }
     }
@@ -680,12 +705,12 @@ mod tests {
                 assert_eq!(filled, Ok(Filled::ViewerLeft));
             });
             // The first answer waits for a picture.
-            let Answered { began, keyframes } = order(&mut video, &mut poll, picture);
-            assert!(began.is_some() && keyframes == [false]);
+            let first = order(&mut video, &mut poll, picture);
+            assert!(first.began.is_some() && first.keyframes == [false]);
             for (next, expected) in [(picture, vec![]), (keyframe, vec![]), (picture, vec![true])] {
-                let Answered { began, keyframes } = order(&mut video, &mut poll, next);
-                assert!(began.is_none());
-                assert_eq!(keyframes, expected);
+                let answer = order(&mut video, &mut poll, next);
+                assert!(answer.began.is_none());
+                assert_eq!(answer.keyframes, expected);
             }
             drop(video);
         });
@@ -757,6 +782,38 @@ mod tests {
             assert!(announced() == Some(Source::numbered(1)));
             assert!(announced() == Some(Source::numbered(2)));
             assert!(announced().is_none());
+            drop(video);
+        });
+    }
+
+    /// As when a game has the display wait for its pictures.
+    #[test]
+    fn a_capture_that_goes_on_tells_another_refresh_rate() {
+        let mut poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let (mut video, mut stream) = video();
+        let mut capture = Fake::new(vec![Answer::Picture, Answer::Rate(0), Answer::Picture]);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut next = stream.orders.recv().unwrap();
+                let filled = stream.fill(&mut next, &mut capture, first_began(), due(), &waker);
+                assert_eq!(filled, Ok(Filled::ViewerLeft));
+            });
+            let next = Order {
+                kbps: 7_000,
+                keyframe: false,
+                pointer: true,
+            };
+            let first = order(&mut video, &mut poll, next);
+            assert!(first.began.is_some());
+            assert_eq!(first.refresh_hz, 60);
+            // Even an idle answer carries the change, without announcing the display again.
+            for pictures in [0, 1] {
+                let answer = order(&mut video, &mut poll, next);
+                assert!(answer.began.is_none());
+                assert_eq!(answer.refresh_hz, 0);
+                assert_eq!(answer.keyframes.len(), pictures);
+            }
             drop(video);
         });
     }
@@ -833,8 +890,11 @@ mod tests {
                         .unwrap()
                 };
                 assert!(matches!(next(), Output::Dark(ASLEEP)));
-                assert!(matches!(next(), Output::Began { .. }));
-                assert!(matches!(next(), Output::Pictures(pictures) if pictures[0].keyframe));
+                assert!(matches!(
+                    next(),
+                    Output::Pictures { began: Some(_), refresh_hz: 60, pictures }
+                        if pictures[0].keyframe
+                ));
             }
             drop(video);
         });

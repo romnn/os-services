@@ -410,6 +410,10 @@ int32_t kms_memory_read(void *handle, const uint8_t **pixels) {
   return pull;
 }
 
+int kms_memory_crtc(void *handle, uint32_t *id) {
+  return static_cast<KmsMemory *>(handle)->capture.crtc(id);
+}
+
 // Whether a property of the display's planes changed since the last call.
 int32_t kms_memory_changed(void *handle) {
   return static_cast<KmsMemory *>(handle)->planes.changed();

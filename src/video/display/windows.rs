@@ -118,6 +118,13 @@ impl Display {
         select::windows::refresh_hz(&self.name)
     }
 
+    /// The encoder's frame rate and the fixed refresh rate to show the viewer,
+    /// or zero for the latter when the display has none.
+    pub fn capture_rates(&self, most: u64) -> (u64, u32) {
+        let (fastest, fixed) = select::windows::refresh_rates(&self.name);
+        (super::shown_fps(most, fastest), fixed)
+    }
+
     pub fn origin(&self) -> (i32, i32) {
         self.origin
     }

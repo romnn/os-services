@@ -258,6 +258,94 @@ KmsOpenFailure KmsCapture::open_display(const char *device,
   return KMS_OPENED;
 }
 
+// The property IDs stay with the CRTC. A driver without all three cannot
+// tell us a fixed rate, so there is nothing to watch.
+struct RefreshProperties {
+  uint32_t active, vrr, mode;
+};
+
+extern "C" bool kms_refresh_properties(int fd, uint32_t crtc,
+                                       RefreshProperties *ids) {
+  drmModeObjectProperties *props =
+      drmModeObjectGetProperties(fd, crtc, DRM_MODE_OBJECT_CRTC);
+  if (!props)
+    return false;
+  for (uint32_t p = 0; p < props->count_props; ++p) {
+    drmModePropertyRes *prop = drmModeGetProperty(fd, props->props[p]);
+    if (!prop)
+      continue;
+    if (!strcmp(prop->name, "ACTIVE"))
+      ids->active = prop->prop_id;
+    else if (!strcmp(prop->name, "VRR_ENABLED"))
+      ids->vrr = prop->prop_id;
+    else if (!strcmp(prop->name, "MODE_ID"))
+      ids->mode = prop->prop_id;
+    drmModeFreeProperty(prop);
+    if (ids->active && ids->vrr && ids->mode)
+      break;
+  }
+  drmModeFreeObjectProperties(props);
+  return ids->active && ids->vrr && ids->mode;
+}
+
+// The mode blob can leave vrefresh at zero. Its pixel clock is in kHz.
+static constexpr uint32_t refresh_hz(const drmModeModeInfo &mode) {
+  uint64_t clock = uint64_t{mode.clock} * 1000;
+  uint64_t pixels = uint64_t{mode.htotal} * mode.vtotal;
+  if (mode.flags & DRM_MODE_FLAG_INTERLACE)
+    clock *= 2;
+  if (mode.flags & DRM_MODE_FLAG_DBLSCAN)
+    pixels *= 2;
+  if (mode.vscan > 1)
+    pixels *= mode.vscan;
+  return pixels ? (clock + pixels / 2) / pixels : 0;
+}
+
+// A 59.94 Hz mode with only the timings set.
+static_assert([] {
+  drmModeModeInfo mode = {148352, 1920, 2008, 2052, 2200, 0,
+                          1080, 1084, 1089, 1125, 0, 0, 0, 0, "1920x1080"};
+  if (refresh_hz(mode) != 60)
+    return false;
+  mode.flags = DRM_MODE_FLAG_INTERLACE;
+  if (refresh_hz(mode) != 120)
+    return false;
+  mode.flags = DRM_MODE_FLAG_DBLSCAN;
+  mode.vscan = 3;
+  return refresh_hz(mode) == 10;
+}());
+
+// Take MODE_ID with ACTIVE and VRR_ENABLED. A later read of the CRTC could
+// give the rate of another mode after the display switched to VRR.
+extern "C" uint32_t kms_refresh_hz(int fd, uint32_t crtc,
+                                   const RefreshProperties *ids) {
+  drmModeObjectProperties *props =
+      drmModeObjectGetProperties(fd, crtc, DRM_MODE_OBJECT_CRTC);
+  if (!props)
+    return 0;
+  bool active = false, fixed = false;
+  uint32_t mode = 0;
+  for (uint32_t p = 0; p < props->count_props; ++p) {
+    if (props->props[p] == ids->active)
+      active = props->prop_values[p] != 0;
+    else if (props->props[p] == ids->vrr)
+      fixed = props->prop_values[p] == 0;
+    else if (props->props[p] == ids->mode)
+      mode = props->prop_values[p];
+  }
+  drmModeFreeObjectProperties(props);
+  if (!active || !fixed || !mode)
+    return 0;
+  drmModePropertyBlobRes *blob = drmModeGetPropertyBlob(fd, mode);
+  if (!blob)
+    return 0;
+  drmModeModeInfo info = {};
+  if (blob->length == sizeof(info))
+    memcpy(&info, blob->data, sizeof(info));
+  drmModeFreePropertyBlob(blob);
+  return refresh_hz(info);
+}
+
 KmsOpenFailure KmsCapture::open(const char *device, uint32_t connector_id,
                                 KmsFrame &first) {
   const KmsOpenFailure opened = open_display(device, connector_id);

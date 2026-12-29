@@ -1,6 +1,6 @@
 // What session.py needs to know of the Mac, and to do on it:
 //
-//	mac facts               the size of the screen, and what macOS lets a program do
+//	mac facts               the size and the rate of the screen, and what macOS lets a program do
 //	mac window              shows a window in the middle of the screen that is red and
 //	                        blue in turn, and says what the keyboard and the mouse do;
 //	                        its standard input changes the pointer over it, and
@@ -29,10 +29,15 @@ func say(_ line: String) {
 }
 
 func facts() throws {
-    guard let mode = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { throw Failure(text: "no display is on") }
+    guard let mode = CGDisplayCopyDisplayMode(CGMainDisplayID()), let screen = NSScreen.screens.first else {
+        throw Failure(text: "no display is on")
+    }
+    let isFixed = screen.minimumRefreshInterval == screen.maximumRefreshInterval
     let facts: [String: Any] = [
         "size": "\(mode.pixelWidth)x\(mode.pixelHeight)",
         "scale": Double(mode.pixelWidth) / Double(mode.width),
+        // Zero for a display without a rate of its own.
+        "refresh rate": String(Int(isFixed ? mode.refreshRate.rounded() : 0)),
         "record the screen": CGPreflightScreenCaptureAccess(),
         "use the keyboard and the mouse": CGPreflightPostEventAccess(),
     ]
