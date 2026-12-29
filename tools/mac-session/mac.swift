@@ -168,6 +168,20 @@ func decoder(_ parameters: [Data]) throws -> (CMVideoFormatDescription, VTDecomp
             outputCallback: nil, decompressionSessionOut: &session)
     }
     guard let format, let session else { throw Failure(text: "macOS does not decode the video: \(status)") }
+    // Read the stream's description before the decoder converts the picture to RGB.
+    for (key, expected) in [
+        (kCMFormatDescriptionExtension_ColorPrimaries, kCMFormatDescriptionColorPrimaries_ITU_R_709_2),
+        (kCMFormatDescriptionExtension_TransferFunction, kCMFormatDescriptionTransferFunction_sRGB),
+        (kCMFormatDescriptionExtension_YCbCrMatrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4),
+    ] {
+        let value = CMFormatDescriptionGetExtension(format, extensionKey: key) as? String
+        guard value == (expected as String) else {
+            throw Failure(text: "expected \(key) to be \(expected), got \(value ?? "no value")")
+        }
+    }
+    if CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_FullRangeVideo) as? Bool == true {
+        throw Failure(text: "expected video range, got full range")
+    }
     return (format, session)
 }
 
@@ -215,8 +229,10 @@ func pictures(_ path: String, _ place: Double, _ png: String) throws {
             let color = picture.colorAt(
                 x: Int(Double(picture.pixelsWide) * place), y: Int(Double(picture.pixelsHigh) * place))
             let parts = [color?.redComponent, color?.greenComponent, color?.blueComponent].map { $0 ?? 0 }
-            let strong = zip(["red", "green", "blue"], parts).filter { $0.1 > 0.6 }.map { $0.0 }
-            let name = strong.count == 1 ? strong[0] : "neither"
+            // In Display P3 even pure sRGB red has some green and blue.
+            // Allow for compression while checking that both stay near zero.
+            let strong = zip(["red", "green", "blue"], parts).filter { $0.1 > 0.9 }.map { $0.0 }
+            let name = strong.count == 1 && parts.filter({ $0 < 0.1 }).count == 2 ? strong[0] : "neither"
             say("\(picture.pixelsWide)x\(picture.pixelsHigh) \(name)")
             last = picture
         default: break

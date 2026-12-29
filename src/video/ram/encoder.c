@@ -278,10 +278,15 @@ static ipkvm_encoder *open_encoder(const char *name, int width, int height, int 
   // BT.601 limited range, as the captures convert.
   c->color_range = AVCOL_RANGE_MPEG;
   c->colorspace = AVCOL_SPC_SMPTE170M;
+#ifdef __APPLE__
+  // ScreenCaptureKit applies that matrix to sRGB, which shares its primaries
+  // with BT.709.
+  c->color_primaries = AVCOL_PRI_BT709;
+  c->color_trc = AVCOL_TRC_IEC61966_2_1;
+  c->pix_fmt = AV_PIX_FMT_VIDEOTOOLBOX;
+#else
   c->color_primaries = AVCOL_PRI_SMPTE170M;
   c->color_trc = AVCOL_TRC_SMPTE170M;
-#ifdef __APPLE__
-  c->pix_fmt = AV_PIX_FMT_VIDEOTOOLBOX;
 #endif
   c->profile = named(name, "h264") ? AV_PROFILE_H264_HIGH : AV_PROFILE_HEVC_MAIN;
   if (set_vendor_options(c, name, preferred) < 0)

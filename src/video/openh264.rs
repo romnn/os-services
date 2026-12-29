@@ -5,10 +5,11 @@
 use openh264_sys2::{
     cmInitParaError, source::APILoader, videoFormatI420, videoFrameTypeIDR, ISVCEncoder,
     ISVCEncoderVtbl, SBitrateInfo, SEncParamExt, SEncoderStatistics, SFrameBSInfo, SSourcePicture,
-    CAMERA_VIDEO_REAL_TIME, CM_SMPTE170M, CONSTANT_ID, CP_SMPTE170M, ENCODER_OPTION,
+    CAMERA_VIDEO_REAL_TIME, CM_SMPTE170M, CONSTANT_ID, CP_BT709, CP_SMPTE170M, ENCODER_OPTION,
     ENCODER_OPTION_BITRATE, ENCODER_OPTION_DATAFORMAT, ENCODER_OPTION_FRAME_RATE,
     ENCODER_OPTION_GET_STATISTICS, ENCODER_OPTION_TRACE_LEVEL, LOW_COMPLEXITY, PRO_MAIN,
-    RC_BITRATE_MODE, SM_FIXEDSLCNUM_SLICE, SPATIAL_LAYER_ALL, TRC_SMPTE170M, WELS_LOG_ERROR,
+    RC_BITRATE_MODE, SM_FIXEDSLCNUM_SLICE, SPATIAL_LAYER_ALL, TRC_IEC61966_2_1, TRC_SMPTE170M,
+    WELS_LOG_ERROR,
 };
 use std::{
     ptr, thread,
@@ -170,8 +171,13 @@ impl OpenH264 {
         layer.sSliceArgument.uiSliceNum = threads as u32;
         layer.bVideoSignalTypePresent = true;
         layer.bColorDescriptionPresent = true;
-        layer.uiColorPrimaries = CP_SMPTE170M as u8;
-        layer.uiTransferCharacteristics = TRC_SMPTE170M as u8;
+        let (primaries, transfer) = if cfg!(target_os = "macos") {
+            (CP_BT709, TRC_IEC61966_2_1)
+        } else {
+            (CP_SMPTE170M, TRC_SMPTE170M)
+        };
+        layer.uiColorPrimaries = primaries as u8;
+        layer.uiTransferCharacteristics = transfer as u8;
         layer.uiColorMatrix = CM_SMPTE170M as u8;
         parameters
     }
