@@ -364,6 +364,7 @@ A frame that breaks these rules faults the video service.
 Each picture carries information for the viewer. A KVM passes it on as part of the video.
 
 - **The reach of the mouse.** Linux spreads the KVM's absolute mouse over its whole desktop. When the video shows one of several displays, the sender names the positions of the mouse that reach this display. A viewer spreads its pointer over these positions only.
+- **Who draws the pointer.** A viewer draws its own pointer only while the picture on screen says the capture left it out. A hidden pointer or one on another display stays hidden. Without a message, the viewer leaves the pointer to the sender.
 - **The encode time.** It is the time from the moment that the screen showed the picture to the moment that the sender starts to write the access unit, with waiting, converting and encoding. Where the system does not tell when its screen shows pictures, it starts when the sender starts to read the screen. For a picture that is sent again, it starts when the sender found that the screen still shows it.
 - **The display choice.** On a direct connection a viewer can ask for a display with `guestDisplaySet`. The number of the choice identifies the pictures from the resulting capture, including its first picture.
 
@@ -372,7 +373,7 @@ The fields form an SEI message of the type `user_data_unregistered` (5), directl
 | Offset | Size | Field | Description |
 |---:|---:|---|---|
 | 0 | 16 | `uuid` | `6b1e0f5d-52a7-4c39-9d84-2fc671e83a95` |
-| 16 | 2 | `first_x` | The leftmost position on the display, 0 to 32767. |
+| 16 | 2 | `first_x` | Bits 0 to 14 give the leftmost position on the display, 0 to 32767. Bit 15 (mask `0x80` at byte 16) is set when the capture includes the pointer and clear when it leaves the pointer to the viewer. |
 | 18 | 2 | `last_x` | The rightmost position. It is less than `first_x` when no position reaches the display. |
 | 20 | 2 | `first_y` | The topmost position. |
 | 22 | 2 | `last_y` | The bottommost position. |
@@ -380,7 +381,8 @@ The fields form an SEI message of the type `user_data_unregistered` (5), directl
 | 26 | 2 | `choice_high` | Upper 15 bits of the choice number, on a direct connection only. |
 | 28 | 2 | `choice_low` | Lower 15 bits of the choice number. |
 
-- Each field after `uuid` is big-endian, with bit 15 set. So the message contains no two zero bytes in a row, and needs no emulation prevention.
+- Each field after `uuid` is big-endian. Bit 15 is always set except in `first_x`. Even a zero `first_x` needs no emulation prevention because it follows `0x95` and the next byte is at least `0x80`. Older viewers mask off bit 15 of every field. Older senders and streams through a KVM always set it.
+- On a direct connection, `guestPointerSet` with `{"drawn":true}` asks to draw the pointer in the viewer. With `{"drawn":false}` it asks for the pointer in the picture, for example while a TV shares the video. Pictures already in flight keep their own bit.
 - The message applies to the picture of its access unit only. With the encode time it adds 34 bytes to a picture in H.264 and 35 in H.265. A choice adds four more bytes.
 - A viewer reads as many fields as the payload size of the message says, since later versions can add some at the end. Senders up to version 1.0.0 have none for `encode_time`, and add the message only when not all positions reach the display.
 - The positions are 0 to 32767 on both axes when all of them reach the display, or when the sender does not know which ones do. On Linux, it names others under X11 and Wayland. It does not know them for a rotated display under Wayland.

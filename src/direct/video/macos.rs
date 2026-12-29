@@ -136,7 +136,7 @@ impl Capture for Screen<'_> {
     }
 
     fn draw_pointer(&mut self, drawn: bool) {
-        self.feed.draw_pointer(drawn);
+        self.feed.start(self.shown, drawn);
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
@@ -147,7 +147,7 @@ impl Capture for Screen<'_> {
         }
         let frame = self.feed.last();
         let shown_us = if is_new {
-            frame.and_then(|frame| frame.shown_us)
+            frame.and_then(|(frame, _)| frame.shown_us)
         } else {
             Some(now_us())
         };
@@ -259,12 +259,6 @@ impl System for Mac {
             let _ = sender.send(started.map(|screen| Running(Some(screen))));
         });
         Stream::Starts(started)
-    }
-
-    fn draw_pointer(stream: &mut Stream, drawn: bool) {
-        if let Stream::Runs(Running(Some(screen))) = stream {
-            screen.draw_pointer(drawn);
-        }
     }
 
     fn next(&mut self, stream: &mut Stream, wait: Duration) -> Next<Frame> {

@@ -35,7 +35,7 @@ impl SoftwareCodec {
 
     /// Encodes one frame, or the last one again. That can give no packet, and
     /// does so before the first frame. An error is OpenH264's.
-    pub fn encode(&mut self, nv12: Option<&[u8]>) -> Result<Vec<Packet>, i32> {
+    pub fn encode(&mut self, nv12: Option<&[u8]>, pts_ms: i64) -> Result<Vec<Packet>, i32> {
         let layout = self.layout;
         // An idle desktop sends the same frame again too.
         let new = nv12.filter(|&nv12| nv12 != self.last);
@@ -65,6 +65,7 @@ impl SoftwareCodec {
             .encoder
             .encode(&picture, new.is_none(), keyframe, Instant::now())?;
         let packet = encoded.map(|encoded| Packet {
+            pts_ms,
             data: encoded.data.to_vec(),
         });
         Ok(packet.into_iter().collect())
@@ -115,18 +116,21 @@ mod tests {
             }
         }
         let mut openh264 = OpenH264::new(SIZE, 60, 2_000).unwrap();
-        assert!(software.encode(None).unwrap().is_empty());
+        assert!(software.encode(None, 0).unwrap().is_empty());
         // From the second picture on, OpenH264 divides the work by the time that
         // each part took, so no two streams are the same.
-        let packets = software.encode(Some(&nv12)).unwrap();
+        let packets = software.encode(Some(&nv12), 17).unwrap();
+        assert_eq!(packets[0].pts_ms, 17);
         let expected = openh264.encode(&planes.to_fixed(), false, false, Instant::now());
         let expected = expected.unwrap().unwrap();
         assert!(packets[0].data == expected.data && is_keyframe(&packets[0]));
-        assert!(software.encode(None).unwrap().is_empty());
+        assert!(software.encode(None, 0).unwrap().is_empty());
         software.request_keyframe();
-        assert!(is_keyframe(&software.encode(None).unwrap()[0]));
+        let repeat = software.encode(None, 34).unwrap();
+        assert_eq!(repeat[0].pts_ms, 34);
+        assert!(is_keyframe(&repeat[0]));
         // The pointer moved.
         nv12[0] ^= 1;
-        assert!(!is_keyframe(&software.encode(Some(&nv12)).unwrap()[0]));
+        assert!(!is_keyframe(&software.encode(Some(&nv12), 51).unwrap()[0]));
     }
 }

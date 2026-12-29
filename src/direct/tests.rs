@@ -1478,34 +1478,37 @@ fn a_viewer_learns_how_long_a_picture_took() {
     use crate::protocol::VideoCodec::{H264, H265};
     const HEADS: [&str; 2] = ["0000000106051a", "000000014e01051a"];
     const UUID: &str = "6b1e0f5d52a74c399d842fc671e83a95";
-    // Those of the first display
-    const POSITIONS: &str = "8000bfff8000bfff";
-
     with_service(|service| {
         let mut client = Client::connect(service, &service.knows("laptop"));
         let capture = service.threads.streams.try_recv().unwrap();
         let slices = [&[0, 0, 0, 1, 0x65, 0x88][..], &[0, 0, 0, 1, 0x26, 1, 0xaf]];
         for ((codec, head), slice) in [H264, H265].into_iter().zip(HEADS).zip(slices) {
-            let shown_us = now_us() - 40_000;
-            let picture = video::Picture {
-                data: slice.to_vec(),
-                keyframe: true,
-                captured_us: now_us(),
-                shown_us: Some(shown_us),
-            };
-            let pictures = pictures(Some(began(codec, "office", None)), 60, vec![picture]);
-            capture.output.send(Ok(pictures)).unwrap();
-            client.wait_until(|client| !client.pictures.is_empty());
+            let mut first = Some(began(codec, "office", None));
+            // The order stays the same while pictures from both sides of
+            // a pointer change arrive.
+            for (pointer, positions) in [(true, "8000bfff8000bfff"), (false, "0000bfff8000bfff")] {
+                let shown_us = now_us() - 40_000;
+                let picture = video::Picture {
+                    pointer,
+                    data: slice.to_vec(),
+                    keyframe: true,
+                    captured_us: now_us(),
+                    shown_us: Some(shown_us),
+                };
+                let pictures = pictures(first.take(), 60, vec![picture]);
+                capture.output.send(Ok(pictures)).unwrap();
+                client.wait_until(|client| !client.pictures.is_empty());
 
-            let unit = client.pictures.remove(0);
-            let message = unit.strip_suffix(slice).expect("the picture as it was");
-            let (known, [high, low, 0x80]) = message.split_last_chunk().unwrap() else {
-                panic!("{message:?}");
-            };
-            let known: String = known.iter().map(|byte| format!("{byte:02x}")).collect();
-            assert_eq!(known, format!("{head}{UUID}{POSITIONS}"));
-            let took_us = u64::from(u16::from_be_bytes([*high, *low]) & 0x7fff) * 100;
-            assert!((40_000..=now_us() - shown_us + 100).contains(&took_us));
+                let unit = client.pictures.remove(0);
+                let message = unit.strip_suffix(slice).expect("the picture as it was");
+                let (known, [high, low, 0x80]) = message.split_last_chunk().unwrap() else {
+                    panic!("{message:?}");
+                };
+                let known: String = known.iter().map(|byte| format!("{byte:02x}")).collect();
+                assert_eq!(known, format!("{head}{UUID}{positions}"));
+                let took_us = u64::from(u16::from_be_bytes([*high, *low]) & 0x7fff) * 100;
+                assert!((40_000..=now_us() - shown_us + 100).contains(&took_us));
+            }
         }
     });
 }
@@ -1632,6 +1635,7 @@ fn a_viewer_gets_the_cheapest_encryption_that_it_takes() {
             // It can read the picture too.
             let capture = service.threads.streams.try_recv().unwrap();
             let picture = video::Picture {
+                pointer: true,
                 data: vec![0, 0, 0, 1, 0x65, 0x88],
                 keyframe: true,
                 captured_us: now_us(),
@@ -1898,6 +1902,7 @@ fn the_first_picture_and_those_after_it_answer_the_choice() {
             choose(&mut client, number + 1);
             for first in [Some(began), None] {
                 let picture = video::Picture {
+                    pointer: true,
                     data: slice.to_vec(),
                     keyframe: true,
                     captured_us: now_us(),

@@ -132,7 +132,6 @@ enum { kStillRuns, kBlank, kStopped };
 
 @interface GuestCapture : NSObject
 @property(strong) SCStream *stream;
-@property(strong) SCStreamConfiguration *config;
 @property(strong) GuestCaptureOutput *output;
 @property(strong) dispatch_queue_t queue;
 // Under @synchronized(self): the start finished, or the caller stopped
@@ -182,7 +181,6 @@ static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
                                                       excludingWindows:@[]];
     GuestCapture *capture = [GuestCapture new];
-    capture.config = config;
     capture.output = [[GuestCaptureOutput alloc] initWithRefusal:refusal];
     capture.queue = dispatch_queue_create("ipkvm-os-services.capture", DISPATCH_QUEUE_SERIAL);
     capture.stream = [[SCStream alloc] initWithFilter:filter
@@ -267,21 +265,6 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
         config.queueDepth = 8;
         return start_stream(display, config, SCStreamOutputTypeScreen, shared, error,
                             error_length);
-    }
-}
-
-// Draws the pointer into the frames from now on, or leaves it out. The stream goes
-// on, and the frames that follow soon show it. One that cannot change ends, so that
-// another takes over that begins as it should be.
-void guest_capture_draw_pointer(void *handle, bool drawn) {
-    @autoreleasepool {
-        GuestCapture *capture = (__bridge GuestCapture *)handle;
-        capture.config.showsCursor = drawn;
-        [capture.stream updateConfiguration:capture.config
-                          completionHandler:^(NSError *err) {
-                            if (err == nil) return;
-                            [capture.output stream:capture.stream didStopWithError:err];
-                          }];
     }
 }
 

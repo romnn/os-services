@@ -9,14 +9,10 @@ use crate::protocol::VideoSchedule;
 use crate::session::worker::Worker;
 pub use crate::video::desktop::Image;
 use crate::video::{
-    desktop::{Frame, Pass},
-    display::Display,
-    schedule::Schedule,
-    Captured, Configured, FRAME_INTERVAL,
+    desktop::Pass, display::Display, schedule::Schedule, Captured, Configured, FRAME_INTERVAL,
 };
 use std::{
     error::Error,
-    io,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -115,7 +111,6 @@ impl Source {
     }
 
     pub fn keyframe_requested(&mut self) {
-        self.frames.cursor.invalidate();
         self.frames.keyframe_pending = true;
     }
 
@@ -154,6 +149,7 @@ impl Source {
         let (capture_us, capture_wait) = frames.clock.pass(started);
         let mut job = FrameJob::idle(capture_us, capture_wait);
         let mailbox = worker.frames();
+        let keep = |picture: &Image, _| mailbox.keep(picture);
         let captured = match pass {
             Pass::Fresh {
                 mut frame,
@@ -161,7 +157,7 @@ impl Source {
                 convert,
             } => {
                 let nv12 = frame
-                    .draw(&mut frames.cursor, true, |picture| mailbox.keep(picture))?
+                    .draw(&mut frames.cursor, true, keep)
                     .ok_or("the pointer overlay did not accept a fresh frame")?;
                 job.nv12 = Some(nv12);
                 job.shown_us = Some(shown_us);
@@ -172,12 +168,10 @@ impl Source {
                 Captured::Frame
             }
             Pass::Changed => return Ok(Captured::DisplayChanged),
-            Pass::Unchanged(mut frame) => {
+            Pass::Unchanged(frame) => {
                 frames.clock.check_first_frame(frame.is_some())?;
-                job.nv12 = match &mut frame {
-                    Some(frame) => frames.idle_frame(frame, mailbox)?,
-                    None => None,
-                };
+                let due = frames.keyframe_pending || frames.clock.repeat_due();
+                job.nv12 = frame.and_then(|mut frame| frame.draw(&mut frames.cursor, due, keep));
                 if job.nv12.is_none() {
                     worker.note_idle();
                     if frames.takes_idle {
@@ -203,23 +197,5 @@ impl Frames {
     fn restart(&mut self) {
         self.clock.restart();
         self.cursor.reset();
-    }
-
-    /// A keyframe request or a repeat needs a picture even when Windows
-    /// already drew the pointer or the redraw failed.
-    fn idle_frame(
-        &mut self,
-        frame: &mut Frame,
-        mailbox: &FrameMailbox,
-    ) -> io::Result<Option<Image>> {
-        let repeat = self.clock.repeat_due();
-        if repeat {
-            self.cursor.invalidate();
-        }
-        let drawn = frame.draw(&mut self.cursor, false, |picture| mailbox.keep(picture))?;
-        Ok(match drawn {
-            None if self.keyframe_pending || repeat => Some(mailbox.keep(frame.nv12())),
-            _ => drawn,
-        })
     }
 }

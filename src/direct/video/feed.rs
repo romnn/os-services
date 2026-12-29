@@ -1,6 +1,7 @@
 //! The picture of a Mac's display for as long as one viewer is there. Its stream
 //! outlives the captures: a capture ends when its picture is no longer valid, and
-//! the next one goes on with the same stream, unless the display is another one.
+//! the next one goes on with the same stream, unless the display or the
+//! pointer setting changes.
 
 use super::{Dark, Failure, Target};
 use crate::video::FIRST_FRAME_TIMEOUT;
@@ -47,8 +48,6 @@ pub trait System {
     fn monitor_id(shown: Self::Shown) -> Option<String>;
     /// Starts a stream, which can take its time.
     fn start(&mut self, shown: Self::Shown, pointer: bool) -> Self::Stream;
-    /// Changes whether the running stream includes the pointer.
-    fn draw_pointer(stream: &mut Self::Stream, drawn: bool);
     /// Waits for what the stream has next.
     fn next(&mut self, stream: &mut Self::Stream, wait: Duration) -> Next<Self::Frame>;
 }
@@ -65,19 +64,63 @@ pub enum Next<Frame> {
     Failed(String),
 }
 
+/// A stream of the same display with the opposite pointer setting.
+enum Replacement<T> {
+    None,
+    Starting(T),
+    Retry,
+}
+
 struct Active<S: System> {
     shown: S::Shown,
     stream: S::Stream,
     pointer: bool,
+    replacement: Replacement<S::Stream>,
     /// How long the encoder has to recover at this resolution.
     encode_by: Option<Instant>,
+}
+
+impl<S: System> Active<S> {
+    fn next(&mut self, system: &mut S, wait: Duration) -> Next<S::Frame> {
+        // Starting a stream can take seconds. Keep reading the live one,
+        // but a still desktop won't wake us when the replacement is ready.
+        let deadline = Instant::now() + wait;
+        while let Replacement::Starting(stream) = &mut self.replacement {
+            match system.next(stream, Duration::ZERO) {
+                Next::Frame(frame) => {
+                    std::mem::swap(&mut self.stream, stream);
+                    self.pointer = !self.pointer;
+                    self.replacement = Replacement::None;
+                    return Next::Frame(frame);
+                }
+                Next::Nothing | Next::Blank => {}
+                Next::Ended | Next::Failed(_) => {
+                    self.replacement = Replacement::Retry;
+                    break;
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            // ScreenCaptureKit waits in whole milliseconds.
+            if left.as_millis() == 0 {
+                break;
+            }
+            match system.next(&mut self.stream, left.min(Duration::from_millis(8))) {
+                Next::Nothing => {}
+                next => return next,
+            }
+        }
+        system.next(
+            &mut self.stream,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+    }
 }
 
 pub struct Feed<S: System> {
     pub(super) system: S,
     pub(super) target: Target,
     active: Option<Active<S>>,
-    /// What the display shows.
+    /// The last complete frame of the active stream.
     last: Option<S::Frame>,
     /// A frame can arrive in `first` and wait through several attempts to open
     /// an encoder before `next` hands it out.
@@ -101,14 +144,7 @@ impl<S: System> Feed<S> {
     /// `last` has then.
     pub fn first(&mut self, pointer: bool) -> Result<S::Shown, Failure> {
         let shown = self.follow()?.shown;
-        if self.active.is_none() {
-            self.active = Some(Active {
-                shown,
-                stream: self.system.start(shown, pointer),
-                pointer,
-                encode_by: None,
-            });
-        }
+        self.start(shown, pointer);
         let waited = self.wait(if self.last.is_some() {
             Duration::ZERO
         } else {
@@ -120,8 +156,6 @@ impl<S: System> Feed<S> {
         if still != shown {
             return Err(changed());
         }
-        // A new capture can reuse a stream started with another pointer setting.
-        self.draw_pointer(pointer);
         Ok(shown)
     }
 
@@ -131,13 +165,20 @@ impl<S: System> Feed<S> {
         if self.next_look.is_none_or(|look| now >= look) {
             self.next_look = Some(now + LOOK);
             self.still_shown()?;
+            // Retry a failed start once per display check, not once per frame.
+            if let Some(active) = &mut self.active {
+                if matches!(active.replacement, Replacement::Retry) {
+                    active.replacement =
+                        Replacement::Starting(self.system.start(active.shown, !active.pointer));
+                }
+            }
         }
         self.wait(wait)?;
         Ok(std::mem::take(&mut self.fresh))
     }
 
-    pub fn last(&self) -> Option<&S::Frame> {
-        self.last.as_ref()
+    pub fn last(&self) -> Option<(&S::Frame, bool)> {
+        Some((self.last.as_ref()?, self.active.as_ref()?.pointer))
     }
 
     /// Only consecutive failures at this resolution count against it.
@@ -176,12 +217,20 @@ impl<S: System> Feed<S> {
         }
     }
 
-    pub fn draw_pointer(&mut self, drawn: bool) {
-        if let Some(active) = &mut self.active {
-            if active.pointer != drawn {
-                S::draw_pointer(&mut active.stream, drawn);
-                active.pointer = drawn;
-            }
+    /// ScreenCaptureKit does not say which frame first uses an updated
+    /// configuration. Give each stream one setting for its whole life.
+    pub fn start(&mut self, shown: S::Shown, pointer: bool) {
+        let active = self.active.get_or_insert_with(|| Active {
+            shown,
+            stream: self.system.start(shown, pointer),
+            pointer,
+            replacement: Replacement::None,
+            encode_by: None,
+        });
+        if active.pointer == pointer {
+            active.replacement = Replacement::None;
+        } else if matches!(active.replacement, Replacement::None) {
+            active.replacement = Replacement::Starting(self.system.start(shown, pointer));
         }
     }
 
@@ -217,7 +266,7 @@ impl<S: System> Feed<S> {
             return Err(Failure::Dark(SILENT));
         };
         let shown = active.shown;
-        let next = self.system.next(&mut active.stream, wait);
+        let next = active.next(&mut self.system, wait);
         self.check_refusal()?;
         match next {
             Next::Frame(frame) => {
@@ -282,13 +331,14 @@ mod tests {
         has_alternative: bool,
         /// What the stream gives, and which display there is from then on.
         next: VecDeque<(Next<char>, Result<u32, Dark>)>,
-        starts: Vec<u32>,
+        starts: Vec<(u32, bool)>,
+        waits: Vec<Duration>,
         refusal: Option<String>,
     }
 
     impl System for Script {
         type Shown = u32;
-        type Stream = Vec<bool>;
+        type Stream = ();
         type Frame = char;
 
         fn refusal(&self) -> Option<String> {
@@ -307,15 +357,11 @@ mod tests {
         }
 
         fn start(&mut self, shown: u32, pointer: bool) -> Self::Stream {
-            self.starts.push(shown);
-            vec![pointer]
+            self.starts.push((shown, pointer));
         }
 
-        fn draw_pointer(stream: &mut Self::Stream, drawn: bool) {
-            stream.push(drawn);
-        }
-
-        fn next(&mut self, _stream: &mut Self::Stream, _wait: Duration) -> Next<char> {
+        fn next(&mut self, _stream: &mut Self::Stream, wait: Duration) -> Next<char> {
+            self.waits.push(wait);
             let (next, shown) = self.next.pop_front().unwrap_or((Next::Nothing, self.shown));
             self.shown = shown;
             next
@@ -328,6 +374,7 @@ mod tests {
             has_alternative: false,
             next: next.into(),
             starts: Vec::new(),
+            waits: Vec::new(),
             refusal: None,
         })
     }
@@ -359,7 +406,7 @@ mod tests {
             feed.system.next.push_back((Next::Frame('b'), Ok(3)));
             feed.system.shown = Ok(3);
             assert_eq!(feed.first(true), Ok(3));
-            assert_eq!(feed.last(), Some(&'b'));
+            assert_eq!(feed.last(), Some((&'b', true)));
         }
     }
 
@@ -433,8 +480,8 @@ mod tests {
             .extend([(Next::Ended, Ok(1)), (Next::Frame('b'), Ok(1))]);
         assert_eq!(feed.first(true), dark(SILENT));
         assert_eq!(feed.first(true), Ok(1));
-        assert_eq!(feed.last(), Some(&'b'));
-        assert_eq!(feed.system.starts, [1, 1]);
+        assert_eq!(feed.last(), Some((&'b', true)));
+        assert_eq!(feed.system.starts, [(1, true), (1, true)]);
     }
 
     #[test]
@@ -473,20 +520,96 @@ mod tests {
         assert_eq!(feed.first(true), dark(SILENT));
         feed.system.next.push_back(frame('b'));
         assert_eq!(feed.first(true), Ok(1));
-        assert_eq!(feed.last(), Some(&'b'));
-        assert_eq!(feed.system.starts, [1]);
+        assert_eq!(feed.last(), Some((&'b', true)));
+        assert_eq!(feed.system.starts, [(1, true)]);
     }
 
     #[test]
-    fn a_reused_stream_follows_the_new_pointer_setting() {
+    fn a_pointer_change_waits_for_the_first_frame_of_the_new_stream() {
+        let mut feed = feed(Ok(1), vec![(Next::Frame('a'), Ok(1))]);
+        let now = Instant::now();
+        assert_eq!(feed.first(true), Ok(1));
+        assert_eq!(feed.next(FIRST, now), Ok(true));
+        feed.start(1, false);
+        assert_eq!(feed.next(Duration::ZERO, now), Ok(false));
+        assert_eq!(feed.last(), Some((&'a', true)));
+
+        // The replacement is still starting as the desktop changes.
+        feed.system
+            .next
+            .extend([(Next::Nothing, Ok(1)), (Next::Frame('b'), Ok(1))]);
+        assert_eq!(feed.next(FIRST, now), Ok(true));
+        assert_eq!(feed.last(), Some((&'b', true)));
+
+        feed.system.next.push_back((Next::Frame('c'), Ok(1)));
+        assert_eq!(feed.next(FIRST, now), Ok(true));
+        assert_eq!(feed.last(), Some((&'c', false)));
+
+        // A replacement encoder can also ask to put the pointer back.
+        assert_eq!(feed.first(true), Ok(1));
+        assert_eq!(feed.last(), Some((&'c', false)));
+        feed.system.next.push_back((Next::Frame('d'), Ok(1)));
+        assert_eq!(feed.next(FIRST, now), Ok(true));
+        assert_eq!(feed.last(), Some((&'d', true)));
+        assert_eq!(feed.system.starts, [(1, true), (1, false), (1, true)]);
+    }
+
+    #[test]
+    fn a_still_desktop_does_not_delay_the_new_stream_until_the_next_repeat() {
+        let mut feed = feed(Ok(1), vec![(Next::Frame('a'), Ok(1))]);
+        assert_eq!(feed.first(false), Ok(1));
+        feed.start(1, true);
+        // The replacement has no picture yet. It gets one while the live
+        // stream waits in vain for a change on the desktop.
+        feed.system.next.extend([
+            (Next::Nothing, Ok(1)),
+            (Next::Nothing, Ok(1)),
+            (Next::Frame('b'), Ok(1)),
+        ]);
+        assert_eq!(
+            feed.next(Duration::from_millis(250), Instant::now()),
+            Ok(true)
+        );
+        assert_eq!(feed.last(), Some((&'b', true)));
+        assert_eq!(
+            feed.system.waits[1..],
+            [Duration::ZERO, Duration::from_millis(8), Duration::ZERO]
+        );
+    }
+
+    #[test]
+    fn changing_back_cancels_the_pending_stream() {
         let mut feed = feed(Ok(1), vec![(Next::Frame('a'), Ok(1))]);
         assert_eq!(feed.first(true), Ok(1));
+        feed.start(1, false);
+        // Reopening the encoder keeps the pending start.
         assert_eq!(feed.first(false), Ok(1));
-        feed.draw_pointer(false);
-        feed.draw_pointer(true);
-        assert_eq!(feed.first(true), Ok(1));
-        assert_eq!(feed.system.starts, [1]);
-        assert_eq!(feed.active.unwrap().stream, [true, false, true]);
+        feed.start(1, true);
+        feed.system.next.push_back((Next::Frame('b'), Ok(1)));
+        assert_eq!(feed.next(FIRST, Instant::now()), Ok(true));
+        assert_eq!(feed.last(), Some((&'b', true)));
+        assert_eq!(feed.system.starts, [(1, true), (1, false)]);
+    }
+
+    #[test]
+    fn a_failed_replacement_leaves_the_live_stream_until_the_retry_works() {
+        let mut feed = feed(Ok(1), vec![(Next::Frame('a'), Ok(1))]);
+        let now = Instant::now();
+        assert_eq!(feed.first(false), Ok(1));
+        feed.start(1, true);
+        feed.system.next.extend([
+            (Next::Failed("could not start".into()), Ok(1)),
+            (Next::Frame('b'), Ok(1)),
+        ]);
+        assert_eq!(feed.next(FIRST, now), Ok(true));
+        assert_eq!(feed.last(), Some((&'b', false)));
+        assert_eq!(feed.next(FIRST, now), Ok(false));
+        assert_eq!(feed.system.starts, [(1, false), (1, true)]);
+
+        feed.system.next.push_back((Next::Frame('c'), Ok(1)));
+        assert_eq!(feed.next(FIRST, now + LOOK), Ok(true));
+        assert_eq!(feed.last(), Some((&'c', true)));
+        assert_eq!(feed.system.starts, [(1, false), (1, true), (1, true)]);
     }
 
     /// As when its encoder failed: a still display gives no other frame.
@@ -503,13 +626,13 @@ mod tests {
         // display time would count the whole pause as latency.
         assert_eq!(feed.first(true), Ok(1));
         assert_eq!(feed.next(FIRST, now), Ok(false));
-        assert_eq!(feed.last(), Some(&'a'));
+        assert_eq!(feed.last(), Some((&'a', true)));
 
         feed.system.next.push_back((Next::Frame('b'), Ok(1)));
         assert_eq!(feed.first(true), Ok(1));
         assert_eq!(feed.next(FIRST, now), Ok(true));
-        assert_eq!(feed.last(), Some(&'b'));
-        assert_eq!(feed.system.starts, [1]);
+        assert_eq!(feed.last(), Some((&'b', true)));
+        assert_eq!(feed.system.starts, [(1, true)]);
     }
 
     /// The delegate heard the refusal, but the display changes before the feed
@@ -526,7 +649,7 @@ mod tests {
         assert_eq!(feed.next(FIRST, Instant::now()).as_ref(), Err(&refused));
         assert!(feed.last().is_none() && feed.active.is_none());
         assert_eq!(feed.first(true), Err(refused));
-        assert_eq!(feed.system.starts, [1]);
+        assert_eq!(feed.system.starts, [(1, true)]);
         assert_eq!(feed.system.next.len(), 1);
     }
 
@@ -545,7 +668,7 @@ mod tests {
             feed.system.next.push_back((Next::Frame('c'), Ok(2)));
             assert_eq!(feed.next(FIRST, now), Err(Failure::Fatal(REFUSED.into())));
             assert!(feed.last().is_none() && feed.active.is_none());
-            assert_eq!(feed.system.starts, [1, 2]);
+            assert_eq!(feed.system.starts, [(1, true), (2, true)]);
         }
     }
 

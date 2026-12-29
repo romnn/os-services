@@ -9,7 +9,7 @@ use super::{
 };
 use crate::video::{
     clock::{now_us, us_of},
-    desktop::{self, Bitmap, Duplicator, Grab, Image, Monitor, Pointer, Target},
+    desktop::{self, Bitmap, Cached, Duplicator, Grab, Image, Monitor, Pixels, Pointer, Target},
     display::{Com, Display, Output},
     nv12::{
         pixels::{bgra_to_nv12, Rect, BGRA_BYTES},
@@ -125,6 +125,11 @@ fn created<T: Interface>(call: impl FnOnce(*mut *mut T) -> HRESULT) -> io::Resul
     Com::new(raw).ok_or_else(|| io::Error::other("the call created no interface"))
 }
 
+struct Presentation {
+    shown_us: u64,
+    pointer: Cached,
+}
+
 pub struct Duplication {
     device: Com<ID3D11Device>,
     context: Com<ID3D11DeviceContext>,
@@ -141,11 +146,9 @@ pub struct Duplication {
     bgra_readback: Option<Com<ID3D11Texture2D>>,
     /// When the next frame is due.
     due: Instant,
-    /// A copy of the newest desktop image that came before `due`, when the
-    /// screen showed it, and whether it is still to be delivered.
+    /// A later mouse update cannot change what was in the early image.
     early: Option<Com<ID3D11Texture2D>>,
-    early_shown_us: u64,
-    early_waits: bool,
+    pending: Option<Presentation>,
     opened_us: u64,
     pointer: Pointer,
 }
@@ -205,8 +208,7 @@ impl Duplication {
             bgra_readback: None,
             due: Instant::now(),
             early: None,
-            early_shown_us: 0,
-            early_waits: false,
+            pending: None,
             opened_us: now_us(),
             pointer: Pointer::Unknown,
         })
@@ -218,10 +220,6 @@ impl Duplicator for Duplication {
         self.due = Instant::now();
     }
 
-    fn pointer(&self) -> Pointer {
-        self.pointer
-    }
-
     /// Take the first picture at or after the deadline for the newest input.
     /// On a faster display, keep the last early picture in case no other follows.
     fn grab(
@@ -230,12 +228,12 @@ impl Duplicator for Duplication {
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
         with_pointer: bool,
-        mut accept: impl FnMut(Pointer) -> bool,
+        accept: impl Fn(Pointer) -> Option<Cached>,
     ) -> io::Result<Option<Grab>> {
         let pool = self.pool.clone();
         let deadline = Instant::now() + timeout;
         loop {
-            let until = if self.early_waits {
+            let until = if self.pending.is_some() {
                 deadline.min(self.due + EARLY_GRACE)
             } else {
                 deadline
@@ -253,24 +251,26 @@ impl Duplicator for Duplication {
                 )
             };
             match acquired {
-                DXGI_ERROR_WAIT_TIMEOUT if self.early_waits => {
+                DXGI_ERROR_WAIT_TIMEOUT => {
+                    let Some(presentation) = self.pending.take() else {
+                        return Ok(Some(Grab::Unchanged));
+                    };
                     let early = self.early.clone().expect("an early image waits");
                     return Pool::with_lock(pool.as_deref(), || {
-                        self.deliver(&early, self.early_shown_us, layout, nv12, with_pointer)
+                        self.deliver(&early, presentation, layout, nv12, with_pointer)
                             .map(Some)
                     });
                 }
-                DXGI_ERROR_WAIT_TIMEOUT => return Ok(Some(Grab::Unchanged)),
                 result => check(result)?,
             }
             let resource = Com::new(resource);
             let grab = Pool::with_lock(pool.as_deref(), || {
-                self.take_image(&info, resource, layout, nv12, with_pointer, &mut accept)
+                self.take_image(&info, resource, layout, nv12, with_pointer, &accept)
             });
             // SAFETY: Each successful acquisition needs one release, even on error.
             unsafe { self.duplication.ReleaseFrame() };
             let grab = grab?;
-            if !self.early_waits {
+            if self.pending.is_none() {
                 return Ok(grab);
             }
         }
@@ -287,7 +287,7 @@ impl Duplication {
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
         with_pointer: bool,
-        accept: &mut impl FnMut(Pointer) -> bool,
+        accept: &impl Fn(Pointer) -> Option<Cached>,
     ) -> io::Result<Option<Grab>> {
         // SAFETY: DXGI initialized both timestamps. Only a mouse update
         // supplies a new visibility report for this output.
@@ -311,22 +311,25 @@ impl Duplication {
         } else {
             return Ok(Some(Grab::Unchanged));
         };
-        if !accept(self.pointer) {
-            self.early_waits = false;
+        self.pending = None;
+        let Some(pointer) = accept(self.pointer) else {
             return Ok(None);
-        }
+        };
         // The first image can be of a screen that has stood still for long, and
         // counts from the start.
-        let shown_us = us_of(presented).max(self.opened_us);
+        let presentation = Presentation {
+            shown_us: us_of(presented).max(self.opened_us),
+            pointer,
+        };
         let texture: Com<ID3D11Texture2D> = resource
             .and_then(|resource| resource.cast())
             .ok_or_else(|| io::Error::other("the desktop frame is not a texture"))?;
         if Instant::now() < self.due {
             self.keep_early(&texture)?;
-            self.early_shown_us = shown_us;
+            self.pending = Some(presentation);
             return Ok(None);
         }
-        self.deliver(&texture, shown_us, layout, nv12, with_pointer)
+        self.deliver(&texture, presentation, layout, nv12, with_pointer)
             .map(Some)
     }
 
@@ -365,7 +368,6 @@ impl Duplication {
                 texture.as_ptr() as *mut ID3D11Resource,
             );
         }
-        self.early_waits = true;
         Ok(())
     }
 
@@ -373,22 +375,29 @@ impl Duplication {
     fn deliver(
         &mut self,
         texture: &Com<ID3D11Texture2D>,
-        shown_us: u64,
+        presentation: Presentation,
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
         with_pointer: bool,
     ) -> io::Result<Grab> {
-        self.early_waits = false;
         let desc = describe(texture);
         if (desc.Width, desc.Height) != self.source {
             return Ok(Grab::Resized);
         }
         let started = Instant::now();
         self.due = (self.due + FRAME_STEP).clamp(started, started + FRAME_SPACING);
-        let picture = self.convert(texture, &desc, layout, nv12, with_pointer)?;
+        let draw = with_pointer && presentation.pointer == Cached::Clean;
+        let nv12 = self.convert(texture, &desc, layout, nv12, draw)?;
+        let pointer = match &nv12 {
+            Image::Texture(_) => Cached::Fixed(with_pointer),
+            Image::Memory(_) => presentation.pointer,
+        };
         Ok(Grab::Frame {
-            nv12: picture,
-            shown_us,
+            pixels: Pixels {
+                nv12,
+                dxgi: Some(pointer),
+            },
+            shown_us: presentation.shown_us,
             convert: started.elapsed(),
         })
     }
@@ -399,19 +408,12 @@ impl Duplication {
         desc: &D3D11_TEXTURE2D_DESC,
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
-        with_pointer: bool,
+        draw_pointer: bool,
     ) -> io::Result<Image> {
         if let (Some(converter), Some(pool), Some(direct)) =
             (&self.converter, &self.pool, &mut self.direct)
         {
-            match direct.convert(
-                converter,
-                pool,
-                &self.device,
-                texture,
-                layout,
-                with_pointer && self.pointer != Pointer::InFrame,
-            ) {
+            match direct.convert(converter, pool, &self.device, texture, layout, draw_pointer) {
                 Ok(Some(frame)) => return Ok(Image::Texture(Arc::new(frame))),
                 // GDI needs the background only while this pointer is visible.
                 Ok(None) => {}
@@ -759,7 +761,7 @@ impl Direct {
         if !matches!(self.icon, Some((_, Icon::Invert))) {
             return false;
         }
-        let Some((shape, rect)) = self.cursor.pointer(layout, self.origin) else {
+        let Ok(Some((shape, rect))) = self.cursor.pointer(layout, self.origin) else {
             return false;
         };
         matches!(self.icon(converter, device, shape, rect), Ok(Icon::Invert))
@@ -777,16 +779,19 @@ impl Direct {
         let pointer = if draw_pointer {
             self.cursor.pointer(layout, self.origin)
         } else {
-            None
+            Ok(None)
         };
         let overlay = match pointer {
-            Some((shape, rect)) => {
-                let Icon::Blend(view) = self.icon(converter, device, shape, rect)? else {
+            // A stale handle, like an inverted icon, needs a clean background
+            // for the compositor to try drawing in memory.
+            Err(_) => return Ok(None),
+            Ok(Some((shape, rect))) => {
+                let Ok(Icon::Blend(view)) = self.icon(converter, device, shape, rect) else {
                     return Ok(None);
                 };
                 Some((view, rect))
             }
-            None => {
+            Ok(None) => {
                 self.icon = None;
                 None
             }
@@ -1157,7 +1162,10 @@ impl Bitmap for Gdi {
         nv12.resize(layout.buffer_len(), 0);
         bgra_to_nv12(&self.last, stride, nv12, layout, Rect::whole(layout));
         Ok(Grab::Frame {
-            nv12: Image::Memory(mem::take(nv12)),
+            pixels: Pixels {
+                nv12: Image::Memory(mem::take(nv12)),
+                dxgi: None,
+            },
             shown_us,
             convert: converted.elapsed(),
         })

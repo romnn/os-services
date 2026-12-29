@@ -31,7 +31,7 @@ struct CursorState {
     handle: HCURSOR,
     x: i32,
     y: i32,
-    shape: Option<CursorShape>,
+    shown: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -234,9 +234,6 @@ fn is_shown(info: &CURSORINFO) -> bool {
 
 pub struct CursorCompositor {
     cursor: Cursor,
-    /// A fresh frame has been seen since the last reset, so an idle pass has
-    /// a background to draw on.
-    has_background: bool,
     last_state: Option<CursorState>,
     saved: SavedRegion,
     /// A draw failure is logged once per run of failures.
@@ -247,7 +244,6 @@ impl CursorCompositor {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             cursor: Cursor::new()?,
-            has_background: false,
             last_state: None,
             saved: SavedRegion::default(),
             draw_error_logged: false,
@@ -255,60 +251,59 @@ impl CursorCompositor {
     }
 
     /// Draws the pointer into `frame`, hands the frame to `callback`, and
-    /// restores it. An idle pass, one that is not `fresh`, draws only when
-    /// the pointer changed and returns None otherwise.
+    /// restores it. The callback gets false only if drawing failed. A hidden
+    /// pointer or one outside the picture stays hidden.
+    /// Between due pictures only a pointer change needs a redraw.
     pub fn draw<R>(
         &mut self,
-        fresh: bool,
+        due: bool,
         layout: Nv12Layout,
         origin: (i32, i32),
         frame: &mut Image,
-        callback: impl FnOnce(&Image) -> R,
-    ) -> io::Result<Option<R>> {
-        let Image::Memory(bytes) = frame else {
-            // The video processor already drew this pointer.
-            return Ok(fresh.then(|| callback(frame)));
-        };
-        if fresh {
-            self.has_background = true;
-        } else if !self.has_background {
-            return Ok(None);
-        }
-        let state = self.cursor.state(origin, layout.height)?;
-        if !fresh && self.last_state == Some(state) {
-            return Ok(None);
-        }
-        self.last_state = Some(state);
-        // Pointer handles owned by other processes can become invalid between
-        // the state read and the draw. A failed draw skips the pointer for
-        // this frame and never fails the capture.
-        match self.overlay(state, &layout, bytes) {
-            Ok(()) => self.draw_error_logged = false,
-            Err(error) => {
-                self.last_state = None;
-                if !self.draw_error_logged {
-                    self.draw_error_logged = true;
-                    eprintln!("cursor overlay skipped: {error}");
-                }
-                if !fresh {
-                    return Ok(None);
-                }
-            }
-        }
-        let result = callback(frame);
-        if let Image::Memory(bytes) = frame {
-            self.saved.restore(bytes, &layout);
-        }
-        Ok(Some(result))
+        callback: impl FnOnce(&Image, bool) -> R,
+    ) -> Option<R> {
+        self.draw_state(Cursor::state(origin), due, layout, frame, callback)
     }
 
-    /// The next idle pass redraws the pointer even if it has not moved.
-    pub fn invalidate(&mut self) {
-        self.last_state = None;
+    fn draw_state<R>(
+        &mut self,
+        state: CursorState,
+        due: bool,
+        layout: Nv12Layout,
+        frame: &mut Image,
+        callback: impl FnOnce(&Image, bool) -> R,
+    ) -> Option<R> {
+        if !due && self.last_state == Some(state) {
+            return None;
+        }
+        let Image::Memory(bytes) = frame else {
+            unreachable!("textures already have their overlay");
+        };
+        // Another process can free its pointer handle between the lookup
+        // and the draw. Send clean pixels once to erase the old pointer
+        // and retry on the next pass.
+        match self.overlay(state, &layout, bytes) {
+            Ok(()) => {
+                self.draw_error_logged = false;
+                self.last_state = Some(state);
+                let result = callback(frame, true);
+                if let Image::Memory(bytes) = frame {
+                    self.saved.restore(bytes, &layout);
+                }
+                Some(result)
+            }
+            Err(err) => {
+                let erase = self.last_state.take().is_some();
+                if !self.draw_error_logged {
+                    self.draw_error_logged = true;
+                    eprintln!("cursor overlay skipped: {err}");
+                }
+                (due || erase).then(|| callback(frame, false))
+            }
+        }
     }
 
     pub fn reset(&mut self) {
-        self.has_background = false;
         self.last_state = None;
         self.cursor.shape = None;
         self.saved.clear();
@@ -323,17 +318,22 @@ impl CursorCompositor {
         frame: &mut [u8],
     ) -> io::Result<()> {
         self.saved.clear();
-        let Some(shape) = state.shape else {
-            return Ok(());
-        };
-        let (x, y) = (state.x - shape.hotspot_x, state.y - shape.hotspot_y);
-        let Some(rect) = Rect::clipped(x, y, shape.width, shape.height, layout) else {
+        let Some(Placement {
+            shape,
+            bounds,
+            clipped: rect,
+        }) = self.cursor.place(state, layout)?
+        else {
             return Ok(());
         };
         let surface = &mut self.cursor.surface;
         surface.resize(rect.width, rect.height)?;
         pixels::nv12_to_bgra(frame, layout, rect, surface.pixels());
-        surface.draw_icon(x - rect.left as i32, y - rect.top as i32, shape)?;
+        surface.draw_icon(
+            bounds.left - rect.left as i32,
+            bounds.top - rect.top as i32,
+            shape,
+        )?;
         self.saved.save(frame, layout, rect);
         // SAFETY: Finish drawing into this thread's bitmap before reading it.
         unsafe { GdiFlush() };
@@ -341,6 +341,12 @@ impl CursorCompositor {
         pixels::bgra_to_nv12(surface.pixels(), stride, frame, layout, rect);
         Ok(())
     }
+}
+
+struct Placement {
+    shape: CursorShape,
+    bounds: RECT,
+    clipped: Rect,
 }
 
 pub(super) struct Cursor {
@@ -360,21 +366,36 @@ impl Cursor {
         &mut self,
         layout: &Nv12Layout,
         origin: (i32, i32),
-    ) -> Option<(CursorShape, RECT)> {
-        let state = self.state(origin, layout.height).ok()?;
-        let shape = state.shape?;
+    ) -> io::Result<Option<(CursorShape, RECT)>> {
+        Ok(self
+            .place(Self::state(origin), layout)?
+            .map(|pointer| (pointer.shape, pointer.bounds)))
+    }
+
+    /// The video processor takes the whole icon. In memory we save and
+    /// restore only the part on this display, rounded to whole chroma samples.
+    fn place(&mut self, state: CursorState, layout: &Nv12Layout) -> io::Result<Option<Placement>> {
+        if !state.shown {
+            return Ok(None);
+        }
+        let shape = self
+            .cursor_shape(state.handle)?
+            .for_frame_height(layout.height);
         let left = state.x - shape.hotspot_x;
         let top = state.y - shape.hotspot_y;
-        Rect::clipped(left, top, shape.width, shape.height, layout)?;
-        Some((
-            shape,
-            RECT {
-                left,
-                top,
-                right: left + shape.width,
-                bottom: top + shape.height,
-            },
-        ))
+        let bounds = RECT {
+            left,
+            top,
+            right: left + shape.width,
+            bottom: top + shape.height,
+        };
+        Ok(
+            Rect::clipped(left, top, shape.width, shape.height, layout).map(|clipped| Placement {
+                shape,
+                bounds,
+                clipped,
+            }),
+        )
     }
 
     /// An inverted pointer needs the pixels beneath it. Only a pointer
@@ -384,30 +405,24 @@ impl Cursor {
         Ok(pixels::pointer_bgra(drawn.on_black, drawn.on_white))
     }
 
-    fn state(&mut self, origin: (i32, i32), frame_height: usize) -> io::Result<CursorState> {
+    fn state(origin: (i32, i32)) -> CursorState {
         // The secure desktop hides the pointer from this session.
         let Ok(info) = cursor_info() else {
-            return Ok(CursorState {
+            return CursorState {
                 handle: ptr::null_mut(),
                 x: 0,
                 y: 0,
-                shape: None,
-            });
+                shown: false,
+            };
         };
-        // A hidden pointer keeps its handle and position in the state, so an
-        // idle pass still sends a frame when it moves. A fullscreen game's
-        // hardware pointer cannot be read from another process; the game
-        // draws that pointer into the frame itself.
-        let shape = is_shown(&info)
-            .then(|| self.cursor_shape(info.hCursor).ok())
-            .flatten()
-            .map(|shape| shape.for_frame_height(frame_height));
-        Ok(CursorState {
+        // A hidden pointer keeps its handle and position so an idle pass still
+        // sends a frame when it moves. A game can draw its own into the frame.
+        CursorState {
             handle: info.hCursor,
             x: info.ptScreenPos.x - origin.0,
             y: info.ptScreenPos.y - origin.1,
-            shape: shape.filter(|shape| shape.width > 0 && shape.height > 0),
-        })
+            shown: is_shown(&info),
+        }
     }
 
     fn cursor_shape(&mut self, handle: HCURSOR) -> io::Result<CursorShape> {
@@ -497,6 +512,66 @@ mod tests {
         let cursor = shape(32).for_frame_height(2160);
         assert_eq!((cursor.width, cursor.height), (64, 64));
         assert_eq!((cursor.hotspot_x, cursor.hotspot_y), (8, 16));
+    }
+
+    #[test]
+    fn only_a_failed_overlay_leaves_the_pointer_to_the_viewer() {
+        let mut cursor = CursorCompositor::new().unwrap();
+        let layout = Nv12Layout::packed((64, 64));
+        let mut pixels = Image::Memory(vec![128; layout.buffer_len()]);
+        let hidden = CursorState {
+            handle: ptr::null_mut(),
+            x: 16,
+            y: 16,
+            shown: false,
+        };
+        // The shape is cached but its handle is no longer valid for DrawIconEx.
+        cursor.cursor.shape = Some(shape(32));
+        let invalid = CursorState {
+            shown: true,
+            ..hidden
+        };
+        let mut draw =
+            |state, due| cursor.draw_state(state, due, layout, &mut pixels, |_, pointer| pointer);
+        assert_eq!(draw(hidden, true), Some(true));
+        assert_eq!(draw(CursorState { x: -64, ..invalid }, true), Some(true));
+        assert_eq!(draw(invalid, true), Some(false));
+        assert_eq!(draw(invalid, false), None);
+        assert_eq!(draw(invalid, true), Some(false));
+        assert_eq!(draw(hidden, false), Some(true));
+    }
+
+    #[test]
+    fn a_failed_idle_redraw_erases_the_old_pointer_once() {
+        use winapi::um::winuser::{LoadCursorW, IDC_ARROW};
+        let mut cursor = CursorCompositor::new().unwrap();
+        let layout = Nv12Layout::packed((64, 64));
+        let mut pixels = Image::Memory(vec![128; layout.buffer_len()]);
+        let arrow = CursorState {
+            // SAFETY: Windows supplies the standard arrow.
+            handle: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
+            x: 16,
+            y: 16,
+            shown: true,
+        };
+        let missing = CursorState {
+            handle: ptr::null_mut(),
+            x: 32,
+            ..arrow
+        };
+        let mut draw = |state, due| {
+            cursor.draw_state(state, due, layout, &mut pixels, |frame, pointer| {
+                let Image::Memory(frame) = frame else {
+                    panic!("expected pixels in memory")
+                };
+                assert_eq!(frame.iter().any(|&byte| byte != 128), pointer);
+                pointer
+            })
+        };
+        assert_eq!(draw(arrow, true), Some(true));
+        assert_eq!(draw(missing, false), Some(false));
+        assert_eq!(draw(missing, false), None);
+        assert_eq!(draw(arrow, false), Some(true));
     }
 
     /// The arrow and the text pointer that every Windows has.

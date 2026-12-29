@@ -12,7 +12,7 @@ use crate::direct::{
 use crate::protocol::VideoCodec;
 use crate::video::{
     clock::now_us,
-    desktop::{Image, Monitor, Pass, Target},
+    desktop::{Monitor, Pass, Target},
     display::Display,
     ram::{cursor::CursorCompositor, dxgi::Desktop},
     stream::capture_size,
@@ -222,15 +222,9 @@ impl Capture for Screen {
         let from_pixels = fresh || self.redraw || (still_due && !self.encoder.keeps_picture());
         // A move alone needs a picture only when we draw the pointer.
         let encoder = &mut self.encoder;
-        let mut encode =
-            |picture: &Image| encoder.encode(Some(picture), Some(shown_us), keyframe, pictures);
-        let drawn = if self.draws_pointer {
-            frame
-                .draw(&mut self.cursor, from_pixels, encode)
-                .map_err(failed)?
-        } else {
-            from_pixels.then(|| encode(frame.nv12()))
-        };
+        let drawn = frame.draw(&mut self.cursor, from_pixels, |picture, pointer| {
+            encoder.encode(Some((picture, pointer)), Some(shown_us), keyframe, pictures)
+        });
         let mut encoded = drawn.transpose()?.is_some();
         self.redraw = false;
         if !encoded && still_due {
