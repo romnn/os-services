@@ -788,8 +788,13 @@ mod tests {
             Answer::Idle,
             Answer::OldPicture,
             Answer::Picture,
-            // The encoder rejected the new rate after accepting the request.
-            Answer::Failed,
+            // The encoder rejected the new rate after accepting the request. A
+            // Mac's feed never calls that fatal while the display can come back.
+            if cfg!(target_os = "macos") {
+                Answer::Ended
+            } else {
+                Answer::Failed
+            },
         ]);
         let mut second = Fake::new(vec![Answer::Picture]);
 
