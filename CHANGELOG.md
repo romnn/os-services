@@ -23,6 +23,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 - **On a Mac, a picture goes to the encoder without a copy,** so it is sent a little sooner and leaves more of the processor to your programs.
 - **On Linux, sending a picture to a viewer takes less work** when the kernel can send several packets at once, even through a tunnel. If it refuses a group of packets, the service sends those packets one by one and tries again with the next group.
 - **On a Mac, Caps Lock is what the Mac has when a viewer connects** directly, and not always off.
+- **Breaking:** Sound moves to a directly connected viewer newer than 1.0.0 while it plays this computer's audio, even when muted. The speakers come back if playback stops or capture fails. After four seconds without contact or a closed control channel, they stay on until the viewer confirms playback again. This works on macOS 15 or newer with permission to record system audio, and on Linux with PipeWire and WirePlumber 0.5 or newer. After a stall, the Mac skips ahead to the newest sound. On Linux, a filter on another output no longer prevents the switch. Apps pinned to an output bypass the viewer and apps that forbid reconnection may need playback restarted. Elsewhere the speakers stay on. To keep them on everywhere, set `keep-speakers-on = true` in [the settings](https://romnn.github.io/jetkvm-desktop-rs/docs/settings/os-services/).
 
 ## 1.0.0
 

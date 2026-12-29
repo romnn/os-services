@@ -174,8 +174,8 @@ fn archive(dist: &Path, extension: &str, folder: &Path, files: &[&str]) -> Resul
     )
 }
 
-/// The bundle runs as a background agent, carries the configured
-/// identifier and contains the notices.
+/// The bundle runs as a background agent, can ask for the sound, carries the
+/// configured identifier and contains the notices.
 fn check_app(app: &Path) -> Result {
     if !app.join("Contents/Resources").join(NOTICES).exists() {
         return Err(format!("the app bundle lacks Contents/Resources/{NOTICES}"));
@@ -192,6 +192,8 @@ fn check_app(app: &Path) -> Result {
     if read("LSUIElement")? != "true" {
         return Err("the app bundle must run without a Dock icon (LSUIElement)".into());
     }
+    // Without a text, macOS asks nobody for this permission.
+    read("NSAudioCaptureUsageDescription")?;
     let config: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(root().join("tauri.conf.json")).map_err(|error| error.to_string())?,
     )

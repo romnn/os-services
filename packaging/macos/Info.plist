@@ -4,5 +4,7 @@
 <dict>
     <key>LSUIElement</key>
     <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>So that a connected viewer hears this Mac while its speakers are silent.</string>
 </dict>
 </plist>

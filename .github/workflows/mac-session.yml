@@ -76,6 +76,14 @@ jobs:
           cp ../tools/mac-session/watch.rs crates/jetkvm-desktop-client/examples/
           cargo +stable build --locked --package jetkvm-desktop-client --examples
 
+      # It hands programs what plays on it. The sound without it is not tested, and
+      # the results say so.
+      - name: Install an output that can be recorded
+        continue-on-error: true
+        run: |
+          brew install sox switchaudio-osx
+          brew install --cask blackhole-2ch
+          sudo killall coreaudiod
       - name: Run the sessions
         env:
           # The clipboard programs of macOS take a text for this encoding.

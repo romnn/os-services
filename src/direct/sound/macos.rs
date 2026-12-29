@@ -1,39 +1,89 @@
-//! Captures what the Mac plays, through ScreenCaptureKit, from macOS 13 on. It
-//! needs the same permission as the picture. The stream is one of its own, so
+//! Captures what the Mac plays. From macOS 15 on, a tap of Core Audio does that, and
+//! keeps the sound from the speakers meanwhile. It needs a permission of its own.
+//! Without that, and from macOS 13 on, ScreenCaptureKit does it with the permission
+//! for the picture, and the speakers go on playing. Its stream is one of its own, so
 //! the sound goes on while the capture of the picture is opened again.
 
 use crate::{
     direct::permissions,
-    macos::screen_capture::{Refusal, SoundCapture},
+    macos::{
+        screen_capture::{Refusal, SoundCapture},
+        sound_tap::SoundTap,
+    },
 };
 use std::{error::Error, time::Duration};
 
 /// The longest that a read waits for sound.
-const PATIENCE: Duration = Duration::from_millis(500);
+const PATIENCE: Duration = Duration::from_millis(100);
 
 /// Whether this macOS lets a program capture the sound.
 pub fn is_available() -> bool {
     SoundCapture::is_available()
 }
 
-/// A stream of what all programs play.
-pub struct Capture(SoundCapture);
+/// What all programs play.
+pub enum Capture {
+    /// The speakers are silent.
+    Tap(SoundTap),
+    /// They go on playing.
+    Stream(SoundCapture),
+}
 
 impl Capture {
-    pub fn open(refusal: &Refusal) -> Result<Self, Box<dyn Error>> {
-        permissions::screen()?;
-        Ok(Self(SoundCapture::start(refusal)?))
+    /// With `silent`, the speakers are silent from here on, or this is an error and
+    /// they play.
+    pub fn open(
+        silent: bool,
+        wanted: &dyn Fn() -> bool,
+        refusal: &Refusal,
+    ) -> Result<Self, Box<dyn Error>> {
+        for_the_user()?;
+        if !silent {
+            permissions::screen()?;
+            return Ok(Self::Stream(SoundCapture::start(refusal)?));
+        }
+        if !SoundTap::is_available() {
+            return Err("only macOS from 15 on can silence them".into());
+        }
+        if !SoundTap::is_permitted() {
+            return Err("macOS does not let this program record the sound".into());
+        }
+        if !wanted() {
+            return Err("the viewer stopped playing".into());
+        }
+        let tap = SoundTap::start()?;
+        for_the_user()?;
+        Ok(Self::Tap(tap))
     }
 
     /// What plays the sound.
     pub fn output(&self) -> &'static str {
-        "the Mac"
+        match self {
+            Self::Tap(_) => "the Mac, whose speakers are silent",
+            Self::Stream(_) => "the Mac",
+        }
     }
 
     /// Waits for the next buffer of sound, and appends it to `samples`. False
-    /// when none came for a while.
+    /// on a timeout or when the tap skipped old sound.
     pub fn read(&mut self, samples: &mut Vec<f32>) -> Result<bool, Box<dyn Error>> {
-        Ok(self.0.next(PATIENCE, samples)?)
+        let came = match self {
+            Self::Tap(tap) => tap.next(PATIENCE, samples)?,
+            Self::Stream(stream) => stream.next(PATIENCE, samples)?,
+        };
+        // A switch during a read discards this buffer and the queued ones
+        // with the capture, whichever way we recorded them.
+        for_the_user()?;
+        Ok(came)
+    }
+}
+
+/// An error while another user is at the screen, whose sound it would be.
+fn for_the_user() -> Result<(), &'static str> {
+    if SoundTap::is_the_users() {
+        Ok(())
+    } else {
+        Err("another user is at the screen")
     }
 }
 
@@ -76,7 +126,7 @@ mod tests {
     #[test]
     #[ignore = "plays a sound on this Mac, and needs the permission to record its screen"]
     fn hears_what_another_program_plays() {
-        let mut capture = Capture::open(&Refusal::default()).unwrap();
+        let mut capture = Capture::open(false, &|| true, &Refusal::default()).unwrap();
         listen(&mut capture, "silence", Duration::from_secs(2));
         let mut player = Command::new("afplay")
             .arg("/System/Library/Sounds/Submarine.aiff")

@@ -416,7 +416,7 @@ impl<'a> Viewer<'a> {
             }
             self.order_picture();
             let mut wait = due.saturating_duration_since(Instant::now());
-            wait = wait.min(self.shells_due_in()).min(self.watch_silence());
+            wait = wait.min(self.shells_due_in()).min(self.silence_due_in());
             // The system's wait for the sockets rounds up to a millisecond,
             // in which a fast connection sends ten packets.
             if more_packets {
@@ -431,6 +431,7 @@ impl<'a> Viewer<'a> {
                 }
                 _ => {}
             }
+            self.watch_silence();
             // An event comes once for all that waits, so each source is read
             // until it is empty.
             more_packets = self.read_packets()?;
@@ -512,8 +513,13 @@ impl<'a> Viewer<'a> {
                 self.bandwidth = estimate;
             }
             Event::ChannelOpen(id, label) if label == "rpc" => {
+                self.set_played(false);
                 self.calls = Some(id);
                 self.report_state();
+            }
+            Event::ChannelClose(id) if self.calls == Some(id) => {
+                self.calls = None;
+                self.set_played(false);
             }
             Event::ChannelOpen(id, label) if label == "hidrpc" => self.hid = Some(id),
             Event::ChannelClose(id) if self.hid == Some(id) => {
@@ -562,7 +568,7 @@ impl<'a> Viewer<'a> {
             clipboard,
             files,
             shells: Shells::new(self.threads.terminal, self.threads.waker.clone()),
-            sound: self.start_sound()?,
+            sound: self.start_sound(),
             microphone: microphones.and_then(Microphones::open),
         };
         Ok(())
@@ -591,17 +597,15 @@ impl<'a> Viewer<'a> {
         Ok(Some(pictures))
     }
 
-    fn start_sound(&mut self) -> Result<Option<(Pt, Sound)>, Box<dyn Error>> {
-        let payload = self.payload(self.sound_track, Codec::Opus);
-        let (Some(payload), Some(sounds)) = (payload, &self.threads.sounds) else {
-            return Ok(None);
-        };
+    /// None for a viewer without a track for it that takes Opus.
+    fn start_sound(&mut self) -> Option<(Pt, Sound)> {
+        let payload = self.payload(self.sound_track, Codec::Opus)?;
         let (packets, session) = Sound::new(
             #[cfg(target_os = "macos")]
             self.refusal.clone(),
         );
-        sounds.sessions.send(session)?;
-        Ok(Some((payload, packets)))
+        self.threads.sounds.as_ref()?.sessions.send(session).ok()?;
+        Some((payload, packets))
     }
 
     /// How the viewer wants pictures of this codec marked, if it takes them.
@@ -683,19 +687,31 @@ impl<'a> Viewer<'a> {
         Ok(())
     }
 
-    /// Releases what the viewer holds once nothing came from it for too long.
-    /// Returns how long the next look can wait.
-    fn watch_silence(&mut self) -> Duration {
-        let Some(heard) = self.heard else {
-            return SILENCE;
-        };
-        let left = SILENCE.saturating_sub(heard.elapsed());
-        if left.is_zero() {
+    /// A packet that wakes us after the deadline cannot renew what the
+    /// viewer held before the interruption.
+    fn watch_silence(&mut self) {
+        if self.silence_due_in().is_zero() {
             self.heard = None;
             self.release_input();
-            return SILENCE;
+            self.set_played(false);
         }
-        left
+    }
+
+    fn silence_due_in(&self) -> Duration {
+        self.heard
+            .map_or(SILENCE, |heard| SILENCE.saturating_sub(heard.elapsed()))
+    }
+
+    /// Only a fresh request on the current channel can silence the speakers.
+    /// A muted viewer still plays the sound.
+    fn set_played(&self, played: bool) {
+        if let Phase::Showing {
+            sound: Some((_, sound)),
+            ..
+        } = &self.phase
+        {
+            sound.set_played(played);
+        }
     }
 
     fn release_input(&self) {
@@ -715,11 +731,7 @@ impl<'a> Viewer<'a> {
             // A KVM is also a sound card of the computer it is plugged into,
             // which the viewer must not play on. This service is not.
             ("getUsbConfig", _) => Ok(Value::Null),
-            ("getAudioConfig", _) => {
-                let sounds = self.threads.sounds.as_ref();
-                let enabled = sounds.is_some_and(|sounds| (sounds.is_available)());
-                Ok(json!({"enabled": enabled}))
-            }
+            ("getAudioConfig", _) => Ok(self.audio_config()),
             (
                 "getMicrophoneState",
                 Phase::Showing {
@@ -744,6 +756,13 @@ impl<'a> Viewer<'a> {
                 None => Err(INVALID_PARAMS),
             },
             ("guestPointerSet", _) => self.set_pointer(&call["params"]),
+            ("guestSoundSet", _) => match call["params"]["played"].as_bool() {
+                Some(played) => {
+                    self.set_played(played);
+                    Ok(Value::Null)
+                }
+                None => Err(INVALID_PARAMS),
+            },
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
                 clipboard.get(id.clone());
                 return None;
@@ -779,6 +798,12 @@ impl<'a> Viewer<'a> {
 
     fn takes_input(&self) -> bool {
         self.dark.is_none_or(|dark| dark.takes_input)
+    }
+
+    fn audio_config(&self) -> Value {
+        let sounds = self.threads.sounds.as_ref();
+        let enabled = sounds.is_some_and(|sounds| (sounds.is_available)());
+        json!({"enabled": enabled})
     }
 
     fn video_state(&self) -> VideoInputState {

@@ -1,7 +1,7 @@
 //! The service and its viewers on one computer. The threads that capture and
 //! control it do not run, so nothing of the computer is read or changed.
 
-use super::{microphone::Microphones, video::Stream, *};
+use super::{microphone::Microphones, sound::Sounds, video::Stream, *};
 use crate::video::clock::now_us;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use jetkvm_desktop_pairing::{
@@ -154,6 +154,7 @@ struct Unheard {
     _clipboards: mpsc::Receiver<clipboard::Session>,
     _files: mpsc::Receiver<files::Session>,
     pointers: mpsc::Receiver<pointer::Session>,
+    sounds: mpsc::Receiver<sound::Session>,
 }
 
 /// Serves those who arrive until the end, with the look at the lists as the only
@@ -172,13 +173,17 @@ fn serve_arrivals<'scope>(
     let (files, received) = mpsc::channel();
     let (seats, taken) = mpsc::channel();
     let (pointers, looks) = mpsc::channel();
+    let (sounds, heard) = mpsc::channel();
     let threads = Threads {
         streams,
         inputs,
         clipboards,
         files,
         seats,
-        sounds: None,
+        sounds: Some(Sounds {
+            sessions: sounds,
+            is_available: || true,
+        }),
         microphones: Some(Microphones {
             // Its thread is gone.
             sessions: mpsc::channel().0,
@@ -196,6 +201,7 @@ fn serve_arrivals<'scope>(
         _clipboards: shared,
         _files: received,
         pointers: looks,
+        sounds: heard,
     }
 }
 
@@ -1502,6 +1508,46 @@ fn a_viewer_gets_the_cheapest_encryption_that_it_takes() {
             }
             client.wait_until(|client| !client.pictures.is_empty());
         }
+    });
+}
+
+/// The track stays open when contact returns, but only a new request can
+/// silence the speakers. The request belongs to the channel that made it.
+#[test]
+fn the_viewer_says_when_it_plays_the_sound() {
+    with_service(|service| {
+        let sounds = &service.threads.sounds;
+        let laptop = service.knows("laptop");
+        let without = Client::connect(service, &laptop);
+        assert!(sounds.try_recv().is_err());
+        drop(without);
+
+        let peer = Peer::with(RtcConfig::new(), Some(MediaKind::Audio));
+        let mut client = peer.arrive(service, &laptop, None);
+        client.take_seat();
+        let session = sounds.try_recv().unwrap();
+        assert_eq!(session.played(), Some(false));
+        for played in [true, false, true] {
+            let reply = client.call(2, "guestSoundSet", &json!({"played": played}));
+            assert_eq!(reply.get("result"), Some(&Value::Null));
+            assert_eq!(session.played(), Some(played));
+        }
+        let invalid = client.call(3, "guestSoundSet", &json!({"played": "false"}));
+        assert_eq!(invalid["error"]["code"], -32602);
+        assert_eq!(session.played(), Some(true));
+
+        until(|| session.played() == Some(false));
+        assert!(client.is_served());
+        assert_eq!(session.played(), Some(false));
+        client.call(4, "guestSoundSet", &json!({"played": true}));
+        assert_eq!(session.played(), Some(true));
+
+        client
+            .rtc
+            .direct_api()
+            .close_data_channel(client.channels["rpc"]);
+        client.wait_until(|_| session.played() == Some(false));
+        assert!(sounds.try_recv().is_err());
     });
 }
 

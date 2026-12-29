@@ -18,6 +18,8 @@ pub struct Settings {
     pub allow_terminal: bool,
     /// Whether viewers can connect from the local network, without Tailscale.
     pub reachable_from_local_network: bool,
+    /// Whether the speakers go on playing while a viewer hears the sound.
+    pub keep_speakers_on: bool,
     /// The viewers that the user lets in.
     pub viewers: Vec<Listed>,
 }
@@ -27,6 +29,7 @@ pub struct Settings {
 struct Text {
     allow_terminal: bool,
     reachable_from_local_network: bool,
+    keep_speakers_on: bool,
     viewers: BTreeMap<String, Spanned<PublicKey>>,
 }
 
@@ -81,11 +84,13 @@ impl Settings {
         let Text {
             allow_terminal,
             reachable_from_local_network,
+            keep_speakers_on,
             viewers,
         } = super::parse(text)?;
         Ok(Self {
             allow_terminal,
             reachable_from_local_network,
+            keep_speakers_on,
             viewers: super::listed(text, viewers)?,
         })
     }
@@ -108,6 +113,7 @@ mod tests {
             let settings = Settings::read(&path).unwrap();
             assert!(!settings.allow_terminal);
             assert!(!settings.reachable_from_local_network);
+            assert!(!settings.keep_speakers_on);
             assert!(settings.viewers.is_empty());
         }
     }
@@ -125,16 +131,17 @@ mod tests {
     #[test]
     fn reads_what_the_user_wrote() {
         let text =
-            "allow-terminal = true\nreachable-from-local-network = true\n\n[viewers]\n".to_owned();
-        let text = text + &format!("\"my laptop\" = \"{KEY}\"\n");
+            "allow-terminal = true\nreachable-from-local-network = true\nkeep-speakers-on = true\n";
+        let text = text.to_owned() + &format!("\n[viewers]\n\"my laptop\" = \"{KEY}\"\n");
         let settings = Settings::parse(&text).unwrap();
         assert!(settings.allow_terminal && settings.reachable_from_local_network);
+        assert!(settings.keep_speakers_on);
         let [viewer] = &settings.viewers[..] else {
             panic!("{settings:?}");
         };
         assert_eq!(viewer.name.as_str(), "my laptop");
         assert_eq!(viewer.key.to_string(), KEY);
-        assert_eq!(viewer.line, 5);
+        assert_eq!(viewer.line, 6);
     }
 
     /// One mistake, and the whole file declares nobody. The viewer learns the line.

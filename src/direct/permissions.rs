@@ -1,8 +1,9 @@
 //! The two permissions without which a Mac shows a viewer nothing, or takes no
-//! keys and clicks from it. macOS gives them to an app, and says which one that
-//! is. For a service that was started in a terminal, it can be the terminal.
+//! keys and clicks from it, and a third one, without which its speakers play while
+//! a viewer hears them. macOS gives them to an app, and says which one that is. For
+//! a service that was started in a terminal, it can be the terminal.
 
-use crate::macos::screen_recording;
+use crate::macos::{screen_recording, sound_tap::SoundTap};
 use std::sync::Once;
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -56,6 +57,26 @@ pub fn input() -> Result<(), String> {
         "Accessibility (in macOS 27 Device Control and Data Access, from 27.3 on System & App \
          Protection Override)",
     ))
+}
+
+/// Makes macOS ask the user whether this program may record the sound, unless it
+/// knows already, and says what comes of it. Until that is allowed, the speakers go
+/// on playing.
+pub fn ask_for_the_sound() {
+    extern "C" fn answered(allowed: bool) {
+        if allowed {
+            eprintln!("direct: macOS lets this program record system audio");
+        } else {
+            eprintln!(
+                "direct: the speakers go on playing while a viewer hears them. To change that, \
+                 allow it in Privacy & Security > Screen & System Audio Recording > System Audio \
+                 Recording Only, and start this again"
+            );
+        }
+    }
+    if SoundTap::is_available() {
+        SoundTap::ask(answered);
+    }
 }
 
 /// What to say while this program cannot do `what`, which a pane of the

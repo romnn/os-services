@@ -14,13 +14,14 @@ fn main() {
             "src/macos/pointer.m",
         ];
         cc::Build::new().files(sources).compile("macos_helpers");
-        let capture = "src/macos/screen_capture.m";
+        let captures = ["src/macos/screen_capture.m", "src/macos/sound_tap.m"];
         cc::Build::new()
-            .file(capture)
+            .files(captures)
             .flag("-fobjc-arc")
-            .compile("macos_screen_capture");
+            .compile("macos_captures");
         let frameworks = [
             "AppKit",
+            "CoreAudio",
             "CoreFoundation",
             "CoreMedia",
             "CoreVideo",
@@ -30,7 +31,7 @@ fn main() {
         for framework in frameworks {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
-        for source in sources.iter().chain([&capture]) {
+        for source in sources.iter().chain(&captures) {
             println!("cargo:rerun-if-changed={source}");
         }
     }
