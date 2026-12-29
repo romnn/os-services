@@ -1,11 +1,20 @@
-use std::{env, path::PathBuf, process::Command};
+use std::path::{Path, PathBuf};
+use std::{env, process::Command};
 
 #[path = "xtask/src/vcpkg_layout.rs"]
 mod vcpkg_layout;
 
 fn main() {
-    require_nasm();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    // Clippy links nothing, so it can check the code for another system without
+    // that system's headers and its FFmpeg.
+    let clippy = env::var_os("RUSTC_WORKSPACE_WRAPPER")
+        .is_some_and(|wrapper| Path::new(&wrapper).ends_with("clippy-driver"));
+    if clippy && target_os != env::consts::OS {
+        println!("cargo:rerun-if-env-changed=RUSTC_WORKSPACE_WRAPPER");
+        return;
+    }
+    require_nasm();
     if target_os == "macos" {
         let sources = [
             "src/macos/event_loop.m",

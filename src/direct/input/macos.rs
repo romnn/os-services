@@ -713,7 +713,7 @@ mod tests {
             ];
             sender.send(scrolled).unwrap();
         };
-        let (mut quartz, _) = quartz();
+        let (mut quartz, _) = quartz(false);
         quartz.post = Box::new(post);
         // Less than a point waits for the rest.
         for (up, right) in [(15, 0), (2, 0), (2, -30), (-1, 0)] {
