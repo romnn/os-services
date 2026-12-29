@@ -1039,9 +1039,10 @@ impl<'a> Viewer<'a> {
 fn peer(sound: bool, now: Instant) -> Rtc {
     let mut config = Rtc::builder()
         .set_ice_lite(true)
-        // The cheapest to encrypt on a computer; a viewer asks first for the
-        // cheapest on a KVM.
-        .set_srtp_profiles(&[SrtpProfile::AEAD_AES_128_GCM])
+        // The cheapest to encrypt on a computer first, so a viewer that wants the
+        // stronger one offers it alone. The channels have a cipher of their own,
+        // for which the order of the viewer counts.
+        .set_srtp_profiles(&[SrtpProfile::AEAD_AES_128_GCM, SrtpProfile::AEAD_AES_256_GCM])
         .clear_codecs()
         .enable_h265(true)
         .set_rtcp_report_interval_video(REPORT_INTERVAL)
