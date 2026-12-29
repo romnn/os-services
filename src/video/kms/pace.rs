@@ -1,10 +1,16 @@
 //! Schedules the copies of the screen.
 
+use super::Pull;
 use crate::video::schedule::Slot;
 use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// How long a screen has not changed when it is read less often, and the time
+/// from one read to the next then.
+pub(super) const REST_AFTER: Duration = Duration::from_secs(1);
+pub(super) const REST_PERIOD: Duration = Duration::from_millis(50);
 
 /// Schedules copies of the screen at the frame rate of the stream. A change can
 /// bring the next copy forward.
@@ -16,7 +22,7 @@ pub(super) struct Pace {
     /// copy of its own would take the place of the one for the next refresh.
     allowed: Instant,
     /// When the next copy starts without a change.
-    pub(super) due: Instant,
+    due: Instant,
     /// The time that the KVM wants the next copy at.
     slot: Option<Slot>,
     /// When the frame rate allows the next copy in a slot.
@@ -47,7 +53,7 @@ impl Pace {
 
     /// Starts a new schedule: the next copy is due after a period, and a change
     /// is copied at once.
-    pub(super) fn restart(&mut self, now: Instant) {
+    fn restart(&mut self, now: Instant) {
         self.slot = None;
         self.allowed = now;
         self.due = now + self.period;
@@ -64,10 +70,40 @@ impl Pace {
         self.slot = Some(slot);
     }
 
+    /// Waits for the next copy and tells whether a change started it. The
+    /// caller checks for new orders at least every `longest_wait` while idle.
+    pub(super) fn wait(
+        &mut self,
+        force_idr: bool,
+        longest_wait: Duration,
+        last_change: Option<Instant>,
+        change_between: impl FnOnce(Instant, Instant) -> Result<bool, Pull>,
+    ) -> Result<bool, Pull> {
+        let (from, until) = self.window().ok_or(Pull::Idle)?;
+        let now = Instant::now();
+        if force_idr {
+            // The keyframe shows all changes until now, so they start no other copy.
+            change_between(now, now)?;
+            self.restart(now);
+            return Ok(false);
+        }
+        let deadline = until.min(now + longest_wait);
+        let changed = change_between(from.min(deadline), deadline)?;
+        let now = Instant::now();
+        // A slot can ask for a copy before it is due, except at rest.
+        let resting = last_change.is_some_and(|last| now >= last + REST_AFTER);
+        let due = if resting { self.due } else { until };
+        if now < from || (!changed && now < due) {
+            return Err(Pull::Idle);
+        }
+        self.copied(now, changed);
+        Ok(changed)
+    }
+
     /// From when on a change starts the next copy, and until when to wait for
     /// one. None for a slot that comes sooner than the frame rate allows: the
     /// KVM can ask for more pictures than the encoder was opened for.
-    pub(super) fn window(&mut self) -> Option<(Instant, Instant)> {
+    fn window(&mut self) -> Option<(Instant, Instant)> {
         let Some(slot) = self.slot.take() else {
             return Some((self.allowed, self.due));
         };
@@ -84,7 +120,7 @@ impl Pace {
 
     /// Sets the times of the next copy, as one is made now, because the screen
     /// `changed` or because it was due.
-    pub(super) fn copied(&mut self, now: Instant, changed: bool) {
+    fn copied(&mut self, now: Instant, changed: bool) {
         let Self { period, due, .. } = *self;
         if changed {
             // The next refresh is a period away. A copy without a change waits
@@ -113,6 +149,54 @@ mod tests {
     use crate::{protocol::VideoSchedule, video::schedule::Schedule};
 
     const PERIOD: Duration = Duration::from_micros(16_667);
+
+    #[test]
+    fn a_quiet_screen_checks_for_orders_before_the_next_copy() {
+        let mut pace = Pace::new(60);
+        let last = Some(pace.due - REST_AFTER);
+        // Leave plenty of time for the test thread to be descheduled.
+        let due = pace.due + Duration::from_secs(60);
+        pace.rest_until(due);
+
+        let before = Instant::now();
+        let idle = pace.wait(false, PERIOD, last, |_, until| {
+            assert!(until >= before + PERIOD);
+            assert!(until <= Instant::now() + PERIOD);
+            Ok(false)
+        });
+        assert_eq!(idle, Err(Pull::Idle));
+        assert_eq!(pace.due, due);
+
+        // A keyframe takes the pending changes without waiting for another.
+        let keyframe = pace.wait(true, PERIOD, last, |from, until| {
+            assert_eq!(from, until);
+            assert!(until <= Instant::now());
+            Ok(true)
+        });
+        assert_eq!(keyframe, Ok(false));
+        assert!(pace.due < due);
+    }
+
+    #[test]
+    fn a_quiet_screen_skips_slots_until_a_change_or_the_next_read() {
+        let mut pace = Pace::new(60);
+        let start = pace.due - REST_AFTER;
+        let mut schedule = Schedule::default();
+        let wanted = VideoSchedule {
+            period_us: 16_667,
+            shift_us: 0,
+        };
+        // Both slots have passed, so the test need not sleep.
+        schedule.set(wanted, start);
+        pace.next_slot = start;
+        pace.rest_until(pace.due + Duration::from_secs(60));
+        let mut pull = |changed| {
+            pace.set_slot(schedule.take(start).unwrap());
+            pace.wait(false, PERIOD, Some(start), |_, _| Ok(changed))
+        };
+        assert_eq!(pull(false), Err(Pull::Idle));
+        assert_eq!(pull(true), Ok(true));
+    }
 
     /// When a stream at 60 fps makes its first `count` copies of a screen that
     /// changes at `changes`, on a thread that each copy and its encoding keep

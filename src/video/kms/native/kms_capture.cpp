@@ -183,6 +183,12 @@ void draw_cursor(uint8_t *out, int width, int height,
   }
 }
 
+// Draws `cursor`, unless it is null, over the memory of an X11 capture.
+extern "C" void x11_draw_cursor(uint8_t *pixels, int32_t width, int32_t height,
+                                const X11Cursor *cursor) {
+  draw_cursor(pixels, width, height, shown_cursor(cursor));
+}
+
 const Drmtap *drmtap() {
   static Drmtap lib = load_drmtap();
   return lib.handle ? &lib : nullptr;

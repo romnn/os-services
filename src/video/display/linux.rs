@@ -1,10 +1,9 @@
-//! The displays of Linux. Each has the one source that has its picture: the
-//! scanout of its DRM connector, or, for an output that NVIDIA's X server
-//! runs, the X screen. What reads a display later opens its `CaptureTarget`
-//! and asks no more where the picture is.
+//! The displays of Linux: the outputs of the X screen under X11, and otherwise
+//! the DRM connectors. What reads a display later opens its `CaptureTarget` and
+//! asks no more where the picture is.
 
 use super::{drm, edid_monitor_name};
-use crate::video::x11;
+use crate::video::x11::{self, Outputs};
 use std::io;
 
 /// The length of the base block of an EDID, which holds the monitor's name
@@ -17,7 +16,8 @@ pub enum CaptureTarget {
     /// The scanout of a DRM connector; connector 0 is the first of the card.
     Drm { device: String, connector: u32 },
     /// The part of the X screen that the output with this RandR name shows.
-    X11 { output: String },
+    /// `nvidia` is whether NVIDIA's proprietary driver draws that screen.
+    X11 { output: String, nvidia: bool },
 }
 
 /// A rectangle of the desktop.
@@ -45,42 +45,83 @@ pub struct Display {
 }
 
 impl Display {
-    /// The displays of both sources. A source that cannot be listed has none.
+    /// A display with a picture, for tests of which one is shown.
+    #[cfg(test)]
+    pub fn named(name: &str, primary: bool) -> Self {
+        Self {
+            name: name.into(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            area: Area::default(),
+            primary,
+            online: true,
+            edid: Vec::new(),
+            target: CaptureTarget::X11 {
+                output: name.into(),
+                nvidia: false,
+            },
+        }
+    }
+
+    /// The displays, none when they cannot be listed.
     pub fn all() -> io::Result<Vec<Self>> {
         Ok(Self::probe().0)
     }
 
-    /// The displays of both sources, and why one can be missing. A card does
-    /// not matter where NVIDIA's X server draws the desktop: that knows its
-    /// displays without one.
+    /// The displays, and why one can be missing.
+    ///
+    /// Under X11 they are the outputs of the X screen, and no connector counts
+    /// beside them: only the X server knows which part of its screen each one
+    /// shows (`video::x11`).
     pub fn probe() -> (Vec<Self>, Option<String>) {
-        let (connectors, failure) = drm::Display::all();
-        let (outputs, failure) = match x11::outputs() {
-            Ok(Some(outputs)) => (outputs, None),
-            Ok(None) => (Vec::new(), failure.map(|failure| failure.to_string())),
-            Err(error) => (Vec::new(), Some(error)),
+        let outputs = match x11::outputs() {
+            Ok(outputs) => outputs,
+            Err(error) => return (Vec::new(), Some(error)),
         };
-        let displays = Self::listed(
-            connectors.into_iter().map(Self::from).collect(),
-            outputs.into_iter().map(Self::from).collect(),
-        );
-        (displays, failure)
+        let (connectors, failure) = drm::Display::all();
+        let connectors: Vec<_> = connectors.into_iter().map(Self::from).collect();
+        let Some(Outputs { outputs, nvidia }) = outputs else {
+            return (connectors, failure.map(|failure| failure.to_string()));
+        };
+        let outputs = outputs.into_iter();
+        let mut displays: Vec<_> = outputs
+            .map(|output| Self::of_x11(output, nvidia, &connectors))
+            .collect();
+        displays.sort_by_key(Self::name);
+        (displays, None)
     }
 
-    /// Every connector and every output, each display once. A connector
-    /// with no picture and the monitor of an output is left out: NVIDIA's X
-    /// server runs it without DRM, and the output is that display.
-    fn listed(connectors: Vec<Self>, outputs: Vec<Self>) -> Vec<Self> {
-        let is_output = |connector: &Self| {
-            !connector.edid.is_empty() && outputs.iter().any(|output| output.edid == connector.edid)
-        };
-        let mut displays: Vec<Self> = connectors
-            .into_iter()
-            .filter(|connector| connector.online || !is_output(connector))
-            .collect();
-        displays.extend(outputs);
-        displays.sort_by_key(Self::name);
-        displays
+    /// An output of the X screen. It has the name of its connector, which it also
+    /// has under Wayland and which a KVM remembers, or else its own.
+    fn of_x11(output: x11::Output, nvidia: bool, connectors: &[Self]) -> Self {
+        let connector = output.connector.and_then(|id| {
+            let candidates = connectors.iter().filter(|one| one.connector() == Some(id));
+            // A second GPU can have the same number even when it is missing
+            // from the list. A known mismatch rules out a lone connector too.
+            if let Some(one) = only(candidates.clone()) {
+                let agrees =
+                    output.edid.is_empty() || one.edid.is_empty() || one.edid == output.edid;
+                return agrees.then_some(one);
+            }
+            only(candidates.filter(|one| !output.edid.is_empty() && one.edid == output.edid))
+        });
+        let name = connector.map_or_else(|| format!("x11-{}", output.name), Self::name);
+        let (width, height) = output.shown.map_or((0, 0), |shown| shown.size);
+        Self {
+            name,
+            width,
+            height,
+            refresh_hz: output.shown.map_or(0, |shown| shown.refresh_hz),
+            area: output.shown.map_or_else(Area::default, |shown| shown.area),
+            primary: output.primary,
+            online: output.shown.is_some(),
+            edid: output.edid,
+            target: CaptureTarget::X11 {
+                output: output.name,
+                nvidia,
+            },
+        }
     }
 
     pub fn name(&self) -> String {
@@ -123,6 +164,11 @@ impl Display {
     }
 }
 
+fn only<T>(mut found: impl Iterator<Item = T>) -> Option<T> {
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 impl From<drm::Display> for Display {
     fn from(connector: drm::Display) -> Self {
         let name = connector.name();
@@ -152,123 +198,66 @@ impl From<drm::Display> for Display {
     }
 }
 
-impl From<x11::Output> for Display {
-    fn from(output: x11::Output) -> Self {
-        let (width, height) = output.shown.map_or((0, 0), |shown| shown.size);
-        Self {
-            name: format!("x11-{}", output.name),
-            width,
-            height,
-            refresh_hz: output.shown.map_or(0, |shown| shown.refresh_hz),
-            area: output.shown.map_or_else(Area::default, |shown| shown.area),
-            primary: output.primary,
-            online: output.shown.is_some(),
-            edid: output.edid,
-            target: CaptureTarget::X11 {
-                output: output.name,
-            },
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn display(name: &str, online: bool, monitor: &str, target: CaptureTarget) -> Display {
+    fn connector(name: &str, connector: u32, monitor: &str) -> Display {
         Display {
-            name: name.into(),
-            width: 1920,
-            height: 1080,
-            refresh_hz: 60,
-            area: Area::default(),
-            primary: false,
-            online,
             edid: monitor.into(),
-            target,
+            target: CaptureTarget::Drm {
+                device: "/dev/dri/card0".into(),
+                connector,
+            },
+            ..Display::named(name, false)
         }
     }
 
-    fn connector(name: &str, online: bool, monitor: &str) -> Display {
-        let target = CaptureTarget::Drm {
-            device: "/dev/dri/card0".into(),
-            connector: 1,
+    fn name(connector: Option<u32>, monitor: &str, connectors: &[Display]) -> String {
+        let output = x11::Output {
+            name: "HDMI-1".into(),
+            connector,
+            primary: false,
+            edid: monitor.into(),
+            shown: None,
         };
-        display(name, online, monitor, target)
+        let display = Display::of_x11(output, false, connectors);
+        let is_output =
+            |target: &_| matches!(target, CaptureTarget::X11 { output, .. } if output == "HDMI-1");
+        assert!(is_output(display.target()));
+        display.name()
     }
 
-    fn output(name: &str, online: bool, monitor: &str) -> Display {
-        let target = CaptureTarget::X11 {
-            output: name.into(),
-        };
-        display(&format!("x11-{name}"), online, monitor, target)
-    }
-
-    fn sources(displays: &[Display]) -> Vec<(String, bool)> {
-        displays
-            .iter()
-            .map(|display| {
-                let x11 = matches!(display.target(), CaptureTarget::X11 { .. });
-                (display.name(), x11)
-            })
-            .collect()
-    }
-
-    /// A laptop whose NVIDIA GPU draws the X screen: the panel is on the
-    /// Intel GPU and has a scanout, the KVM is on an NVIDIA port.
     #[test]
-    fn each_display_of_two_gpus_has_the_source_with_its_picture() {
-        let connectors = vec![
-            connector("card0-eDP-1", true, "panel"),
-            connector("card1-HDMI-A-1", false, "JetKVM"),
+    fn an_output_has_the_name_of_its_connector() {
+        let connectors = [
+            connector("card0-DP-1", 95, "office"),
+            connector("card0-HDMI-A-1", 103, "JetKVM"),
         ];
-        let displays = Display::listed(connectors, vec![output("HDMI-0", true, "JetKVM")]);
-        assert_eq!(
-            sources(&displays),
-            [("card0-eDP-1".into(), false), ("x11-HDMI-0".into(), true)]
-        );
+        assert_eq!(name(Some(103), "JetKVM", &connectors), "card0-HDMI-A-1");
+        // A monitor can have no EDID, or a cable that does not carry it.
+        assert_eq!(name(Some(103), "", &connectors), "card0-HDMI-A-1");
+        // The connector of another GPU, whose own are not listed.
+        assert_eq!(name(Some(103), "studio", &connectors), "x11-HDMI-1");
+        // The drivers of NVIDIA and of a server without a display give no number.
+        assert_eq!(name(None, "JetKVM", &connectors), "x11-HDMI-1");
+        assert_eq!(name(Some(103), "JetKVM", &[]), "x11-HDMI-1");
     }
 
     #[test]
-    fn the_connectors_are_the_displays_where_the_x_server_runs_none() {
-        // A display asleep stays listed: capture waits for it.
-        let connectors = vec![
-            connector("card0-eDP-1", true, "panel"),
-            connector("card0-HDMI-A-1", false, "JetKVM"),
+    fn the_monitor_tells_connectors_of_two_gpus_with_one_number_apart() {
+        let mut connectors = [
+            connector("card0-DP-1", 95, "office"),
+            connector("card1-HDMI-A-1", 95, "JetKVM"),
         ];
-        let displays = Display::listed(connectors, Vec::new());
-        assert_eq!(
-            sources(&displays),
-            [
-                ("card0-HDMI-A-1".into(), false),
-                ("card0-eDP-1".into(), false)
-            ]
-        );
-    }
-
-    #[test]
-    fn an_output_is_a_display_without_its_connector() {
-        // No connector is listed without libdrmtap.
-        let displays = Display::listed(Vec::new(), vec![output("DP-2", true, "monitor")]);
-        assert_eq!(sources(&displays), [("x11-DP-2".into(), true)]);
-        // An output that is off is the display, not its connector.
-        let connectors = vec![connector("card1-DP-2", false, "monitor")];
-        let displays = Display::listed(connectors, vec![output("DP-2", false, "monitor")]);
-        assert_eq!(sources(&displays), [("x11-DP-2".into(), true)]);
-    }
-
-    #[test]
-    fn a_connector_stays_a_display_unless_an_output_is_the_same_one() {
-        let outputs = || vec![output("DP-2", true, "monitor")];
-        // Another monitor, on a GPU that the X server does not run.
-        let asleep = vec![connector("card2-DP-4", false, "another")];
-        assert_eq!(Display::listed(asleep, outputs()).len(), 2);
-        // A second monitor of the same make that shows a scanout.
-        let twin = vec![connector("card0-DP-1", true, "monitor")];
-        assert_eq!(Display::listed(twin, outputs()).len(), 2);
-        // Monitors without an EDID are not known to be the same.
-        let unnamed = vec![connector("card1-DP-2", false, "")];
-        let displays = Display::listed(unnamed, vec![output("DP-2", true, "")]);
-        assert_eq!(displays.len(), 2);
+        assert_eq!(name(Some(95), "JetKVM", &connectors), "card1-HDMI-A-1");
+        // No guess, which could be the other monitor.
+        assert_eq!(name(Some(95), "studio", &connectors), "x11-HDMI-1");
+        connectors[0].edid.clear();
+        assert_eq!(name(Some(95), "JetKVM", &connectors), "card1-HDMI-A-1");
+        assert_eq!(name(Some(95), "studio", &connectors), "x11-HDMI-1");
+        assert_eq!(name(Some(95), "", &connectors), "x11-HDMI-1");
+        connectors[0].edid = "JetKVM".into();
+        assert_eq!(name(Some(95), "JetKVM", &connectors), "x11-HDMI-1");
     }
 }

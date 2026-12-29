@@ -1,9 +1,9 @@
 //! The Linux pipeline. Scanout frames go from the display engine into the
 //! GPU's encoder (VAAPI, or NVENC through CUDA on NVIDIA's driver) without
 //! touching a CPU core, and the worker pulls them itself: the streaming
-//! thread submits nothing. NVIDIA's X server has no scanout to grab, so there
-//! the frames are copies of the X screen (`x11_nvenc`). Where the GPU has no
-//! encoder, as in most virtual machines, the CPU reads the scanout and encodes
+//! thread submits nothing. Under X11 the frames are copies of the X screen
+//! instead (`x11`), which the server makes on the GPU. Where the GPU has no
+//! encoder, as in most virtual machines, the CPU reads the picture and encodes
 //! it (`software`).
 
 mod capture;
@@ -11,13 +11,16 @@ pub mod capture_test;
 mod pace;
 mod software;
 mod target;
+mod x11;
 mod x11_nvenc;
+mod x11_vaapi;
 
 pub use capture::{h265_enabled, probe, KmsFailure, Probed, Pull};
 pub use target::{AccessUnit, Capture};
 
 use super::{
     annex_b::unit_has_parameter_sets,
+    bitrate::default_kbps,
     display::{CaptureTarget, Display},
     message::{self, Reach},
     schedule::Schedule,
@@ -165,23 +168,53 @@ impl KmsPipeline {
             .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
-    /// Opens a capture on the live scanout.
+    /// A new arrangement can leave the display without an H.265 encoder.
+    /// Choose the codec and its bitrate on reopen just as at the first open.
+    fn negotiate(
+        &mut self,
+        quality: QualityTarget,
+        wire: &mut Wire,
+    ) -> Result<Box<dyn Capture>, KmsFailure> {
+        let mut capture = match self.open_capture(quality, wire) {
+            Err(KmsFailure::EncoderUnavailable) if self.codec == VideoCodec::H265 => {
+                eprintln!("H.265 unavailable, falling back to H.264");
+                self.codec = VideoCodec::H264;
+                self.open_capture(quality, wire)
+            }
+            opened => opened,
+        }?;
+        // Only the new capture knows the size after a mode change. Set its
+        // rate before announcing the stream or sending the first picture.
+        let size = capture.size();
+        let set_rate = |fps, kbps| capture.set_rate(fps, kbps);
+        if self.set_capture_rate(quality, size, set_rate) {
+            return Ok(capture);
+        }
+        drop(capture);
+        self.open_capture(quality, wire)
+    }
+
     fn open_capture(
         &self,
         quality: QualityTarget,
-        codec: VideoCodec,
         wire: &mut Wire,
     ) -> Result<Box<dyn Capture>, KmsFailure> {
         let target = self.target.as_ref().expect("configure sets the target");
-        let fps = quality.effective_fps();
-        wait_for_scanout(wire, || {
-            target.open(
-                codec,
-                fps as i32,
-                quality.effective_kbps(self.default_kbps) as i32,
-                GOP_FRAMES,
-            )
-        })
+        let fps = quality.effective_fps() as i32;
+        let kbps = quality.effective_kbps(self.default_kbps) as i32;
+        wait_for_scanout(wire, || target.open(self.codec, fps, kbps, GOP_FRAMES))
+    }
+
+    fn set_capture_rate(
+        &mut self,
+        quality: QualityTarget,
+        (width, height): (usize, usize),
+        set_rate: impl FnOnce(i32, i32) -> bool,
+    ) -> bool {
+        let initial = quality.effective_kbps(self.default_kbps);
+        self.default_kbps = default_kbps(self.codec, width, height);
+        let kbps = quality.effective_kbps(self.default_kbps);
+        kbps == initial || set_rate(quality.effective_fps() as i32, kbps as i32)
     }
 
     /// Retargets the live capture in place. False when there is none, or it
@@ -292,7 +325,7 @@ impl KmsPipeline {
         };
         drop(capture);
         thread::sleep(Duration::from_millis(100));
-        let capture = match self.open_capture(self.quality, self.codec, wire) {
+        let capture = match self.negotiate(self.quality, wire) {
             Ok(capture) => capture,
             Err(err) => {
                 self.fault
@@ -388,32 +421,17 @@ impl Pipeline for KmsPipeline {
     ) -> Result<Configured, WorkerFailure> {
         let target = CaptureTarget::for_display(&request.display)
             .map_err(|err| self.fault.record(err.to_string()))?;
-        let backend = target.backend();
         self.place = match target {
             CaptureTarget::Drm { .. } => Place::follow(&request.display),
             CaptureTarget::X11 { .. } => None,
         };
         self.target = Some(target);
-        let default_kbps =
-            |codec| crate::video::bitrate::default_kbps(codec, request.width, request.height);
         let quality = QualityTarget::from_config(request.config, request.native_fps);
         self.codec = request.config.codec;
-        self.default_kbps = default_kbps(self.codec);
-        let mut opened = self.open_capture(quality, self.codec, wire);
-        // Only the encoder itself refusing to open says anything about the
-        // codec, and H.264 is the answer to it.
-        if opened.as_ref().err() == Some(&KmsFailure::EncoderUnavailable)
-            && self.codec == VideoCodec::H265
-        {
-            eprintln!(
-                "{} unavailable; falling back to H.264",
-                backend.encoder(VideoCodec::H265)
-            );
-            self.codec = VideoCodec::H264;
-            self.default_kbps = default_kbps(self.codec);
-            opened = self.open_capture(quality, self.codec, wire);
-        }
-        let capture = opened.map_err(|err| self.fault.record(err.to_string()))?;
+        self.default_kbps = default_kbps(self.codec, request.width, request.height);
+        let capture = self
+            .negotiate(quality, wire)
+            .map_err(|err| self.fault.record(err.to_string()))?;
         let encoder = capture.encoder_name();
         self.start(capture, request.config, quality, wire)?;
         Ok(Configured {
@@ -435,7 +453,7 @@ impl Pipeline for KmsPipeline {
             return Ok(false);
         }
         let capture = self
-            .open_capture(quality, self.codec, wire)
+            .open_capture(quality, wire)
             .map_err(|err| self.fault.record(err.to_string()))?;
         self.start(capture, config, quality, wire)?;
         Ok(true)
@@ -696,6 +714,23 @@ mod tests {
             target_kbps,
             maximum_fps,
         }
+    }
+
+    #[test]
+    fn the_h264_fallback_uses_the_new_picture_size() {
+        let mut pipeline = KmsPipeline::new(FailureSlot::default());
+        pipeline.default_kbps = default_kbps(VideoCodec::H265, 1280, 720);
+        pipeline.codec = VideoCodec::H264;
+        let size = (3840, 2160);
+        let expected = default_kbps(VideoCodec::H264, size.0, size.1);
+        let mut given = None;
+        let accepted = pipeline.set_capture_rate(QualityTarget::default(), size, |_, kbps| {
+            given = Some(kbps);
+            true
+        });
+        assert!(accepted);
+        assert_eq!(given, Some(expected as i32));
+        assert_eq!(pipeline.default_kbps, expected);
     }
 
     /// The KVM follows the network with new targets while video plays. An

@@ -7,7 +7,11 @@
 use super::target::{probe_targets, AccessUnit, Capture};
 use crate::protocol::VideoCodec;
 use crate::usb_access::capture_command;
-use crate::video::{display::CaptureTarget, message::Reach, schedule::Slot};
+use crate::video::{
+    display::{Area, CaptureTarget},
+    message::Reach,
+    schedule::Slot,
+};
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
@@ -29,7 +33,7 @@ extern "C" {
     fn kms_vaapi_snapshot_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32)
         -> i32;
     fn kms_vaapi_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32) -> i32;
-    fn kms_vaapi_set_rate(handle: *mut c_void, framerate: i32, kbs: i32) -> i32;
+    pub(super) fn kms_vaapi_set_rate(handle: *mut c_void, framerate: i32, kbs: i32) -> i32;
     fn kms_vaapi_set_slot(handle: *mut c_void, delay_us: u32, window_us: u32);
     fn kms_vaapi_next(
         handle: *mut c_void,
@@ -39,8 +43,8 @@ extern "C" {
         longest_wait_us: u32,
     ) -> i32;
     fn kms_vaapi_snapshot(handle: *mut c_void, out: *mut u8, len: usize, pointer: i32) -> i32;
-    fn kms_vaapi_encoder_name(handle: *mut c_void) -> *const c_char;
-    fn kms_vaapi_destroy(handle: *mut c_void);
+    pub(super) fn kms_vaapi_encoder_name(handle: *mut c_void) -> *const c_char;
+    pub(super) fn kms_vaapi_destroy(handle: *mut c_void);
 
     fn kms_nvenc_new_encoder(
         device: *const c_char,
@@ -355,6 +359,10 @@ impl KmsEncoder {
 impl Capture for KmsEncoder {
     fn size(&self) -> (usize, usize) {
         (self.width as usize, self.height as usize)
+    }
+
+    fn area(&self) -> Option<Area> {
+        None
     }
 
     fn encoder_name(&self) -> String {

@@ -134,6 +134,9 @@ pub struct Video {
 pub struct Stream {
     #[cfg(target_os = "macos")]
     refusal: std::sync::Arc<crate::macos::screen_capture::Refusal>,
+    /// The display the viewer saw last, even if the next capture gave no picture.
+    #[cfg(not(target_os = "macos"))]
+    last: Option<String>,
     /// Why there is no picture, as the viewer knows it.
     told: Option<Dark>,
     /// What the viewer can decode, the better codec first.
@@ -160,6 +163,8 @@ impl Video {
         let stream = Stream {
             #[cfg(target_os = "macos")]
             refusal,
+            #[cfg(not(target_os = "macos"))]
+            last: None,
             told: None,
             codecs,
             orders: ordered,
@@ -264,7 +269,8 @@ impl Stream {
     /// None when the viewer is gone.
     #[cfg(not(target_os = "macos"))]
     fn open(&self, order: Order) -> Result<Option<(impl Capture, Output)>, Failure> {
-        let opened = self.first_codec(|codec| platform::open(codec, order))?;
+        let opened =
+            self.first_codec(|codec| platform::open(codec, order, self.last.as_deref()))?;
         Ok(opened.map(|(codec, (display, capture))| {
             let began = began(codec, &display.name(), &capture);
             (capture, began)
@@ -356,6 +362,10 @@ impl Stream {
             }
             if let Some(began) = began.take() {
                 self.told = None;
+                #[cfg(not(target_os = "macos"))]
+                if let Output::Began { source, .. } = &began {
+                    self.last = Some(source.name.clone());
+                }
                 let _ = self.output.send(Ok(began));
             }
             // The encoder can still hold a picture from before the keyframe.
@@ -420,12 +430,15 @@ enum Filled {
     ViewerLeft,
 }
 
-/// The one of these displays to show: the primary one, or else the first with
-/// a picture. Each capture looks anew, since the one before can be gone.
+/// The one of these displays to show: the one with the name `last`, which the
+/// viewer saw before, or else the primary one, or else the first with a picture.
 #[cfg(not(target_os = "macos"))]
-fn choose(displays: Vec<Display>) -> Option<Display> {
+fn choose(displays: Vec<Display>, last: Option<&str>) -> Option<Display> {
     let online = displays.into_iter().filter(Display::is_online);
-    online.min_by_key(|display| !display.is_primary())
+    online.min_by_key(|display| {
+        let is_last = last == Some(display.name().as_str());
+        (!is_last, !display.is_primary())
+    })
 }
 
 #[cfg(test)]
@@ -733,6 +746,8 @@ mod tests {
                     stream
                         .fill(&mut order, capture, began, due(), &waker)
                         .unwrap();
+                    #[cfg(not(target_os = "macos"))]
+                    assert_eq!(stream.last, Some(capture.source().name));
                 }
             });
             let mut announced = || get_picture(&mut video, &mut poll, 7_000, false);
@@ -760,6 +775,8 @@ mod tests {
             let mut capture = Fake::new(vec![Answer::Idle, answer]);
             let filled = stream.fill(&mut order, &mut capture, first_began(), due(), &waker);
             assert_eq!(filled, Err(failure));
+            #[cfg(not(target_os = "macos"))]
+            assert!(stream.last.is_none());
             assert!(video.next().unwrap().is_none());
         }
 

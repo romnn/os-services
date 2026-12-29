@@ -145,15 +145,6 @@ class CursorGL {
            draw(source, target, width, height, cursor, source_width, source_height);
   }
 
-  // Reads `target` into `out` as XRGB8888 rows of width * 4 bytes.
-  bool read_target(GLuint target, int width, int height, uint8_t *out) {
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
-    glReadPixels(0, 0, width, height, GL_BGRA_EXT, GL_UNSIGNED_BYTE, out);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-    return glGetError() == GL_NO_ERROR;
-  }
-
   bool compose(VADisplay va, const AVDRMFrameDescriptor *input, VASurfaceID output,
                int width, int height, const drmtap_cursor_info &cursor) {
     if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context))

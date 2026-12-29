@@ -27,12 +27,14 @@ class CursorVpp {
     av_buffer_unref(&frames);
   }
 
-  int init(AVBufferRef *input, int width, int height, int output_width,
+  // `device` is the VAAPI device of the GPU with this render node, and the
+  // pictures to convert are width x height.
+  int init(AVBufferRef *device, int width, int height, int output_width,
            int output_height, const char *render_node) {
-    auto source = reinterpret_cast<AVHWFramesContext *>(input->data);
-    auto va = static_cast<AVVAAPIDeviceContext *>(source->device_ctx->hwctx);
+    auto context_of = reinterpret_cast<AVHWDeviceContext *>(device->data);
+    auto va = static_cast<AVVAAPIDeviceContext *>(context_of->hwctx);
     display = va->display;
-    frames = make_frames(source->device_ref, AV_PIX_FMT_NV12, output_width, output_height);
+    frames = make_frames(device, AV_PIX_FMT_NV12, output_width, output_height);
     if (!frames)
       return AVERROR(ENOMEM);
     if (!ok(vaCreateConfig(display, VAProfileNone, VAEntrypointVideoProc,
@@ -40,7 +42,7 @@ class CursorVpp {
         !ok(vaCreateContext(display, config, width, height, VA_PROGRESSIVE,
                             nullptr, 0, &context), "create cursor VPP context"))
       return AVERROR(EIO);
-    rgb_frames = make_frames(source->device_ref, AV_PIX_FMT_BGRA, width, height);
+    rgb_frames = make_frames(device, AV_PIX_FMT_BGRA, width, height);
     rgb = av_frame_alloc();
     if (!rgb_frames || !rgb || !gl.init(render_node)) {
       LOG_ERROR("cursor EGL initialization failed");
@@ -49,9 +51,8 @@ class CursorVpp {
     return 0;
   }
 
-  // `input` is the scanout as a VA surface, or nullptr for a format that the
-  // filter graph was not built for; EGL then imports `prime` by its own
-  // format.
+  // `input` is the scanout as a VA surface, or nullptr when only EGL may read
+  // it: a format that the filter graph was not built for, and an X pixmap.
   int compose(AVFrame *input, AVFrame *prime, AVFrame *output,
               const drmtap_cursor_info &cursor) {
     const AVFrame *picture = input ? input : prime;
@@ -101,6 +102,12 @@ class CursorVpp {
     }
     vaDestroyBuffer(display, buffer);
     return submitted ? 0 : AVERROR(EIO);
+  }
+
+  // vaEndPicture submits the conversion. Only the probe waits for it here.
+  int finish(const AVFrame *output) {
+    return ok(vaSyncSurface(display, surface(output)), "finish cursor VPP picture")
+               ? 0 : AVERROR(EIO);
   }
 
  private:

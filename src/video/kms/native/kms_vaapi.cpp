@@ -6,7 +6,8 @@
 // capture itself. The driver's scanout format must be one VAAPI can import
 // (Intel iHD: yes). A driver without an H.264 encoder, such as Fedora's
 // Mesa, still converts: the NV12 frame then comes to memory and OpenH264
-// encodes it (openh264.h).
+// encodes it (openh264.h). Under X11, the X server's copies of its screen take
+// the place of the scanouts, and only EGL reads them (x11_vaapi.h).
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -86,6 +87,8 @@ AVPixelFormat drm_pixel_format(uint32_t fourcc) {
 
 struct KmsEncoder {
   KmsCapture capture;
+  // The render node of the GPU that has the pictures; empty when it has none.
+  std::string node;
   int output_width = 0;
   int output_height = 0;
   AVBufferRef *device_ref = nullptr;
@@ -142,22 +145,21 @@ void free_prime_descriptor(void *, uint8_t *data) {
   av_free(desc);
 }
 
-// A PRIME frames context and the filter graph and encoder behind it are
-// built off the first captured frame, whose format and modifier they carry.
-KmsOpenFailure build_frames(KmsEncoder *self, const drmtap_dmabuf_desc &desc) {
-  AVPixelFormat sw_format = drm_pixel_format(desc.format);
-  if (sw_format == AV_PIX_FMT_NONE) {
-    LOG_ERROR("scanout format " + std::to_string(desc.format) +
-              " has no VAAPI mapping");
-    return KMS_FORMAT_UNSUPPORTED;
-  }
-  const char *node = self->capture.lib->render_node(self->capture.ctx);
-  if (!node) {
+void allocate(KmsEncoder *self) {
+  self->packet = av_packet_alloc();
+  self->prime_frame = av_frame_alloc();
+  self->composited_frame = av_frame_alloc();
+  self->download = av_frame_alloc();
+}
+
+// Opens the render node.
+KmsOpenFailure open_device(KmsEncoder *self) {
+  if (self->node.empty()) {
     LOG_ERROR("the GPU has no render node, and so no encoder");
     return KMS_ENCODER_UNAVAILABLE;
   }
   int ret = av_hwdevice_ctx_create(&self->device_ref, AV_HWDEVICE_TYPE_DRM,
-                                   node, nullptr, 0);
+                                   self->node.c_str(), nullptr, 0);
   // A denied render node is reported by its failure code alone: the probes
   // retry every few seconds while it lasts, and the caller logs the reason
   // once.
@@ -167,13 +169,27 @@ KmsOpenFailure build_frames(KmsEncoder *self, const drmtap_dmabuf_desc &desc) {
     log_av_error("DRM device open", ret);
     return KMS_PIPELINE_FAILED;
   }
+  return KMS_OPENED;
+}
+
+// A PRIME frames context and the filter graph and encoder behind it are
+// built off the first captured frame, whose format and modifier they carry.
+KmsOpenFailure build_frames(KmsEncoder *self, const drmtap_dmabuf_desc &desc) {
+  AVPixelFormat sw_format = drm_pixel_format(desc.format);
+  if (sw_format == AV_PIX_FMT_NONE) {
+    LOG_ERROR("scanout format " + std::to_string(desc.format) +
+              " has no VAAPI mapping");
+    return KMS_FORMAT_UNSUPPORTED;
+  }
+  if (KmsOpenFailure failure = open_device(self); failure != KMS_OPENED)
+    return failure;
   self->frames_ref = av_hwframe_ctx_alloc(self->device_ref);
   auto frames = reinterpret_cast<AVHWFramesContext *>(self->frames_ref->data);
   frames->format = AV_PIX_FMT_DRM_PRIME;
   frames->sw_format = sw_format;
   frames->width = int(desc.width);
   frames->height = int(desc.height);
-  if ((ret = av_hwframe_ctx_init(self->frames_ref)) < 0) {
+  if (int ret = av_hwframe_ctx_init(self->frames_ref); ret < 0) {
     log_av_error("PRIME frames init", ret);
     return KMS_PIPELINE_FAILED;
   }
@@ -254,12 +270,19 @@ KmsOpenFailure build_graph(KmsEncoder *self) {
     return opens ? KMS_PIPELINE_FAILED : KMS_ENCODER_UNAVAILABLE;
   }
 
-  if (self->cursor.init(av_buffersink_get_hw_frames_ctx(self->sink),
+  auto frames = reinterpret_cast<AVHWFramesContext *>(
+      av_buffersink_get_hw_frames_ctx(self->sink)->data);
+  if (self->cursor.init(frames->device_ref,
                          self->capture.width, self->capture.height,
                          self->output_width, self->output_height,
-                         self->capture.lib->render_node(self->capture.ctx)) < 0)
+                         self->node.c_str()) < 0)
     return KMS_PIPELINE_FAILED;
+  return KMS_OPENED;
+}
 
+// Opens the encoder of what `cursor` gives, on the GPU or else on the CPU.
+KmsOpenFailure open_encoder(KmsEncoder *self) {
+  int ret = 0;
   const AVCodec *codec =
       avcodec_find_encoder_by_name(self->encoder_name.c_str());
   if (!codec) {
@@ -517,6 +540,77 @@ int32_t encode_in_software(KmsEncoder *self, int32_t force_idr, uint64_t pts_us,
   return KMS_PULL_ENCODED;
 }
 
+// The size of the stream of a scanout of width x height.
+void fit_output(KmsEncoder *self, int width, int height) {
+  self->output_width = width;
+  self->output_height = height;
+  // Match the advertised video capabilities in src/protocol/mod.rs.
+  constexpr int max_width = 3840;
+  constexpr int max_height = 2160;
+  if (width <= max_width && height <= max_height)
+    return;
+  // Fit the scanout proportionally. NV12 requires even dimensions.
+  if (int64_t(max_width) * height <= int64_t(max_height) * width) {
+    self->output_width = max_width;
+    self->output_height = std::max(2, int(int64_t(height) * max_width / width) & ~1);
+  } else {
+    self->output_width = std::max(2, int(int64_t(width) * max_height / height) & ~1);
+    self->output_height = max_height;
+  }
+}
+
+// Builds the pipeline for pictures like the one in `desc`. Its geometry, format
+// and modifier fix the whole pipeline, so everything is built here rather than
+// off the first streamed frame: an import or encoder this machine cannot do
+// should fail the open, not frame one.
+KmsOpenFailure build(KmsEncoder *self, const drmtap_dmabuf_desc &desc) {
+  allocate(self);
+  self->vaapi_frame = av_frame_alloc();
+  KmsOpenFailure failure = build_frames(self, desc);
+  if (failure == KMS_OPENED)
+    failure = build_graph(self);
+  if (failure == KMS_OPENED)
+    failure = open_encoder(self);
+  if (failure == KMS_OPENED) {
+    if (!wrap_prime_frame(self, desc, self->prime_frame) || import_scanout(self) < 0)
+      failure = KMS_FORMAT_UNSUPPORTED;
+    av_frame_unref(self->prime_frame);
+    av_frame_unref(self->vaapi_frame);
+  }
+  return failure;
+}
+
+// Encodes the composited frame, and gives each finished access unit to
+// `callback`.
+int32_t encode(KmsEncoder *self, int32_t force_idr, uint64_t pts_us,
+               KmsPacketCallback callback, const void *obj) {
+  self->stages.mark("compose");
+  if (self->software)
+    return encode_in_software(self, force_idr, pts_us, callback, obj);
+  self->composited_frame->pict_type =
+      force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+  RetargetScope retarget(self);
+  int ret = avcodec_send_frame(self->encoder, self->composited_frame);
+  av_frame_unref(self->composited_frame);
+  if (ret < 0) {
+    log_av_error("encoder submit", ret);
+    return self->rate_rejected ? KMS_PULL_RATE_REJECTED : -7;
+  }
+  self->stages.mark("submit");
+  while ((ret = avcodec_receive_packet(self->encoder, self->packet)) >= 0) {
+    self->stages.mark("encode");
+    callback(self->packet->data, self->packet->size,
+             (self->packet->flags & AV_PKT_FLAG_KEY) ? 1 : 0, pts_us, obj);
+    av_packet_unref(self->packet);
+  }
+  self->stages.mark("write");
+  self->stages.end_frame();
+  if (ret == AVERROR(EAGAIN) || ret >= 0)
+    return KMS_PULL_ENCODED;
+  log_av_error("encoder receive", ret);
+  return self->rate_rejected ? KMS_PULL_RATE_REJECTED : -8;
+}
+
 } // namespace
 
 extern "C" {
@@ -539,42 +633,10 @@ void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, const cha
     destroy(self);
     return nullptr;
   }
-  self->packet = av_packet_alloc();
-  self->prime_frame = av_frame_alloc();
-  self->vaapi_frame = av_frame_alloc();
-  self->composited_frame = av_frame_alloc();
-  self->download = av_frame_alloc();
-  // The scanout's geometry, format and modifier fix the whole pipeline, so
-  // everything is built here rather than off the first streamed frame: an
-  // import or encoder this machine cannot do should fail the open, not frame
-  // one.
-  *failure = build_frames(self, first.desc);
-  if (*failure == KMS_OPENED) {
-    self->output_width = self->capture.width;
-    self->output_height = self->capture.height;
-    // Match the advertised video capabilities in src/protocol/mod.rs.
-    constexpr int max_width = 3840;
-    constexpr int max_height = 2160;
-    if (self->output_width > max_width || self->output_height > max_height) {
-      // Fit the scanout proportionally. NV12 requires even dimensions.
-      const int width = self->output_width;
-      const int height = self->output_height;
-      if (int64_t(max_width) * height <= int64_t(max_height) * width) {
-        self->output_width = max_width;
-        self->output_height = std::max(2, int(int64_t(height) * max_width / width) & ~1);
-      } else {
-        self->output_width = std::max(2, int(int64_t(width) * max_height / height) & ~1);
-        self->output_height = max_height;
-      }
-    }
-    *failure = build_graph(self);
-  }
-  if (*failure == KMS_OPENED) {
-    if (!wrap_prime_frame(self, first.desc, self->prime_frame) || import_scanout(self) < 0)
-      *failure = KMS_FORMAT_UNSUPPORTED;
-    av_frame_unref(self->prime_frame);
-    av_frame_unref(self->vaapi_frame);
-  }
+  if (const char *node = self->capture.lib->render_node(self->capture.ctx))
+    self->node = node;
+  fit_output(self, int(first.desc.width), int(first.desc.height));
+  *failure = build(self, first.desc);
   self->capture.release(first);
   if (*failure != KMS_OPENED) {
     destroy(self);
@@ -686,31 +748,7 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
     log_av_error("cursor composition", ret);
     return !mapped || other_modifier ? KMS_PULL_SCANOUT_CHANGED : -6;
   }
-  self->stages.mark("compose");
-  if (self->software)
-    return encode_in_software(self, force_idr, pts_us, callback, obj);
-  self->composited_frame->pict_type =
-      force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-  RetargetScope retarget(self);
-  ret = avcodec_send_frame(self->encoder, self->composited_frame);
-  av_frame_unref(self->composited_frame);
-  if (ret < 0) {
-    log_av_error("encoder submit", ret);
-    return self->rate_rejected ? KMS_PULL_RATE_REJECTED : -7;
-  }
-  self->stages.mark("submit");
-  while ((ret = avcodec_receive_packet(self->encoder, self->packet)) >= 0) {
-    self->stages.mark("encode");
-    callback(self->packet->data, self->packet->size,
-             (self->packet->flags & AV_PKT_FLAG_KEY) ? 1 : 0, pts_us, obj);
-    av_packet_unref(self->packet);
-  }
-  self->stages.mark("write");
-  self->stages.end_frame();
-  if (ret == AVERROR(EAGAIN) || ret >= 0)
-    return KMS_PULL_ENCODED;
-  log_av_error("encoder receive", ret);
-  return self->rate_rejected ? KMS_PULL_RATE_REJECTED : -8;
+  return encode(self, force_idr, pts_us, callback, obj);
 }
 
 // Reads the current scanout into `out` (KmsCapture::snapshot), with the
@@ -738,3 +776,5 @@ void kms_vaapi_destroy(void *handle) {
 }
 
 } // extern "C"
+
+#include "x11_vaapi.h"

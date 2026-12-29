@@ -1,15 +1,25 @@
-//! The X server of NVIDIA's proprietary driver, which runs its outputs
-//! without DRM and leaves their connectors with no scanout: its outputs, and
-//! copies of what one of them shows. It needs no privilege, unlike a grab of
-//! the scanout.
+//! The X server: its outputs, and copies of what one of them shows.
 //!
-//! The server copies the screen into a pixmap on the GPU, from which
-//! `x11_nvenc.h` encodes it. The hardware cursor is not in the copy, so it
-//! comes beside it.
+//! Under X11, each picture is such a copy, whatever the graphics card. The X
+//! server alone knows which part of its screen an output shows, and it does one
+//! request after the other. So a copy is of the output's part of the screen, or
+//! the server has told before that the output shows something else. A scanout
+//! read from the kernel has the picture and its place at two moments, and holds
+//! all outputs or a turned one.
 //!
-//! `Place` tells where in the X screen a display is, under every driver.
+//! A copy goes into a pixmap, from which a GPU encodes it (`x11/pixmap.rs`), or
+//! into memory (`x11/memory.rs`). The cursor is not in it, and comes beside it.
+//! None of this needs a privilege, unlike a grab of the scanout.
 
-use super::display::{Area, CaptureTarget, EDID_BASE_BLOCK};
+#[cfg(test)]
+mod arrangements;
+mod memory;
+mod pixmap;
+
+pub use memory::Memory;
+pub use pixmap::{Buffer, Pixmap};
+
+use super::display::{Area, EDID_BASE_BLOCK};
 use super::message::Reach;
 use crate::services::accessibility::on_x11;
 use std::{
@@ -29,9 +39,12 @@ use x11rb::{
             self, ConnectionExt as _, GetScreenResourcesCurrentReply, ModeInfo, Notify,
             NotifyEvent, NotifyMask, Rotation,
         },
-        sync::{self, ConnectionExt as _},
         xfixes::{ConnectionExt as _, CursorNotifyMask},
-        xproto::{AtomEnum, ConnectionExt as _, CreateGCAux, Gcontext, Pixmap, SubwindowMode},
+        xinput::{self, ConnectionExt as _, Device, XIEventMask},
+        xproto::{
+            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask,
+            Screen as RootScreen,
+        },
         Event,
     },
     rust_connection::RustConnection,
@@ -40,20 +53,30 @@ use x11rb::{
 /// How the name of a RandR provider starts when it is NVIDIA's proprietary
 /// driver.
 const NVIDIA_PROVIDER: &[u8] = b"NVIDIA";
+/// The property of the root window that says whether the X server has the screen,
+/// and not the server of another user on another virtual terminal. One without a
+/// terminal of its own, such as Xvfb, has no such property.
+const HAS_TERMINAL: &[u8] = b"XFree86_has_VT";
+/// The largest cursor that the encoders draw.
+const MOST_CURSOR_SIDE: u32 = 1024;
 
 /// An output of the X screen with a monitor.
 pub struct Output {
     /// The name RandR gives it, such as "DP-2".
     pub name: String,
+    /// Its DRM connector. None when the driver does not name it, and for an
+    /// output that NVIDIA's driver runs without DRM.
+    pub connector: Option<u32>,
     pub primary: bool,
     pub edid: Vec<u8>,
-    /// None while the output is off.
+    /// None while the output is off, and while the X server does not have the
+    /// screen.
     pub shown: Option<Shown>,
 }
 
 /// What an output shows while it is on. The events of the X server about
 /// the output and its CRTC tell when it no longer does.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Shown {
     output: randr::Output,
     crtc: randr::Crtc,
@@ -62,8 +85,6 @@ pub struct Shown {
     /// The size of the mode, the way up that the user sees it.
     pub size: (u32, u32),
     pub refresh_hz: u32,
-    /// Whether it shows its part of the X screen turned or mirrored.
-    turned: bool,
 }
 
 impl Shown {
@@ -90,17 +111,25 @@ impl Shown {
     }
 }
 
-/// The outputs that NVIDIA's X server runs in this X11 session. None in
-/// another session and under another driver. An error when the server cannot be
-/// asked, which the log has once for each reason.
-pub fn outputs() -> Result<Option<Vec<Output>>, String> {
+/// The outputs of an X screen.
+pub struct Outputs {
+    pub outputs: Vec<Output>,
+    /// Whether NVIDIA's proprietary driver draws the screen. NVENC then
+    /// encodes it, and VAAPI does under every other driver.
+    pub nvidia: bool,
+}
+
+/// The outputs of the X screen in this X11 session. None in another session. An
+/// error when the server cannot be asked, which the log has once for each
+/// reason.
+pub fn outputs() -> Result<Option<Outputs>, String> {
     static LOGGED: Mutex<String> = Mutex::new(String::new());
     // A connection to Xwayland can start it, so a Wayland session is not
     // asked.
     if !on_x11() {
         return Ok(None);
     }
-    list_outputs().map_err(|error| {
+    list_outputs(None).map(Some).map_err(|error| {
         let error = format!("the X server lists no displays: {error}");
         let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
         if *logged != error {
@@ -111,19 +140,21 @@ pub fn outputs() -> Result<Option<Vec<Output>>, String> {
     })
 }
 
-fn list_outputs() -> Result<Option<Vec<Output>>, Box<dyn Error>> {
-    let (connection, screen) = x11rb::connect(None)?;
+/// The outputs of the X server that `display` names, or else of the session's.
+fn list_outputs(display: Option<&str>) -> Result<Outputs, Box<dyn Error>> {
+    let (connection, screen) = x11rb::connect(display)?;
     let root = connection.setup().roots[screen].root;
-    let Some(nvidia) = nvidia_outputs(&connection, root)? else {
-        return Ok(None);
-    };
+    let nvidia = nvidia_outputs(&connection, root)?;
     let resources = connection
         .randr_get_screen_resources_current(root)?
         .reply()?;
     let primary = connection.randr_get_output_primary(root)?.reply()?.output;
     let edid = connection.intern_atom(false, b"EDID")?.reply()?.atom;
+    let connector = connection.intern_atom(false, b"CONNECTOR_ID")?.reply()?;
+    let terminal = connection.intern_atom(false, HAS_TERMINAL)?.reply()?.atom;
+    let has_screen = has_screen(&connection, root, terminal)?;
     let mut outputs = Vec::new();
-    for output in nvidia {
+    for &output in &resources.outputs {
         let info = connection
             .randr_get_output_info(output, resources.config_timestamp)?
             .reply()?;
@@ -131,30 +162,51 @@ fn list_outputs() -> Result<Option<Vec<Output>>, Box<dyn Error>> {
             continue;
         }
         // The length of a property is asked for in units of 4 bytes.
-        let length = EDID_BASE_BLOCK as u32 / 4;
-        let edid = connection
-            .randr_get_output_property(output, edid, AtomEnum::ANY, 0, length, false, false)?
-            .reply()?;
+        let property = |atom, length| {
+            connection.randr_get_output_property(
+                output,
+                atom,
+                AtomEnum::ANY,
+                0,
+                length,
+                false,
+                false,
+            )
+        };
+        let edid = property(edid, EDID_BASE_BLOCK as u32 / 4)?.reply()?;
+        let connector = property(connector.atom, 1)?.reply()?.data;
+        let connector = connector.try_into().ok().map(u32::from_ne_bytes);
+        let by_nvidia = nvidia.as_ref().is_some_and(|own| own.contains(&output));
         outputs.push(Output {
             name: String::from_utf8_lossy(&info.name).into_owned(),
+            connector: connector.filter(|_| !by_nvidia),
             primary: output == primary,
             edid: edid.data,
-            shown: shown(&connection, &resources, output, info.crtc)?,
+            shown: shown(&connection, &resources, output, info.crtc)?.filter(|_| has_screen),
         });
     }
-    Ok(Some(outputs))
+    let nvidia = nvidia.is_some();
+    Ok(Outputs { outputs, nvidia })
 }
 
-/// The outputs that NVIDIA's driver runs when it also draws the screen. Only
-/// then is their picture nowhere but in the X screen, where NVENC can read
-/// it. The provider that draws the screen comes first in RandR's list, and
-/// Xwayland has none. The outputs of another provider, such as an Intel
-/// panel beside an NVIDIA GPU, have a scanout in DRM.
+/// Whether the server knows which graphics card has which output, as RandR does
+/// from 1.4 on. This also starts RandR on the connection.
+fn knows_providers(connection: &RustConnection) -> Result<bool, Box<dyn Error>> {
+    let version = connection.randr_query_version(1, 5)?.reply()?;
+    Ok((version.major_version, version.minor_version) >= (1, 4))
+}
+
+/// The outputs that NVIDIA's driver runs when it also draws the screen, and None
+/// when another driver draws that. The provider that draws the screen comes
+/// first in RandR's list. An output of another provider, such as an Intel panel
+/// beside an NVIDIA GPU, still shows a part of that same screen.
 fn nvidia_outputs(
     connection: &RustConnection,
     root: u32,
 ) -> Result<Option<Vec<randr::Output>>, Box<dyn Error>> {
-    connection.randr_query_version(1, 5)?.reply()?;
+    if !knows_providers(connection)? {
+        return Ok(None);
+    }
     let providers = connection.randr_get_providers(root)?.reply()?;
     let Some(&first) = providers.providers.first() else {
         return Ok(None);
@@ -193,8 +245,19 @@ fn shown(
         },
         size: shown_size(mode, info.rotation),
         refresh_hz: refresh_hz(mode),
-        turned: info.rotation != Rotation::ROTATE0,
     }))
+}
+
+/// Starts watching before looking up an output, so that a change during the
+/// lookup counts too.
+pub(crate) fn watch_outputs(connection: &RustConnection, root: u32) -> Result<(), Box<dyn Error>> {
+    let mut changes =
+        NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE | NotifyMask::SCREEN_CHANGE;
+    if knows_providers(connection)? {
+        changes |= NotifyMask::PROVIDER_CHANGE | NotifyMask::RESOURCE_CHANGE;
+    }
+    connection.randr_select_input(root, changes)?.check()?;
+    Ok(())
 }
 
 /// Has the server tell of the first change of the screen, and of the next one
@@ -208,9 +271,34 @@ fn watch(connection: &RustConnection, root: u32) -> Result<damage::Damage, Box<d
     Ok(id)
 }
 
+/// Has the server tell of each move of the pointer, whichever window it is over.
+fn watch_pointer(connection: &RustConnection, root: u32) -> Result<(), Box<dyn Error>> {
+    connection.xinput_xi_query_version(2, 2)?.reply()?;
+    let moves = xinput::EventMask {
+        deviceid: Device::ALL_MASTER.into(),
+        mask: vec![XIEventMask::RAW_MOTION],
+    };
+    connection
+        .xinput_xi_select_events(root, &[moves])?
+        .check()?;
+    Ok(())
+}
+
+/// Whether the X server has the screen. Without it, it draws nothing.
+fn has_screen(
+    connection: &RustConnection,
+    root: u32,
+    terminal: Atom,
+) -> Result<bool, Box<dyn Error>> {
+    let property = connection.get_property(false, root, terminal, AtomEnum::ANY, 0, 1)?;
+    let property = property.reply()?;
+    let value = property.value32().and_then(|mut values| values.next());
+    Ok(value != Some(0))
+}
+
 /// What the output with this RandR name shows; None while it is off or has
 /// no monitor, or when the screen has no such output.
-fn shown_by_name(
+pub(crate) fn shown_by_name(
     connection: &RustConnection,
     root: u32,
     name: &str,
@@ -250,37 +338,46 @@ fn refresh_hz(mode: &ModeInfo) -> u32 {
 
 /// The cursor's image as the server last gave it: premultiplied ARGB.
 struct CursorImage {
+    /// Tells it from another image.
+    serial: u32,
     hotspot: (i32, i32),
     width: u32,
     height: u32,
     pixels: Vec<u32>,
 }
 
-/// The cursor, in the pixels of the display's part of the X screen.
+/// The cursor on a picture, in the pixels of that.
 pub struct Cursor<'a> {
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
     pub pixels: &'a [u32],
+    /// Tells its image from another one.
+    pub serial: u32,
 }
 
-/// The copies of what one output shows.
+/// What one output shows, for as long as that stays the same: the part of the X
+/// screen, its changes, and the cursor. A `Pixmap` or a `Memory` gets the copies.
 pub struct Screen {
     connection: RustConnection,
-    root: u32,
+    root: RootScreen,
+    /// Its place in RENDER's list of the screens.
+    number: usize,
+    /// The RandR name of the output.
+    name: String,
     shown: Shown,
-    /// The whole X screen. None until it is read, and when it changed.
-    desktop: Option<Area>,
-    pixmap: Pixmap,
-    gc: Gcontext,
-    /// Triggers when the GPU has finished a copy.
-    fence: sync::Fence,
+    /// The mouse range of the output. None until the screen is read, and
+    /// whenever the arrangement needs another look.
+    reach: Option<Reach>,
+    /// The name of `HAS_TERMINAL`.
+    terminal: Atom,
     /// Tells when the screen changes. None when the server cannot.
     damage: Option<damage::Damage>,
     /// The server told of a change, which has ended no wait yet.
     changed: bool,
-    /// The output shows something else, somewhere else or nothing.
+    /// The output shows something else, somewhere else or nothing, or the X
+    /// server gave the screen away.
     ended: bool,
     /// None until it is read, and when the server shows another one.
     cursor: Option<CursorImage>,
@@ -289,51 +386,35 @@ pub struct Screen {
 }
 
 impl Screen {
-    /// Opens copies of the output with this RandR name, or None while no such
+    /// Opens copies of the output with this RandR name, on the X server that
+    /// `display` names, or else on the one of the session. None while no such
     /// output shows a picture.
-    pub fn open(name: &str) -> Result<Option<Self>, Box<dyn Error>> {
-        let (connection, screen) = x11rb::connect(None)?;
-        let (root, depth) = {
-            let screen = &connection.setup().roots[screen];
-            (screen.root, screen.root_depth)
-        };
-        connection.randr_query_version(1, 5)?.reply()?;
+    pub fn open(display: Option<&str>, name: &str) -> Result<Option<Self>, Box<dyn Error>> {
+        let (connection, number) = x11rb::connect(display)?;
+        let screen = connection.setup().roots[number].clone();
+        let root = screen.root;
+        watch_outputs(&connection, root)?;
         connection.xfixes_query_version(5, 0)?.reply()?;
-        connection.sync_initialize(3, 1)?.reply()?;
-        // The server is asked for the changes before the output is read, so
-        // that it tells every change that comes after the read.
-        connection.randr_select_input(
-            root,
-            NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE | NotifyMask::SCREEN_CHANGE,
-        )?;
         connection.xfixes_select_cursor_input(root, CursorNotifyMask::DISPLAY_CURSOR)?;
+        let properties = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+        connection.change_window_attributes(root, &properties)?;
+        let terminal = connection.intern_atom(false, HAS_TERMINAL)?.reply()?.atom;
+        let has_screen = has_screen(&connection, root, terminal)?;
         let damage = watch(&connection, root)
             .inspect_err(|error| eprintln!("the X server does not tell of changes: {error}"))
             .ok();
-        let Some(shown) = shown_by_name(&connection, root, name)? else {
+        let shown = shown_by_name(&connection, root, name)?;
+        let Some(shown) = shown.filter(|_| has_screen) else {
             return Ok(None);
         };
-        let Area { width, height, .. } = shown.area;
-        let pixmap = connection.generate_id()?;
-        connection
-            .create_pixmap(depth, pixmap, root, width as u16, height as u16)?
-            .check()?;
-        // The windows of the desktop are children of the root window.
-        let gc = connection.generate_id()?;
-        let options = CreateGCAux::new()
-            .subwindow_mode(SubwindowMode::INCLUDE_INFERIORS)
-            .graphics_exposures(0);
-        connection.create_gc(gc, pixmap, &options)?.check()?;
-        let fence = connection.generate_id()?;
-        connection.sync_create_fence(root, fence, false)?.check()?;
         Ok(Some(Self {
             connection,
-            root,
+            root: screen,
+            number,
+            name: name.into(),
             shown,
-            desktop: None,
-            pixmap,
-            gc,
-            fence,
+            reach: None,
+            terminal,
             damage,
             changed: false,
             ended: false,
@@ -342,13 +423,21 @@ impl Screen {
         }))
     }
 
+    /// From now on, a move of the pointer counts as a change of the screen too,
+    /// for pictures that have the pointer in them.
+    pub fn follow_pointer(&self) {
+        if let Err(error) = watch_pointer(&self.connection, self.root.root) {
+            eprintln!("the X server does not tell of the pointer's moves: {error}");
+        }
+    }
+
     pub fn shown(&self) -> &Shown {
         &self.shown
     }
 
-    /// The pixmap that `copy` fills, which has the size of the output's area.
-    pub fn pixmap(&self) -> Pixmap {
-        self.pixmap
+    /// Whether the server tells us when the desktop is drawn on.
+    pub fn watches_changes(&self) -> bool {
+        self.damage.is_some()
     }
 
     /// Waits until the screen changes after `start`, until `deadline` at the
@@ -405,47 +494,29 @@ impl Screen {
             connection.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?;
             connection.flush()?;
         }
-        Ok(changed)
+        Ok(changed || self.ended)
     }
 
-    /// Copies what the output shows into the pixmap, and returns when the GPU
-    /// has finished. False when the output no longer shows it: the pixmap
-    /// then holds no picture of it, and this capture never has one again.
-    pub fn copy(&mut self) -> Result<bool, Box<dyn Error>> {
-        let connection = &self.connection;
-        let Area {
-            x,
-            y,
-            width,
-            height,
-        } = self.shown.area;
-        let (x, y, width, height) = (x as i16, y as i16, width as u16, height as u16);
-        connection.copy_area(self.root, self.pixmap, self.gc, x, y, 0, 0, width, height)?;
-        connection.sync_trigger_fence(self.fence)?;
-        connection.sync_await_fence(&[self.fence])?;
-        connection.sync_reset_fence(self.fence)?;
-        // The server holds back this request until the fence triggers, so
-        // its answer says that the copy is there. Every change of the output
-        // and every error up to the copy arrive before the answer.
-        let pointer = connection.query_pointer(self.root)?.reply()?;
+    /// Waits for the copy that was requested last, and notes the pointer and the
+    /// cursor for it. False when the output no longer shows its area: the copy is
+    /// then no picture of it, and this capture never has one again.
+    fn finish_copy(&mut self) -> Result<bool, Box<dyn Error>> {
+        // Every change of the output and every error up to the copy arrive
+        // before the answer.
+        let pointer = self.connection.query_pointer(self.root.root)?.reply()?;
         self.pointer = (pointer.root_x.into(), pointer.root_y.into());
         self.take_events()?;
+        if self.reach.is_none() && !self.ended {
+            self.look_again()?;
+        }
         if self.ended {
             return Ok(false);
         }
-        let connection = &self.connection;
-        if self.desktop.is_none() {
-            let screen = connection.get_geometry(self.root)?.reply()?;
-            self.desktop = Some(Area {
-                x: 0,
-                y: 0,
-                width: screen.width.into(),
-                height: screen.height.into(),
-            });
-        }
         if self.cursor.is_none() {
+            let connection = &self.connection;
             let image = connection.xfixes_get_cursor_image()?.reply()?;
             self.cursor = Some(CursorImage {
+                serial: image.cursor_serial,
                 hotspot: (image.xhot.into(), image.yhot.into()),
                 width: image.width.into(),
                 height: image.height.into(),
@@ -455,21 +526,61 @@ impl Screen {
         Ok(true)
     }
 
+    /// Reads the X screen again, and ends when the output is no longer as it was.
+    /// An output that goes away with its graphics card can do so without an event of
+    /// its own, and another one can then show the same part of the screen.
+    fn look_again(&mut self) -> Result<(), Box<dyn Error>> {
+        let (connection, root) = (&self.connection, self.root.root);
+        let screen = connection.get_geometry(root)?.reply()?;
+        let desktop = Area {
+            x: 0,
+            y: 0,
+            width: screen.width.into(),
+            height: screen.height.into(),
+        };
+        self.reach = Reach::new(self.shown.area, desktop);
+        // The server refuses to describe an output that goes away meanwhile.
+        let shown = shown_by_name(connection, root, &self.name).unwrap_or(None);
+        self.ended = shown != Some(self.shown);
+        self.take_events()?;
+        // A second change during the lookup leaves the mouse range unknown.
+        self.ended |= self.reach.is_none();
+        Ok(())
+    }
+
     /// The positions of the KVM's mouse that reach the output, as of the last
     /// copy.
     pub fn reach(&self) -> Option<Reach> {
-        Reach::new(self.shown.area, self.desktop?)
+        self.reach
     }
 
-    /// The cursor as of the last copy; None before the first.
-    pub fn cursor(&self) -> Option<Cursor<'_>> {
+    /// The cursor on a picture of `size` that shows the last copy; None when it is
+    /// on another display. A picture of another size than the copy has the image as
+    /// it is, at the place that its tip points at, as the display has it.
+    pub fn cursor(&self, size: (u32, u32)) -> Option<Cursor<'_>> {
         let image = self.cursor.as_ref()?;
-        Some(Cursor {
-            x: self.pointer.0 - image.hotspot.0 - self.shown.area.x,
-            y: self.pointer.1 - image.hotspot.1 - self.shown.area.y,
+        if image.width.max(image.height) > MOST_CURSOR_SIDE {
+            return None;
+        }
+        let (area, (width, height)) = (self.shown.area, size);
+        let along = |tip: i32, start: i32, hotspot: i32, area: u32, picture: u32| {
+            let tip = i64::from(tip - start) * i64::from(picture);
+            tip.div_euclid(area.into()) as i32 - hotspot
+        };
+        let ((tip_x, tip_y), (hot_x, hot_y)) = (self.pointer, image.hotspot);
+        let x = along(tip_x, area.x, hot_x, area.width, width);
+        let y = along(tip_y, area.y, hot_y, area.height, height);
+        let is_seen = |start: i32, length: u32, picture: u32| {
+            start < picture as i32 && start + length as i32 > 0
+        };
+        let seen = is_seen(x, image.width, width) && is_seen(y, image.height, height);
+        seen.then_some(Cursor {
+            x,
+            y,
             width: image.width,
             height: image.height,
             pixels: &image.pixels,
+            serial: image.serial,
         })
     }
 
@@ -479,100 +590,29 @@ impl Screen {
         while let Some(event) = self.connection.poll_for_event()? {
             match event {
                 Event::Error(error) => return Err(format!("the X server: {error:?}").into()),
-                Event::RandrNotify(event) => self.ended |= self.shown.ended_by(&event),
-                Event::RandrScreenChangeNotify(_) => self.desktop = None,
-                Event::XfixesCursorNotify(_) => self.cursor = None,
-                Event::DamageNotify(_) => self.changed = true,
+                Event::RandrNotify(event) => {
+                    self.ended |= self.shown.ended_by(&event);
+                    if [Notify::PROVIDER_CHANGE, Notify::RESOURCE_CHANGE].contains(&event.sub_code)
+                    {
+                        self.reach = None;
+                        self.changed = true;
+                    }
+                }
+                Event::PropertyNotify(event) => self.ended |= event.atom == self.terminal,
+                Event::RandrScreenChangeNotify(_) => {
+                    self.reach = None;
+                    self.changed = true;
+                }
+                Event::XfixesCursorNotify(_) => {
+                    self.cursor = None;
+                    self.changed = true;
+                }
+                Event::DamageNotify(_) | Event::XinputRawMotion(_) => self.changed = true,
                 _ => {}
             }
         }
         Ok(())
     }
-}
-
-/// The place of one display in the X screen. The caller hands it the RandR
-/// events of the connection, from which it knows when to ask again.
-pub struct Place {
-    root: u32,
-    /// The RandR name of its output.
-    output: String,
-    /// Whether the scanout is captured, and not a copy of the X screen.
-    scanout: bool,
-    /// What it shows; None while that is nothing.
-    shown: Option<Shown>,
-    /// Whether it may show something else since that was read.
-    changed: bool,
-}
-
-impl Place {
-    /// None when the X screen has no such output.
-    pub fn follow(
-        connection: &RustConnection,
-        root: u32,
-        target: &CaptureTarget,
-    ) -> Result<Option<Self>, Box<dyn Error>> {
-        connection.randr_query_version(1, 5)?.reply()?;
-        let changes = NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE;
-        connection.randr_select_input(root, changes)?;
-        let output = match target {
-            CaptureTarget::X11 { output } => Some(output.clone()),
-            CaptureTarget::Drm { connector, .. } => output_of(connection, root, *connector)?,
-        };
-        let Some(output) = output else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            shown: shown_by_name(connection, root, &output)?,
-            changed: false,
-            root,
-            output,
-            scanout: matches!(target, CaptureTarget::Drm { .. }),
-        }))
-    }
-
-    pub fn take(&mut self, event: &NotifyEvent) {
-        self.changed |= self.shown.is_none_or(|shown| shown.ended_by(event));
-    }
-
-    /// The part of the X screen that the display shows, as of the events that
-    /// were taken. None while it is off, and while its scanout is turned: the
-    /// viewer sees that on its side.
-    pub fn area(&mut self, connection: &RustConnection) -> Result<Option<Area>, Box<dyn Error>> {
-        if std::mem::take(&mut self.changed) {
-            self.shown = shown_by_name(connection, self.root, &self.output)?;
-        }
-        let shown = self.shown.filter(|shown| !(self.scanout && shown.turned));
-        Ok(shown.map(|shown| shown.area))
-    }
-}
-
-/// The RandR name of the output on this DRM connector. None when the outputs
-/// do not name their connectors, and when two GPUs have the same number.
-fn output_of(
-    connection: &RustConnection,
-    root: u32,
-    connector: u32,
-) -> Result<Option<String>, Box<dyn Error>> {
-    let property = connection.intern_atom(false, b"CONNECTOR_ID")?.reply()?;
-    let resources = connection
-        .randr_get_screen_resources_current(root)?
-        .reply()?;
-    let mut found = None;
-    for &output in &resources.outputs {
-        let id = connection
-            .randr_get_output_property(output, property.atom, AtomEnum::ANY, 0, 1, false, false)?
-            .reply()?;
-        if id.data == connector.to_ne_bytes() && found.replace(output).is_some() {
-            return Ok(None);
-        }
-    }
-    let Some(output) = found else {
-        return Ok(None);
-    };
-    let info = connection
-        .randr_get_output_info(output, resources.config_timestamp)?
-        .reply()?;
-    Ok(Some(String::from_utf8_lossy(&info.name).into_owned()))
 }
 
 #[cfg(test)]
@@ -625,7 +665,6 @@ mod tests {
             },
             size: (3840, 2160),
             refresh_hz: 60,
-            turned: false,
         }
     }
 

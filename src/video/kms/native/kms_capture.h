@@ -103,6 +103,32 @@ bool copy_xrgb_rows(const drmtap_frame_info &frame, uint8_t *out);
 void draw_cursor(uint8_t *out, int width, int height,
                  const drmtap_cursor_info &cursor);
 
+// A cursor on a copy of the X screen: premultiplied ARGB pixels, with their size
+// and place in the pixels of the picture. The Rust side mirrors it (RawCursor in
+// src/video/kms/x11.rs).
+struct X11Cursor {
+  int32_t x;
+  int32_t y;
+  uint32_t width;
+  uint32_t height;
+  const uint32_t *pixels;
+};
+
+// `cursor` as the encoders draw it; one that is not shown for null.
+inline drmtap_cursor_info shown_cursor(const X11Cursor *cursor) {
+  drmtap_cursor_info shown = {};
+  if (cursor) {
+    shown.x = cursor->x;
+    shown.y = cursor->y;
+    shown.width = cursor->width;
+    shown.height = cursor->height;
+    // Drawing only reads the pixels.
+    shown.pixels = const_cast<uint32_t *>(cursor->pixels);
+    shown.visible = 1;
+  }
+  return shown;
+}
+
 // The shortest side, in pixels, of a scanout that counts as a desktop. KWin
 // has a 32x32 framebuffer on the primary plane while it sets a mode, and the
 // desktop's framebuffer follows it.

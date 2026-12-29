@@ -78,8 +78,13 @@ impl Source {
     }
 }
 
-/// Opens the capture of the display to show, and its encoder.
-pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), Failure> {
+/// Opens the capture of the display to show, and its encoder. Windows can give the
+/// name of the last one to another, so that says nothing here.
+pub fn open(
+    codec: VideoCodec,
+    order: Order,
+    _last: Option<&str>,
+) -> Result<(Display, impl Capture), Failure> {
     if let Some(dark) = screen::hides_the_desktop() {
         return Err(Failure::Dark(dark));
     }
@@ -105,7 +110,7 @@ pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), 
 /// The display to show now.
 fn display() -> Result<Display, Failure> {
     let displays = Display::all().map_err(failed)?;
-    super::choose(displays).ok_or(Failure::Dark(NONE))
+    super::choose(displays, None).ok_or(Failure::Dark(NONE))
 }
 
 /// The size of the display with this name, if it is still at this place of the

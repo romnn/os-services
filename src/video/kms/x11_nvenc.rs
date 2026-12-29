@@ -1,27 +1,13 @@
-//! The capture under NVIDIA's X server: copies of the X screen
-//! (`video::x11`), encoded with NVENC on the GPU that drew them.
+//! NVENC on the copies of the X screen that NVIDIA's driver draws.
 
 use super::capture::{trampoline, Backend, CallbackState, KmsFailure, PacketCallback, Pull};
-use super::pace::Pace;
-use super::target::{AccessUnit, Capture};
-use crate::protocol::VideoCodec;
-use crate::video::{clock::now_us, fit_advertised, schedule::Slot, x11::Screen};
+use super::x11::{PixmapEncoder, RawCursor, Wanted};
+use crate::video::x11::{Pixmap, Screen};
 use std::{
     ffi::{c_void, CString},
     os::raw::c_char,
     ptr,
-    time::{Duration, Instant},
 };
-
-/// `X11Cursor` in the native pipeline: a cursor to draw on a copy.
-#[repr(C)]
-struct RawCursor {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    pixels: *const u32,
-}
 
 extern "C" {
     fn x11_nvenc_new_encoder(
@@ -45,98 +31,53 @@ extern "C" {
         obj: *const c_void,
         force_idr: i32,
     ) -> i32;
-    fn x11_nvenc_snapshot(handle: *mut c_void, cursor: *const RawCursor, out: *mut u8) -> i32;
     fn x11_nvenc_destroy(handle: *mut c_void);
 }
 
-/// An open capture of one output of the X screen, and its encoder.
-pub struct X11Encoder {
-    screen: Screen,
-    /// The size of the stream.
-    size: (usize, usize),
+/// An encoder that has the pixmap as a texture.
+pub(super) struct Nvenc {
     handle: *mut c_void,
-    encoder: &'static str,
-    pace: Pace,
+    name: &'static str,
 }
 
-impl X11Encoder {
-    /// Opens the output with this RandR name.
-    pub fn new(
-        output: &str,
-        codec: VideoCodec,
-        framerate: i32,
-        kbps: i32,
-        gop: i32,
+impl Nvenc {
+    /// Opens a stream of `size` of the pixmap, which has to outlive the encoder.
+    pub(super) fn open(
+        screen: &Screen,
+        pixmap: &Pixmap,
+        (width, height): (usize, usize),
+        wanted: Wanted,
     ) -> Result<Self, KmsFailure> {
-        let screen = Screen::open(output)
-            .map_err(|error| {
-                eprintln!("X11 capture of {output} would not open: {error}");
-                KmsFailure::PipelineFailed
-            })?
-            .ok_or(KmsFailure::NoScanout)?;
-        let encoder = Backend::Nvenc.encoder(codec);
-        let name = CString::new(encoder).expect("encoder name has no NUL");
-        let shown = screen.shown();
-        let (width, height) = shown.size;
-        let size = fit_advertised((width as usize, height as usize));
+        let name = Backend::Nvenc.encoder(wanted.codec);
+        let c_name = CString::new(name).expect("encoder name has no NUL");
+        let area = screen.shown().area;
         let mut failure = 0;
-        // SAFETY: the pixmap has the size of the area and lives as long as
-        // `screen`, which outlives the handle; the name is a C string.
+        // SAFETY: the pixmap has the size of the area and outlives the handle, as
+        // the caller promises; the name is a C string.
         let handle = unsafe {
             x11_nvenc_new_encoder(
-                screen.pixmap(),
-                shown.area.width as i32,
-                shown.area.height as i32,
-                size.0 as i32,
-                size.1 as i32,
-                name.as_ptr(),
-                framerate,
-                kbps,
-                gop,
+                pixmap.id,
+                area.width as i32,
+                area.height as i32,
+                width as i32,
+                height as i32,
+                c_name.as_ptr(),
+                wanted.framerate,
+                wanted.kbps,
+                wanted.gop,
                 &mut failure,
             )
         };
         if handle.is_null() {
             return Err(KmsFailure::from_code(failure));
         }
-        Ok(Self {
-            screen,
-            size,
-            handle,
-            encoder,
-            pace: Pace::new(framerate),
-        })
-    }
-
-    /// Copies the screen, and gives the cursor to draw on the copy: none
-    /// unless `pointer` is true.
-    fn copy(&mut self, pointer: bool) -> Result<Option<RawCursor>, Pull> {
-        match self.screen.copy() {
-            Ok(true) => {}
-            Ok(false) => return Err(Pull::ScanoutChanged),
-            Err(error) => {
-                eprintln!("the X screen could not be copied: {error}");
-                return Err(Pull::GrabFailed);
-            }
-        }
-        let cursor = self.screen.cursor().filter(|_| pointer);
-        Ok(cursor.map(|cursor| RawCursor {
-            x: cursor.x,
-            y: cursor.y,
-            width: cursor.width,
-            height: cursor.height,
-            pixels: cursor.pixels.as_ptr(),
-        }))
+        Ok(Self { handle, name })
     }
 }
 
-impl Capture for X11Encoder {
-    fn size(&self) -> (usize, usize) {
-        self.size
-    }
-
-    fn encoder_name(&self) -> String {
-        self.encoder.into()
+impl PixmapEncoder for Nvenc {
+    fn name(&self) -> String {
+        self.name.into()
     }
 
     fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
@@ -144,70 +85,29 @@ impl Capture for X11Encoder {
         unsafe { x11_nvenc_set_rate(self.handle, framerate, kbps) == 0 }
     }
 
-    fn set_slot(&mut self, slot: Slot) {
-        self.pace.set_slot(slot);
-    }
-
-    fn next(
+    fn encode(
         &mut self,
+        cursor: Option<&RawCursor>,
+        captured_us: u64,
         force_idr: bool,
-        _: Duration,
-        callback: &mut dyn FnMut(AccessUnit<'_>),
+        state: &mut CallbackState,
     ) -> Pull {
-        let Some((from, until)) = self.pace.window() else {
-            return Pull::Idle;
-        };
-        match self.screen.change_between(from, until) {
-            Ok(changed) => self.pace.copied(Instant::now(), changed),
-            Err(error) => {
-                eprintln!("the X screen could not be watched: {error}");
-                return Pull::GrabFailed;
-            }
-        }
-        let captured_us = now_us();
-        let cursor = match self.copy(true) {
-            Ok(cursor) => cursor,
-            Err(pull) => return pull,
-        };
-        let reach = self.screen.reach();
-        let mut state = CallbackState { callback, reach };
         // SAFETY: the handle is live until drop; the cursor's pixels, width *
         // height of them, and the callback's state outlive the call.
-        let code = unsafe {
+        Pull::from_code(unsafe {
             x11_nvenc_next(
                 self.handle,
-                cursor.as_ref().map_or(ptr::null(), ptr::from_ref),
+                cursor.map_or(ptr::null(), ptr::from_ref),
                 captured_us,
                 trampoline,
-                &mut state as *mut CallbackState as *const c_void,
+                ptr::from_mut(state) as *const c_void,
                 force_idr.into(),
             )
-        };
-        Pull::from_code(code)
-    }
-
-    fn snapshot_size(&self) -> (usize, usize) {
-        self.size
-    }
-
-    fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
-        let cursor = self.copy(pointer).ok()?;
-        let mut pixels = vec![0; self.size.0 * self.size.1 * 4];
-        // SAFETY: the handle is live until drop; the cursor's pixels, width *
-        // height of them, outlive the call, and `pixels` holds 4 bytes for
-        // each pixel of the stream.
-        let code = unsafe {
-            x11_nvenc_snapshot(
-                self.handle,
-                cursor.as_ref().map_or(ptr::null(), ptr::from_ref),
-                pixels.as_mut_ptr(),
-            )
-        };
-        (code == 0).then_some(pixels)
+        })
     }
 }
 
-impl Drop for X11Encoder {
+impl Drop for Nvenc {
     fn drop(&mut self) {
         // SAFETY: the handle came from x11_nvenc_new_encoder and is used no
         // more.
