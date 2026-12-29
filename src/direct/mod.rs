@@ -2,19 +2,21 @@
 //! WebRTC video, with its sound. The service takes the place of a JetKVM, so a
 //! viewer connects to it the same way, once the two know each other (`pairing`).
 //!
-//! Nine threads share the work. One takes connections, so that nobody who
-//! connects can hold up the current viewer. One owns the network connection
+//! One thread takes connections so that nobody can hold up the current
+//! viewer by connecting. One owns the network connection
 //! of the viewer (`viewer`), one the capture and its encoder (`video`), one
 //! enters keyboard and mouse input (`input`), one reads and writes the
 //! clipboard (`clipboard`), one writes the files that the viewer drops
 //! (`files`), and one looks whether the viewer is still known
 //! (`pairing::watch`). On a system where the service can, one more captures the
 //! sound (`sound`), and one gives programs the viewer's microphone
-//! (`microphone`).
+//! (`microphone`). On Linux one asks the desktop to stay awake (`awake`).
 //! Each shell of the viewer (`shells`) has threads of its own, and each
 //! connection has one until it is a viewer's (`newcomer`).
 
 mod access;
+#[cfg(target_os = "linux")]
+mod awake;
 #[cfg(target_os = "linux")]
 mod burst;
 mod clipboard;
@@ -251,6 +253,8 @@ fn serve(
         scope.spawn(|| files::run(received, &waker));
         scope.spawn(|| watch::run(taken, &house.store, &waker));
         let threads = Threads {
+            #[cfg(target_os = "linux")]
+            awake: awake::start(scope),
             streams,
             inputs,
             clipboards,

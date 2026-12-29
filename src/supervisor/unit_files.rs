@@ -108,10 +108,11 @@ WantedBy=graphical-session.target
 /// The variables of the desktop session that the service needs, which the
 /// user manager does not always have.
 #[cfg(target_os = "linux")]
-pub const SESSION_VARIABLES: [&str; 4] = [
+pub const SESSION_VARIABLES: [&str; 5] = [
     "DISPLAY",
     "XAUTHORITY",
     "WAYLAND_DISPLAY",
+    "XDG_CURRENT_DESKTOP",
     "XDG_SESSION_TYPE",
 ];
 
