@@ -338,8 +338,6 @@ fn refresh_hz(mode: &ModeInfo) -> u32 {
 
 /// The cursor's image as the server last gave it: premultiplied ARGB.
 struct CursorImage {
-    /// Tells it from another image.
-    serial: u32,
     hotspot: (i32, i32),
     width: u32,
     height: u32,
@@ -353,8 +351,6 @@ pub struct Cursor<'a> {
     pub width: u32,
     pub height: u32,
     pub pixels: &'a [u32],
-    /// Tells its image from another one.
-    pub serial: u32,
 }
 
 /// What one output shows, for as long as that stays the same: the part of the X
@@ -516,7 +512,6 @@ impl Screen {
             let connection = &self.connection;
             let image = connection.xfixes_get_cursor_image()?.reply()?;
             self.cursor = Some(CursorImage {
-                serial: image.cursor_serial,
                 hotspot: (image.xhot.into(), image.yhot.into()),
                 width: image.width.into(),
                 height: image.height.into(),
@@ -580,7 +575,6 @@ impl Screen {
             width: image.width,
             height: image.height,
             pixels: &image.pixels,
-            serial: image.serial,
         })
     }
 

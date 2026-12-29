@@ -12,6 +12,16 @@ use super::Device;
 use crate::services::accessibility::on_x11;
 use std::error::Error;
 
+/// Releases input left down by a crash. Under Wayland the kernel removes the
+/// virtual devices when the service exits.
+pub fn release_leftovers() {
+    if on_x11() {
+        if let Err(error) = x11::release_leftovers(None) {
+            eprintln!("direct: could not release held keys and buttons on the X server: {error}");
+        }
+    }
+}
+
 pub fn open() -> Result<Box<dyn Device>, Box<dyn Error>> {
     Ok(if on_x11() {
         Box::new(x11::XServer::open(None)?)

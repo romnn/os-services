@@ -341,6 +341,8 @@ impl Input {
 /// Serves the sessions one after the other, each with a device of its own.
 #[cfg(not(windows))]
 pub fn run(sessions: mpsc::Receiver<Session>) {
+    #[cfg(target_os = "linux")]
+    platform::release_leftovers();
     for session in sessions {
         if session.abandoned() {
             continue;

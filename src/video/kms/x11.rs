@@ -18,7 +18,7 @@ use crate::video::{
 };
 use std::{
     error::Error,
-    ptr,
+    mem, ptr,
     time::{Duration, Instant},
 };
 
@@ -75,21 +75,119 @@ pub(super) trait PixmapEncoder {
 }
 
 /// Opens the capture of the output with this RandR name, with the encoder of the
-/// GPU that draws the screen, or on the CPU when that cannot read the copies.
+/// GPU that draws the screen, or on the CPU if the GPU cannot encode it.
 pub(super) fn open(
     output: &str,
     backend: Backend,
     wanted: Wanted,
 ) -> Result<Box<dyn Capture>, KmsFailure> {
     match X11Encoder::open(output, backend, wanted) {
-        Ok(encoder) => Ok(Box::new(encoder)),
-        Err(failure) if backend == Backend::Nvenc => Err(failure),
-        Err(failure) => {
-            cpu_replaces_gpu(failure, wanted.codec)?;
-            let picture = Reads::open(output)?;
-            let encoder = SoftwareEncoder::new(picture, wanted.framerate, wanted.kbps)?;
-            Ok(Box::new(encoder))
+        Ok(encoder) => return Ok(Box::new(encoder)),
+        Err(failure) => cpu_replaces_gpu(failure, wanted.codec)?,
+    }
+    let picture = Reads::open(output)?;
+    let cpu = SoftwareEncoder::new(picture, wanted.framerate, wanted.kbps)?;
+    if backend == Backend::Nvenc {
+        Ok(Box::new(Nvidia {
+            capture: Box::new(cpu),
+            output: output.into(),
+            wanted,
+            retry: Some(Instant::now() + NVENC_RETRY),
+        }))
+    } else {
+        Ok(Box::new(cpu))
+    }
+}
+
+/// A busy NVENC and a missing one can give the same error. Opening a CUDA
+/// context costs time, so try only occasionally while the CPU encodes.
+const NVENC_RETRY: Duration = Duration::from_secs(30);
+
+struct Nvidia {
+    capture: Box<dyn Capture>,
+    output: String,
+    wanted: Wanted,
+    /// None once NVENC has delivered a keyframe.
+    retry: Option<Instant>,
+}
+
+impl Nvidia {
+    /// Keep the CPU stream until the new encoder can start a picture sequence
+    /// of the same output, in the same place and at the current rate.
+    fn try_nvenc<G: Capture + 'static>(
+        &mut self,
+        open: impl FnOnce(&str, Wanted) -> Result<G, KmsFailure>,
+        callback: &mut dyn FnMut(AccessUnit<'_>),
+    ) -> Option<Pull> {
+        if Instant::now() < self.retry? {
+            return None;
         }
+        let opened = open(&self.output, self.wanted);
+        self.retry = Some(Instant::now() + NVENC_RETRY);
+        let mut gpu = opened.ok()?;
+        if gpu.area() != self.area() || gpu.size() != self.size() {
+            return Some(Pull::ScanoutChanged);
+        }
+        let mut switched = false;
+        gpu.next(true, Duration::ZERO, &mut |unit| {
+            if unit.keyframe {
+                callback(unit);
+                switched = true;
+            }
+        });
+        if !switched {
+            return None;
+        }
+        eprintln!(
+            "NVENC is available again, switching to {}",
+            gpu.encoder_name()
+        );
+        self.capture = Box::new(gpu);
+        self.retry = None;
+        Some(Pull::Encoded)
+    }
+}
+
+impl Capture for Nvidia {
+    fn size(&self) -> (usize, usize) {
+        self.capture.size()
+    }
+
+    fn area(&self) -> Option<Area> {
+        self.capture.area()
+    }
+
+    fn encoder_name(&self) -> String {
+        self.capture.encoder_name()
+    }
+
+    fn set_rate(&mut self, framerate: i32, kbps: i32) -> bool {
+        self.wanted.framerate = framerate;
+        self.wanted.kbps = kbps;
+        self.capture.set_rate(framerate, kbps)
+    }
+
+    fn set_slot(&mut self, slot: Slot) {
+        self.capture.set_slot(slot);
+    }
+
+    fn next(
+        &mut self,
+        force_idr: bool,
+        longest_wait: Duration,
+        callback: &mut dyn FnMut(AccessUnit<'_>),
+    ) -> Pull {
+        let open = |output: &str, wanted| X11Encoder::open(output, Backend::Nvenc, wanted);
+        self.try_nvenc(open, callback)
+            .unwrap_or_else(|| self.capture.next(force_idr, longest_wait, callback))
+    }
+
+    fn snapshot_size(&self) -> (usize, usize) {
+        self.capture.snapshot_size()
+    }
+
+    fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
+        self.capture.snapshot(pointer)
     }
 }
 
@@ -260,10 +358,8 @@ impl Capture for X11Encoder {
 struct Reads {
     screen: Screen,
     memory: Memory,
-    /// The last picture without the cursor, empty before the first one.
-    last: Vec<u8>,
-    /// The place and the serial number of the cursor on it.
-    cursor: Option<(i32, i32, u32)>,
+    /// The last picture sent, with its cursor. Snapshots use the other buffer.
+    last: Memory,
     /// The positions of the KVM's mouse that went with it.
     reach: Option<Reach>,
 }
@@ -272,11 +368,11 @@ impl Reads {
     fn open(output: &str) -> Result<Self, KmsFailure> {
         let (screen, size) = open_screen(output)?;
         screen.follow_pointer();
+        let (memory, last) = made(Memory::pair(&screen, as_u32(size)))?;
         Ok(Self {
-            memory: made(Memory::new(&screen, as_u32(size)))?,
             screen,
-            last: Vec::new(),
-            cursor: None,
+            memory,
+            last,
             reach: None,
         })
     }
@@ -306,24 +402,16 @@ impl Pixels for Reads {
         }
         let size = self.memory.size();
         let cursor = self.screen.cursor(size);
-        let place = cursor
-            .as_ref()
-            .map(|cursor| (cursor.x, cursor.y, cursor.serial));
-        let pixels = self.memory.pixels();
-        let changed = self.last != *pixels;
-        if changed {
-            self.last.clear();
-            self.last.extend_from_slice(pixels);
-        }
+        draw(cursor.as_ref(), self.memory.pixels(), size);
         // Another monitor beside this one changes where the mouse goes, and only a
-        // picture tells the KVM.
+        // picture tells the KVM. The first copy has a reach even on a black screen.
         let reach = self.screen.reach();
-        if !changed && place == self.cursor && reach == self.reach {
+        if self.reach == reach && self.last.pixels() == self.memory.pixels() {
             return (Pull::Idle, &[]);
         }
-        (self.cursor, self.reach) = (place, reach);
-        draw(cursor.as_ref(), pixels, size);
-        (Pull::Encoded, pixels)
+        self.reach = reach;
+        mem::swap(&mut self.memory, &mut self.last);
+        (Pull::Encoded, self.last.pixels())
     }
 
     fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
@@ -354,4 +442,110 @@ fn draw(cursor: Option<&Cursor<'_>>, pixels: &mut [u8], (width, height): (u32, u
     // SAFETY: `pixels` has the size of the picture, and the pixels of the cursor
     // outlive the call.
     unsafe { x11_draw_cursor(pixels.as_mut_ptr(), width as i32, height as i32, cursor) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::{display::CaptureTarget, x11::outputs};
+
+    /// One frame in memory, so a change of encoder needs no X server or GPU.
+    struct Frame {
+        x: i32,
+    }
+
+    impl Pixels for Frame {
+        fn size(&self) -> (usize, usize) {
+            (320, 240)
+        }
+
+        fn area(&self) -> Option<Area> {
+            Some(Area {
+                x: self.x,
+                y: 0,
+                width: 320,
+                height: 240,
+            })
+        }
+
+        fn change_between(&mut self, _: Instant, _: Instant) -> Result<bool, Pull> {
+            Ok(false)
+        }
+
+        fn read(&mut self) -> (Pull, &[u8]) {
+            (Pull::Encoded, &[0; 320 * 240 * 4])
+        }
+
+        fn snapshot(&mut self, _: bool) -> Option<Vec<u8>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_busy_encoder_can_take_over_only_with_a_keyframe_of_the_same_monitor() {
+        let wanted = Wanted {
+            codec: VideoCodec::H264,
+            framerate: 60,
+            kbps: 5000,
+            gop: 600,
+        };
+        let encoder = |x| SoftwareEncoder::new(Frame { x }, 30, 2000);
+        let mut stream = Nvidia {
+            capture: Box::new(encoder(0).unwrap()),
+            output: "DP-1".into(),
+            wanted,
+            retry: Some(Instant::now()),
+        };
+        let busy = |_: &str, _| Err::<SoftwareEncoder<Frame>, _>(KmsFailure::EncoderUnavailable);
+        let unexpected = &mut |_: AccessUnit<'_>| panic!("unexpected picture");
+        assert_eq!(stream.try_nvenc(busy, unexpected), None);
+        assert!(stream.retry.unwrap() > Instant::now());
+        assert_eq!(stream.try_nvenc(|_, _| encoder(0), unexpected), None);
+
+        stream.retry = Some(Instant::now());
+        let moved = stream.try_nvenc(|_, _| encoder(320), unexpected);
+        assert_eq!(moved, Some(Pull::ScanoutChanged));
+
+        stream.retry = Some(Instant::now());
+        assert!(stream.set_rate(30, 2000));
+        let available = |output: &str, wanted: Wanted| {
+            assert_eq!(output, "DP-1");
+            assert_eq!(
+                (wanted.codec, wanted.framerate, wanted.kbps),
+                (VideoCodec::H264, 30, 2000)
+            );
+            encoder(0)
+        };
+        let mut frames = Vec::new();
+        let pull = stream.try_nvenc(available, &mut |unit| frames.push(unit.keyframe));
+        assert_eq!(pull, Some(Pull::Encoded));
+        assert_eq!(frames, [true]);
+        assert_eq!(stream.retry, None);
+    }
+
+    /// Ask for NVENC on an X server without it, as on a card without an
+    /// encoder or when another program has taken its last session.
+    #[test]
+    #[ignore = "reads the X screen that DISPLAY names, on a computer without NVENC"]
+    fn the_cpu_encodes_a_screen_that_nvenc_cannot() {
+        let outputs = outputs().unwrap().expect("no X11 session").outputs;
+        let shown = outputs.into_iter().find(|output| output.shown.is_some());
+        let target = CaptureTarget::X11 {
+            output: shown.expect("no monitor is on").name,
+            nvidia: true,
+        };
+        let open = |codec| target.open(codec, 60, 5_000, 600);
+        // The caller retries with H.264 only for a missing encoder.
+        assert_eq!(
+            open(VideoCodec::H265).map(drop),
+            Err(KmsFailure::EncoderUnavailable)
+        );
+        let mut capture = open(VideoCodec::H264).unwrap();
+        assert_eq!(capture.encoder_name(), openh264::NAME);
+        let mut keyframes = 0;
+        let pull = capture.next(true, Duration::ZERO, &mut |unit| {
+            keyframes += usize::from(unit.keyframe);
+        });
+        assert_eq!((pull, keyframes), (Pull::Encoded, 1));
+    }
 }

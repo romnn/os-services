@@ -47,6 +47,7 @@ struct Mapping {
 
 /// Where the server scales the area to the size of the picture, or brings another
 /// depth to 24 bits, first.
+#[derive(Clone, Copy)]
 struct Converted {
     from: Picture,
     to: Picture,
@@ -82,6 +83,20 @@ impl Drop for Mapping {
     }
 }
 
+fn segment(
+    screen: &Screen,
+    size: (u32, u32),
+) -> Result<(SegWrapper<&super::RustConnection>, Mapping), Box<dyn Error>> {
+    let connection = &screen.connection;
+    let id = connection.generate_id()?;
+    let length = length(size);
+    let reply = connection
+        .shm_create_segment(id, length as u32, false)?
+        .reply()?;
+    let segment = SegWrapper::for_seg(connection, id);
+    Ok((segment, Mapping::new(reply.shm_fd.as_fd(), length)?))
+}
+
 impl Memory {
     pub fn new(screen: &Screen, size: (u32, u32)) -> Result<Self, Box<dyn Error>> {
         let connection = &screen.connection;
@@ -98,13 +113,7 @@ impl Memory {
         // Keep the wrapper until the conversion is set up too, so that a
         // failed attempt gives the segment back to the server.
         let segment = if shared {
-            let id = connection.generate_id()?;
-            let length = length(size);
-            let reply = connection
-                .shm_create_segment(id, length as u32, false)?
-                .reply()?;
-            let segment = SegWrapper::for_seg(connection, id);
-            Some((segment, Mapping::new(reply.shm_fd.as_fd(), length)?))
+            Some(segment(screen, size)?)
         } else {
             None
         };
@@ -123,6 +132,21 @@ impl Memory {
             size,
             converted,
         })
+    }
+
+    /// Two buffers for successive copies. Only one copy runs at a time,
+    /// so both can read from the same pixmap when the server scales it.
+    pub fn pair(screen: &Screen, size: (u32, u32)) -> Result<(Self, Self), Box<dyn Error>> {
+        let first = Self::new(screen, size)?;
+        let storage = match first.storage {
+            Storage::Shared(..) => {
+                let (segment, mapping) = segment(screen, size)?;
+                Storage::Shared(segment.into_seg(), mapping)
+            }
+            Storage::Reply(_) => Storage::Reply(Vec::new()),
+        };
+        let second = Self { storage, ..first };
+        Ok((first, second))
     }
 
     pub fn size(&self) -> (u32, u32) {

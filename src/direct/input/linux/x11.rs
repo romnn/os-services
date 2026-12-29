@@ -2,10 +2,11 @@
 
 use crate::direct::input::{self, key_map, Bounds, Device, Source};
 use crate::video::{display::CaptureTarget, x11};
-use std::error::Error;
+use std::{collections::BTreeSet, error::Error};
 use x11rb::{
     connection::Connection,
     protocol::{
+        xinput::{self, ConnectionExt as _, DeviceType, InputStateData, XIDeviceInfo},
         xproto::{
             Window, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
             MOTION_NOTIFY_EVENT,
@@ -82,6 +83,74 @@ impl XServer {
         let keycode = u8::try_from(key_map(usage)?.xkb).ok()?;
         known.contains(&keycode).then_some(keycode)
     }
+}
+
+/// Releases only what is still down on the XTEST devices. Each restart
+/// asks again, so even a crash halfway through leaves only the rest to do.
+/// XTEST cannot tell which program pressed a key.
+pub fn release_leftovers(name: Option<&str>) -> Result<(), Box<dyn Error>> {
+    let mut server = XServer::open(name)?;
+    let connection = &server.connection;
+    connection.xinput_xi_query_version(2, 0)?.reply()?;
+    let devices = connection
+        .xinput_xi_query_device(xinput::Device::ALL)?
+        .reply()?;
+    let releases = leftovers(&devices.infos, |id| {
+        connection.xinput_open_device(id)?.reply()?;
+        let state = connection.xinput_query_device_state(id)?.reply()?;
+        Ok(state.classes.into_iter().map(|class| class.data))
+    })?;
+    for (event, code) in releases {
+        server.fake(event, code, 0, 0)?;
+    }
+    Ok(())
+}
+
+/// The master devices combine the input of all keyboards and mice. Even
+/// on XTEST, skip a release if a real device holds the same key or button.
+fn leftovers<I: Iterator<Item = InputStateData>>(
+    devices: &[XIDeviceInfo],
+    mut query: impl FnMut(u8) -> Result<I, Box<dyn Error>>,
+) -> Result<BTreeSet<(u8, u8)>, Box<dyn Error>> {
+    let mut down = |device: &XIDeviceInfo| -> Result<_, Box<dyn Error>> {
+        let mut held = BTreeSet::new();
+        for class in query(device.deviceid.try_into()?)? {
+            let (event, bits) = match class {
+                InputStateData::Key(state) => (KEY_RELEASE_EVENT, state.keys),
+                InputStateData::Button(state) => (BUTTON_RELEASE_EVENT, state.buttons),
+                _ => continue,
+            };
+            held.extend(held_codes(&bits).map(|code| (event, code)));
+        }
+        Ok(held)
+    };
+    let mut releases = BTreeSet::new();
+    for (kind, name) in [
+        (DeviceType::SLAVE_KEYBOARD, "Virtual core XTEST keyboard"),
+        (DeviceType::SLAVE_POINTER, "Virtual core XTEST pointer"),
+    ] {
+        let sources = devices.iter().filter(|d| d.enabled && d.type_ == kind);
+        let Some(xtest) = sources.clone().find(|d| d.name == name.as_bytes()) else {
+            continue;
+        };
+        let mut held = down(xtest)?;
+        for other in sources {
+            if held.is_empty() {
+                break;
+            }
+            if other.deviceid != xtest.deviceid && other.attachment == xtest.attachment {
+                for code in down(other)? {
+                    held.remove(&code);
+                }
+            }
+        }
+        releases.extend(held);
+    }
+    Ok(releases)
+}
+
+fn held_codes(down: &[u8; 32]) -> impl Iterator<Item = u8> + '_ {
+    (0..=u8::MAX).filter(|code| down[usize::from(code / 8)] & (1 << (code % 8)) != 0)
 }
 
 impl Drop for XServer {
@@ -261,6 +330,7 @@ mod tests {
         check_mouse(&observer, &name);
         check_grab(&observer, &mut desktop);
         check_end(&observer, &name);
+        check_crash(&observer, &name);
     }
 
     fn check_keys(observer: &Observer, desktop: &mut Desktop) {
@@ -375,5 +445,80 @@ mod tests {
                 observer.expect("-50");
             });
         }
+    }
+
+    #[test]
+    fn xinput_bits_give_the_codes_to_release() {
+        let mut down = [0; 32];
+        assert!(held_codes(&down).next().is_none());
+        down[0] = 0b0000_0010;
+        down[1] = 0b0000_0011;
+        assert!(held_codes(&down).eq([1, 8, 9]));
+
+        let mut down = [0; 32];
+        down[4] = 0b0100_0000;
+        down[6] = 0b0000_0100;
+        down[31] = 0b1000_0000;
+        assert!(held_codes(&down).eq([38, 50, 255]));
+    }
+
+    #[test]
+    fn a_restart_leaves_the_real_keyboard_alone_even_after_another_crash() {
+        let keyboard = |deviceid, type_, name: &str| XIDeviceInfo {
+            deviceid,
+            type_,
+            attachment: 2,
+            enabled: true,
+            name: name.into(),
+            classes: Vec::new(),
+        };
+        let devices = [
+            keyboard(2, DeviceType::MASTER_KEYBOARD, "Virtual core keyboard"),
+            keyboard(3, DeviceType::SLAVE_KEYBOARD, "Virtual core XTEST keyboard"),
+            keyboard(4, DeviceType::SLAVE_KEYBOARD, "Keyboard"),
+        ];
+        let restart = |remote| {
+            leftovers(&devices, |id| {
+                let mut keys = [0; 32];
+                // Shift is held on both keyboards and another key only locally.
+                match id {
+                    3 => keys[4] = remote,
+                    4 => keys[4] = 1,
+                    _ => panic!("queried the combined keyboard"),
+                }
+                keys[6] = 1 << 2;
+                let state = xinput::InputStateDataKey {
+                    keys,
+                    num_keys: 248,
+                };
+                Ok(std::iter::once(InputStateData::Key(state)))
+            })
+            .unwrap()
+        };
+        let release = |code| (KEY_RELEASE_EVENT, code);
+        assert_eq!(
+            restart(0b1100_0000),
+            BTreeSet::from([release(38), release(39)])
+        );
+        assert_eq!(restart(0b1000_0000), BTreeSet::from([release(39)]));
+        assert!(restart(0).is_empty());
+    }
+
+    /// The input connection ends without the viewer's usual releases. The
+    /// next service releases everything once, even a button beyond the first
+    /// five that the core pointer reports.
+    fn check_crash(observer: &Observer, name: &str) {
+        let mut server = XServer::open(Some(name)).unwrap();
+        server.key(SHIFT, true).unwrap();
+        server.key(A, true).unwrap();
+        server.button(0, true).unwrap();
+        server.button(4, true).unwrap();
+        observer.expect("+50 +38 +b1 +b9");
+        drop(server);
+        observer.expect("");
+        release_leftovers(Some(name)).unwrap();
+        observer.expect("-38 -50 -b1 -b9");
+        release_leftovers(Some(name)).unwrap();
+        observer.expect("");
     }
 }
