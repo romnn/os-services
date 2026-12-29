@@ -24,20 +24,56 @@ static void set_error(char *error, size_t length, NSString *text) {
     strlcpy(error, utf8, length);
 }
 
+// The user can stop sharing in the menu bar while a stream starts or after
+// another has taken its place. All streams for one viewer share this decision.
+@interface GuestRefusal : NSObject
+@property(atomic, copy) NSString *reason;
+- (void)hear:(NSError *)error;
+@end
+
+@implementation GuestRefusal
+
+- (void)hear:(NSError *)error {
+    if ([error.domain isEqualToString:SCStreamErrorDomain] &&
+        (error.code == SCStreamErrorUserStopped || error.code == SCStreamErrorUserDeclined ||
+         error.code == SCStreamErrorMissingEntitlements))
+        self.reason = error.localizedDescription ?: @"the user does not want it";
+}
+
+@end
+
+void *guest_refusal_create(void) { return (void *)CFBridgingRetain([GuestRefusal new]); }
+
+// Writes the reason into `reason`, or returns false while there is no refusal.
+bool guest_refusal_reason(void *handle, char *reason, size_t length) {
+    @autoreleasepool {
+        NSString *found = ((__bridge GuestRefusal *)handle).reason;
+        if (found != nil) set_error(reason, length, found);
+        return found != nil;
+    }
+}
+
+// Why a wait for a frame got none; screen_capture.rs has the same numbers.
+enum { kStillRuns, kBlank, kStopped };
+
 // Keeps the newest complete frame, or the newest sound. The stream calls it on
 // its own queue; guest_capture_next takes what it keeps on the capture thread.
 @interface GuestCaptureOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
   @public
     NSCondition *condition;
     NSMutableArray *captured;
+    // The reader must hear of a blank before it gets the next complete frame.
+    BOOL blank;
     NSString *stopReason;
+    GuestRefusal *refusal;
 }
 @end
 
 @implementation GuestCaptureOutput
 
-- (instancetype)init {
+- (instancetype)initWithRefusal:(GuestRefusal *)shared {
     if ((self = [super init])) {
+        refusal = shared;
         condition = [NSCondition new];
         captured = [NSMutableArray new];
     }
@@ -63,16 +99,28 @@ static void set_error(char *error, size_t length, NSString *text) {
         [self keep:(__bridge id)sampleBuffer atMost:kMostSounds];
         return;
     }
-    // Idle and blank frames carry no new image.
+    // Only a complete frame has a new image, and an idle display still shows the
+    // last one. A stream that stopped says why only to the delegate.
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
     if (!attachments || CFArrayGetCount(attachments) == 0) return;
     NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
     NSNumber *status = info[SCStreamFrameInfoStatus];
-    if (status == nil || status.integerValue != SCFrameStatusComplete) return;
-    if (CMSampleBufferGetImageBuffer(sampleBuffer)) [self keep:(__bridge id)sampleBuffer atMost:1];
+    if (status == nil) return;
+    if (status.integerValue == SCFrameStatusComplete) {
+        if (CMSampleBufferGetImageBuffer(sampleBuffer))
+            [self keep:(__bridge id)sampleBuffer atMost:1];
+    } else if (status.integerValue == SCFrameStatusBlank ||
+               status.integerValue == SCFrameStatusStopped) {
+        [condition lock];
+        [captured removeAllObjects];
+        blank = YES;
+        [condition signal];
+        [condition unlock];
+    }
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    [refusal hear:error];
     [condition lock];
     [captured removeAllObjects];
     stopReason = error.localizedDescription ?: @"the capture stopped";
@@ -96,7 +144,8 @@ static void set_error(char *error, size_t length, NSString *text) {
 @implementation GuestCapture
 @end
 
-static SCDisplay *shareable_display(uint32_t display_id, char *error, size_t error_length) {
+static SCDisplay *shareable_display(uint32_t display_id, GuestRefusal *refusal, char *error,
+                                    size_t error_length) {
     __block SCShareableContent *content = nil;
     __block NSError *failure = nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -104,6 +153,7 @@ static SCDisplay *shareable_display(uint32_t display_id, char *error, size_t err
         getShareableContentExcludingDesktopWindows:NO
                                onScreenWindowsOnly:YES
                                  completionHandler:^(SCShareableContent *found, NSError *err) {
+                                   [refusal hear:err];
                                    content = found;
                                    failure = err;
                                    dispatch_semaphore_signal(done);
@@ -127,12 +177,13 @@ static SCDisplay *shareable_display(uint32_t display_id, char *error, size_t err
 // Starts a stream of what the display shows, or of the sound. Returns NULL and
 // writes the reason into error on failure.
 static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
-                          SCStreamOutputType type, char *error, size_t error_length) {
+                          SCStreamOutputType type, GuestRefusal *refusal, char *error,
+                          size_t error_length) {
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
                                                       excludingWindows:@[]];
     GuestCapture *capture = [GuestCapture new];
     capture.config = config;
-    capture.output = [GuestCaptureOutput new];
+    capture.output = [[GuestCaptureOutput alloc] initWithRefusal:refusal];
     capture.queue = dispatch_queue_create("ipkvm-os-services.capture", DISPATCH_QUEUE_SERIAL);
     capture.stream = [[SCStream alloc] initWithFilter:filter
                                         configuration:config
@@ -142,7 +193,13 @@ static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
                                     type:type
                       sampleHandlerQueue:capture.queue
                                    error:&added]) {
+        [refusal hear:added];
         set_error(error, error_length, added.localizedDescription ?: @"no stream output");
+        return NULL;
+    }
+    NSString *reason = refusal.reason;
+    if (reason != nil) {
+        set_error(error, error_length, reason);
         return NULL;
     }
     // A start that finishes after the caller gave up stops the stream
@@ -150,6 +207,7 @@ static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
     __block NSError *failure = nil;
     dispatch_semaphore_t started = dispatch_semaphore_create(0);
     [capture.stream startCaptureWithCompletionHandler:^(NSError *err) {
+      [refusal hear:err];
       BOOL abandoned;
       @synchronized(capture) {
           capture.startFinished = YES;
@@ -157,8 +215,8 @@ static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
           abandoned = capture.abandoned;
       }
       if (abandoned && err == nil) {
-          [capture.stream stopCaptureWithCompletionHandler:^(NSError *__unused e) {
-            (void)capture;
+          [capture.stream stopCaptureWithCompletionHandler:^(NSError *stopError) {
+            [capture.output->refusal hear:stopError];
           }];
       }
       dispatch_semaphore_signal(started);
@@ -182,10 +240,12 @@ static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
 
 // Starts a stream of the display at width x height pixels, for about fps
 // frames a second. Returns NULL and writes the reason into error on failure.
+// `refusal` can be NULL, for a caller that tries again whatever the reason.
 void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int32_t fps,
-                          bool pointer, char *error, size_t error_length) {
+                          bool pointer, void *refusal, char *error, size_t error_length) {
     @autoreleasepool {
-        SCDisplay *display = shareable_display(display_id, error, error_length);
+        GuestRefusal *shared = (__bridge GuestRefusal *)refusal;
+        SCDisplay *display = shareable_display(display_id, shared, error, error_length);
         if (display == nil) return NULL;
         SCStreamConfiguration *config = [SCStreamConfiguration new];
         config.width = width;
@@ -205,7 +265,8 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
         // Eight is the most that ScreenCaptureKit takes. Each step takes the
         // newest frame alone, so none waits behind another.
         config.queueDepth = 8;
-        return start_stream(display, config, SCStreamOutputTypeScreen, error, error_length);
+        return start_stream(display, config, SCStreamOutputTypeScreen, shared, error,
+                            error_length);
     }
 }
 
@@ -227,11 +288,12 @@ void guest_capture_draw_pointer(void *handle, bool drawn) {
 // Starts a stream of what all programs on the Mac play. Returns NULL and writes
 // the reason into error on failure.
 API_AVAILABLE(macos(13.0))
-void *guest_sound_start(char *error, size_t error_length) {
+void *guest_sound_start(void *refusal, char *error, size_t error_length) {
     @autoreleasepool {
+        GuestRefusal *shared = (__bridge GuestRefusal *)refusal;
         // A stream needs a display, but a filter that excludes nothing lets
         // the sound of the whole Mac through, whatever the display.
-        SCDisplay *display = shareable_display(CGMainDisplayID(), error, error_length);
+        SCDisplay *display = shareable_display(CGMainDisplayID(), shared, error, error_length);
         if (display == nil) return NULL;
         // A stream without an output for the picture must keep the default
         // settings of the picture:
@@ -240,28 +302,29 @@ void *guest_sound_start(char *error, size_t error_length) {
         config.capturesAudio = YES;
         config.sampleRate = 48000;
         config.channelCount = 2;
-        return start_stream(display, config, SCStreamOutputTypeAudio, error, error_length);
+        return start_stream(display, config, SCStreamOutputTypeAudio, shared, error, error_length);
     }
 }
 
 // The newest complete frame, or the next buffer of the sound, waiting up to
 // timeout_ms for one. Returns a retained sample buffer, or NULL when nothing
-// arrived; then *stopped is 1 and error holds the reason if the stream ended.
-void *guest_capture_next(void *handle, int32_t timeout_ms, int32_t *stopped, char *error,
+// arrived; then *why says why, and error holds the reason if the stream ended.
+void *guest_capture_next(void *handle, int32_t timeout_ms, int32_t *why, char *error,
                          size_t error_length) {
     @autoreleasepool {
         GuestCaptureOutput *output = ((__bridge GuestCapture *)handle).output;
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout_ms / 1000.0];
         [output->condition lock];
-        while (output->captured.count == 0 && output->stopReason == nil) {
+        while (output->captured.count == 0 && output->stopReason == nil && !output->blank) {
             if (![output->condition waitUntilDate:deadline]) break;
         }
-        id captured = output->captured.firstObject;
-        if (captured != nil) [output->captured removeObjectAtIndex:0];
         NSString *reason = output->stopReason;
+        *why = reason != nil ? kStopped : output->blank ? kBlank : kStillRuns;
+        output->blank = NO;
+        id captured = *why == kStillRuns ? output->captured.firstObject : nil;
+        if (captured != nil) [output->captured removeObjectAtIndex:0];
         [output->condition unlock];
-        *stopped = captured == nil && reason != nil;
-        if (*stopped) set_error(error, error_length, reason);
+        if (captured == nil && reason != nil) set_error(error, error_length, reason);
         return (void *)CFBridgingRetain(captured);
     }
 }
@@ -385,7 +448,7 @@ int64_t guest_sound_samples(void *sound, const float **samples, char *error, siz
     return -1;
 }
 
-// Releases what guest_capture_next or guest_capture_create returned.
+// Releases a retained sample buffer or refusal.
 void guest_capture_release(void *captured) {
     CFRelease(captured);
 }
@@ -397,7 +460,7 @@ void guest_capture_pause(void *handle, void *context, void (*done)(void *, int32
     @autoreleasepool {
         GuestCapture *capture = CFBridgingRelease(handle);
         [capture.stream stopCaptureWithCompletionHandler:^(NSError *err) {
-          (void)capture;
+          [capture.output->refusal hear:err];
           // The display can disappear before our request reaches the stream.
           BOOL stopped = err == nil || ([err.domain isEqualToString:SCStreamErrorDomain] &&
                                         err.code == SCStreamErrorAttemptToStopStreamState);

@@ -59,6 +59,8 @@ pub struct Sound {
 
 /// The thread's end of a viewer's sound.
 pub struct Session {
+    #[cfg(target_os = "macos")]
+    refusal: Arc<crate::macos::screen_capture::Refusal>,
     viewer: Weak<()>,
     packets: mpsc::SyncSender<Packet>,
 }
@@ -72,10 +74,14 @@ pub struct Packet {
 }
 
 impl Sound {
-    pub fn new() -> (Self, Session) {
+    pub fn new(
+        #[cfg(target_os = "macos")] refusal: Arc<crate::macos::screen_capture::Refusal>,
+    ) -> (Self, Session) {
         let (sender, packets) = mpsc::sync_channel(MOST_WAITING);
         let viewer = Arc::new(());
         let session = Session {
+            #[cfg(target_os = "macos")]
+            refusal,
             viewer: Arc::downgrade(&viewer),
             packets: sender,
         };
@@ -143,7 +149,10 @@ impl Session {
     /// the capture ends before that, as when another output becomes the
     /// default.
     fn capture(&self, encoder: &mut Encoder, waker: &Waker) -> Result<(), Box<dyn Error>> {
-        let mut capture = Capture::open()?;
+        let mut capture = Capture::open(
+            #[cfg(target_os = "macos")]
+            &self.refusal,
+        )?;
         eprintln!("direct: capturing the sound of {}", capture.output());
         encoder.restart();
         let mut samples = Vec::new();
@@ -164,6 +173,10 @@ impl Session {
     }
 
     fn abandoned(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.refusal.reason().is_some() {
+            return true;
+        }
         self.viewer.strong_count() == 0
     }
 }

@@ -12,10 +12,15 @@
 //	                        saves the last one
 //	mac shape png           the colors of the upper and the lower half of an image
 //	mac lock                locks the screen
+//	mac asleep              whether the display is asleep
+//	mac unplug              takes all displays away until its standard input ends, or
+//	                        says that this Mac is unable to
 import AppKit
 import VideoToolbox
 
 struct Failure: Error { let text: String }
+// Unable is what this Mac cannot do, which says nothing about the service.
+struct Unable: Error { let text: String }
 
 // say prints a line at once, which the reader of a pipe otherwise gets late.
 func say(_ line: String) {
@@ -232,6 +237,40 @@ func lock() throws {
     guard status == 0 else { throw Failure(text: "the screen does not lock: \(status)") }
 }
 
+func onlineDisplays() throws -> [CGDirectDisplayID] {
+    var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    let error = CGGetOnlineDisplayList(UInt32(displays.count), &displays, &count)
+    guard error == .success else { throw Failure(text: "macOS lists no displays: \(error.rawValue)") }
+    return Array(displays.prefix(Int(count)))
+}
+
+// unplug disconnects all displays, as pulling their cables does. There is no public
+// function for it. macOS connects them again when this program ends.
+func unplug() throws {
+    typealias Enable = @convention(c) (CGDisplayConfigRef?, CGDirectDisplayID, Bool) -> CGError
+    guard let function = dlsym(dlopen(nil, RTLD_NOW), "CGSConfigureDisplayEnabled") else {
+        throw Unable(text: "this macOS disconnects no display")
+    }
+    let enable = unsafeBitCast(function, to: Enable.self)
+    var change: CGDisplayConfigRef?
+    let begun = CGBeginDisplayConfiguration(&change)
+    guard begun == .success else { throw Failure(text: "macOS takes no change of the displays: \(begun.rawValue)") }
+    for display in try onlineDisplays() {
+        let error = enable(change, display, false)
+        guard error == .success else {
+            CGCancelDisplayConfiguration(change)
+            throw Unable(text: "macOS keeps the display: \(error.rawValue)")
+        }
+    }
+    let error = CGCompleteDisplayConfiguration(change, .forAppOnly)
+    guard error == .success else { throw Unable(text: "macOS keeps the displays: \(error.rawValue)") }
+    let left = try onlineDisplays()
+    guard left.isEmpty else { throw Unable(text: "macOS says that it still has the displays \(left)") }
+    say("unplugged")
+    while readLine() != nil {}
+}
+
 // windows says how many windows the process with this ID has on the screen.
 func windows(of process: String) {
     let shown = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
@@ -249,9 +288,13 @@ do {
         try pictures(arguments[2], place, arguments[4])
     case "shape" where arguments.count == 3: try shape(arguments[2])
     case "lock": try lock()
+    case "asleep": say("\(CGDisplayIsAsleep(CGMainDisplayID()) != 0)")
+    case "unplug": try unplug()
     case "windows" where arguments.count == 3: windows(of: arguments[2])
-    default: throw Failure(text: "usage: mac facts | window | pointer | pictures file place png | shape png | lock | windows pid")
+    default: throw Failure(text: "usage: mac facts | window | pointer | pictures file place png | shape png | lock | asleep | unplug | windows pid")
     }
+} catch let unable as Unable {
+    say("unable: \(unable.text)")
 } catch {
     FileHandle.standardError.write(Data("mac: \(error)\n".utf8))
     exit(1)

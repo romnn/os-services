@@ -17,15 +17,22 @@ extern "C" {
         height: usize,
         fps: i32,
         pointer: bool,
+        refusal: *mut c_void,
         error: *mut c_char,
         error_length: usize,
     ) -> *mut c_void;
     fn guest_capture_draw_pointer(handle: *mut c_void, drawn: bool);
-    fn guest_sound_start(error: *mut c_char, error_length: usize) -> *mut c_void;
+    fn guest_sound_start(
+        refusal: *mut c_void,
+        error: *mut c_char,
+        error_length: usize,
+    ) -> *mut c_void;
+    fn guest_refusal_create() -> *mut c_void;
+    fn guest_refusal_reason(refusal: *mut c_void, reason: *mut c_char, length: usize) -> bool;
     fn guest_capture_next(
         handle: *mut c_void,
         timeout_ms: i32,
-        stopped: *mut i32,
+        why: *mut i32,
         error: *mut c_char,
         error_length: usize,
     ) -> *mut c_void;
@@ -45,6 +52,47 @@ extern "C" {
         context: *mut c_void,
         done: extern "C" fn(*mut c_void, i32),
     );
+}
+
+/// The user's refusal to share the screen with one viewer. A stream can report
+/// it even after the viewer has moved to another display.
+pub struct Refusal(*mut c_void);
+
+// SAFETY: its one property is atomic, and Objective-C counts its references across
+// threads.
+unsafe impl Send for Refusal {}
+unsafe impl Sync for Refusal {}
+
+impl Default for Refusal {
+    fn default() -> Self {
+        // SAFETY: this takes nothing, and returns a reference to release.
+        Self(unsafe { guest_refusal_create() })
+    }
+}
+
+impl Refusal {
+    /// The reason ScreenCaptureKit gave for the refusal, if any.
+    pub fn reason(&self) -> Option<String> {
+        let mut reason = [0u8; 256];
+        // SAFETY: the handle lives until drop, and the reason fits into its buffer.
+        let refused =
+            unsafe { guest_refusal_reason(self.0, reason.as_mut_ptr().cast(), reason.len()) };
+        refused.then(|| message(&reason))
+    }
+}
+
+impl Drop for Refusal {
+    fn drop(&mut self) {
+        // SAFETY: this is the reference that `default` got.
+        unsafe { guest_capture_release(self.0) };
+    }
+}
+
+/// Why a wait got nothing.
+enum Nothing {
+    Idle,
+    Blank,
+    Stopped(String),
 }
 
 /// A running stream, which stops when it is dropped.
@@ -79,26 +127,28 @@ impl Stream {
         stopped
     }
 
-    /// What the stream captured next, waiting up to `timeout` for it. An error
-    /// with the reason of ScreenCaptureKit when the stream ended, for example
-    /// because the display went away.
-    fn next(&mut self, timeout: Duration) -> Result<Option<Captured>, String> {
+    /// What the stream captured next, waiting up to `timeout` for it.
+    fn next(&mut self, timeout: Duration) -> Result<Captured, Nothing> {
         let mut error = [0u8; 256];
-        let mut stopped = 0;
+        let mut why = 0;
         let buffer = unsafe {
             guest_capture_next(
                 self.handle,
                 timeout.as_millis() as i32,
-                &mut stopped,
+                &mut why,
                 error.as_mut_ptr().cast(),
                 error.len(),
             )
         };
-        match (buffer.is_null(), stopped) {
-            (false, _) => Ok(Some(Captured { buffer })),
-            (true, 0) => Ok(None),
-            (true, _) => Err(message(&error)),
+        if !buffer.is_null() {
+            return Ok(Captured { buffer });
         }
+        // The numbers of screen_capture.m
+        Err(match why {
+            0 => Nothing::Idle,
+            1 => Nothing::Blank,
+            _ => Nothing::Stopped(message(&error)),
+        })
     }
 }
 
@@ -138,11 +188,17 @@ impl ScreenCapture {
         height: usize,
         fps: u64,
         pointer: bool,
+        refusal: Option<&Refusal>,
     ) -> io::Result<Self> {
         let started_us = now_us();
         let fps = fps as i32;
-        let stream = Stream::start(|error, error_length| unsafe {
-            guest_capture_start(display_id, width, height, fps, pointer, error, error_length)
+        let refusal = refusal.map_or(ptr::null_mut(), |refusal| refusal.0);
+        // SAFETY: the error buffer lives through the call. The native stream
+        // retains the refusal, if any, for its callbacks.
+        let stream = Stream::start(|error, length| unsafe {
+            guest_capture_start(
+                display_id, width, height, fps, pointer, refusal, error, length,
+            )
         })?;
         Ok(Self {
             stream,
@@ -167,7 +223,7 @@ impl ScreenCapture {
     /// NV12, which another try would not change.
     pub fn next(&mut self, timeout: Duration) -> io::Result<Next> {
         Ok(match self.stream.next(timeout) {
-            Ok(Some(captured)) => {
+            Ok(captured) => {
                 let (mut width, mut height) = (0, 0);
                 // SAFETY: as below.
                 if !unsafe { guest_capture_size(captured.buffer, &mut width, &mut height) } {
@@ -183,8 +239,9 @@ impl ScreenCapture {
                 let shown_us = (shown_us > 0).then_some(shown_us.max(self.started_us));
                 Next::Frame(Frame { captured, shown_us })
             }
-            Ok(None) => Next::Idle,
-            Err(reason) => Next::Stopped(reason),
+            Err(Nothing::Idle) => Next::Idle,
+            Err(Nothing::Blank) => Next::Blank,
+            Err(Nothing::Stopped(reason)) => Next::Stopped(reason),
         })
     }
 }
@@ -192,8 +249,10 @@ impl ScreenCapture {
 /// What a wait for the next frame got.
 pub enum Next {
     Frame(Frame),
-    /// No new frame arrived.
+    /// No new frame arrived: the display still shows the last one.
     Idle,
+    /// No new frame arrived, and the display no longer shows the last one.
+    Blank,
     /// The frame has another size than the stream was started with.
     Resized,
     /// The stream ended, with the reason ScreenCaptureKit gave, for example
@@ -271,8 +330,9 @@ impl SoundCapture {
     }
 
     /// Only where the sound is available.
-    pub fn start() -> io::Result<Self> {
-        Stream::start(|error, error_length| unsafe { guest_sound_start(error, error_length) })
+    pub fn start(refusal: &Refusal) -> io::Result<Self> {
+        // SAFETY: the buffer lives through the call and the stream retains the refusal.
+        Stream::start(|error, length| unsafe { guest_sound_start(refusal.0, error, length) })
             .map(Self)
     }
 
@@ -280,8 +340,10 @@ impl SoundCapture {
     /// `samples`, left and right in turn. False when none came. An error when
     /// the stream ended or the sound has another format.
     pub fn next(&mut self, timeout: Duration, samples: &mut Vec<f32>) -> Result<bool, String> {
-        let Some(sound) = self.0.next(timeout)? else {
-            return Ok(false);
+        let sound = match self.0.next(timeout) {
+            Ok(sound) => sound,
+            Err(Nothing::Stopped(reason)) => return Err(reason),
+            Err(Nothing::Idle | Nothing::Blank) => return Ok(false),
         };
         let mut error = [0u8; 256];
         let mut captured = ptr::dangling();
