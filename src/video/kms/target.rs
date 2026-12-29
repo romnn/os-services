@@ -33,6 +33,8 @@ pub trait Capture {
     /// is where a click in the picture belongs. None for a scanout, whose place
     /// only the compositor knows.
     fn area(&self) -> Option<Area>;
+    /// Follows the refresh rate of this capture for a direct connection.
+    fn watch_refresh(&self) -> super::RefreshRate;
     /// The encoder the pipeline opened: `Backend::encoder`, or openh264.
     fn encoder_name(&self) -> String;
     /// Changes the frame rate and bitrate of the running encoder and keeps

@@ -6,6 +6,7 @@
 
 use super::capture::{KmsFailure, Pull};
 use super::pace::{Pace, REST_AFTER, REST_PERIOD};
+use super::refresh::RefreshRate;
 use super::target::{AccessUnit, Capture};
 use crate::video::{
     clock::now_us,
@@ -37,6 +38,7 @@ extern "C" {
         watched: *mut i32,
         failure: *mut i32,
     ) -> *mut c_void;
+    fn kms_memory_crtc(handle: *mut c_void, id: *mut u32) -> i32;
     fn kms_memory_changed(handle: *mut c_void) -> i32;
     fn kms_memory_read(handle: *mut c_void, pixels: *mut *const u8) -> i32;
     fn kms_memory_snapshot(handle: *mut c_void, out: *mut u8, len: usize, pointer: i32) -> i32;
@@ -46,6 +48,7 @@ extern "C" {
 /// What a display shows, read into memory.
 pub(super) trait Pixels {
     fn size(&self) -> (usize, usize);
+    fn watch_refresh(&self) -> RefreshRate;
     /// `Capture::area`.
     fn area(&self) -> Option<Area> {
         None
@@ -111,6 +114,11 @@ impl Scanout {
 impl Pixels for Scanout {
     fn size(&self) -> (usize, usize) {
         (self.width, self.height)
+    }
+
+    fn watch_refresh(&self) -> RefreshRate {
+        // SAFETY: the handle is live until drop.
+        unsafe { RefreshRate::watch(self.handle, kms_memory_crtc) }
     }
 
     fn change_between(&mut self, start: Instant, deadline: Instant) -> Result<bool, Pull> {
@@ -210,6 +218,10 @@ impl<P: Pixels> Capture for SoftwareEncoder<P> {
 
     fn area(&self) -> Option<Area> {
         self.picture.area()
+    }
+
+    fn watch_refresh(&self) -> RefreshRate {
+        self.picture.watch_refresh()
     }
 
     fn encoder_name(&self) -> String {

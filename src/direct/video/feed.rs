@@ -49,7 +49,7 @@ pub enum Next<Frame> {
 }
 
 pub struct Feed<S: System> {
-    system: S,
+    pub(super) system: S,
     stream: Option<(S::Shown, S::Stream)>,
     /// What the display shows.
     last: Option<S::Frame>,

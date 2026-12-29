@@ -153,9 +153,10 @@ security-framework = "3"
 # Which networks have a router.
 system-configuration = "0.8"
 objc2 = { version = "0.6.4", default-features = false, features = ["std"] }
-# How the user set the keyboard and the mouse, for a viewer's input. arboard
-# uses the same crate.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent"] }
+# How the user set the keyboard and the mouse, for a viewer's input, and the rate
+# of a display. arboard uses the same crates.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSGraphics", "NSScreen"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDictionary", "NSString", "NSValue"] }
 # The main thread, which has to read them. ctrlc uses the same crate.
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 

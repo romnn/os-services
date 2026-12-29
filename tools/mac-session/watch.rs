@@ -4,10 +4,12 @@
 //! Usage: `watch <address> <output.h265>`
 //!
 //! It prints `picture`, or `no picture: <reason>`, at first and with each change.
+//! Each fresh CPU reading comes with the current refresh rate.
 
 mod common;
 
 use std::io::{Read as _, Write as _};
+use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
 use jetkvm_desktop_client::session::{Cipher, Destination, Session, SessionOptions, VideoCodecs};
@@ -45,6 +47,8 @@ async fn main() -> eyre::Result<()> {
         let _ = sender.send(());
     });
 
+    let readings = numbers(&session);
+    tokio::pin!(readings);
     let mut states = session.device_state();
     let mut told = String::new();
     loop {
@@ -61,10 +65,25 @@ async fn main() -> eyre::Result<()> {
         tokio::select! {
             () = session.closed() => eyre::bail!("the session ended"),
             _ = &mut ended => break,
+            result = &mut readings => return result,
             changed = states.changed() => changed?,
         }
     }
     session.close();
     session.closed().await;
     Ok(())
+}
+
+/// Each answer has three seconds from the request, including the trip back.
+async fn numbers(session: &Session) -> eyre::Result<()> {
+    let states = session.device_state();
+    loop {
+        let requested = Instant::now();
+        let reply = session.call("guestNumbers", serde_json::json!({})).await?;
+        if requested.elapsed() <= Duration::from_secs(3) {
+            let rate = states.borrow().video.frame_rate();
+            let load = reply["load"].as_f64();
+            println!("refresh rate: {rate:?}, load: {load:?}");
+        }
+    }
 }

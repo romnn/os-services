@@ -1283,6 +1283,7 @@ dependencies = [
  "nusb",
  "objc2",
  "objc2-app-kit",
+ "objc2-foundation",
  "object",
  "openh264-sys2",
  "openssl-sys",

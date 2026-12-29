@@ -197,6 +197,9 @@ pub(super) mod windows {
     use crate::video::display::{is_jetkvm_monitor_name, windows::wide_string};
     use std::mem;
     use winapi::shared::minwindef::UINT;
+    use winapi::shared::winerror::{
+        ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_SUCCESS,
+    };
     use winapi::um::wingdi::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -221,33 +224,48 @@ pub(super) mod windows {
         fn DisplayConfigGetDeviceInfo(header: *mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32;
     }
 
+    // The winapi crate lacks these, which came with Windows 11.
+    const QDC_VIRTUAL_REFRESH_RATE_AWARE: u32 = 0x40;
+    const DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE: u32 = 0x10;
+
     /// The active display paths; empty when Windows will not say.
     pub fn active_paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
-        let (mut num_paths, mut num_modes): (UINT, UINT) = (0, 0);
-        let sized = unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
-        };
-        if sized != 0 {
-            return Vec::new();
+        query(QDC_ONLY_ACTIVE_PATHS).unwrap_or_default()
+    }
+
+    /// The display paths that `flags` ask for, or the error of Windows.
+    fn query(flags: u32) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, u32> {
+        // Size the buffers once more if another display appeared between calls.
+        for _ in 0..2 {
+            let (mut num_paths, mut num_modes): (UINT, UINT) = (0, 0);
+            let sized =
+                unsafe { GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_modes) };
+            if sized as u32 != ERROR_SUCCESS {
+                return Err(sized as u32);
+            }
+            let mut paths = vec![unsafe { mem::zeroed() }; num_paths as usize];
+            let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> =
+                vec![unsafe { mem::zeroed() }; num_modes as usize];
+            let queried = unsafe {
+                QueryDisplayConfig(
+                    flags,
+                    &mut num_paths,
+                    paths.as_mut_ptr(),
+                    &mut num_modes,
+                    modes.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            match queried as u32 {
+                ERROR_SUCCESS => {
+                    paths.truncate(num_paths as usize);
+                    return Ok(paths);
+                }
+                ERROR_INSUFFICIENT_BUFFER => continue,
+                error => return Err(error),
+            }
         }
-        let mut paths = vec![unsafe { mem::zeroed() }; num_paths as usize];
-        let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> =
-            vec![unsafe { mem::zeroed() }; num_modes as usize];
-        let queried = unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut num_paths,
-                paths.as_mut_ptr(),
-                &mut num_modes,
-                modes.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
-        };
-        if queried != 0 {
-            return Vec::new();
-        }
-        paths.truncate(num_paths as usize);
-        paths
+        Err(ERROR_INSUFFICIENT_BUFFER)
     }
 
     /// True when the path's monitor has the KVM's EDID. The friendly name
@@ -287,16 +305,43 @@ pub(super) mod windows {
     /// That of the fastest monitor when it shows on several, and 0 when Windows
     /// names none.
     pub fn refresh_hz(display_name: &str) -> u32 {
-        let paths = active_paths();
-        let shown = paths
-            .iter()
-            .filter(|path| source_name(path).as_deref() == Some(display_name));
-        let rates = shown.map(|path| path.targetInfo.refreshRate);
+        fastest(&showing(active_paths(), display_name))
+    }
+
+    /// The fastest monitor limits the encoder even when Windows adjusts the
+    /// refresh rate dynamically and there is no fixed rate to report.
+    pub fn refresh_rates(display_name: &str) -> (u32, u32) {
+        let paths = match query(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_REFRESH_RATE_AWARE) {
+            // Windows 10 has no such rate, and refuses the question.
+            Err(ERROR_INVALID_PARAMETER) => query(QDC_ONLY_ACTIVE_PATHS),
+            paths => paths,
+        };
+        rates(&showing(paths.unwrap_or_default(), display_name))
+    }
+
+    fn showing(
+        mut paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+        display_name: &str,
+    ) -> Vec<DISPLAYCONFIG_PATH_INFO> {
+        paths.retain(|path| source_name(path).as_deref() == Some(display_name));
+        paths
+    }
+
+    fn fastest(paths: &[DISPLAYCONFIG_PATH_INFO]) -> u32 {
+        let rates = paths.iter().map(|path| path.targetInfo.refreshRate);
         rates
             .filter(|rate| rate.Denominator != 0)
             .map(|rate| (rate.Numerator + rate.Denominator / 2) / rate.Denominator)
             .max()
             .unwrap_or(0)
+    }
+
+    fn rates(paths: &[DISPLAYCONFIG_PATH_INFO]) -> (u32, u32) {
+        let hz = fastest(paths);
+        let dynamic = paths
+            .iter()
+            .any(|path| path.flags & DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE != 0);
+        (hz, if dynamic { 0 } else { hz })
     }
 
     /// The GDI device name of the path's source, which is the display's
@@ -309,6 +354,34 @@ pub(super) mod windows {
         source.header.id = path.sourceInfo.id;
         (unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } == 0)
             .then(|| wide_string(&source.viewGdiDeviceName))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn path((numerator, denominator): (u32, u32), flags: u32) -> DISPLAYCONFIG_PATH_INFO {
+            let mut path: DISPLAYCONFIG_PATH_INFO = unsafe { mem::zeroed() };
+            path.targetInfo.refreshRate.Numerator = numerator;
+            path.targetInfo.refreshRate.Denominator = denominator;
+            path.flags = flags;
+            path
+        }
+
+        #[test]
+        fn only_a_rate_that_stays_is_a_fixed_one() {
+            const ACTIVE: u32 = 1;
+            let ntsc = path((60_000, 1_001), ACTIVE);
+            let fast = path((144, 1), ACTIVE);
+            assert_eq!(rates(&[ntsc]), (60, 60));
+            assert_eq!(rates(&[ntsc, fast]), (144, 144));
+            let dynamic = path((60, 1), ACTIVE | DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE);
+            assert_eq!(rates(&[dynamic]), (60, 0));
+            assert_eq!(rates(&[fast, dynamic]), (144, 0));
+            // Windows names no rate, or did not answer.
+            assert_eq!(rates(&[path((0, 0), ACTIVE)]), (0, 0));
+            assert_eq!(rates(&[]), (0, 0));
+        }
     }
 }
 

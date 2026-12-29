@@ -661,6 +661,10 @@ int32_t kms_vaapi_dimensions(void *handle, int32_t *width, int32_t *height) {
   return 0;
 }
 
+int kms_vaapi_crtc(void *handle, uint32_t *id) {
+  return static_cast<KmsEncoder *>(handle)->capture.crtc(id);
+}
+
 // Retargets the running encoder to `kbs` at `framerate` and keeps its
 // stream: the pacing changes at once, and the next picture carries the new
 // rate control. Returns 0, or -1 when the encoder cannot take a new rate and

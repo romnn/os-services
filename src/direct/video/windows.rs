@@ -91,12 +91,13 @@ pub fn open(
     let awake = Awake::new();
     let display = display()?;
     let size = capture_size((display.width(), display.height()));
-    let fps = display.shown_fps(FPS as u64);
+    let (fps, refresh_hz) = display.capture_rates(FPS as u64);
     let encoder = Encoder::open(codec, size, fps, order.kbps)?;
     let desktop = Desktop::open(&display, encoder.layout())
         .map_err(|err| unreadable(err, &display.target()))?;
     let screen = Screen {
         desktop,
+        refresh_hz,
         cursor: CursorCompositor::new().map_err(failed)?,
         draws_pointer: order.pointer,
         redraw: false,
@@ -157,6 +158,7 @@ fn unreadable(err: io::Error, target: &Target) -> Failure {
 /// An open capture of a display, and its encoder.
 struct Screen {
     desktop: Desktop,
+    refresh_hz: u32,
     cursor: CursorCompositor,
     draws_pointer: bool,
     /// The last picture has the pointer and should not, or the other way around.
@@ -170,6 +172,10 @@ struct Screen {
 impl Capture for Screen {
     fn size(&self) -> (usize, usize) {
         self.source().size
+    }
+
+    fn refresh_hz(&self) -> u32 {
+        self.refresh_hz
     }
 
     fn source(&self) -> Source {
@@ -247,7 +253,8 @@ impl Capture for Screen {
 
 impl Screen {
     /// Ends the capture when the display is no longer as it was, or the desktop
-    /// is hidden, and gives DXGI another try when that is due.
+    /// is hidden, and gives DXGI another try when that is due. Another refresh rate
+    /// ends DXGI, so it is asked for with that try.
     fn look(&mut self) -> Result<(), Failure> {
         if let Some(dark) = screen::hides_the_desktop() {
             return Err(Failure::Dark(dark));
@@ -255,8 +262,12 @@ impl Screen {
         if !is_there(self.desktop.target()) {
             return Err(changed());
         }
-        if self.desktop.dxgi_due(Instant::now()) && !self.desktop.try_dxgi(&display()?) {
-            return Err(changed());
+        if self.desktop.dxgi_due(Instant::now()) {
+            let display = display()?;
+            if !self.desktop.try_dxgi(&display) {
+                return Err(changed());
+            }
+            (_, self.refresh_hz) = display.capture_rates(FPS as u64);
         }
         Ok(())
     }

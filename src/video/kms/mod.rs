@@ -9,6 +9,7 @@
 mod capture;
 pub mod capture_test;
 mod pace;
+mod refresh;
 mod software;
 mod target;
 mod x11;
@@ -16,6 +17,7 @@ mod x11_nvenc;
 mod x11_vaapi;
 
 pub use capture::{h265_enabled, probe, KmsFailure, Probed, Pull};
+pub use refresh::RefreshRate;
 pub use target::{AccessUnit, Capture};
 
 use super::{

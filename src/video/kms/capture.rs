@@ -4,6 +4,7 @@
 //! driver, EGL imports it and CUDA hands it to NVENC. A VAAPI driver without
 //! an H.264 encoder converts the frame, and OpenH264 encodes it on the CPU.
 
+use super::refresh::RefreshRate;
 use super::target::{probe_targets, AccessUnit, Capture};
 use crate::protocol::VideoCodec;
 use crate::usb_access::capture_command;
@@ -33,6 +34,7 @@ extern "C" {
     fn kms_vaapi_snapshot_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32)
         -> i32;
     fn kms_vaapi_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32) -> i32;
+    fn kms_vaapi_crtc(handle: *mut c_void, id: *mut u32) -> i32;
     pub(super) fn kms_vaapi_set_rate(handle: *mut c_void, framerate: i32, kbs: i32) -> i32;
     fn kms_vaapi_set_slot(handle: *mut c_void, delay_us: u32, window_us: u32);
     fn kms_vaapi_next(
@@ -56,6 +58,7 @@ extern "C" {
         failure: *mut i32,
     ) -> *mut c_void;
     fn kms_nvenc_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32) -> i32;
+    fn kms_nvenc_crtc(handle: *mut c_void, id: *mut u32) -> i32;
     fn kms_nvenc_set_rate(handle: *mut c_void, framerate: i32, kbs: i32) -> i32;
     fn kms_nvenc_set_slot(handle: *mut c_void, delay_us: u32, window_us: u32);
     fn kms_nvenc_next(
@@ -78,6 +81,7 @@ struct Functions {
     new_encoder: NewEncoder,
     dimensions: unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> i32,
     snapshot_dimensions: unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> i32,
+    crtc: unsafe extern "C" fn(*mut c_void, *mut u32) -> i32,
     set_rate: unsafe extern "C" fn(*mut c_void, i32, i32) -> i32,
     set_slot: unsafe extern "C" fn(*mut c_void, u32, u32),
     next: unsafe extern "C" fn(*mut c_void, PacketCallback, *const c_void, i32, u32) -> i32,
@@ -90,6 +94,7 @@ const VAAPI: Functions = Functions {
     new_encoder: kms_vaapi_new_encoder,
     dimensions: kms_vaapi_dimensions,
     snapshot_dimensions: kms_vaapi_snapshot_dimensions,
+    crtc: kms_vaapi_crtc,
     set_rate: kms_vaapi_set_rate,
     set_slot: kms_vaapi_set_slot,
     next: kms_vaapi_next,
@@ -102,6 +107,7 @@ const NVENC: Functions = Functions {
     new_encoder: kms_nvenc_new_encoder,
     dimensions: kms_nvenc_dimensions,
     snapshot_dimensions: kms_nvenc_dimensions,
+    crtc: kms_nvenc_crtc,
     set_rate: kms_nvenc_set_rate,
     set_slot: kms_nvenc_set_slot,
     next: kms_nvenc_next,
@@ -363,6 +369,11 @@ impl Capture for KmsEncoder {
 
     fn area(&self) -> Option<Area> {
         None
+    }
+
+    fn watch_refresh(&self) -> RefreshRate {
+        // SAFETY: the handle is live until drop.
+        unsafe { RefreshRate::watch(self.handle, self.functions.crtc) }
     }
 
     fn encoder_name(&self) -> String {

@@ -472,6 +472,22 @@ def move_the_sound():
             restart_service(keep_speakers_on=True)
 
 
+def learn_the_numbers():
+    """The refresh rate of the display, as far as macOS names one, and how busy the processor is."""
+    rate = here["refresh rate"]
+    rate = "None" if rate == "0" else f"Some({rate}.0)"
+    told = rf"^refresh rate: {re.escape(rate)}, load: Some\((0\.\d+|1\.0)\)$"
+    viewer = Program("numbers", EXAMPLES / "watch", ADDRESS, FOLDER / "numbers.h265")
+    try:
+        viewer.says(told)
+        # One answer at the start cannot pass for a continuing measurement.
+        time.sleep(3)
+        viewer.says(told, len(viewer.lines))
+    finally:
+        viewer.process.stdin.close()
+        viewer.process.wait(LIMIT)
+
+
 def let_the_display_sleep():
     def reasons():
         return [line for line in run("pmset", "-g", "assertions").splitlines() if ACTIVITY in line]
@@ -702,6 +718,7 @@ CHECKS = {
     "it opens a shell and drops a file": open_a_shell_and_drop_a_file,
     "it receives sound packets from the Mac": receive_packets,
     "it hears the Mac with the speakers left on": keep_the_speakers_on,
+    "it learns the refresh rate and the load": learn_the_numbers,
     "the display stays on for it and only for it": let_the_display_sleep,
     "it stays while the Mac has no display": stay_without_a_display,
     "it wakes the display": wake_the_display,
