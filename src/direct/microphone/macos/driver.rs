@@ -2,11 +2,7 @@
 //! It is a plug-in of the sound system, outside of the kernel. An administrator
 //! installs it for all users of the Mac.
 
-use super::{output, property, string, version, INPUT, VERSION};
-use objc2_core_audio::{
-    kAudioDevicePropertyDeviceUID, kAudioHardwarePropertyDefaultInputDevice,
-    kAudioObjectSystemObject, kAudioObjectUnknown, AudioObjectID,
-};
+use super::{output, version, VERSION};
 use std::{
     error::Error,
     ffi::CString,
@@ -22,8 +18,6 @@ use std::{
 const FOLDER: &str = "/Library/Audio/Plug-Ins/HAL";
 /// Where it is once it is installed.
 pub const PATH: &str = "/Library/Audio/Plug-Ins/HAL/jetkvm-desktop.driver";
-/// Outside the signed bundle so that saving a UID leaves its signature intact.
-pub(super) const DEFAULT_INPUT: &str = "/Library/Audio/jetkvm-desktop.input";
 /// The plug-in as build.rs built it.
 const ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jetkvm-desktop.driver.tar"));
 /// How long macOS has to load it by itself.
@@ -37,14 +31,6 @@ pub fn install() -> Result<(), Box<dyn Error>> {
     let _lock = lock_folder()?;
     let staging = tempfile::tempdir_in(Path::new(FOLDER).parent().unwrap())?;
     unpack(staging.path())?;
-    // Save the UID before Core Audio sees the new device. A reinstall
-    // with our microphone selected keeps the original choice.
-    let saved = staging.path().join("input");
-    if !Path::new(DEFAULT_INPUT).try_exists()? {
-        if let Some(uid) = default_input()? {
-            fs::write(&saved, uid)?;
-        }
-    }
     let installed = Path::new(PATH);
     let prepared = staging.path().join(installed.file_name().unwrap());
     let replaces = installed.try_exists()?;
@@ -71,33 +57,11 @@ pub fn install() -> Result<(), Box<dyn Error>> {
         }
         return Err(error);
     }
-    if saved.try_exists()? {
-        fs::rename(saved, DEFAULT_INPUT)?;
-    }
     println!(
-        "Choose jetkvm-desktop as the microphone. While no viewer is connected, allow IP-KVM \
-         OS Services to use the microphone when a program first records. Without permission \
-         or the direct service, programs hear silence. While connected, they hear only the \
-         viewer, or silence when muted. After disconnecting, reopen the microphone."
+        "Programs on this Mac now find a microphone named jetkvm-desktop. They hear a viewer \
+         through it while the viewer has its microphone on, and silence otherwise."
     );
     Ok(())
-}
-
-fn default_input() -> Result<Option<String>, String> {
-    // SAFETY: this property returns an AudioObjectID without a qualifier.
-    let device = unsafe {
-        property(
-            kAudioObjectSystemObject as AudioObjectID,
-            kAudioHardwarePropertyDefaultInputDevice,
-            &(),
-            kAudioObjectUnknown,
-        )
-    }?;
-    if device == kAudioObjectUnknown {
-        return Ok(None);
-    }
-    let uid = string(device, kAudioDevicePropertyDeviceUID)?;
-    Ok((uid != INPUT).then_some(uid))
 }
 
 /// Both directories stay in place until the swap succeeds.
@@ -149,9 +113,6 @@ pub fn uninstall() -> Result<(), Box<dyn Error>> {
         return Err("the microphone is not installed".into());
     }
     fs::remove_dir_all(PATH)?;
-    if Path::new(DEFAULT_INPUT).try_exists()? {
-        fs::remove_file(DEFAULT_INPUT)?;
-    }
     restart_the_sound_system()?;
     if !wait_until(PATIENCE, || output() == Ok(None)) {
         return Err("macOS still has the microphone. Restart the Mac.".into());

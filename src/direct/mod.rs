@@ -331,14 +331,7 @@ fn serve(
                 .then(|| Desktop::start(scope, &waker, settings)),
             waker: waker.clone(),
         };
-        serve_viewers(
-            &mut poll,
-            &arrivals,
-            &threads,
-            shutdown,
-            #[cfg(target_os = "macos")]
-            threads.desktop.as_ref().map(|_| settings),
-        );
+        serve_viewers(&mut poll, &arrivals, &threads, shutdown);
     });
     Ok(())
 }
@@ -377,36 +370,16 @@ fn serve_viewers(
     arrivals: &mpsc::Receiver<Arrival>,
     threads: &Threads,
     shutdown: &AtomicBool,
-    #[cfg(target_os = "macos")] settings: Option<&Settings>,
 ) {
     let mut next: Option<Viewer> = None;
-    #[cfg(target_os = "macos")]
-    let mut events = Events::with_capacity(16);
     while !shutdown.load(Ordering::Relaxed) {
-        if let Some(viewer) = next {
-            next = viewer.run(poll, arrivals, shutdown);
-            continue;
-        }
-        // Only the wait for a viewer may own the real microphone. This
-        // also covers viewers without a voice track or permission to speak.
-        #[cfg(target_os = "macos")]
-        let mut local = settings.map(|settings| {
-            microphone::Local::new(settings.audio.microphone.as_deref(), threads.waker.clone())
-        });
-        while next.is_none() && !shutdown.load(Ordering::Relaxed) {
-            #[cfg(target_os = "macos")]
-            let arrival = arrivals.try_recv().ok().or_else(|| {
-                if let Some(local) = &mut local {
-                    local.listen();
-                }
-                // New viewers and Core Audio both wake the same poll.
-                let _ = poll.poll(&mut events, Some(SHUTDOWN_POLL));
-                None
-            });
-            #[cfg(not(target_os = "macos"))]
-            let arrival = arrivals.recv_timeout(SHUTDOWN_POLL).ok();
-            next = arrival.and_then(|arrival| Viewer::admit(arrival, None, threads));
-        }
+        next = match next {
+            Some(viewer) => viewer.run(poll, arrivals, shutdown),
+            None => arrivals
+                .recv_timeout(SHUTDOWN_POLL)
+                .ok()
+                .and_then(|arrival| Viewer::admit(arrival, None, threads)),
+        };
     }
 }
 

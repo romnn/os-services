@@ -1,6 +1,7 @@
-// The service plays the viewer and the room into separate hidden outputs.
-// Programs record from the microphone. Only the service can open the real
-// input with the user's permission.
+// The microphone through which programs on a Mac hear a viewer, as a plug-in of the
+// sound system. It has two devices: the service plays the voice into an output that
+// macOS shows to nobody, and programs record from the microphone. Nothing here leads
+// to another device.
 //
 // An installed one outlives many versions of the service, so what the two agree on
 // stays the same: the names of the devices, the rate, the one channel. A change of
@@ -10,14 +11,12 @@
 
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <mach/mach_time.h>
-#include <time.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <limits>
 #include <memory>
-#include <utility>
 
 #include <aspl/Driver.hpp>
 
@@ -25,8 +24,7 @@ namespace {
 
 // As in microphone.rs. Programs that want another rate get one from macOS.
 constexpr UInt32 Rate = 48000;
-constexpr const char* Version = "2";
-constexpr AudioObjectPropertySelector RecordingProperty = 'recd';
+constexpr const char* Version = "1";
 
 // The voice between the two devices. Both have the same clock, so a sample has the
 // same time in both. The sound system calls each device on a thread of its own, which
@@ -34,6 +32,7 @@ constexpr AudioObjectPropertySelector RecordingProperty = 'recd';
 class Voice : public aspl::IORequestHandler, public aspl::ControlRequestHandler
 {
 public:
+    // The service plays only while a viewer has its microphone on.
     OSStatus OnStartIO() override
     {
         begin_.store(Never);
@@ -71,7 +70,12 @@ public:
 
     // Gives silence for the whole request if any samples are missing or the voice
     // ends or starts anew while this reads it.
-    void Read(Float64 timestamp, void* bytes, UInt32 size) const
+    void OnReadClientInput(const std::shared_ptr<aspl::Client>&,
+        const std::shared_ptr<aspl::Stream>&,
+        Float64,
+        Float64 timestamp,
+        void* bytes,
+        UInt32 size) override
     {
         const auto samples = static_cast<Float32*>(bytes);
         const auto count = size / sizeof(Float32);
@@ -133,119 +137,6 @@ private:
     const UInt64 second_ = TicksOfASecond();
 };
 
-// All programs share the input buffers. A connection invalidates the whole
-// recording, so closing the last connection never enables a running recording.
-class Recording : public aspl::ControlRequestHandler
-{
-public:
-    explicit Recording(const Device& device) : device_(device) {}
-
-    OSStatus OnStartIO() override
-    {
-        const auto began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
-        auto state = state_.load();
-        while (state != Blocked && !state_.compare_exchange_weak(state, state | began)) {}
-        return kAudioHardwareNoError;
-    }
-
-    void OnStopIO() override
-    {
-        state_.fetch_and(Closed);
-    }
-
-    void SetRoom(CFStringRef allowed)
-    {
-        if (CFEqual(allowed, CFSTR("1"))) {
-            if ((state_.fetch_and(~Closed) & Closed) == 0) {
-                return;
-            }
-        } else {
-            if (state_.exchange(Blocked) == Blocked) {
-                return;
-            }
-        }
-        device_.NotifyPropertyChanged(RecordingProperty);
-    }
-
-    CFStringRef Since() const
-    {
-        const auto state = state_.load();
-        const auto since = (state & Closed) ? std::numeric_limits<UInt64>::max() : state;
-        return CFStringCreateWithFormat(nullptr, nullptr, CFSTR("%llu"), since);
-    }
-
-    UInt64 RoomSince() const
-    {
-        const auto state = state_.load();
-        return (state & Closed) ? 0 : state;
-    }
-
-private:
-    // At driver startup, keep the start time while the service checks for
-    // viewers. A viewer explicitly discards that time for the whole recording.
-    static constexpr UInt64 Unconfirmed = 1ull << 63;
-    static constexpr UInt64 Blocked = 1ull << 62;
-    static constexpr UInt64 Closed = Unconfirmed | Blocked;
-    std::atomic<UInt64> state_ {Unconfirmed};
-    const Device& device_;
-};
-
-class Room : public Voice
-{
-public:
-    explicit Room(std::shared_ptr<Recording> recording) : recording_(std::move(recording)) {}
-
-    OSStatus OnStartIO() override
-    {
-        const auto since = recording_->RoomSince();
-        if (since == 0) {
-            return kAudioHardwareIllegalOperationError;
-        }
-        Voice::OnStartIO();
-        since_.store(since);
-        return kAudioHardwareNoError;
-    }
-
-    bool Read(UInt64 since, Float64 timestamp, void* bytes, UInt32 size) const
-    {
-        if (since != since_.load()) {
-            return false;
-        }
-        Voice::Read(timestamp, bytes, size);
-        return since == recording_->RoomSince();
-    }
-
-private:
-    const std::shared_ptr<Recording> recording_;
-    std::atomic<UInt64> since_ {0};
-};
-
-class Microphone : public aspl::IORequestHandler
-{
-public:
-    Microphone(std::shared_ptr<Recording> recording, std::shared_ptr<Voice> viewer,
-        std::shared_ptr<Room> room)
-        : recording_(std::move(recording)), viewer_(std::move(viewer)), room_(std::move(room)) {}
-
-    void OnReadClientInput(const std::shared_ptr<aspl::Client>&,
-        const std::shared_ptr<aspl::Stream>&,
-        Float64,
-        Float64 timestamp,
-        void* bytes,
-        UInt32 size) override
-    {
-        const auto since = recording_->RoomSince();
-        if (since == 0 || !room_->Read(since, timestamp, bytes, size)) {
-            viewer_->Read(timestamp, bytes, size);
-        }
-    }
-
-private:
-    const std::shared_ptr<Recording> recording_;
-    const std::shared_ptr<Voice> viewer_;
-    const std::shared_ptr<Room> room_;
-};
-
 // The output plays the voice of one client, and refuses a second one: the sound system
 // would mix the two.
 class Output : public Device
@@ -264,7 +155,8 @@ protected:
 template <class Kind>
 std::shared_ptr<Kind> MakeDevice(const std::shared_ptr<aspl::Context>& context,
     const char* uid,
-    aspl::Direction direction)
+    aspl::Direction direction,
+    const std::shared_ptr<Voice>& voice)
 {
     aspl::DeviceParameters parameters;
     parameters.Name = "jetkvm-desktop";
@@ -288,23 +180,12 @@ std::shared_ptr<Kind> MakeDevice(const std::shared_ptr<aspl::Context>& context,
         .mBytesPerFrame = sizeof(Float32),
         .mChannelsPerFrame = 1,
         .mBitsPerChannel = 32,
-        .mReserved = 0,
     };
 
     auto device = std::make_shared<Kind>(context, parameters);
     device->AddStreamAsync(stream);
+    device->SetIOHandler(voice);
     return device;
-}
-
-std::shared_ptr<Output> MakeOutput(const std::shared_ptr<aspl::Context>& context,
-    const char* uid, const std::shared_ptr<Voice>& voice)
-{
-    auto output = MakeDevice<Output>(context, uid, aspl::Direction::Output);
-    output->SetIOHandler(voice);
-    output->SetControlHandler(voice);
-    output->SetIsHidden(true);
-    output->SetCanBeDefaultDevice(false);
-    return output;
 }
 
 std::shared_ptr<aspl::Driver> MakeDriver()
@@ -312,20 +193,19 @@ std::shared_ptr<aspl::Driver> MakeDriver()
     // Its log would be written on the threads that must not wait.
     auto silent = std::make_shared<aspl::Tracer>(aspl::Tracer::Mode::Noop);
     auto context = std::make_shared<aspl::Context>(silent);
+    auto voice = std::make_shared<Voice>();
     auto microphone = MakeDevice<Device>(
-        context, "com.jetkvm.os-services.microphone", aspl::Direction::Input);
-    auto recording = std::make_shared<Recording>(*microphone);
-    auto viewer = std::make_shared<Voice>();
-    auto room = std::make_shared<Room>(recording);
-    microphone->SetIOHandler(std::make_shared<Microphone>(recording, viewer, room));
-    microphone->SetControlHandler(recording);
-    microphone->RegisterCustomProperty(
-        RecordingProperty, *recording, &Recording::Since, &Recording::SetRoom);
+        context, "com.jetkvm.os-services.microphone", aspl::Direction::Input, voice);
+    // The service finds it by this name (macos.rs).
+    auto output =
+        MakeDevice<Output>(context, "com.jetkvm.os-services.voice", aspl::Direction::Output, voice);
+    output->SetControlHandler(voice);
+    output->SetIsHidden(true);
+    output->SetCanBeDefaultDevice(false);
 
     auto plugin = std::make_shared<aspl::Plugin>(context);
     plugin->AddDevice(microphone);
-    plugin->AddDevice(MakeOutput(context, "com.jetkvm.os-services.voice", viewer));
-    plugin->AddDevice(MakeOutput(context, "com.jetkvm.os-services.room", room));
+    plugin->AddDevice(output);
     return std::make_shared<aspl::Driver>(context, plugin);
 }
 
