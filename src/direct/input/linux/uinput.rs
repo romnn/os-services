@@ -7,7 +7,7 @@
 //! displays, as it does those of a KVM's mouse.
 
 use crate::direct::{
-    input::{self, key_map, Bounds, Device, Source, POINTER_RANGE},
+    input::{self, key_map, Bounds, Device, Source},
     logind,
 };
 use crate::supervisor::linux::INPUT_ACCESS_FLAG;
@@ -26,6 +26,8 @@ use std::{
 /// of a worn-out button, and drops the click.
 const BOUNCE: Duration = Duration::from_millis(26);
 
+/// The end of the pointer's range, in both directions.
+const POINTER_RANGE: i32 = 32_767;
 /// The buttons for the bits of a pointer report.
 const BUTTONS: [KeyCode; input::BUTTONS] = [
     KeyCode::BTN_LEFT,

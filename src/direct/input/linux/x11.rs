@@ -148,7 +148,7 @@ impl Device for XServer {
 mod tests {
     use super::*;
     use crate::direct::input::{
-        tests::{pointer_report, waker},
+        tests::{all_of, pointer_report, waker},
         Desktop, Input, KEYPRESS_REPORT,
     };
     use crate::video::display::CaptureTarget;
@@ -315,7 +315,7 @@ mod tests {
             output: String::from_utf8(output.name.clone()).unwrap(),
         };
         let name = String::new();
-        desktop.show(Some(Source { name, target })).unwrap();
+        desktop.show(Some(all_of(Source { name, target }))).unwrap();
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         observer.expect("+b1");
         connection.grab_server().unwrap().check().unwrap();

@@ -73,6 +73,9 @@ pub enum Output {
     /// None while the screen is still, so that the network can order a
     /// keyframe.
     Pictures(Vec<Picture>),
+    /// The display is no longer as the pictures so far show it. Another capture
+    /// begins, unless it is dark.
+    Changed,
 }
 
 /// One encoded picture.
@@ -289,6 +292,8 @@ impl Stream {
             let pictures = match self.take(capture, order.keyframe, deadline) {
                 Err(failure) if began.is_none() => {
                     eprintln!("direct: the capture ended: {failure:?}");
+                    let _ = self.output.send(Ok(Output::Changed));
+                    let _ = waker.wake();
                     return Ok(Filled::UntilCaptureEnded);
                 }
                 taken => taken?,
@@ -456,11 +461,13 @@ mod tests {
         began: Option<Source>,
         /// For each picture whether it is a keyframe.
         keyframes: Vec<bool>,
+        /// Whether the capture before it ended.
+        changed: bool,
     }
 
     /// Orders a picture and waits for the answer, as the network does.
     fn order(video: &mut Video, poll: &mut mio::Poll, order: Order) -> Answered {
-        let (mut began, mut keyframes) = (None, Vec::new());
+        let (mut began, mut keyframes, mut changed) = (None, Vec::new(), false);
         let mut events = mio::Events::with_capacity(1);
         assert!(!video.ordered);
         video.order(order);
@@ -474,11 +481,19 @@ mod tests {
                     Output::Pictures(pictures) => {
                         keyframes.extend(pictures.iter().map(|picture| picture.keyframe));
                     }
+                    Output::Changed => {
+                        assert!(began.is_none());
+                        changed = true;
+                    }
                     Output::Dark(dark) => panic!("{dark:?}"),
                 }
             }
         }
-        Answered { began, keyframes }
+        Answered {
+            began,
+            keyframes,
+            changed,
+        }
     }
 
     /// Orders until there is a picture.
@@ -495,7 +510,10 @@ mod tests {
             pointer: true,
         };
         loop {
-            let Answered { began, keyframes } = order(video, poll, next);
+            let answered = order(video, poll, next);
+            let Answered {
+                began, keyframes, ..
+            } = answered;
             if !keyframes.is_empty() {
                 return began;
             }
@@ -590,12 +608,15 @@ mod tests {
                 assert_eq!(filled, Ok(Filled::ViewerLeft));
             });
             // The first answer waits for a picture.
-            let Answered { began, keyframes } = order(&mut video, &mut poll, picture);
+            let first = order(&mut video, &mut poll, picture);
+            let Answered {
+                began, keyframes, ..
+            } = first;
             assert!(began.is_some() && keyframes == [false]);
             for (next, expected) in [(picture, vec![]), (keyframe, vec![]), (picture, vec![true])] {
-                let Answered { began, keyframes } = order(&mut video, &mut poll, next);
-                assert!(began.is_none());
-                assert_eq!(keyframes, expected);
+                let answered = order(&mut video, &mut poll, next);
+                assert!(answered.began.is_none());
+                assert_eq!(answered.keyframes, expected);
             }
             drop(video);
         });
@@ -661,10 +682,22 @@ mod tests {
                         .unwrap();
                 }
             });
-            let mut announced = || get_picture(&mut video, &mut poll, 7_000, false);
-            assert!(announced() == Some(Source::numbered(1)));
-            assert!(announced() == Some(Source::numbered(2)));
-            assert!(announced().is_none());
+            // The second one's first answer has no picture.
+            for (display, ended, pictures) in
+                [(Some(1), false, 1), (Some(2), true, 1), (None, false, 1)]
+            {
+                let next = Order {
+                    kbps: 7_000,
+                    keyframe: false,
+                    pointer: true,
+                };
+                let answered = order(&mut video, &mut poll, next);
+                assert!(answered.began == display.map(Source::numbered));
+                assert_eq!(
+                    (answered.changed, answered.keyframes.len()),
+                    (ended, pictures)
+                );
+            }
             drop(video);
         });
     }

@@ -159,9 +159,10 @@ pub struct Viewer<'a> {
     heard: Option<Instant>,
     /// Why no display shows a picture, while none does.
     dark: Option<Dark>,
-    /// The size and the format of the pictures, once the capture is open.
+    /// The size, the format and the reach of the pictures, once the capture is open.
     size: Option<(usize, usize)>,
     format: Option<(VideoCodec, Pt)>,
+    reach: Reach,
     /// What it can control, once that is known.
     control: Option<Control>,
     /// What the viewer can do with the clipboard, once that is known.
@@ -291,6 +292,7 @@ impl<'a> Viewer<'a> {
             dark: None,
             size: None,
             format: None,
+            reach: Reach::ALL,
             control: None,
             clipboard: None,
         }
@@ -965,14 +967,15 @@ impl<'a> Viewer<'a> {
                     height,
                     source,
                 }) => {
-                    input.show(Some(source));
+                    self.reach = input.show(source, (width, height));
                     self.format = self.video_payload(codec).map(|payload| (codec, payload));
                     self.dark = None;
                     self.size = Some((width, height));
                     self.report_state();
                 }
+                Some(Output::Changed) => input.outdate(),
                 Some(Output::Dark(dark)) => {
-                    input.show(None);
+                    input.show_nothing();
                     self.dark = Some(dark);
                     self.size = None;
                     self.report_state();
@@ -995,8 +998,7 @@ impl<'a> Viewer<'a> {
             .zip(self.format)
             .ok_or("the viewer takes no more video")?;
         let Picture { data, shown_us, .. } = picture;
-        // The input of this viewer needs no reach: it names a place on the display.
-        let marked = message::mark(codec, &data, Reach::ALL, shown_us);
+        let marked = message::mark(codec, &data, self.reach, shown_us);
         writer.write(payload, Instant::now(), time, marked.unwrap_or(data))?;
         self.drain()?;
         Ok(())
