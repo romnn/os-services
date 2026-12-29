@@ -209,7 +209,7 @@ service, client = socket.socketpair(type=socket.SOCK_SEQPACKET)
 viewer = sp.Popen(["/usr/local/libexec/ipkvm-pipewire", "both"], stdin=client)
 client.close()
 service.settimeout(3)
-assert len(service.recv(4096)) == 480 * 8 + 1
+assert len(service.recv(4096)) == 480 * 8 + 2
 assert nodes()["mic"] == "suspended"
 assert viewer.wait(timeout=6) != 0
 service.close()
@@ -308,11 +308,11 @@ for claim in ("both", "sound", "microphone"):
     start = position()
     for _ in range(50):
         block = service.recv(4096)
-        assert len(block) == 480 * 8 + 1
-        heard.extend(array("f", block[:-1])[::2])
+        assert len(block) == 480 * 8 + 2
+        heard.extend(array("f", block[:-2])[::2])
         service.send(bytes(960))
     data = samples(start)
-    assert block[-1] == (claim != "sound")
+    assert block[-2] == (claim != "sound")
     assert any(heard) == (claim != "microphone")
     assert any(data[1::4][-4800:]) == (claim == "microphone")
     assert any(data[3::4][-4800:]) == (claim == "sound")

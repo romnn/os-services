@@ -1805,6 +1805,58 @@ fn the_viewer_claims_the_speakers_before_the_first_sound() {
     });
 }
 
+#[test]
+fn switching_sources_gives_back_both_audio_directions() {
+    with_service(|service| {
+        let mut client = Peer::with_audio_claim().arrive(service, &service.knows("viewer"), None);
+        client.take_seat();
+        let sounds = &service.threads.sounds;
+        let microphones = &service.threads.microphones;
+        let enable = json!({"enabled": true});
+        let state = client.call(1, "getMicrophoneState", &json!({}));
+        assert_eq!(state["error"]["message"], "Install the driver");
+        let reply = client.call(2, "guestMicrophoneSet", &enable);
+        assert_eq!(reply["error"]["code"], -32601);
+        assert!(sounds.try_recv().is_err());
+        assert!(microphones.try_recv().is_err());
+
+        let claim = json!({"active": true});
+        let reply = client.call(3, "guestAudioSet", &claim);
+        assert_eq!(reply["result"], json!({"sound": true, "microphone": true}));
+        let sound = sounds.try_recv().unwrap();
+        let microphone = microphones.try_recv().unwrap();
+        let voice = thread::scope(|scope| {
+            let worker = scope.spawn(move || microphone.accept_voice());
+            let reply = client.call(4, "guestMicrophoneSet", &enable);
+            assert_eq!(reply.get("result"), Some(&Value::Null));
+            worker.join().unwrap()
+        });
+        assert!(voice.is_on());
+
+        let reply = client.call(5, "guestAudioSet", &json!({"active": false}));
+        assert_eq!(
+            reply["result"],
+            json!({"sound": false, "microphone": false})
+        );
+        assert_eq!(sound.played(), None);
+        assert!(!voice.is_on());
+        assert_eq!(
+            client.call(6, "guestMicrophoneSet", &enable)["error"]["code"],
+            -32601
+        );
+
+        client.call(7, "guestAudioSet", &claim);
+        assert_eq!(sounds.try_recv().unwrap().played(), Some(true));
+        let microphone = microphones.try_recv().unwrap();
+        let pending = json!({
+            "jsonrpc": "2.0", "id": 8, "method": "guestMicrophoneSet", "params": enable
+        });
+        client.send("rpc", pending.to_string().as_bytes());
+        client.call(9, "guestAudioSet", &json!({"active": false}));
+        assert!(!microphone.accept_voice().is_on());
+    });
+}
+
 fn pictures(
     began: Option<video::Began>,
     refresh_hz: u32,

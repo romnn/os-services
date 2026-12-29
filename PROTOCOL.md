@@ -917,19 +917,29 @@ The service starts the capture with the speakers taken over where possible, befo
 sending any sound. The result `{"sound":true}` says that a capture session was
 started, even if the sound system has yet to reply. With `false` there is no capture
 session, for example when sound is denied or no Opus receive direction was negotiated.
+The result includes `microphone`, which says whether the service opened a microphone
+session. `guestMicrophoneSet` requires that session, and turning it on still needs an
+Opus send direction and a working microphone device. `getMicrophoneState` also works
+in standby so the viewer can check device availability before claiming audio.
 
 Repeat the call within four seconds to renew the claim without restarting capture.
-Other traffic does not renew it. `{"active":false}` releases the claim, as does losing
-or replacing the `rpc` channel or losing the connection. When the claim expires with
-the channel still open, the service sends `guestAudioExpired` with empty `params`.
-A later call can make a fresh claim.
+Other traffic does not renew it. `{"active":false}` releases both audio directions,
+as does losing or replacing the `rpc` channel or losing the connection. When the
+claim expires with the channel still open, the service sends `guestAudioExpired`
+with empty `params`. A pending `guestMicrophoneSet` request ends with the claim.
+The service drops any reply still waiting on the microphone worker, and the viewer
+drops the pending request. A later call can make a fresh claim, which starts with
+its microphone off.
 
-`guestSpeakers` with `{"playing":false}` says the service took over the speakers.
-With `true`, the speakers remain available for local playback, for example because
-the platform cannot take them over or because the silent capture failed. Reports
-arrive on `rpc` even when there are no sound packets.
+`guestSpeakers` with `{"playing":false}` confirms takeover of the default output.
+With `true`, the service cannot confirm takeover, for example because silent
+capture failed or the desktop selected a different PipeWire output. The report
+follows changes to the default PipeWire output. Reports arrive on `rpc` even
+when there are no sound packets.
 
-Without the SDP attribute the service keeps the `guestSoundSet` playback handshake.
-The playback handshake also remains in use with the PipeWire devices.
+With the PipeWire devices installed, the same claim owns both devices for the
+directions the desktop allows. Without the SDP attribute the service still starts
+the audio session when the direct connection comes up, including the PipeWire
+devices, and keeps the `guestSoundSet` playback handshake.
 An older service ignores the attribute and returns -32601 for `guestAudioSet`.
 The viewer then uses `guestSoundSet` for that connection.

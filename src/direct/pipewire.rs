@@ -20,8 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-// The native client appends one byte for the voice port to each stereo block.
 const PLAYBACK: usize = 2 * BLOCK * size_of::<f32>();
+// The native client appends the voice port's readiness and then the output
+// selection to each stereo block. Older clients send just the readiness byte.
+const PACKET_BYTES: usize = PLAYBACK + 2;
 
 pub struct Devices {
     sessions: mpsc::Sender<Session>,
@@ -112,6 +114,9 @@ impl Session {
         while let Some(connected) = self.connected() {
             if connected {
                 if let Err(error) = self.open(waker) {
+                    if let Some(sound) = &self.sound {
+                        sound.report_speakers(true, waker);
+                    }
                     let reason = error.to_string();
                     if reason != last {
                         eprintln!("direct: PipeWire: {reason}");
@@ -136,7 +141,7 @@ impl Session {
         // Limit the backlog if either process stops reading. The kernel
         // doubles these sizes for the socket's own bookkeeping.
         service.set_send_buffer_size(2 * BLOCK * size_of::<i16>())?;
-        client.set_send_buffer_size(2 * (PLAYBACK + 1))?;
+        client.set_send_buffer_size(2 * PACKET_BYTES)?;
         let mut child = Command::new(installation::CLIENT)
             .arg(self.route)
             .stdin(OwnedFd::from(client))
@@ -150,10 +155,19 @@ impl Session {
     fn stream(&mut self, mut socket: Socket, waker: &Waker) -> Result<(), Box<dyn Error>> {
         let mut encoder = self.sound.as_ref().map(|_| Encoder::new()).transpose()?;
         let mut samples = Vec::with_capacity(2 * BLOCK);
-        let mut packet = [0; PLAYBACK + 1];
+        let mut packet = [0; PACKET_BYTES];
+        let mut speakers = None;
         while self.connected() == Some(true) {
-            if socket.read(&mut packet)? != packet.len() {
+            let size = socket.read(&mut packet)?;
+            if size < PLAYBACK + 1 {
                 return Err("the PipeWire client stopped".into());
+            }
+            if let Some(sound) = &self.sound {
+                let playing = size < PACKET_BYTES || packet[PLAYBACK + 1] == 0;
+                if speakers != Some(playing) {
+                    sound.report_speakers(playing, waker);
+                    speakers = Some(playing);
+                }
             }
             let mut voice = [0; BLOCK * size_of::<i16>()];
             if let Some(input) = &mut self.microphone {
@@ -228,6 +242,41 @@ mod tests {
             };
             assert_eq!(result.is_ok(), ready);
         }
+    }
+
+    #[test]
+    fn speaker_reports_follow_the_default_output() {
+        let poll = Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), Token(0)).unwrap();
+        let (sessions, viewers) = mpsc::channel();
+        let devices = Devices { sessions };
+        let (_claim, sound, _) = devices.open(true, false);
+        let sound = sound.unwrap();
+        let mut session = viewers.try_recv().unwrap();
+        let (service, mut client) = Socket::pair(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+        service
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| session.stream(service, &waker).unwrap_err().to_string());
+            let mut voice = [0; BLOCK * size_of::<i16>()];
+            let mut packet = [0; PACKET_BYTES];
+            // An installed client without selection information cannot
+            // confirm takeover, even when it sends a valid audio block.
+            client.send(&packet[..PLAYBACK + 1]).unwrap();
+            assert_eq!(client.read(&mut voice).unwrap(), voice.len());
+            assert_eq!(sound.speakers(), Some(true));
+            for (selected, report) in [(1, Some(false)), (1, None), (0, Some(true))] {
+                packet[PLAYBACK + 1] = selected;
+                client.send(&packet).unwrap();
+                assert_eq!(client.read(&mut voice).unwrap(), voice.len());
+                assert_eq!(sound.speakers(), report);
+            }
+            client.shutdown(Shutdown::Write).unwrap();
+        });
     }
 
     #[test]

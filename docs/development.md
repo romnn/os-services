@@ -70,20 +70,25 @@ and restart sound again.
 
 Select **jetkvm-desktop** once as both output and microphone, then reconnect
 the viewer. If the desktop switches away, select them again by hand.
+The viewer can confirm speaker takeover while the virtual output is selected.
+Run `sudo ipkvm-os-services --install-sound` again if the installed client
+predates those reports.
 The service never changes the selection. If neither the configured speakers
 nor a viewer can play sound, the output disappears so the desktop can use
 another device. It returns when either is available again. The virtual
 microphone works even on a computer without a physical microphone.
 Ordinary updates leave the module and saved names in place.
 
-With these devices the viewer takes over the output for the whole direct
-connection, even when muted and regardless of `keep-speakers-on`. Programs
-hear the viewer's voice when the microphone is on and silence when it is
-off. After a disconnect, existing recordings stay silent until reopened.
+With these devices a newer viewer takes over the output and microphone while it
+uses the direct connection, even when muted and regardless of `keep-speakers-on`.
+An older viewer takes them when its direct connection starts. Programs hear the
+viewer's voice when the microphone is on and silence when it is off. When the
+viewer gives the devices back, existing recordings stay silent until reopened.
 New recordings hear the local microphone if present. With `allow-sound = false` or
 `allow-microphone = false`, that direction stays local. A connection without
-audio claims neither device. The client leaves after four seconds without
-contact. The server restores local links even when the service is killed.
+audio claims neither device. The client leaves after four seconds without a claim
+renewal from a newer viewer or without contact from an older one. The server
+restores local links even when the service is killed.
 
 Run `ipkvm-os-services --uninstall-service --serve` to remove that user's
 startup entry and `sudo ipkvm-os-services --uninstall-sound` to remove the
