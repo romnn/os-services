@@ -249,6 +249,9 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
         config.width = width;
         config.height = height;
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        // The viewer undoes the YCbCr matrix but has no way to convert the
+        // display's own colors, such as Display P3, to sRGB.
+        config.colorSpaceName = kCGColorSpaceSRGB;
         config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
         config.showsCursor = pointer;
         // Shorter than the frames are apart: with exactly their spacing,
