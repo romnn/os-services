@@ -5,10 +5,16 @@ use crate::direct::pairing::Settings;
 use serde_json::{json, Value};
 use std::{error::Error, fs, io, path::PathBuf, process::Command};
 
-const CLIENT: &str = "/usr/local/libexec/ipkvm-pipewire";
+pub const CLIENT: &str = "/usr/local/libexec/ipkvm-pipewire";
 const MODULE: &str = "libpipewire-module-ipkvm";
 
-pub fn module(action: &str) -> Result<(), Box<dyn Error>> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum ModuleAction {
+    Install,
+    Remove,
+}
+
+pub fn module(action: ModuleAction) -> Result<(), Box<dyn Error>> {
     super::linux::require_root()?;
     let folder = tempfile::tempdir()?;
     fs::write(
@@ -25,7 +31,10 @@ pub fn module(action: &str) -> Result<(), Box<dyn Error>> {
             "-c",
             include_str!("../../packaging/linux/sound/install.sh"),
             "sound",
-            action,
+            match action {
+                ModuleAction::Install => "install",
+                ModuleAction::Remove => "remove",
+            },
         ])
         .status()?;
     if !status.success() {
@@ -38,6 +47,10 @@ fn path() -> Result<PathBuf, &'static str> {
     Ok(dirs::config_dir()
         .ok_or("no user configuration folder")?
         .join("pipewire/pipewire.conf.d/90-ipkvm.conf"))
+}
+
+pub fn enabled() -> bool {
+    std::path::Path::new(CLIENT).is_file() && path().is_ok_and(|config| config.is_file())
 }
 
 pub fn disable() -> io::Result<()> {
@@ -74,7 +87,10 @@ pub fn enable() -> Result<(), Box<dyn Error>> {
     let file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(&file, &config)?;
     file.persist(path)?;
-    println!("After restarting PipeWire, select jetkvm-desktop for output and input.");
+    println!("You can stay signed in. Restart sound as the desktop user.");
+    println!("Sound stops for a moment and you may need to restart some programs.");
+    println!("systemctl --user restart pipewire pipewire-pulse wireplumber");
+    println!("Then select jetkvm-desktop as both output and microphone and reconnect the viewer.");
     Ok(())
 }
 

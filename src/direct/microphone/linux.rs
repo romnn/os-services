@@ -1,18 +1,48 @@
-//! The sound server makes a microphone, for as long as it is connected (`tunnel`).
+//! Native PulseAudio makes a microphone, for as long as it is connected (`tunnel`).
 
 mod tunnel;
 
-use super::{Voice, BLOCK, RATE, TICK};
-use crate::direct::pulse;
+use super::{Voice, RATE, TICK};
+use crate::{direct::pulse::Connection, supervisor::sound};
+use pulseaudio::protocol::{Command, ServerInfo};
 use std::{error::Error, thread, time::Instant};
 use tunnel::Tunnel;
 
+const NO_SERVER: &str =
+    "Programs there cannot hear you because the sound server on that computer does not answer";
+const INSTALL: &str = "To let programs there hear you, install the PipeWire devices on that \
+                       computer with `sudo ipkvm-os-services --install-sound`. As the desktop user, \
+                       repeat your service installation command, `ipkvm-os-services \
+                       --install-service --serve` with `--before-sign-in` if you already use it.";
+const RESTART: &str = "The PipeWire devices are configured but unavailable. As the desktop user, run \
+                       `systemctl --user restart pipewire pipewire-pulse wireplumber` and reconnect. \
+                       If the devices are still missing, run `sudo ipkvm-os-services --install-sound`, \
+                       then restart sound and reconnect again.";
+
 /// What someone has to do before programs can hear a viewer, if anything.
 pub fn missing() -> Option<&'static str> {
-    (!pulse::is_available()).then_some(
-        "Programs there cannot hear you, as no sound server answers on that computer. PipeWire \
-         and PulseAudio are ones",
-    )
+    microphone_server().err()
+}
+
+/// Check the same connection that will load the tunnel, even for a
+/// viewer that never asked about the microphone.
+fn microphone_server() -> Result<Connection, &'static str> {
+    let mut connection = Connection::open().map_err(|_| NO_SERVER)?;
+    let server = connection
+        .ask(&Command::GetServerInfo)
+        .map_err(|_| NO_SERVER)?;
+    if let Some(reason) = remedy(server, sound::enabled()) {
+        return Err(reason);
+    }
+    Ok(connection)
+}
+
+fn remedy(server: ServerInfo, installed: bool) -> Option<&'static str> {
+    let name = server.server_name?;
+    if !name.to_string_lossy().contains("PipeWire") {
+        return None;
+    }
+    Some(if installed { RESTART } else { INSTALL })
 }
 
 /// The microphone, which is gone when this drops.
@@ -62,13 +92,25 @@ mod tests {
         super::{
             play,
             speech::tests::{loudness, packet, voice},
-            Microphone, Speech, PATIENCE,
+            Microphone, Speech, BLOCK, PATIENCE,
         },
         tunnel::tests::{record, Recorder},
         *,
     };
     use serde_json::Value;
     use std::{iter, sync::Arc, time::Duration};
+
+    #[test]
+    fn only_pipewire_needs_the_devices() {
+        let server = |name| ServerInfo {
+            server_name: Some(name),
+            ..ServerInfo::default()
+        };
+        let pipewire = || server(c"PulseAudio (on PipeWire 1.0.5)".into());
+        assert_eq!(remedy(server(c"pulseaudio".into()), false), None);
+        assert_eq!(remedy(pipewire(), false), Some(INSTALL));
+        assert_eq!(remedy(pipewire(), true), Some(RESTART));
+    }
 
     #[test]
     fn a_late_wakeup_plays_both_due_blocks_and_keeps_the_third() {

@@ -1,11 +1,7 @@
-//! The connection to the sound server of a Linux desktop, over the PulseAudio
-//! protocol. Both PipeWire and PulseAudio speak it, so this needs no library
-//! of either.
-//!
-//! The sound server also connects the other way (`Module`): it has modules that
-//! play on another computer and record from it, and this service takes the place
-//! of that computer. What such a module adds is gone as soon as its connection is,
-//! also when the service is killed.
+//! Both PulseAudio and PipeWire speak the PulseAudio protocol. Only native
+//! PulseAudio uses a tunnel for the viewer's microphone. Its module connects
+//! back to this service and disappears when the connection ends, even if the
+//! service is killed.
 
 use nix::{
     poll::{PollFd, PollFlags, PollTimeout},
@@ -113,23 +109,8 @@ impl Connection {
         Ok((header.channel, message))
     }
 
-    /// Whether something came that nobody has read yet.
-    pub fn has_message(&self) -> io::Result<bool> {
-        has_message(&self.server)
-    }
-
-    /// PipeWire also speaks the protocol of PulseAudio.
-    pub fn is_pipewire(&mut self) -> Result<bool, Box<dyn Error>> {
-        let server: protocol::ServerInfo = self.ask(&Command::GetServerInfo)?;
-        Ok(server
-            .server_name
-            .is_some_and(|name| name.to_string_lossy().contains("PipeWire")))
-    }
-
-    /// Has the sound server load the module `name`, which connects to this service.
-    /// `arguments` makes its arguments from the address that it connects to. The
-    /// answer to this is a `LookupReply`. An old PipeWire answers only once the
-    /// module plays or records.
+    /// The tunnel connects to the address in its arguments. The answer
+    /// to the request is a `LookupReply` with the module number.
     pub fn load_module(
         &mut self,
         name: &CStr,

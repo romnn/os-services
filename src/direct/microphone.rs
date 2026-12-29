@@ -4,8 +4,8 @@
 //!
 //! Each system has a [`platform::Output`], which programs record from:
 //!
-//! - On Linux, the sound server makes a microphone for as long as it is there
-//!   (`linux`).
+//! - Native PulseAudio makes a temporary microphone (`linux`). PipeWire
+//!   already owns one and clocks the voice itself (`pipewire`).
 //! - macOS and Windows take one only from a driver that an administrator
 //!   installed, so it plays into that (`macos`, `windows`).
 //!
@@ -16,6 +16,8 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+pub(super) mod pipewire;
 mod speech;
 #[cfg(windows)]
 mod windows;
@@ -45,7 +47,7 @@ use std::{
 /// The samples of a second, on the one channel that a voice has.
 const RATE: u32 = 48_000;
 /// The samples of a block, which is 10 ms.
-const BLOCK: usize = RATE as usize / 100;
+pub(super) const BLOCK: usize = RATE as usize / 100;
 const TICK: Duration = Duration::from_millis(10);
 /// Windows takes a block each period. Keep one more for a late wakeup,
 /// even if the shared engine allocated room for much more.

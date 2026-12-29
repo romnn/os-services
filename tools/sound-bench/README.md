@@ -8,7 +8,10 @@ Unix sockets, socket files, device directory and server overrides.
 
 The image builds and installs the same module as the service. Only the two
 stand-ins for the hardware come from the test configuration. The module
-creates the stereo output, mono microphone and silent port. The bench checks
+creates the stereo output, mono microphone and silent port. The bench adds
+the user's configuration to a running session and checks that the devices
+appear after restarting only PipeWire, pipewire-pulse and WirePlumber.
+The session bus and runtime directory stay in place. The bench checks
 playback when speakers disappear and return, voice without a physical
 microphone, the session manager's default metadata, passive links, incomplete viewer,
 kill recovery, isolation of existing calls, median added delay (at most

@@ -4,9 +4,8 @@
 //! The sound is captured in full quality (`linux`, `macos`, `windows`) and sent in
 //! Opus (`encoder`).
 //!
-//! While a viewer plays the sound, the speakers can be silent on systems that
-//! restore playback themselves when this process exits. If that capture fails,
-//! the speakers stay on for the rest of the connection (ADR 50 of jetkvm-desktop).
+//! A Mac can silence its speakers while the viewer plays the sound. PipeWire
+//! switches both devices with the connection instead (`pipewire`).
 
 mod encoder;
 #[cfg(target_os = "linux")]
@@ -23,7 +22,7 @@ use macos as platform;
 #[cfg(windows)]
 use windows as platform;
 
-use encoder::Encoder;
+pub(super) use encoder::Encoder;
 use mio::Waker;
 use platform::Capture;
 use std::{
@@ -43,7 +42,7 @@ const CHANNELS: usize = 2;
 const MOST_WAITING: usize = 8;
 /// How long to wait before the capture is opened again.
 const REOPEN_DELAY: Duration = Duration::from_millis(250);
-/// Both the tap and the filter deliver samples even when nothing plays.
+/// The Mac tap delivers samples even when nothing plays.
 /// Without them the viewer may be missing sound, so release the speakers.
 const STOPPED: Duration = Duration::from_secs(3);
 
@@ -154,7 +153,7 @@ impl Session {
         mut open: impl FnMut(bool, &dyn Fn() -> bool) -> Result<Capture, Box<dyn Error>>,
     ) -> Result<(), &'static str> {
         let mut encoder = Encoder::new()?;
-        let mut can_silence = !keep_speakers_on && !cfg!(windows);
+        let mut can_silence = cfg!(target_os = "macos") && !keep_speakers_on;
         let mut last = String::new();
         // Keep the ordinary recording until the other one actually starts.
         // A missing permission or an unsuitable sound server costs no restart.
@@ -228,13 +227,23 @@ impl Session {
                     return Err("the capture stopped delivering sound".into());
                 }
             }
-            let packets = encoder.encode(&mut samples)?;
-            if !packets.is_empty() {
-                self.queue(packets);
-                let _ = waker.wake();
-            }
+            self.encode(encoder, &mut samples, waker)?;
         }
         Ok((capture, samples))
+    }
+
+    pub(super) fn encode(
+        &self,
+        encoder: &mut Encoder,
+        samples: &mut Vec<f32>,
+        waker: &Waker,
+    ) -> Result<(), &'static str> {
+        let packets = encoder.encode(samples)?;
+        if !packets.is_empty() {
+            self.queue(packets);
+            let _ = waker.wake();
+        }
+        Ok(())
     }
 
     fn queue(&self, packets: Vec<Packet>) {
