@@ -8,8 +8,9 @@ use opus_rs::{Application, OpusEncoder};
 /// makes the sound server of Linux work in steps so short that the computer's
 /// own speakers can stutter.
 pub const PACKET_FRAMES: usize = RATE as usize / 100;
-/// Transparent for stereo in packets this short.
-const BITS_PER_SECOND: i32 = 160_000;
+/// Music needs that much in packets this short: with 160 kbit/s, the noise of
+/// the codec is only 7 dB below the sound between 10 and 16 kHz, and 18 dB here.
+const BITS_PER_SECOND: i32 = 320_000;
 /// The largest packet Opus makes.
 const MOST_BYTES: usize = 1_276;
 /// How many silent packets are sent before the sending pauses. Viewers know
