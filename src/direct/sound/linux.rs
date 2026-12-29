@@ -462,7 +462,7 @@ mod tests {
         assert_eq!(end(&mut capture), "the sound server left");
 
         let (mut capture, player, _stream, _programs) = silent();
-        drop(player);
+        player.leave();
         assert!(capture.read(&mut samples).is_err());
 
         let (mut capture, _player, _stream, mut programs) = silent();
