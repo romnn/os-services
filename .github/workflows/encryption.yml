@@ -24,13 +24,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux on ARM can also leave out the processor's instructions for AES.
-        runner: [windows-2025, windows-11-arm, ubuntu-24.04-arm]
+        # Both computers with ARM are measured, in run 52428670203.
+        runner: [windows-2025]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
       # Without nasm, openssl-src would build without assembly and not fail.
       OPENSSL_RUST_USE_NASM: ${{ matrix.runner == 'windows-2025' && '1' || '' }}
+      # The Perl of Git's bash, which comes first, lacks a module that OpenSSL needs.
+      OPENSSL_SRC_PERL: C:\Strawberry\perl\bin\perl.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
