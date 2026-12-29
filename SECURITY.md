@@ -23,7 +23,7 @@ A report is in scope if it lets someone use these abilities without the permissi
 
 The service for a KVM accepts these requests only through the USB connection of the KVM, and only from a KVM that the signed-in user allowed. It opens no network port. Only a service that a user starts with `--serve` does (see below). All users with access to the web UI of the KVM can use these abilities, so the access control of the KVM protects them.
 
-A service that a user starts with `--serve` shows the screen to a viewer over the network, without a KVM, and enters its keyboard and mouse input. The viewer also hears the sound, reads and replaces the text on the clipboard and puts files in the Downloads folder, and with `allow-terminal = true` in the settings it can open a shell. On Linux, it can also speak into a microphone of the service. On Windows, all of these but the picture and the input go on while the computer is locked. On Linux with systemd-logind, it stops both while another user has the first seat, which is the only one that it looks at.
+A service that a user starts with `--serve` shows the screen to a viewer over the network, without a KVM, and enters its keyboard and mouse input. The viewer also hears the sound, reads and replaces the text on the clipboard and puts files in the Downloads folder. With `allow-terminal = true` in the settings it can open a shell, restart the computer, put it to sleep or shut it down. On Linux, it can also speak into a microphone of the service. On Windows, all of these but the picture and the input go on while the computer is locked. On Linux with systemd-logind, it stops both while another user has the first seat, which is the only one that it looks at.
 
 ### At the Linux sign-in screen
 

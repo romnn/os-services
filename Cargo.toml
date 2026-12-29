@@ -70,7 +70,7 @@ openh264-sys2 = "0.9"
 str0m = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351", default-features = false }
 mio = { version = "1", features = ["net", "os-poll"] }
 socket2 = { version = "0.6.7", features = ["all"] }
-if-addrs = "0.15"
+if-addrs = "0.16"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # How the service and a viewer know each other, with both roles.
 jetkvm-desktop-pairing = { git = "https://github.com/romnn/jetkvm-desktop-rs", rev = "0cf7b294a25d2d5d6ea731358066afae2fd93463" }
@@ -121,6 +121,7 @@ features = [
     "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
     "Win32_System_Variant",
@@ -173,7 +174,9 @@ objc2 = { version = "0.6.4", default-features = false, features = ["std"] }
 # How the user set the keyboard and the mouse, for a viewer's input, and the rate
 # of a display. arboard uses the same crates.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSGraphics", "NSScreen"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDictionary", "NSString", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDictionary", "NSString", "NSValue", "NSAppleEventDescriptor", "objc2-core-services"] }
+# Power requests go to loginwindow in the user's session.
+objc2-core-services = { version = "0.3.2", default-features = false, features = ["AE", "AEDataModel", "AEMach", "AERegistry", "AppleEvents"] }
 # The main thread, which has to read them. ctrlc uses the same crate.
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 # The viewer's voice for programs, and its way to the thread of the sound system,

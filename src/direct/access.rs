@@ -71,7 +71,7 @@ enum Network {
     /// The computers whose addresses have as many first bits in common with the
     /// place. A socket is not kept to an interface there: with cable and Wi-Fi in one
     /// network, Linux takes packets for the address of one on the other.
-    Local { prefix: u8 },
+    Local { prefix: u8, mac: Option<[u8; 6]> },
 }
 
 /// Tailscale's interface.
@@ -87,10 +87,18 @@ impl Place {
         matches!(self.network, Network::Local { .. })
     }
 
+    /// Only a viewer on the local network can broadcast a Wake-on-LAN packet.
+    pub fn wake_address(&self) -> Option<[u8; 6]> {
+        match self.network {
+            Network::Local { mac, .. } => mac,
+            Network::Loopback | Network::Tailnet(_) => None,
+        }
+    }
+
     /// One in a local network with this prefix, for a test.
     #[cfg(test)]
     pub fn local(ip: IpAddr, prefix: u8) -> Self {
-        let network = Network::Local { prefix };
+        let network = Network::Local { prefix, mac: None };
         Self { ip, network }
     }
 
@@ -108,7 +116,7 @@ impl Place {
                 }
                 in_tailnet(peer)
             }
-            Network::Local { prefix } => in_one_subnet(self.ip, peer, *prefix),
+            Network::Local { prefix, .. } => in_one_subnet(self.ip, peer, *prefix),
         };
         Ok(is_from_there && get_if_addrs()?.iter().all(|own| own.ip() != peer))
     }
@@ -220,9 +228,16 @@ fn in_local_networks(
                 && !own.is_p2p()
                 && has_default_route(own) =>
         {
+            let mac = own
+                .mac_addr()
+                .map(|address| address.octets())
+                .filter(|address| *address != [0; 6] && address[0] & 1 == 0);
             Some(Place {
                 ip: ip.into(),
-                network: Network::Local { prefix: prefixlen },
+                network: Network::Local {
+                    prefix: prefixlen,
+                    mac,
+                },
             })
         }
         _ => None,
@@ -354,7 +369,7 @@ mod tests {
     /// None of these belongs to anybody, this computer included.
     #[test]
     fn takes_only_callers_from_the_subnet() {
-        let place = at("192.0.2.20", Network::Local { prefix: 24 });
+        let place = Place::local(ip("192.0.2.20"), 24);
         assert!(place.takes(ip("192.0.2.9")).unwrap());
         assert!(place.takes(ip("::ffff:192.0.2.9")).unwrap());
         assert!(!place.takes(ip("198.51.100.9")).unwrap());
@@ -384,7 +399,7 @@ mod tests {
             let IpAddr::V4(own) = own.ip() else { continue };
             // A place at another address, which has the whole range in common.
             let next = Ipv4Addr::from_bits(own.to_bits() ^ 1);
-            let place = at(&next.to_string(), Network::Local { prefix: 1 });
+            let place = Place::local(next.into(), 1);
             assert!(!place.takes(own.into()).unwrap(), "{own}");
         }
     }
@@ -402,6 +417,7 @@ mod tests {
             index: Some(1),
             oper_status: if_addrs::IfOperStatus::Up,
             is_p2p: false,
+            mac_addr: None,
             #[cfg(windows)]
             adapter_name: name.into(),
         }
@@ -426,7 +442,7 @@ mod tests {
             unplugged,
         ];
         let places = in_local_networks(&addresses, |own| own.name != "docker");
-        let local = |address, prefix| at(address, Network::Local { prefix });
+        let local = |address, prefix| Place::local(ip(address), prefix);
         assert_eq!(
             places,
             [
@@ -438,8 +454,20 @@ mod tests {
         assert!(in_local_networks(&addresses, |_| false).is_empty());
     }
 
+    #[test]
+    fn wake_uses_only_the_local_interfaces_own_unicast_address() {
+        let mut cable = interface("cable", "192.168.4.20", 24);
+        let unicast = [2, 1, 2, 3, 4, 5];
+        for (mac, expected) in [(unicast, Some(unicast)), ([0; 6], None), ([1; 6], None)] {
+            cable.mac_addr = Some(mac.into());
+            let places = in_local_networks(std::slice::from_ref(&cable), |_| true);
+            assert_eq!(places[0].wake_address(), expected);
+        }
+        assert_eq!(tailnet().wake_address(), None);
+    }
+
     fn local() -> Place {
-        at("192.168.4.20", Network::Local { prefix: 24 })
+        Place::local(ip("192.168.4.20"), 24)
     }
 
     fn tailnet() -> Place {
