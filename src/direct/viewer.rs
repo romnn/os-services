@@ -102,6 +102,8 @@ const NO_MICROPHONE: (i32, &str) = (-32000, "The sound server adds no microphone
 /// The ways to the other threads, each of which serves one viewer after
 /// another.
 pub struct Threads {
+    #[cfg(target_os = "linux")]
+    pub awake: mpsc::Sender<super::awake::Request>,
     pub streams: mpsc::Sender<Stream>,
     pub inputs: mpsc::Sender<input::Session>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
@@ -183,6 +185,8 @@ enum Phase {
     Setup { until: Instant },
     /// It sees and controls the screen.
     Showing {
+        #[cfg(target_os = "linux")]
+        _awake: super::awake::Awake,
         /// None while the viewer has no track for it.
         video: Option<Video>,
         input: Input,
@@ -585,6 +589,8 @@ impl<'a> Viewer<'a> {
             shells: Shells::new(self.threads.terminal, self.threads.waker.clone()),
             sound: self.start_sound(),
             microphone: microphones.and_then(Microphones::open),
+            #[cfg(target_os = "linux")]
+            _awake: super::awake::Awake::new(&self.threads.awake),
         };
         Ok(())
     }

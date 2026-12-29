@@ -131,6 +131,10 @@ nix = { version = "0.31", default-features = false, features = ["net", "poll", "
 # connection on zbus's own small runtime, without tokio; `zbus::block_on`
 # waits for each call.
 zbus = { version = "6", default-features = false, features = ["default-rt"] }
+# Run the idle requests on the same runtime, with a deadline for the handshake too.
+zruntime = { version = "0.2.4", default-features = false, features = ["helper", "mpmc"] }
+# A surface for the idle inhibitor on sway.
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # The keyboard and mouse that a viewer uses, as input devices of the kernel.
 evdev = "0.13"
 # The sound that the computer plays, and the viewer's microphone: the protocol
@@ -158,10 +162,10 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std", "obj
 # The clipboard's concealed-content check lists the offered types, which
 # arboard does not expose. arboard uses the same crates.
 [target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
-x11rb = { version = "0.13", features = ["damage", "dri3", "randr", "render", "shm", "sync", "xfixes", "xinput", "xtest"] }
+x11rb = { version = "0.13", features = ["damage", "dri3", "randr", "render", "screensaver", "shm", "sync", "xfixes", "xinput", "xtest"] }
 wl-clipboard-rs = "0.9"
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 
 # nusb 0.2.7 with two changes: on Linux it reaps the transfers that complete
 # after the kernel reports the device as disconnected, and on Windows it

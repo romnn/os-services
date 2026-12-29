@@ -20,7 +20,7 @@ pub const ANOTHERS: &str =
 
 const STATE: &str = "/run/systemd";
 /// Names the virtual terminal that is on the screen.
-const TERMINAL: &str = "/sys/class/tty/tty0/active";
+pub(super) const TERMINAL: &str = "/sys/class/tty/tty0/active";
 /// How long the picture of the last desktop can stay on the screen. The next one
 /// has to paint over it first.
 const REPAINT_TIME: Duration = Duration::from_secs(1);

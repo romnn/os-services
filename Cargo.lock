@@ -1305,12 +1305,14 @@ dependencies = [
  "wasapi",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
  "winapi",
  "windows",
  "wl-clipboard-rs",
  "x11rb",
  "yuv",
  "zbus",
+ "zruntime",
 ]
 
 [[package]]

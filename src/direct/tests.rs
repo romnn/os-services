@@ -149,6 +149,8 @@ fn forget_all(store: &Store) {
 
 /// Where the messages to the threads go, which do not run.
 struct Unheard {
+    #[cfg(target_os = "linux")]
+    awake: mpsc::Receiver<awake::Request>,
     streams: mpsc::Receiver<Stream>,
     inputs: mpsc::Receiver<input::Session>,
     _clipboards: mpsc::Receiver<clipboard::Session>,
@@ -174,7 +176,11 @@ fn serve_arrivals<'scope>(
     let (seats, taken) = mpsc::channel();
     let (pointers, looks) = mpsc::channel();
     let (sounds, heard) = mpsc::channel();
+    #[cfg(target_os = "linux")]
+    let (awake, requests) = mpsc::channel();
     let threads = Threads {
+        #[cfg(target_os = "linux")]
+        awake,
         streams,
         inputs,
         clipboards,
@@ -196,6 +202,8 @@ fn serve_arrivals<'scope>(
     scope.spawn(move || watch::run(taken, store, waker));
     scope.spawn(move || serve_viewers(&mut poll, &arrivals, &threads, shutdown));
     Unheard {
+        #[cfg(target_os = "linux")]
+        awake: requests,
         streams: wanted,
         inputs: entered,
         _clipboards: shared,
@@ -494,6 +502,47 @@ const REFUSED: u16 = 1011;
 const NOT_KNOWN: u16 = 4401;
 const NO_CODE: u16 = 4403;
 const TAKEN_OVER: u16 = 4409;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_connected_viewer_keeps_the_computer_awake() {
+    with_service(|service| {
+        let key = service.knows("viewer");
+        let mut viewer = Peer::with(RtcConfig::new(), None).arrive(service, &key, None);
+        assert_eq!(viewer.take_answer(), None);
+        assert!(service.threads.awake.try_recv().is_err());
+
+        // Even a viewer without video keeps the computer awake.
+        viewer.wait_until(|client| client.channels.contains_key("rpc"));
+        let request = service.threads.awake.try_recv().unwrap();
+        assert!(viewer.is_served());
+
+        // The bus reads the first viewer's handshake but never answers.
+        let (client, mut bus) = std::os::unix::net::UnixStream::pair().unwrap();
+        bus.set_read_timeout(Some(PATIENCE)).unwrap();
+        let connect = zbus::connection::Builder::unix_stream(client).build();
+        request
+            .try_send(Box::new(zruntime::spawn(connect)))
+            .unwrap();
+        bus.read_exact(&mut [0]).unwrap();
+
+        // A takeover cancels that wait and gives the new viewer its own inhibitors.
+        let mut next = Client::connect(service, &key);
+        assert!(request.is_closed());
+        bus.read_to_end(&mut Vec::new()).unwrap();
+        let request = service.threads.awake.try_recv().unwrap();
+        let (held, released) = mpsc::channel::<()>();
+        request.try_send(Box::new(held)).unwrap();
+        assert!(next.is_served());
+        assert_eq!(released.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(next);
+        assert_eq!(
+            released.recv_timeout(PATIENCE),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(request.try_send(Box::new(())).is_err());
+    });
+}
 
 #[test]
 fn whoever_makes_no_offer_that_can_be_fulfilled_changes_nothing() {
