@@ -917,50 +917,21 @@ A true value leaves availability to `getAudioConfig` and `getMicrophoneState`.
 For example, a missing microphone driver still gives error -32000 with instructions.
 
 On Linux, until PipeWire loads the [two devices](docs/development.md#pipewire-devices-for-a-direct-connection),
-`getAudioConfig` can still report `{"enabled":true}`. As on native PulseAudio, the viewer
+`getAudioConfig` can still report `{"enabled":true}`. As on Linux without PipeWire, the viewer
 hears the monitor of the default output through the PulseAudio protocol and the speakers
-stay on. On PipeWire, `getMicrophoneState` returns -32000 with instructions to install the
-devices or, if already installed, to restart sound. Once PipeWire has loaded them, the next
-connection can take over both devices, even while the viewer is muted.
+stay on. Without PipeWire, `getMicrophoneState` and `guestMicrophoneSet` return -32000 saying
+there is no microphone. On PipeWire without the devices loaded, they return -32000 with
+instructions to install the devices or restart sound. Once PipeWire has loaded them, a direct
+connection takes over the directions its SDP carries, even while the viewer is muted.
 
 Sound and voice share one Opus line. The SDP answer sends only when sound is allowed and the
 viewer offered to receive it, and receives only when the microphone is allowed and the viewer
 offered to send. With neither allowed the answer rejects the audio line.
-On the desktop, a denied direction returns `{"enabled":false}` from its query and error -32601
-from `guestSoundSet` or `guestMicrophoneSet`, respectively.
-
-### Audio claim
-
-A viewer that can claim audio includes `a=x-guest-audio` as a session attribute in its
-SDP offer. On the desktop, it calls `guestAudioSet` on `rpc` with `{"active":true}`
-as soon as it starts using the direct connection, even if its own playback is muted.
-The service starts the capture with the speakers taken over where possible, before
-sending any sound. The result `{"sound":true}` says that a capture session was
-started, even if the sound system has yet to reply. With `false` there is no capture
-session, for example when sound is denied or no Opus receive direction was negotiated.
-The result includes `microphone`, which says whether the service opened a microphone
-session. `guestMicrophoneSet` requires that session, and turning it on still needs an
-Opus send direction and a working microphone device. `getMicrophoneState` also works
-in standby so the viewer can check device availability before claiming audio.
-
-Repeat the call within four seconds to renew the claim without restarting capture.
-Other traffic does not renew it. `{"active":false}` releases both audio directions,
-as does losing or replacing the `rpc` channel or losing the connection. When the
-claim expires with the channel still open, the service sends `guestAudioExpired`
-with empty `params`. A pending `guestMicrophoneSet` request ends with the claim.
-The service drops any reply still waiting on the microphone worker, and the viewer
-drops the pending request. A later call can make a fresh claim, which starts with
-its microphone off.
-
-`guestSpeakers` with `{"playing":false}` confirms takeover of the default output.
-With `true`, the service cannot confirm takeover, for example because silent
-capture failed or the desktop selected a different PipeWire output. The report
-follows changes to the default PipeWire output. Reports arrive on `rpc` even
-when there are no sound packets.
-
-With the PipeWire devices installed, the same claim owns both devices for the
-directions the desktop allows. Without the SDP attribute the service still starts
-the audio session when the direct connection comes up, including the PipeWire
-devices, and keeps the `guestSoundSet` playback handshake.
-An older service ignores the attribute and returns -32601 for `guestAudioSet`.
-The viewer then uses `guestSoundSet` for that connection.
+The audio session starts with the direct connection for the directions the SDP carries, ends
+when the connection ends or nothing arrives from the viewer for four seconds, and starts again
+with the microphone off when the same connection is heard again. When silence ends an active
+microphone for a viewer that requested `notifyEnded`, the service sends `guestMicrophoneEnded`.
+On macOS 15 or newer with permission to record system audio, the tap silences the speakers while
+the audio session lives; otherwise the speakers keep playing.
+On the desktop, a denied direction returns `{"enabled":false}` from its query, and error -32601
+from `guestMicrophoneSet` for a denied microphone.

@@ -149,7 +149,6 @@ fn forget_all(store: &Store) {
 
 /// Where the messages to the threads go, which do not run.
 struct Unheard {
-    waker: Arc<Waker>,
     #[cfg(target_os = "linux")]
     awake: mpsc::Receiver<awake::Request>,
     streams: mpsc::Receiver<Stream>,
@@ -200,7 +199,7 @@ fn serve_arrivals<'scope>(
                 })
             },
             || Microphones {
-                sessions: microphones,
+                sessions: Some(microphones),
                 missing: || Some("Install the driver"),
             },
         ),
@@ -217,7 +216,6 @@ fn serve_arrivals<'scope>(
     scope.spawn(move || watch::run(taken, &house.store, waker));
     scope.spawn(move || serve_viewers(&mut poll, &arrivals, &threads, shutdown));
     Unheard {
-        waker: waker.clone(),
         #[cfg(target_os = "linux")]
         awake: requests,
         streams: wanted,
@@ -324,13 +322,6 @@ impl Peer {
 
     fn with(takes: RtcConfig, media: Option<MediaKind>) -> Self {
         Self::at(HERE, takes, media)
-    }
-
-    fn with_audio_claim() -> Self {
-        let mut peer = Self::with(RtcConfig::new(), Some(MediaKind::Audio));
-        let media = peer.sdp.find("m=").unwrap();
-        peer.sdp.insert_str(media, "a=x-guest-audio\r\n");
-        peer
     }
 
     /// One that is in the network of this address.
@@ -1697,16 +1688,12 @@ fn sound_and_the_microphone_need_separate_permission() {
 
             let config = client.call(2, "getAudioConfig", &json!({}));
             assert_eq!(config["result"]["enabled"], sound);
-            if !sound {
-                let set = client.call(3, "guestSoundSet", &json!({"played": true}));
-                assert_eq!(set["error"]["code"], -32601);
-            }
-            let mic = client.call(4, "getMicrophoneState", &json!({}));
+            let mic = client.call(3, "getMicrophoneState", &json!({}));
             if microphone {
                 assert_eq!(mic["error"]["message"], "Install the driver");
             } else {
                 assert_eq!(mic["result"], json!({"enabled": false}));
-                let set = client.call(5, "guestMicrophoneSet", &json!({"enabled": true}));
+                let set = client.call(4, "guestMicrophoneSet", &json!({"enabled": true}));
                 assert_eq!(set["error"]["code"], -32601);
             }
             assert_eq!(service.threads.sounds.try_recv().is_ok(), sound);
@@ -1715,146 +1702,44 @@ fn sound_and_the_microphone_need_separate_permission() {
     }
 }
 
-/// The track stays open when contact returns, but only a new request can
-/// silence the speakers. The request belongs to the channel that made it.
 #[test]
-fn the_viewer_says_when_it_plays_the_sound() {
+fn audio_ends_on_silence_and_starts_again_when_heard() {
     with_service(|service| {
-        let sounds = &service.threads.sounds;
-        let laptop = service.knows("laptop");
-        let without = Client::connect(service, &laptop);
-        assert!(sounds.try_recv().is_err());
-        drop(without);
-
-        let peer = Peer::with(RtcConfig::new(), Some(MediaKind::Audio));
-        let mut client = peer.arrive(service, &laptop, None);
+        let viewer = Peer::with(RtcConfig::new(), Some(MediaKind::Audio));
+        let mut client = viewer.arrive(service, &service.knows("viewer"), None);
         client.take_seat();
-        let session = sounds.try_recv().unwrap();
-        assert_eq!(session.played(), Some(false));
-        let claim = client.call(1, "guestAudioSet", &json!({"active": true}));
-        assert_eq!(claim["error"]["code"], -32601);
-        for played in [true, false, true] {
-            let reply = client.call(2, "guestSoundSet", &json!({"played": played}));
-            assert_eq!(reply.get("result"), Some(&Value::Null));
-            assert_eq!(session.played(), Some(played));
-        }
-        let invalid = client.call(3, "guestSoundSet", &json!({"played": "false"}));
-        assert_eq!(invalid["error"]["code"], -32602);
-        assert_eq!(session.played(), Some(true));
-
-        until(|| session.played() == Some(false));
-        assert!(client.is_served());
-        assert_eq!(session.played(), Some(false));
-        client.call(4, "guestSoundSet", &json!({"played": true}));
-        assert_eq!(session.played(), Some(true));
-
-        client
-            .rtc
-            .direct_api()
-            .close_data_channel(client.channels["rpc"]);
-        client.wait_until(|_| session.played() == Some(false));
-        assert!(sounds.try_recv().is_err());
-    });
-}
-
-#[test]
-fn the_viewer_claims_the_speakers_before_the_first_sound() {
-    with_service(|service| {
-        let mut client = Peer::with_audio_claim().arrive(service, &service.knows("viewer"), None);
-        client.take_seat();
-        let sounds = &service.threads.sounds;
-        assert!(sounds.try_recv().is_err());
-        let claim = json!({"active": true});
-        let reply = client.call(1, "guestAudioSet", &claim);
-        assert_eq!(reply["result"]["sound"], true);
-        let session = sounds.try_recv().unwrap();
-        assert_eq!(session.played(), Some(true));
-
-        // A refresh leaves the capture in place. The old player's reports
-        // cannot give the sound back.
-        client.call(2, "guestAudioSet", &claim);
-        let old = client.call(3, "guestSoundSet", &json!({"played": false}));
-        assert_eq!(old["error"]["code"], -32601);
-        let bad = client.call(4, "guestAudioSet", &json!({"active": "false"}));
-        assert_eq!(bad["error"]["code"], -32602);
-        assert!(sounds.try_recv().is_err());
-        assert_eq!(session.played(), Some(true));
-
-        // A tap can fail even after it starts. Neither report needs a packet.
-        for playing in [false, true] {
-            session.report_speakers(playing, &service.threads.waker);
-            let report = client.hear(|message| message["method"] == "guestSpeakers");
-            assert_eq!(report["params"], json!({"playing": playing}));
-        }
-
-        // Calls keep arriving, but none renew the claim.
-        let end = Instant::now() + PATIENCE;
-        while session.played().is_some() {
-            assert!(Instant::now() < end);
-            assert!(client.is_served());
-            thread::sleep(Duration::from_millis(100));
-        }
-        client.hear(|message| message["method"] == "guestAudioExpired");
-        client.call(5, "guestAudioSet", &claim);
-        let next = sounds.try_recv().unwrap();
-        assert_eq!(next.played(), Some(true));
-        client
-            .rtc
-            .direct_api()
-            .close_data_channel(client.channels["rpc"]);
-        client.wait_until(|_| next.played().is_none());
-    });
-}
-
-#[test]
-fn switching_sources_gives_back_both_audio_directions() {
-    with_service(|service| {
-        let mut client = Peer::with_audio_claim().arrive(service, &service.knows("viewer"), None);
-        client.take_seat();
-        let sounds = &service.threads.sounds;
-        let microphones = &service.threads.microphones;
-        let enable = json!({"enabled": true});
-        let state = client.call(1, "getMicrophoneState", &json!({}));
-        assert_eq!(state["error"]["message"], "Install the driver");
-        let reply = client.call(2, "guestMicrophoneSet", &enable);
-        assert_eq!(reply["error"]["code"], -32601);
-        assert!(sounds.try_recv().is_err());
-        assert!(microphones.try_recv().is_err());
-
-        let claim = json!({"active": true});
-        let reply = client.call(3, "guestAudioSet", &claim);
-        assert_eq!(reply["result"], json!({"sound": true, "microphone": true}));
-        let sound = sounds.try_recv().unwrap();
-        let microphone = microphones.try_recv().unwrap();
+        let sound = service.threads.sounds.try_recv().unwrap();
+        let microphone = service.threads.microphones.try_recv().unwrap();
+        assert!(sound.is_alive());
         let voice = thread::scope(|scope| {
-            let worker = scope.spawn(move || microphone.accept_voice());
-            let reply = client.call(4, "guestMicrophoneSet", &enable);
-            assert_eq!(reply.get("result"), Some(&Value::Null));
-            worker.join().unwrap()
+            let accepted = scope.spawn(move || microphone.accept());
+            let answer = client.call(
+                2,
+                "guestMicrophoneSet",
+                &json!({"enabled": true, "notifyEnded": true}),
+            );
+            assert_eq!(answer["result"], json!(null), "{answer}");
+            accepted.join().unwrap()
         });
         assert!(voice.is_on());
 
-        let reply = client.call(5, "guestAudioSet", &json!({"active": false}));
-        assert_eq!(
-            reply["result"],
-            json!({"sound": false, "microphone": false})
-        );
-        assert_eq!(sound.played(), None);
+        // Without packets from the viewer, the session ends on its own.
+        until(|| !sound.is_alive());
         assert!(!voice.is_on());
-        assert_eq!(
-            client.call(6, "guestMicrophoneSet", &enable)["error"]["code"],
-            -32601
-        );
+        assert!(service.threads.sounds.try_recv().is_err());
 
-        client.call(7, "guestAudioSet", &claim);
-        assert_eq!(sounds.try_recv().unwrap().played(), Some(true));
-        let microphone = microphones.try_recv().unwrap();
-        let pending = json!({
-            "jsonrpc": "2.0", "id": 8, "method": "guestMicrophoneSet", "params": enable
-        });
-        client.send("rpc", pending.to_string().as_bytes());
-        client.call(9, "guestAudioSet", &json!({"active": false}));
-        assert!(!microphone.accept_voice().is_on());
+        // Hearing the same connection again starts a fresh audio session and
+        // delivers the notice that the microphone ended during silence.
+        assert!(client.is_served());
+        let told = client.hear(|message| message["method"] == "guestMicrophoneEnded");
+        assert!(told["params"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()));
+        let next = service.threads.sounds.try_recv().unwrap();
+        let _next_mic = service.threads.microphones.try_recv().unwrap();
+        assert!(next.is_alive());
+        drop(client);
+        until(|| !next.is_alive());
     });
 }
 
@@ -2130,14 +2015,13 @@ fn a_viewer_gets_the_screen_alone_before_the_sign_in() {
             "getMicrophoneState",
             "guestMicrophoneSet",
             "guestPointerSet",
-            "guestSoundSet",
             "guestDisplaySet",
             "guestNumbers",
             "guestPower",
         ]) {
             let params = json!({
                 "text": "", "name": "a", "size": 1,
-                "enabled": true, "drawn": true, "played": true
+                "enabled": true, "drawn": true
             });
             let answer = client.call(id, method, &params);
             assert_eq!(answer["error"]["code"], -32601, "{method}: {answer}");

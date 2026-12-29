@@ -1,28 +1,14 @@
-//! Both PulseAudio and PipeWire speak the PulseAudio protocol. Only native
-//! PulseAudio uses a tunnel for the viewer's microphone. Its module connects
-//! back to this service and disappears when the connection ends, even if the
-//! service is killed.
+//! Both PulseAudio and PipeWire speak the PulseAudio protocol. It captures the
+//! default output and checks which sound server runs.
 
-use nix::{
-    poll::{PollFd, PollFlags, PollTimeout},
-    sys::socket::{getsockopt, sockopt::PeerCredentials},
-};
 use pulseaudio::protocol::{
-    self, AuthParams, AuthReply, Command, CommandReply, LoadModuleParams, LookupReply, Prop, Props,
-    ProtocolError, PulseError, SetClientNameReply,
+    self, AuthParams, AuthReply, Command, CommandReply, Prop, Props, SetClientNameReply,
 };
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
     error::Error,
-    ffi::{CStr, CString},
-    fs,
-    io::{self, BufReader, Read as _},
-    net::Shutdown,
-    os::{
-        fd::AsFd as _,
-        unix::{fs::MetadataExt as _, net::UnixStream},
-    },
-    path::{Path, PathBuf},
+    io::{BufReader, Read as _},
+    os::unix::net::UnixStream,
     time::Duration,
 };
 
@@ -32,8 +18,6 @@ pub const PATIENCE: Duration = Duration::from_millis(500);
 
 /// The channel of the messages that carry no sound.
 pub const COMMANDS: u32 = u32::MAX;
-/// The largest request, which is one that describes the program that asks.
-pub const MOST_REQUEST: u32 = 64 * 1024;
 
 /// Whether there is a sound server.
 pub fn is_available() -> bool {
@@ -107,157 +91,5 @@ impl Connection {
         let mut message = vec![0; header.length as usize];
         self.server.read_exact(&mut message)?;
         Ok((header.channel, message))
-    }
-
-    /// The tunnel connects to the address in its arguments. The answer
-    /// to the request is a `LookupReply` with the module number.
-    pub fn load_module(
-        &mut self,
-        name: &CStr,
-        arguments: impl FnOnce(&str) -> String,
-    ) -> Result<Socket, Box<dyn Error>> {
-        let path = socket_path()?;
-        let address = path
-            .to_str()
-            .ok_or("the runtime folder has a strange name")?;
-        let load = Command::LoadModule(LoadModuleParams {
-            name: name.into(),
-            arguments: Some(CString::new(arguments(&format!("unix:{address}")))?),
-        });
-        let listener = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-        listener.bind(&SockAddr::unix(&path)?)?;
-        listener.listen(1)?;
-        let invited = self.tell(0, &load);
-        let accepted = invited.and_then(|()| accept(&listener));
-        fs::remove_file(&path)?;
-        // The sound server says why it did not come, if it knows.
-        accepted.map_err(|error| self.answer::<LookupReply>().err().unwrap_or(error))
-    }
-}
-
-/// Waits for the sound server to connect.
-fn accept(listener: &Socket) -> Result<Socket, Box<dyn Error>> {
-    // This is how long it waits for a connection too.
-    listener.set_read_timeout(Some(PATIENCE))?;
-    let (socket, _) = listener.accept()?;
-    // The sound server of another user gets no sound.
-    let myself = fs::metadata("/proc/self")?.uid();
-    if getsockopt(&socket, PeerCredentials)?.uid() != myself {
-        return Err("another user connected".into());
-    }
-    Ok(socket)
-}
-
-/// Where the sound server connects to: under a name that nobody can guess, in
-/// the folder of this user.
-fn socket_path() -> Result<PathBuf, Box<dyn Error>> {
-    let folder = std::env::var_os("XDG_RUNTIME_DIR").ok_or("the session has no runtime folder")?;
-    let name = getrandom::u64()?;
-    Ok(Path::new(&folder).join(format!("ipkvm-os-services-{name:016x}")))
-}
-
-fn has_message(server: &BufReader<UnixStream>) -> io::Result<bool> {
-    if !server.buffer().is_empty() {
-        return Ok(true);
-    }
-    let mut ready = [PollFd::new(server.get_ref().as_fd(), PollFlags::POLLIN)];
-    Ok(nix::poll::poll(&mut ready, PollTimeout::ZERO)? > 0)
-}
-
-/// The connection of a module of the sound server, which takes this service for the
-/// sound server of another computer.
-pub struct Module {
-    server: BufReader<UnixStream>,
-    version: u16,
-}
-
-/// What the module added is gone at once, even while a child of this process still
-/// has a copy of the socket.
-impl Drop for Module {
-    fn drop(&mut self) {
-        // It fails only if the sound server has left already.
-        self.server.get_ref().shutdown(Shutdown::Both).ok();
-    }
-}
-
-/// What a module asks for.
-pub struct Call {
-    /// The number that the answer has.
-    pub number: u32,
-    pub command: Command,
-}
-
-impl Module {
-    /// Lets the module introduce itself, on a new connection.
-    pub fn start(socket: Socket) -> Result<Self, Box<dyn Error>> {
-        socket.set_read_timeout(Some(PATIENCE))?;
-        socket.set_write_timeout(Some(PATIENCE))?;
-        let mut module = Self {
-            server: BufReader::new(socket.into()),
-            version: protocol::MAX_VERSION,
-        };
-        let Some(Call {
-            number,
-            command: Command::Auth(theirs),
-        }) = module.next()?
-        else {
-            return Err("the sound server did not say what it is".into());
-        };
-        let ours = AuthReply {
-            version: protocol::MAX_VERSION,
-            ..AuthReply::default()
-        };
-        module.reply(number, &ours)?;
-        module.version = theirs.version.min(protocol::MAX_VERSION);
-        Ok(module)
-    }
-
-    /// How many bytes wait at most for a module that is stuck. The system doubles
-    /// it.
-    pub fn set_most_unread(&self, bytes: usize) -> io::Result<()> {
-        socket2::SockRef::from(self.server.get_ref()).set_send_buffer_size(bytes)
-    }
-
-    /// Whether `next` has something, or an error.
-    pub fn has_message(&self) -> io::Result<bool> {
-        has_message(&self.server)
-    }
-
-    /// Waits for what the module sends next. None for sound that it plays, which
-    /// nobody here needs.
-    pub fn next(&mut self) -> Result<Option<Call>, Box<dyn Error>> {
-        let header = protocol::read_descriptor(&mut self.server)?;
-        if header.length > MOST_REQUEST {
-            return Err("the sound server sent something else than a request".into());
-        }
-        let mut message = vec![0; header.length as usize];
-        self.server.read_exact(&mut message)?;
-        if header.channel != COMMANDS {
-            return Ok(None);
-        }
-        let (number, command) = Command::read_tag_prefixed(&mut &message[..], self.version)?;
-        Ok(Some(Call { number, command }))
-    }
-
-    pub fn reply(&mut self, number: u32, answer: &impl CommandReply) -> Result<(), ProtocolError> {
-        protocol::write_reply_message(self.server.get_mut(), number, answer, self.version)
-    }
-
-    pub fn acknowledge(&mut self, number: u32) -> Result<(), ProtocolError> {
-        protocol::write_ack_message(self.server.get_mut(), number)
-    }
-
-    pub fn refuse(&mut self, number: u32) -> Result<(), ProtocolError> {
-        protocol::write_error(self.server.get_mut(), number, &PulseError::NotSupported)
-    }
-
-    /// Tells the module something that answers no request, so it has no number.
-    pub fn say(&mut self, command: &Command) -> Result<(), ProtocolError> {
-        protocol::write_command_message(self.server.get_mut(), u32::MAX, command, self.version)
-    }
-
-    /// Sends sound that the module records.
-    pub fn send(&mut self, recording: u32, sound: &[u8]) -> Result<(), ProtocolError> {
-        protocol::write_memblock(self.server.get_mut(), recording, sound, 0)
     }
 }

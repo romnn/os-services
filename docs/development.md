@@ -34,8 +34,9 @@ This document tells you how to build and test the service.
 
 With PipeWire's PulseAudio server (`pipewire-pulse`), a viewer can already
 hear the default output and the speakers stay on. This works just as on
-PulseAudio. To let programs hear the viewer's microphone on PipeWire and
-move playback to the viewer, install the two devices below.
+Linux without PipeWire, where there is no microphone. To let programs hear
+the viewer's microphone and move playback to the viewer, install the two
+devices below.
 
 Install a C compiler, pkg-config, the PipeWire utilities and development
 headers (on Debian, `gcc libc6-dev pkg-config pipewire-bin libpipewire-0.3-dev`).
@@ -70,23 +71,19 @@ and restart sound again.
 
 Select **jetkvm-desktop** once as both output and microphone, then reconnect
 the viewer. If the desktop switches away, select them again by hand.
-The viewer can confirm speaker takeover while the virtual output is selected.
-Run `sudo ipkvm-os-services --install-sound` again if the installed client
-predates those reports.
 The service never changes the selection. The devices stay while the configured
 speakers or microphone are unplugged, and use them again once they are back.
 Ordinary updates leave the module and saved names in place.
 
-With these devices a newer viewer takes over the output and microphone while it
-uses the direct connection, even when muted and regardless of `keep-speakers-on`.
-An older viewer takes them when its direct connection starts. Programs hear the
-viewer's voice when the microphone is on and silence when it is off. When the
-viewer gives the devices back, programs hear the local microphone again at once,
-also in a recording that goes on. With `allow-sound = false` or
-`allow-microphone = false`, that direction stays local. A connection without
-audio claims neither device. The client leaves after four seconds without a claim
-renewal from a newer viewer or without contact from an older one. The server
-restores local links even when the service is killed.
+With these devices a directly connected viewer takes over the output and
+microphone for the directions its connection carries, even when muted.
+Programs hear the viewer's voice when the microphone is on and silence when it
+is off. When the connection ends, or nothing comes from the viewer for four
+seconds, both return to the computer at once, and programs hear the local
+microphone again also in a recording that goes on. With `allow-sound = false`
+or `allow-microphone = false`, that direction stays local. The client also
+leaves if the service stops answering for four seconds, and the server restores
+local links even when the service is killed.
 
 Run `ipkvm-os-services --uninstall-service --serve` to remove that user's
 startup entry and `sudo ipkvm-os-services --uninstall-sound` to remove the

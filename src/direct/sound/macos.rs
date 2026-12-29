@@ -34,7 +34,7 @@ impl Capture {
     /// they play.
     pub fn open(
         silent: bool,
-        wanted: &dyn Fn() -> bool,
+        alive: &dyn Fn() -> bool,
         refusal: &Refusal,
     ) -> Result<Self, Box<dyn Error>> {
         for_the_user()?;
@@ -48,8 +48,8 @@ impl Capture {
         if !SoundTap::is_permitted() {
             return Err("macOS does not let this program record the sound".into());
         }
-        if !wanted() {
-            return Err("the viewer released the sound".into());
+        if !alive() {
+            return Err("the viewer left".into());
         }
         let tap = SoundTap::start()?;
         for_the_user()?;

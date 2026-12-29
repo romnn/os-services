@@ -4,9 +4,8 @@
 //! The sound is captured in full quality (`linux`, `macos`, `windows`) and sent in
 //! Opus (`encoder`).
 //!
-//! A Mac can silence its speakers while the viewer holds the sound. The viewer
-//! learns if the speakers play too. PipeWire switches both devices with the
-//! audio session instead (`pipewire`).
+//! A Mac silences its speakers while a viewer is connected, when permitted.
+//! PipeWire switches both devices with the connection instead (`pipewire`).
 
 mod encoder;
 #[cfg(target_os = "linux")]
@@ -58,20 +57,13 @@ pub struct Sounds {
 
 /// The network's end of a viewer's sound. The capture ends once it is
 /// dropped.
-pub struct Sound(Arc<Mutex<Playback>>);
-
-#[derive(Default)]
-struct Playback {
-    played: bool,
-    speakers: Option<bool>,
-    packets: VecDeque<Packet>,
-}
+pub struct Sound(Arc<Mutex<VecDeque<Packet>>>);
 
 /// The thread's end of a viewer's sound.
 pub struct Session {
     #[cfg(target_os = "macos")]
     refusal: Arc<crate::macos::screen_capture::Refusal>,
-    playback: Weak<Mutex<Playback>>,
+    playback: Weak<Mutex<VecDeque<Packet>>>,
 }
 
 /// One encoded packet.
@@ -95,40 +87,24 @@ impl Sound {
         (Self(playback), session)
     }
 
-    /// Whether the viewer plays it, so that the speakers here can be silent.
-    pub fn set_played(&self, played: bool) {
-        self.0.lock().unwrap().played = played;
-    }
-
-    /// The result of taking the speakers, also if the capture later fails.
-    pub fn speakers(&self) -> Option<bool> {
-        self.0.lock().unwrap().speakers.take()
-    }
-
     /// The next packet, if there is one.
     pub fn next(&self) -> Option<Packet> {
-        self.0.lock().unwrap().packets.pop_front()
+        self.0.lock().unwrap().pop_front()
     }
 }
 
 /// Starts the thread that captures the sound. None on a system where the service
 /// cannot do that, and then no viewer is offered any.
-pub fn start<'scope>(
-    scope: &'scope Scope<'scope, '_>,
-    waker: &'scope Waker,
-    keep_speakers_on: bool,
-) -> Option<Sounds> {
+pub fn start<'scope>(scope: &'scope Scope<'scope, '_>, waker: &'scope Waker) -> Option<Sounds> {
     let is_available = platform::is_available;
     // A sound server can start later, but a macOS stays too old.
     if cfg!(target_os = "macos") && !is_available() {
         return None;
     }
     #[cfg(target_os = "macos")]
-    if !keep_speakers_on {
-        super::permissions::ask_for_the_sound();
-    }
+    super::permissions::ask_for_the_sound();
     let (sessions, heard) = mpsc::channel();
-    scope.spawn(move || run(heard, waker, keep_speakers_on));
+    scope.spawn(move || run(heard, waker));
     Some(Sounds {
         sessions,
         is_available,
@@ -137,16 +113,10 @@ pub fn start<'scope>(
 
 /// Serves the sessions one after the other. `waker` tells the network of each
 /// batch of packets.
-fn run(sessions: mpsc::Receiver<Session>, waker: &Waker, keep_speakers_on: bool) {
+fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
     for session in sessions {
-        #[cfg(target_os = "macos")]
-        let open =
-            |silent, wanted: &dyn Fn() -> bool| Capture::open(silent, wanted, &session.refusal);
-        #[cfg(not(target_os = "macos"))]
-        let open = Capture::open;
-        if let Err(error) = session.serve(waker, keep_speakers_on, open) {
+        if let Err(error) = session.serve(waker) {
             eprintln!("direct: the sound ended: {error}");
-            session.report_speakers(true, waker);
         }
     }
 }
@@ -154,55 +124,32 @@ fn run(sessions: mpsc::Receiver<Session>, waker: &Waker, keep_speakers_on: bool)
 impl Session {
     /// Captures the sound until the viewer is gone, and starts over whenever
     /// a capture ends.
-    fn serve(
-        &self,
-        waker: &Waker,
-        keep_speakers_on: bool,
-        mut open: impl FnMut(bool, &dyn Fn() -> bool) -> Result<Capture, Box<dyn Error>>,
-    ) -> Result<(), &'static str> {
+    fn serve(&self, waker: &Waker) -> Result<(), &'static str> {
         let mut encoder = Encoder::new()?;
-        let mut can_silence = cfg!(target_os = "macos") && !keep_speakers_on;
-        if !can_silence {
-            self.report_speakers(true, waker);
-        }
+        let mut silent = cfg!(target_os = "macos");
         let mut last = String::new();
-        // Keep the ordinary recording until the other one actually starts.
-        // A missing permission or an unsuitable sound server costs no restart.
-        let mut ordinary = None;
-        let silence = |allowed| self.played().map(|played| allowed && played);
-        while let Some(silent) = silence(can_silence) {
-            let wanted = || silence(can_silence) == Some(silent);
-            let resume = if silent { None } else { ordinary.take() };
-            let recording = match resume {
-                Some(recording) => Ok(recording),
-                None => open(silent, &wanted).map(|capture| {
-                    drop(ordinary.take());
-                    eprintln!("direct: capturing the sound of {}", capture.output());
-                    if silent {
-                        self.report_speakers(false, waker);
-                    }
-                    encoder.restart();
-                    (capture, Vec::new())
-                }),
+        while self.is_alive() {
+            #[cfg(target_os = "macos")]
+            let capture = Capture::open(silent, &|| self.is_alive(), &self.refusal);
+            #[cfg(not(target_os = "macos"))]
+            let capture = Capture::open();
+            let capture = capture.inspect(|capture| {
+                eprintln!("direct: capturing the sound of {}", capture.output());
+                encoder.restart();
+            });
+            let Err(error) = capture
+                .and_then(|mut capture| self.send(&mut capture, silent, &mut encoder, waker))
+            else {
+                break;
             };
-            let captured = recording
-                .and_then(|recording| self.send(recording, silent, &wanted, &mut encoder, waker));
-            let error = match captured {
-                Ok(recording) => {
-                    ordinary = (!silent).then_some(recording);
-                    continue;
-                }
-                Err(error) => error,
-            };
-            if !wanted() {
-                continue;
+            if !self.is_alive() {
+                break;
             }
             if silent {
-                // A failed switch can interrupt playback.
-                // Try again only when a new capture session starts.
+                // A failed tap can interrupt playback. Try again only when a
+                // new capture session starts.
                 eprintln!("direct: the speakers play too: {error}");
-                self.report_speakers(true, waker);
-                can_silence = false;
+                silent = false;
                 continue;
             }
             // The same again every quarter of a second is no news.
@@ -216,18 +163,18 @@ impl Session {
         Ok(())
     }
 
-    /// Sends what the computer plays while it is `wanted`. An error when the
+    /// Sends what the computer plays until the session ends. An error when the
     /// capture ends before that, as when another output becomes the default.
     fn send(
         &self,
-        (mut capture, mut samples): (Capture, Vec<f32>),
+        capture: &mut Capture,
         silent: bool,
-        wanted: &dyn Fn() -> bool,
         encoder: &mut Encoder,
         waker: &Waker,
-    ) -> Result<(Capture, Vec<f32>), Box<dyn Error>> {
+    ) -> Result<(), Box<dyn Error>> {
+        let mut samples = Vec::new();
         let mut heard = Instant::now();
-        while wanted() {
+        while self.is_alive() {
             let before = samples.len();
             if !capture.read(&mut samples)? {
                 // After a shorter gap the positions stay behind the clock, which
@@ -244,7 +191,7 @@ impl Session {
             }
             self.encode(encoder, &mut samples, waker)?;
         }
-        Ok((capture, samples))
+        Ok(())
     }
 
     pub(super) fn encode(
@@ -261,33 +208,26 @@ impl Session {
         Ok(())
     }
 
-    pub fn report_speakers(&self, playing: bool, waker: &Waker) {
-        if let Some(playback) = self.playback.upgrade() {
-            playback.lock().unwrap().speakers = Some(playing);
-            let _ = waker.wake();
-        }
-    }
-
     fn queue(&self, packets: Vec<Packet>) {
         let Some(playback) = self.playback.upgrade() else {
             return;
         };
         let mut playback = playback.lock().unwrap();
         for packet in packets {
-            if playback.packets.len() == MOST_WAITING {
-                playback.packets.pop_front();
+            if playback.len() == MOST_WAITING {
+                playback.pop_front();
             }
-            playback.packets.push_back(packet);
+            playback.push_back(packet);
         }
     }
 
-    /// None when the viewer leaves or the user stops sharing.
-    pub fn played(&self) -> Option<bool> {
+    /// False once the viewer leaves, goes silent or the user stops sharing.
+    pub fn is_alive(&self) -> bool {
         #[cfg(target_os = "macos")]
         if self.refusal.reason().is_some() {
-            return None;
+            return false;
         }
-        Some(self.playback.upgrade()?.lock().unwrap().played)
+        self.playback.strong_count() > 0
     }
 }
 

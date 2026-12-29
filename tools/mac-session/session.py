@@ -335,7 +335,7 @@ def receive_packets():
 
 @contextmanager
 def listener():
-    """A viewer that decodes the sound and tells the Mac when it plays it."""
+    """A viewer that decodes the sound of the Mac."""
     viewer = Program("listener", EXAMPLES / "sound", ADDRESS)
     try:
         viewer.says("^ready$")
@@ -427,58 +427,38 @@ def play_on(output):
     )
 
 
-def restart_service(keep_speakers_on):
-    global service
-    service.end()
-    write_settings(keep_speakers_on)
-    service = start_service()
-
-
-def keep_the_speakers_on():
-    with recorded_speakers(), listener() as viewer, playing():
-        turn(viewer, "on")
-        listen_together(viewer, silent=False)
-
-
 def move_the_sound():
-    """The speakers are silent while the viewer plays the sound of the Mac."""
+    """The speakers are silent while a viewer is connected to the Mac."""
+    global service
     with recorded_speakers() as others, playing():
-        try:
-            restart_service(keep_speakers_on=False)
-            with listener() as viewer:
-                # The connection only stands by.
+        since = len(service.lines)
+        with listener() as viewer:
+            service.says("whose speakers are silent|the speakers play too", since)
+            if any("does not let this program record the sound" in line for line in service.lines[since:]):
                 listen_together(viewer, silent=False)
-                since = len(service.lines)
-                turn(viewer, "on")
-                service.says("whose speakers are silent|the speakers play too", since)
-                if any("does not let this program record the sound" in line for line in service.lines[since:]):
-                    listen_together(viewer, silent=False)
-                    raise NotTested("the speakers stayed on without permission to record system audio")
+                raise NotTested("the speakers stayed on without permission to record system audio")
+            listen_together(viewer, silent=True)
+            if others != SPEAKERS:
+                play_on(others)
+                hears(viewer)
+                play_on(SPEAKERS)
                 listen_together(viewer, silent=True)
-                if others != SPEAKERS:
-                    play_on(others)
-                    hears(viewer)
-                    play_on(SPEAKERS)
-                    listen_together(viewer, silent=True)
-                turn(viewer, "off")
-                listen_together(viewer, silent=False)
+        speakers_play()
 
-                # The viewer disappears without telling the Mac.
-                turn(viewer, "on")
-                listen_together(viewer, silent=True)
-                viewer.crash()
+        # The viewer disappears without telling the Mac.
+        with listener() as viewer:
+            listen_together(viewer, silent=True)
+            viewer.crash()
+        speakers_play()
+
+        # The speakers come back before any service runs again.
+        with listener() as viewer:
+            listen_together(viewer, silent=True)
+            if viewer.process.poll() is not None:
+                raise Failed("the viewer left before the service")
+            service.crash()
             speakers_play()
-
-            # The speakers come back before any service runs again.
-            with listener() as viewer:
-                turn(viewer, "on")
-                listen_together(viewer, silent=True)
-                if viewer.process.poll() is not None:
-                    raise Failed("the viewer left before the service")
-                service.crash()
-                speakers_play()
-        finally:
-            restart_service(keep_speakers_on=True)
+        service = start_service()
 
 
 def learn_the_numbers():
@@ -874,7 +854,6 @@ CHECKS = {
     "it sets the clipboard": set_the_clipboard,
     "it opens a shell and drops a file": open_a_shell_and_drop_a_file,
     "it receives sound packets from the Mac": receive_packets,
-    "it hears the Mac with the speakers left on": keep_the_speakers_on,
     "it learns the refresh rate and the load": learn_the_numbers,
     "the display stays on for it and only for it": let_the_display_sleep,
     "it stays while the Mac has no display": stay_without_a_display,
@@ -903,25 +882,16 @@ def make_key(home):
     return run("/usr/bin/env", f"HOME={home}", SERVICE, "--print-key").strip()
 
 
-def write_settings(keep_speakers_on):
-    settings = HOME / ".config/ipkvm-os-services/config.toml"
-    settings.parent.mkdir(parents=True, exist_ok=True)
-    settings.write_text(
-        f"allow-terminal = true\nkeep-speakers-on = {str(keep_speakers_on).lower()}\n\n"
-        f'[viewers]\nsession = "{VIEWER}"\n'
-    )
-
-
 def introduce():
-    """Lets the service and the viewer's client know each other's key. The speakers stay on, as macOS
-    could ask about them in the middle of the screen."""
-    global VIEWER
+    """Lets the service and the viewer's client know each other's key."""
     viewer = HOMES / "viewer"
     # The key file of a viewer is like the one of the service.
     os.environ["VIEWER_KEY"] = str(viewer / "Library/Application Support/ipkvm-os-services/key")
-    VIEWER = make_key(viewer)
+    key = make_key(viewer)
     os.environ["COMPUTER_KEY"] = make_key(HOME)
-    write_settings(keep_speakers_on=True)
+    settings = HOME / ".config/ipkvm-os-services/config.toml"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(f'allow-terminal = true\n\n[viewers]\nsession = "{key}"\n')
 
 
 def start_service():

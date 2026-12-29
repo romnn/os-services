@@ -4,8 +4,7 @@
 //!
 //! Each system has a [`platform::Output`], which programs record from:
 //!
-//! - Native PulseAudio makes a temporary microphone (`linux`). PipeWire
-//!   already owns one and clocks the voice itself (`pipewire`).
+//! - PipeWire already owns one and clocks the voice itself (`pipewire`).
 //! - macOS and Windows take one only from a driver that an administrator
 //!   installed, so it plays into that (`macos`, `windows`).
 //!
@@ -22,8 +21,6 @@ mod speech;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(target_os = "linux")]
-use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 #[cfg(windows)]
@@ -32,16 +29,19 @@ use windows as platform;
 #[cfg(target_os = "macos")]
 pub use macos::driver;
 use mio::Waker;
-use platform::Output;
 use serde_json::Value;
 use speech::Speech;
 use std::{
     collections::VecDeque,
-    error::Error,
     mem,
     sync::{mpsc, Arc, Mutex, Weak},
-    thread::{self, Scope},
-    time::{Duration, Instant},
+    thread::Scope,
+    time::Duration,
+};
+#[cfg(not(target_os = "linux"))]
+use {
+    platform::Output,
+    std::{error::Error, thread, time::Instant},
 };
 
 /// The samples of a second, on the one channel that a voice has.
@@ -60,6 +60,7 @@ fn windows_blocks(padding: usize) -> usize {
 }
 
 /// How long to wait before the output is opened again.
+#[cfg(not(target_os = "linux"))]
 const REOPEN_DELAY: Duration = Duration::from_millis(250);
 /// How long the output can be gone, as while the sound system starts anew, before the
 /// viewer hears why programs do not hear it any more.
@@ -71,8 +72,8 @@ const MOST_WAITING: usize = 50;
 
 /// The way to the thread that serves the microphone.
 pub struct Microphones {
-    /// The thread serves one viewer after another.
-    pub sessions: mpsc::Sender<Session>,
+    /// The thread serves one viewer after another. None on Linux (`pipewire`).
+    pub sessions: Option<mpsc::Sender<Session>>,
     /// What someone has to do before programs can hear a viewer. None when they
     /// can now.
     pub missing: fn() -> Option<&'static str>,
@@ -84,7 +85,14 @@ pub struct Microphone {
     news: mpsc::Receiver<News>,
     /// What waits for the thread while it is on. Programs hear nothing any more
     /// once this is dropped.
-    waiting: Option<Arc<Mutex<VecDeque<Packet>>>>,
+    waiting: Option<Active>,
+    /// Requests sent to the thread whose answers have not been read yet.
+    pending: usize,
+}
+
+struct Active {
+    packets: Arc<Mutex<VecDeque<Packet>>>,
+    notify_ended: bool,
 }
 
 /// What the viewer hears of its microphone.
@@ -138,7 +146,7 @@ impl Microphones {
     /// viewer is offered none.
     pub fn open(&self) -> Option<Microphone> {
         let (microphone, session) = Microphone::new();
-        if self.sessions.send(session).is_err() {
+        if self.sessions.as_ref()?.send(session).is_err() {
             eprintln!("direct: no microphone for this viewer: its thread is gone");
             return None;
         }
@@ -154,6 +162,7 @@ impl Microphone {
             requests,
             news,
             waiting: None,
+            pending: 0,
         };
         let session = Session {
             requests: wanted,
@@ -165,26 +174,45 @@ impl Microphone {
     /// Turns it on or off, which answers the viewer's `call`.
     pub fn turn(&mut self, on: bool, notify_ended: bool, call: Value) {
         // Ends the voice before, which nothing plays any more from here on.
-        self.waiting = on.then(Arc::default);
-        let voice = self.waiting.as_ref().map(|waiting| Voice {
-            waiting: Arc::downgrade(waiting),
+        self.waiting = on.then(|| Active {
+            packets: Arc::default(),
+            notify_ended,
+        });
+        let voice = self.waiting.as_ref().map(|active| Voice {
+            waiting: Arc::downgrade(&active.packets),
             can_end: notify_ended,
             #[cfg(target_os = "macos")]
             lost_screen: Arc::default(),
         });
+        self.pending += 1;
         let _ = self.requests.send(Request { call, voice });
+    }
+
+    /// Whether an active voice asked to hear if the service ends it.
+    pub fn notifies_ended(&self) -> bool {
+        self.waiting
+            .as_ref()
+            .is_some_and(|active| active.notify_ended)
     }
 
     /// The next that the viewer has to hear, if there is something.
     pub fn news(&mut self) -> Option<News> {
         loop {
             let news = self.news.try_recv().ok()?;
-            if let News::Ended { voice, .. } = &news {
-                // The viewer turned it off meanwhile, and maybe on again.
-                if !voice.is_on() {
-                    continue;
+            match &news {
+                News::Answer { result, .. } => {
+                    self.pending = self.pending.saturating_sub(1);
+                    if self.pending == 0 && result.is_err() {
+                        self.waiting = None;
+                    }
                 }
-                self.waiting = None;
+                News::Ended { voice, .. } => {
+                    // The viewer turned it off meanwhile, and maybe on again.
+                    if !voice.is_on() {
+                        continue;
+                    }
+                    self.waiting = None;
+                }
             }
             return Some(news);
         }
@@ -192,8 +220,8 @@ impl Microphone {
 
     /// Hands on a packet of the voice, while the microphone is on.
     pub fn play(&self, packet: Packet) {
-        if let Some(waiting) = &self.waiting {
-            let mut waiting = waiting.lock().unwrap();
+        if let Some(active) = &self.waiting {
+            let mut waiting = active.packets.lock().unwrap();
             if waiting.len() == MOST_WAITING {
                 waiting.pop_front();
             }
@@ -207,6 +235,7 @@ impl Voice {
         self.waiting.strong_count() > 0
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn still_wanted(&self) -> Result<(), &'static str> {
         self.is_on().then_some(()).ok_or("the viewer turned it off")
     }
@@ -220,17 +249,28 @@ impl Voice {
 }
 
 /// Starts the thread that serves the microphone.
+#[cfg(target_os = "linux")]
+pub fn start<'scope>(_: &'scope Scope<'scope, '_>, _: &'scope Waker) -> Microphones {
+    Microphones {
+        sessions: None,
+        missing: linux::missing,
+    }
+}
+
+/// Starts the thread that serves the microphone.
+#[cfg(not(target_os = "linux"))]
 pub fn start<'scope>(scope: &'scope Scope<'scope, '_>, waker: &'scope Waker) -> Microphones {
     let (sessions, wanted) = mpsc::channel();
     scope.spawn(|| run(wanted, waker));
     Microphones {
-        sessions,
+        sessions: Some(sessions),
         missing: platform::missing,
     }
 }
 
 /// Serves the viewers one after the other. `waker` tells the network of what there is
 /// for the viewer.
+#[cfg(not(target_os = "linux"))]
 fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
     for Session { requests, news } in sessions {
         let tell = |what| {
@@ -254,6 +294,7 @@ fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
 
 /// Gives programs the voice until the viewer turns its microphone off. Says with
 /// `answer` whether they have it, and returns why they lost it, if they did.
+#[cfg(not(target_os = "linux"))]
 fn give(voice: &Voice, answer: impl FnOnce(Result<(), String>)) -> Result<(), String> {
     if !voice.is_on() {
         answer(Ok(()));
@@ -293,6 +334,7 @@ fn give(voice: &Voice, answer: impl FnOnce(Result<(), String>)) -> Result<(), St
 }
 
 /// Plays the voice until the viewer turns its microphone off or the output is gone.
+#[cfg(not(target_os = "linux"))]
 fn play(
     mut output: Output,
     voice: &Voice,
@@ -335,25 +377,25 @@ fn play(
 
 #[cfg(test)]
 impl Session {
-    pub fn accept_voice(&self) -> Voice {
+    /// Answers the next request with `Ok(())` and returns its voice.
+    pub fn accept(&self) -> Voice {
         let Request { call, voice } = self.requests.recv_timeout(PATIENCE).unwrap();
-        let _ = self.news.send(News::Answer {
-            call,
-            result: Ok(()),
-        });
-        voice.unwrap()
+        let voice = voice.unwrap();
+        assert!(voice.can_end);
+        self.news
+            .send(News::Answer {
+                call,
+                result: Ok(()),
+            })
+            .unwrap();
+        voice
     }
 
     /// Turns the microphone on, and loses it at once for this `reason`.
     pub fn lose(&self, reason: &str) {
-        let voice = self.accept_voice();
-        assert!(voice.can_end);
-        self.news
-            .send(News::Ended {
-                voice,
-                reason: reason.into(),
-            })
-            .unwrap();
+        let voice = self.accept();
+        let reason = reason.into();
+        self.news.send(News::Ended { voice, reason }).unwrap();
     }
 }
 
@@ -364,7 +406,7 @@ mod tests {
     #[test]
     fn without_its_thread_there_is_no_microphone() {
         let microphones = Microphones {
-            sessions: mpsc::channel().0,
+            sessions: Some(mpsc::channel().0),
             missing: || None,
         };
         assert!(microphones.open().is_none());
@@ -378,7 +420,34 @@ mod tests {
             microphone.turn(true, notify, Value::Null);
             let voice = session.requests.recv().unwrap().voice.unwrap();
             assert_eq!(voice.can_end, notify);
+            assert_eq!(microphone.notifies_ended(), notify);
         }
+        // A failing answer clears the active voice only when no newer request follows.
+        session
+            .news
+            .send(News::Answer {
+                call: Value::Null,
+                result: Err("no driver".into()),
+            })
+            .unwrap();
+        assert!(matches!(
+            microphone.news(),
+            Some(News::Answer { result: Err(_), .. })
+        ));
+        assert!(microphone.notifies_ended());
+        session
+            .news
+            .send(News::Answer {
+                call: Value::Null,
+                result: Err("no driver".into()),
+            })
+            .unwrap();
+        assert!(matches!(
+            microphone.news(),
+            Some(News::Answer { result: Err(_), .. })
+        ));
+        assert!(!microphone.notifies_ended());
+        assert!(microphone.waiting.is_none());
     }
 
     /// What ended an old voice says nothing of the one that the viewer has now.
@@ -395,11 +464,13 @@ mod tests {
             let ended = matches!(microphone.news(), Some(News::Ended { .. }));
             assert_eq!(ended, !is_turned_on_again);
             assert_eq!(microphone.waiting.is_some(), is_turned_on_again);
+            assert_eq!(microphone.notifies_ended(), is_turned_on_again);
         }
     }
 
     /// A call that turns the microphone off ends a voice that the thread has not
     /// come to yet.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn turning_it_off_ends_the_voice_before() {
         let (mut microphone, session) = Microphone::new();
