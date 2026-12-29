@@ -66,7 +66,6 @@ impl SoftwareCodec {
             .encode(&picture, new.is_none(), keyframe, Instant::now())?;
         let packet = encoded.map(|encoded| Packet {
             data: encoded.data.to_vec(),
-            key: encoded.keyframe,
         });
         Ok(packet.into_iter().collect())
     }
@@ -84,9 +83,14 @@ impl SoftwareCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{protocol::VideoCodec, video::annex_b::unit_has_idr};
     use yuv::{YuvChromaSubsampling, YuvPlanarImageMut};
 
     const SIZE: (usize, usize) = (320, 240);
+
+    fn is_keyframe(packet: &Packet) -> bool {
+        unit_has_idr(VideoCodec::H264, &packet.data)
+    }
 
     #[test]
     fn the_first_picture_is_that_of_the_same_planes() {
@@ -117,12 +121,12 @@ mod tests {
         let packets = software.encode(Some(&nv12)).unwrap();
         let expected = openh264.encode(&planes.to_fixed(), false, false, Instant::now());
         let expected = expected.unwrap().unwrap();
-        assert!(packets[0].data == expected.data && packets[0].key);
+        assert!(packets[0].data == expected.data && is_keyframe(&packets[0]));
         assert!(software.encode(None).unwrap().is_empty());
         software.request_keyframe();
-        assert!(software.encode(None).unwrap()[0].key);
+        assert!(is_keyframe(&software.encode(None).unwrap()[0]));
         // The pointer moved.
         nv12[0] ^= 1;
-        assert!(!software.encode(Some(&nv12)).unwrap()[0].key);
+        assert!(!is_keyframe(&software.encode(Some(&nv12)).unwrap()[0]));
     }
 }

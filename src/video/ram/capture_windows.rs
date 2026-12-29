@@ -87,13 +87,6 @@ impl Source {
         self.desktop = None;
     }
 
-    /// The encoder changed: convert into its layout from the next frame on.
-    /// `stream_reset` comes after it.
-    pub fn set_configured(&mut self, configured: &Configured) {
-        self.open_desktop().set_layout(configured.layout);
-        self.frames.takes_idle = configured.takes_idle;
-    }
-
     fn open_desktop(&mut self) -> &mut Desktop {
         self.desktop.as_mut().expect("capture is open")
     }
@@ -127,7 +120,9 @@ impl Source {
     /// damage, so capture takes one full GDI frame and moves to a new DXGI
     /// capturer from there. A pending DXGI retry waits for that frame too:
     /// the move to DXGI after it is the retry.
-    pub fn stream_reset(&mut self) -> Result<(), Box<dyn Error>> {
+    pub fn stream_reset(&mut self, configured: &Configured) -> Result<(), Box<dyn Error>> {
+        self.open_desktop().set_layout(configured.layout);
+        self.frames.takes_idle = configured.takes_idle;
         self.frames.restart();
         self.open_desktop()
             .restart()

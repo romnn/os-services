@@ -70,7 +70,7 @@ impl Source {
         configured: &Configured,
     ) -> Result<(), Box<dyn Error>> {
         self.close();
-        self.set_configured(configured);
+        self.stream_reset(configured)?;
         self.capture = Some(ScreenCapture::start(
             display.id(),
             configured.layout.width,
@@ -96,16 +96,13 @@ impl Source {
         self.capture.take().expect("capture is open").stop()
     }
 
-    /// The encoder changed.
-    pub fn set_configured(&mut self, configured: &Configured) {
+    /// A new encoder needs a current frame even on an idle desktop.
+    pub fn stream_reset(&mut self, configured: &Configured) -> Result<(), Box<dyn Error>> {
         self.takes_idle = configured.takes_idle;
-        self.restart();
-    }
-
-    fn restart(&mut self) {
         self.clock.restart();
         self.sent = false;
         self.owed = true;
+        Ok(())
     }
 
     /// One capture pass; the stream waits for the schedule, or up to one
@@ -169,11 +166,5 @@ impl Source {
     /// The pipeline captures in this thread, so the schedule stays here.
     pub fn set_schedule(&mut self, schedule: VideoSchedule, _worker: &Worker) {
         self.schedule.set(schedule, Instant::now());
-    }
-
-    /// A new encoder stream needs a current frame even on an idle desktop.
-    pub fn stream_reset(&mut self) -> Result<(), Box<dyn Error>> {
-        self.owed = true;
-        Ok(())
     }
 }

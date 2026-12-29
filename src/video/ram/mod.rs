@@ -4,6 +4,7 @@
 //! replaces a stale raw frame when encoding falls behind, which bounds latency
 //! without dropping encoded frames that later frames depend on.
 
+mod candidates;
 #[cfg(target_os = "macos")]
 #[path = "capture_macos.rs"]
 mod capture;
@@ -19,7 +20,7 @@ mod ffmpeg;
 mod software;
 
 pub use capture::{Image, Source};
-pub use encoder::{probe, EncoderCodecs, VideoEncoder};
+pub use encoder::{forget_failures, has_h265, VideoEncoder};
 
 use super::{
     clock::now_us,
@@ -222,12 +223,9 @@ impl FrameMailbox {
 pub struct RamPipeline {
     frames: Arc<FrameMailbox>,
     fault: FailureSlot,
-    /// The encoders of the stream; None before the first one.
-    codecs: Option<EncoderCodecs>,
     encoder: Option<VideoEncoder>,
     dims: (usize, usize),
-    quality: QualityTarget,
-    codec: VideoCodec,
+    interval: Duration,
     /// When the frame-rate cap next lets a frame through.
     next_emit: Option<Instant>,
     last_idr: Option<Instant>,
@@ -241,14 +239,13 @@ pub struct RamPipeline {
 
 impl RamPipeline {
     pub fn new(frames: Arc<FrameMailbox>, fault: FailureSlot) -> Self {
+        forget_failures();
         Self {
             frames,
             fault,
-            codecs: None,
             encoder: None,
             dims: (0, 0),
-            quality: QualityTarget::default(),
-            codec: VideoCodec::H264,
+            interval: Duration::ZERO,
             next_emit: None,
             last_idr: None,
             stages: StageWindow::new(),
@@ -258,25 +255,49 @@ impl RamPipeline {
         }
     }
 
-    /// A new encoder for the current stream, with `quality`.
-    fn open_encoder(&self, quality: QualityTarget) -> Result<VideoEncoder, String> {
-        let codecs = self.codecs.as_ref().ok_or("no stream is configured")?;
-        codecs
-            .open(self.codec, self.dims, quality)
-            .map_err(|err| err.to_string())
+    /// A new encoder for the size of the stream, for H.264 where none can do the
+    /// H.265 that the KVM asks for.
+    fn replace_encoder(
+        &mut self,
+        config: VideoConfig,
+        quality: QualityTarget,
+        wire: &mut Wire,
+    ) -> Result<Configured, WorkerFailure> {
+        let encoder = VideoEncoder::open(config.codec, self.dims, quality)
+            .or_else(|error| match config.codec {
+                VideoCodec::H265 => {
+                    eprintln!("{error}; using H.264");
+                    VideoEncoder::open(VideoCodec::H264, self.dims, quality)
+                }
+                VideoCodec::H264 => Err(error),
+            })
+            .map_err(|err| self.fault.record(err))?;
+        wire.announce_stream(
+            config,
+            encoder.codec,
+            self.dims,
+            encoder.default_kbps,
+            encoder.quality,
+            true,
+        )?;
+        let configured = Configured {
+            encoder: encoder.name.to_owned(),
+            bitrate: encoder.bitrate,
+            native_fps: encoder.quality.native_fps,
+            layout: encoder.nv12_layout(),
+            takes_idle: encoder.takes_idle(),
+        };
+        self.start(encoder);
+        Ok(configured)
     }
 
     /// Starts a stream with `encoder`. Its first frame is still to be
     /// captured, since one from before can have another layout.
     fn start(&mut self, encoder: VideoEncoder) {
+        self.interval = Duration::from_nanos(1_000_000_000 / encoder.quality.effective_fps());
         self.encoder = Some(encoder);
         self.next_emit = None;
         self.drop_frames();
-    }
-
-    /// The time between two frames of the stream.
-    fn interval(&self) -> Duration {
-        Duration::from_nanos(1_000_000_000 / self.quality.effective_fps())
     }
 
     /// Whether the frame rate lets a frame go now.
@@ -284,12 +305,11 @@ impl RamPipeline {
         // A display can give more frames than it shows pictures: on Windows, each
         // move of the pointer is one. Those that come at the very rate are now
         // and then a little early.
-        let now = Instant::now() + self.interval() / 4;
+        let now = Instant::now() + self.interval / 4;
         self.next_emit.is_none_or(|next| now >= next)
     }
 
     fn encode(&mut self, job: &FrameJob, wire: &mut Wire) {
-        let interval = self.interval();
         let Some(active) = self.encoder.as_mut().filter(|_| !wire.failed()) else {
             return;
         };
@@ -318,7 +338,7 @@ impl RamPipeline {
         if bytes == 0 {
             return;
         }
-        let scheduled = self.next_emit.unwrap_or(started) + interval;
+        let scheduled = self.next_emit.unwrap_or(started) + self.interval;
         self.next_emit = Some(scheduled.max(started));
         if keyframe {
             self.last_idr = Some(Instant::now());
@@ -346,7 +366,7 @@ impl RamPipeline {
         // one takes to come, which goes instead. So no frame waits while the
         // screen moves, and the last one is not lost.
         let early = !self.frame_rate_allows();
-        let due = early.then(|| Instant::now() + self.interval());
+        let due = early.then(|| Instant::now() + self.interval);
         let capped = std::mem::replace(&mut self.due, due).is_some();
         if let Some(replaced) = self.newest.replace(job) {
             if capped {
@@ -397,66 +417,34 @@ impl Pipeline for RamPipeline {
         request: EncoderRequest,
         wire: &mut Wire,
     ) -> Result<Configured, WorkerFailure> {
-        let codecs = probe().map_err(|err| self.fault.record(err.to_string()))?;
-        self.codec = codecs.resolve(request.config.codec);
         self.dims = (request.width, request.height);
-        let name = codecs.name(self.codec).to_owned();
-        let native_fps = codecs.native_fps(request.native_fps);
-        self.quality = QualityTarget::from_config(request.config, native_fps);
-        self.codecs = Some(codecs);
-        let encoder = self
-            .open_encoder(self.quality)
-            .map_err(|err| self.fault.record(err))?;
-        wire.announce_stream(
-            request.config,
-            self.codec,
-            self.dims,
-            encoder.default_kbps,
-            self.quality,
-            true,
-        )?;
-        let configured = Configured {
-            encoder: name,
-            bitrate: encoder.bitrate,
-            native_fps,
-            layout: encoder.nv12_layout(),
-            takes_idle: encoder.takes_idle(),
-        };
-        self.start(encoder);
-        Ok(configured)
+        let quality = QualityTarget::from_config(request.config, request.native_fps);
+        self.replace_encoder(request.config, quality, wire)
     }
 
-    /// A bitrate-only change is applied to the running encoder; anything
-    /// else replaces the encoder and resets the stream.
     fn apply_quality(
         &mut self,
         config: VideoConfig,
         wire: &mut Wire,
-    ) -> Result<bool, WorkerFailure> {
-        let quality = QualityTarget::from_config(config, self.quality.native_fps);
-        let bitrate_only = self.quality.max_fps == quality.max_fps;
-        let replacement = match self.encoder.as_mut() {
-            Some(active) if bitrate_only => {
-                active.set_bitrate(quality.effective_kbps(active.default_kbps));
-                None
-            }
-            _ => Some(
-                self.open_encoder(quality)
-                    .map_err(|err| self.fault.record(err))?,
-            ),
-        };
-        let default_kbps = replacement
-            .as_ref()
-            .or(self.encoder.as_ref())
-            .expect("a running or replacement encoder")
-            .default_kbps;
-        let reset = replacement.is_some();
-        wire.announce_stream(config, self.codec, self.dims, default_kbps, quality, reset)?;
-        self.quality = quality;
-        if let Some(encoder) = replacement {
-            self.start(encoder);
+    ) -> Result<Option<Configured>, WorkerFailure> {
+        let encoder = self.encoder.as_mut().ok_or("no running encoder")?;
+        let quality = QualityTarget::from_config(config, encoder.quality.native_fps);
+        if quality.effective_fps() != encoder.quality.effective_fps() {
+            return self.replace_encoder(config, quality, wire).map(Some);
         }
-        Ok(reset)
+        let bitrate = quality.effective_kbps(encoder.default_kbps);
+        if bitrate != encoder.bitrate {
+            encoder.set_bitrate(bitrate);
+        }
+        wire.announce_stream(
+            config,
+            encoder.codec,
+            self.dims,
+            encoder.default_kbps,
+            quality,
+            false,
+        )?;
+        Ok(None)
     }
 
     fn stop(&mut self) {
@@ -522,7 +510,7 @@ impl Pipeline for RamPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{codec::Message, Transmit};
+    use crate::protocol::{codec::Message, DisplayLayout, Transmit};
     use crate::video::openh264;
     use std::{error::Error, sync::mpsc, thread};
 
@@ -590,6 +578,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_change_of_effective_frame_rate_replaces_the_encoder() {
+        let (sent, _frames) = mpsc::channel();
+        let (mut wire, _replier) = Wire::with_replier(Listener(sent, Arc::default()));
+        let mut pipeline = RamPipeline::new(Arc::default(), FailureSlot::default());
+        pipeline.dims = (320, 240);
+        let mut config = VideoConfig {
+            video_enabled: true,
+            layout: DisplayLayout::Mirror,
+            codec: VideoCodec::H264,
+            width: 320,
+            height: 240,
+            target_kbps: 800,
+            maximum_fps: 60,
+        };
+        let encoder = VideoEncoder::with(
+            openh264::NAME,
+            config.codec,
+            pipeline.dims,
+            QualityTarget::default(),
+        )
+        .unwrap();
+        pipeline.start(encoder);
+        pipeline.keep(frame(1));
+
+        // The CPU already limits this display to 60 FPS. Only the bitrate changes.
+        for limit in [60, 120, 0] {
+            config.maximum_fps = limit;
+            assert!(pipeline.apply_quality(config, &mut wire).unwrap().is_none());
+            assert_eq!(pipeline.encoder.as_ref().unwrap().bitrate, 800);
+            assert!(pipeline.newest.is_some());
+        }
+
+        // The new layout applies to fresh frames only.
+        config.maximum_fps = 30;
+        let replacement = pipeline.apply_quality(config, &mut wire).unwrap().unwrap();
+        let active = pipeline.encoder.as_ref().unwrap();
+        assert_eq!(replacement.encoder, active.name);
+        assert_eq!(replacement.takes_idle, active.takes_idle());
+        assert_eq!(active.quality.effective_fps(), 30);
+        assert!(pipeline.newest.is_none());
+    }
+
     /// The pointer moves, a frame for each of its moves comes much faster than
     /// the frame rate, and it stops.
     #[test]
@@ -597,15 +628,15 @@ mod tests {
         let (sent, on_the_wire) = mpsc::channel();
         let (mut wire, _replier) = Wire::with_replier(Listener(sent, Arc::default()));
         let mut pipeline = RamPipeline::new(Arc::default(), FailureSlot::default());
-        pipeline.codecs = Some(EncoderCodecs {
-            h264: openh264::NAME.into(),
-            h265: None,
-        });
         pipeline.dims = (320, 240);
-        pipeline.quality.max_fps = Some(2);
-        let interval = pipeline.interval();
-        let encoder = pipeline.open_encoder(pipeline.quality).unwrap();
+        let quality = QualityTarget {
+            max_fps: Some(2),
+            ..QualityTarget::default()
+        };
+        let codec = VideoCodec::H264;
+        let encoder = VideoEncoder::with(openh264::NAME, codec, pipeline.dims, quality).unwrap();
         pipeline.start(encoder);
+        let interval = pipeline.interval;
         let mut take = |job| {
             pipeline.frames.push(job);
             pipeline.step(&mut wire, true);

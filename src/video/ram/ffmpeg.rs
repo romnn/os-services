@@ -1,10 +1,10 @@
-//! FFmpeg's hardware encoders on Windows and macOS (`encoder.c`), and the
-//! probe that finds the ones this computer has.
+//! FFmpeg's hardware encoders on Windows and macOS (`encoder.c`).
 
 use super::Image;
 use crate::video::nv12::Nv12Layout;
+use std::error::Error;
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::{slice, time::Duration, time::Instant};
+use std::slice;
 
 #[repr(C)]
 struct RawEncoder {
@@ -39,7 +39,6 @@ extern "C" {
 /// One encoded packet: an access unit in Annex B.
 pub struct Packet {
     pub data: Vec<u8>,
-    pub key: bool,
 }
 
 /// An open hardware encoder for NV12 frames of one size.
@@ -86,13 +85,29 @@ impl Codec {
         })
     }
 
+    /// Some encoders open at a size they cannot encode.
+    pub fn encode_blank(&mut self) -> Result<Vec<Packet>, Box<dyn Error>> {
+        #[cfg(windows)]
+        let blank = vec![0; self.layout.buffer_len()];
+        #[cfg(target_os = "macos")]
+        let blank = Image::new((self.layout.width, self.layout.height), None)
+            .ok_or("macOS gives no memory for a picture")?;
+        let packets = self
+            .encode(&blank, 0)
+            .map_err(|code| format!("could not encode: {code}"))?;
+        // VideoToolbox can drop a picture while the Mac is busy.
+        if packets.is_empty() && !cfg!(target_os = "macos") {
+            return Err("it gives no picture back".into());
+        }
+        Ok(packets)
+    }
+
     /// Encodes one picture and returns the packets the encoder has ready.
     pub fn encode(&mut self, picture: &Image, pts_ms: i64) -> Result<Vec<Packet>, i32> {
-        extern "C" fn collect(context: *mut c_void, data: *const u8, size: c_int, key: c_int) {
+        extern "C" fn collect(context: *mut c_void, data: *const u8, size: c_int, _key: c_int) {
             let packets = unsafe { &mut *(context as *mut Vec<Packet>) };
             packets.push(Packet {
                 data: unsafe { slice::from_raw_parts(data, size as usize) }.to_vec(),
-                key: key != 0,
             });
         }
         #[cfg(windows)]
@@ -180,9 +195,9 @@ impl Drop for FineTimer {
     }
 }
 
-/// The encoders to try, in the order of preference.
+/// FFmpeg's encoders for this system, in the order of preference.
 #[cfg(windows)]
-const CANDIDATES: [&str; 6] = [
+pub const NAMES: [&str; 6] = [
     "h264_qsv",
     "hevc_qsv",
     "h264_nvenc",
@@ -191,29 +206,4 @@ const CANDIDATES: [&str; 6] = [
     "hevc_amf",
 ];
 #[cfg(target_os = "macos")]
-const CANDIDATES: [&str; 2] = ["h264_videotoolbox", "hevc_videotoolbox"];
-
-/// The first candidate whose name starts with `prefix` that opens and
-/// encodes a test frame into one keyframe within a second.
-pub fn first_encoder(prefix: &str) -> Option<String> {
-    CANDIDATES
-        .into_iter()
-        .find(|name| name.starts_with(prefix) && encodes_a_keyframe(name))
-        .map(str::to_owned)
-}
-
-fn encodes_a_keyframe(name: &str) -> bool {
-    let Some(mut codec) = Codec::open(name, (1280, 720), 30, 1000) else {
-        return false;
-    };
-    #[cfg(windows)]
-    let frame = vec![0; codec.layout.buffer_len()];
-    #[cfg(target_os = "macos")]
-    let Some(frame) = crate::macos::screen_capture::Frame::new((1280, 720), None) else {
-        return false;
-    };
-    let started = Instant::now();
-    let packets = codec.encode(&frame, 0);
-    started.elapsed() < Duration::from_secs(1)
-        && packets.is_ok_and(|packets| packets.len() == 1 && packets[0].key)
-}
+pub const NAMES: [&str; 2] = ["h264_videotoolbox", "hevc_videotoolbox"];

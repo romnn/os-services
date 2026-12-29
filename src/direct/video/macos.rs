@@ -153,9 +153,7 @@ impl Capture for Screen<'_> {
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
         let wait = self.encoder.due_in(keyframe);
-        // The feed may already have the first frame. Only a repeat takes the
-        // current time in place of the time the display showed it.
-        let is_new = self.feed.next(wait, Instant::now())? || !self.encoder.has_picture();
+        let is_new = self.feed.next(wait, Instant::now())?;
         if input::bounds(CGDisplay::new(self.shown.id)) != self.shown.bounds {
             return Err(Failure::Changed("the display has another place".into()));
         }

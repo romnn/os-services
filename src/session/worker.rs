@@ -111,10 +111,10 @@ enum VideoCommand {
         request: EncoderRequest,
         reply: Reply<Configured>,
     },
-    /// Replies whether the stream was reset for the new target.
+    /// Replies with the new configuration if the encoder changed.
     ApplyQuality {
         config: VideoConfig,
-        reply: Reply<bool>,
+        reply: Reply<Option<Configured>>,
     },
     /// Only confirm a stop if the stream also released its capturer.
     Stop {
@@ -598,12 +598,12 @@ impl Worker {
         )
     }
 
-    /// Applies a new quality target; true when the stream was reset.
+    /// Returns the new configuration if the target required another encoder.
     pub fn apply_quality(
         &self,
         config: VideoConfig,
         link: &mut ControlLink,
-    ) -> Result<bool, Box<dyn Error>> {
+    ) -> Result<Option<Configured>, Box<dyn Error>> {
         self.request(
             |reply| VideoCommand::ApplyQuality { config, reply },
             CONFIGURE_TIMEOUT,

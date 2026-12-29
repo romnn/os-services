@@ -330,6 +330,19 @@ for i in "${!displays[@]}"; do
   echo "ok: picture, mouse and keyboard on $name"
 done
 
+# Where the processor encodes, the log says of each encoder in hardware that it
+# cannot do the size of the display.
+if [[ ${OS:-} == Windows_NT ]]; then
+  log=$(cat "$LOCALAPPDATA/IP-KVM OS Services/logs/"*)
+  if [[ $log == *"encoder=openh264"* ]]; then
+    for encoder in h264_qsv h264_nvenc h264_amf; do
+      [[ $log == *"$encoder cannot encode ${width}x$height: "* ]] ||
+        fail "the log does not say why $encoder does not encode ${width}x$height"
+    done
+    echo "ok: the log says why the processor encodes"
+  fi
+fi
+
 forget
 echo "ok: the session ends once its KVM is no longer approved, and does not open again"
 
