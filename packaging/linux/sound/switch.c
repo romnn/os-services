@@ -112,36 +112,19 @@ static bool relink(struct route *r, int channel, struct pw_impl_port *out,
     return r->links[channel] != NULL;
 }
 
-static bool playback(struct ports *p, bool remote)
-{
-    struct route *r = p->route;
-    struct pw_impl_port **to = remote ? p->remote : p->local;
-    // Let the desktop pick another output if this one has nowhere to play.
-    if (!to[LEFT] || !to[RIGHT]) {
-        if (r->devices[OUTPUT])
-            pw_impl_node_destroy(r->devices[OUTPUT]);
-        return true;
-    }
-    if (!r->devices[OUTPUT]) {
-        // Adding the monitor ports wakes us again.
-        r->devices[OUTPUT] = device(r, "ipkvm.output", "Audio/Sink", "[ FL FR ]");
-        return r->devices[OUTPUT] != NULL;
-    }
-    return relink(r, LEFT, p->ours[LEFT], to[LEFT], !remote) &&
-           relink(r, RIGHT, p->ours[RIGHT], to[RIGHT], !remote);
-}
-
 static void route(void *data, uint64_t count)
 {
     struct route *r = data;
     struct ports p = { .route = r };
     pw_context_for_each_global(r->context, find_ports, &p);
 
-    if (!r->devices[INPUT]) {
+    // Adding their ports wakes us again.
+    if (!r->devices[OUTPUT])
+        r->devices[OUTPUT] = device(r, "ipkvm.output", "Audio/Sink", "[ FL FR ]");
+    if (!r->devices[INPUT])
         r->devices[INPUT] = device(r, "ipkvm.input", "Audio/Source/Virtual", "[ MONO ]");
-        if (!r->devices[INPUT])
-            goto failed;
-    }
+    if (!r->devices[OUTPUT] || !r->devices[INPUT])
+        goto failed;
 
     bool sound = false, voice = false;
     if (p.viewer) {
@@ -152,7 +135,10 @@ static void route(void *data, uint64_t count)
         if ((sound && (!p.remote[LEFT] || !p.remote[RIGHT])) || (voice && !p.remote[VOICE]))
             sound = voice = false;
     }
-    if (!playback(&p, sound) ||
+    // Without speakers to play on, the device stays, so that it is still the chosen one when they are back.
+    struct pw_impl_port **to = sound ? p.remote : p.local;
+    if (!relink(r, LEFT, p.ours[LEFT], to[LEFT], !sound) ||
+        !relink(r, RIGHT, p.ours[RIGHT], to[RIGHT], !sound) ||
         !relink(r, VOICE, voice ? p.remote[VOICE] : p.local[VOICE], p.ours[VOICE], !voice))
         goto failed;
     return;
