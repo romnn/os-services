@@ -203,7 +203,7 @@ impl Microphone {
 }
 
 impl Voice {
-    fn is_on(&self) -> bool {
+    pub(super) fn is_on(&self) -> bool {
         self.waiting.strong_count() > 0
     }
 
@@ -335,13 +335,25 @@ fn play(
 
 #[cfg(test)]
 impl Session {
+    pub fn accept_voice(&self) -> Voice {
+        let Request { call, voice } = self.requests.recv_timeout(PATIENCE).unwrap();
+        let _ = self.news.send(News::Answer {
+            call,
+            result: Ok(()),
+        });
+        voice.unwrap()
+    }
+
     /// Turns the microphone on, and loses it at once for this `reason`.
     pub fn lose(&self, reason: &str) {
-        let Request { call, voice } = self.requests.recv().unwrap();
-        let (voice, reason, result) = (voice.unwrap(), reason.into(), Ok(()));
+        let voice = self.accept_voice();
         assert!(voice.can_end);
-        self.news.send(News::Answer { call, result }).unwrap();
-        self.news.send(News::Ended { voice, reason }).unwrap();
+        self.news
+            .send(News::Ended {
+                voice,
+                reason: reason.into(),
+            })
+            .unwrap();
     }
 }
 

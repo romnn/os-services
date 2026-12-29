@@ -1,18 +1,68 @@
 // One client node per connection. Its socket carries one 10 ms block at
 // a time in each direction. Neither side waits for a late block.
 #include <pipewire/pipewire.h>
+#include <pipewire/extensions/metadata.h>
 #include <pipewire/filter.h>
+#include <spa/utils/json.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 enum { RATE = 48000, BLOCK = RATE / 100 };
 static void *left, *right, *voice;
+// The main loop hears selection changes and the audio thread sends them.
+static atomic_bool output_selected;
+static struct pw_metadata *defaults;
+static uint32_t defaults_id;
+static struct spa_hook defaults_listener;
 static struct {
     float sound[BLOCK][2];
     uint8_t voice_ready;
+    uint8_t output_selected;
 } packet;
 static int16_t speech[BLOCK];
 static unsigned frame, phase;
+
+static int default_changed(void *data, uint32_t subject, const char *key,
+    const char *type, const char *value)
+{
+    if (subject != PW_ID_CORE || (key && !spa_streq(key, "default.audio.sink")))
+        return 0;
+    struct spa_json json, object;
+    char field[16], name[64];
+    spa_json_init(&json, value ? value : "", value ? strlen(value) : 0);
+    bool selected = key && spa_json_enter_object(&json, &object) > 0 &&
+        spa_json_get_string(&object, field, sizeof(field)) > 0 && spa_streq(field, "name") &&
+        spa_json_get_string(&object, name, sizeof(name)) > 0 && spa_streq(name, "ipkvm.output");
+    atomic_store_explicit(&output_selected, selected, memory_order_relaxed);
+    return 0;
+}
+
+static void global_added(void *data, uint32_t id, uint32_t permissions,
+    const char *type, uint32_t version, const struct spa_dict *props)
+{
+    if (defaults || !spa_streq(type, PW_TYPE_INTERFACE_Metadata) || !props ||
+        !spa_streq(spa_dict_lookup(props, PW_KEY_METADATA_NAME), "default"))
+        return;
+    static const struct pw_metadata_events events = {
+        PW_VERSION_METADATA_EVENTS, .property = default_changed,
+    };
+    defaults = pw_registry_bind(data, id, type, PW_VERSION_METADATA, 0);
+    if (defaults) {
+        defaults_id = id;
+        pw_metadata_add_listener(defaults, &defaults_listener, &events, NULL);
+    }
+}
+
+static void global_removed(void *data, uint32_t id)
+{
+    if (defaults && id == defaults_id) {
+        spa_hook_remove(&defaults_listener);
+        pw_proxy_destroy((struct pw_proxy *)defaults);
+        defaults = NULL;
+        atomic_store_explicit(&output_selected, false, memory_order_relaxed);
+    }
+}
 
 static void exchange(void)
 {
@@ -23,7 +73,8 @@ static void exchange(void)
         alarm(4);
     if (size != sizeof(speech))
         memset(speech, 0, sizeof(speech));
-    if (send(STDIN_FILENO, &packet, sizeof(packet.sound) + 1, MSG_DONTWAIT) < 0 && errno != EAGAIN)
+    packet.output_selected = atomic_load_explicit(&output_selected, memory_order_relaxed);
+    if (send(STDIN_FILENO, &packet, sizeof(packet.sound) + 2, MSG_DONTWAIT) < 0 && errno != EAGAIN)
         _exit(1);
 }
 
@@ -95,5 +146,15 @@ int main(int argc, char **argv)
     }
     if (pw_filter_connect(filter, PW_FILTER_FLAG_RT_PROCESS, NULL, 0) < 0)
         return 1;
+    struct spa_hook registry_listener;
+    if (left) {
+        struct pw_registry *registry = pw_core_get_registry(pw_filter_get_core(filter),
+            PW_VERSION_REGISTRY, 0);
+        static const struct pw_registry_events registry_events = {
+            PW_VERSION_REGISTRY_EVENTS, .global = global_added, .global_remove = global_removed,
+        };
+        if (registry)
+            pw_registry_add_listener(registry, &registry_listener, &registry_events, registry);
+    }
     return pw_main_loop_run(loop);
 }
