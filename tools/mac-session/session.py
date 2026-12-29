@@ -136,9 +136,7 @@ def see_the_screen():
 
 
 def point(viewer, x, y):
-    # The pictures of the first display name a quarter of all positions, at the top left. This
-    # viewer sees no pictures, and shares its pointer over all of them.
-    viewer.tell(f"move {x / 2} {y / 2}")
+    viewer.tell(f"move {x} {y}")
     until(
         f"the pointer should be at {x} {y}",
         lambda: [float(number) for number in run(MAC, "pointer").split()],

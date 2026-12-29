@@ -1,5 +1,6 @@
 //! Input for an X server, through its XTEST extension.
 
+use super::place::on_the_x_screen;
 use crate::direct::input::{self, key_map, Bounds, Device, Source};
 use crate::video::x11::Place;
 use std::error::Error;
@@ -108,11 +109,7 @@ impl Device for XServer {
         let Some(place) = &mut self.place else {
             return Ok(None);
         };
-        let along = |start: i32, length: u32| (start, start + length as i32 - 1);
-        Ok(place.area(&self.connection)?.map(|area| Bounds {
-            x: along(area.x, area.width),
-            y: along(area.y, area.height),
-        }))
+        Ok(place.area(&self.connection)?.map(on_the_x_screen))
     }
 
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
@@ -123,8 +120,9 @@ impl Device for XServer {
         }
     }
 
-    fn point(&mut self, x: i32, y: i32) -> Result<(), Box<dyn Error>> {
-        self.fake(MOTION_NOTIFY_EVENT, 0, x as i16, y as i16)
+    fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
+        self.fake(MOTION_NOTIFY_EVENT, 0, x as i16, y as i16)?;
+        Ok(true)
     }
 
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
@@ -148,7 +146,7 @@ impl Device for XServer {
 mod tests {
     use super::*;
     use crate::direct::input::{
-        tests::{all_of, pointer_report, waker},
+        tests::{first, pointer_report, waker, LAST},
         Desktop, Input, KEYPRESS_REPORT,
     };
     use crate::video::display::CaptureTarget;
@@ -314,13 +312,18 @@ mod tests {
         let target = CaptureTarget::X11 {
             output: String::from_utf8(output.name.clone()).unwrap(),
         };
-        let name = String::new();
-        desktop.show(Some(all_of(Source { name, target }))).unwrap();
+        let (width, height) = (i32::from(crtc.width), i32::from(crtc.height));
+        let source = Source {
+            name: String::new(),
+            target,
+            bounds: Some(Bounds::new((crtc.x.into(), crtc.y.into()), (width, height))),
+        };
+        desktop.show(Some(first(source))).unwrap();
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         observer.expect("+b1");
         connection.grab_server().unwrap().check().unwrap();
         turn(Rotation::ROTATE180);
-        desktop.enter(&pointer_report(32_767, 32_767, 0)).unwrap();
+        desktop.enter(&pointer_report(LAST, LAST, 0)).unwrap();
         observer.expect("-b1");
         let corner = (
             crtc.x + crtc.width as i16 - 1,

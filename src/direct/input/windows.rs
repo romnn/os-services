@@ -305,13 +305,8 @@ impl Device for Injector<'_> {
     }
 
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
-        Ok(self
-            .source
-            .as_ref()
-            .map(|Source { origin, size, .. }| Bounds {
-                x: (origin.0, origin.0 + size.0 as i32 - 1),
-                y: (origin.1, origin.1 + size.1 as i32 - 1),
-            }))
+        let source = self.source.as_ref().filter(|source| source.is_there());
+        Ok(source.and_then(Source::bounds))
     }
 
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
@@ -343,7 +338,7 @@ impl Device for Injector<'_> {
         Ok(due.into_iter().chain(retry).min())
     }
 
-    fn point(&mut self, x: i32, y: i32) -> Result<(), Box<dyn Error>> {
+    fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
         // SAFETY: this only looks numbers up.
         let [left, top, width, height] = [
             SM_XVIRTUALSCREEN,
@@ -355,13 +350,12 @@ impl Device for Injector<'_> {
         if width == 0 || height == 0 {
             return Err(io::Error::other("Windows does not say how large the desktop is").into());
         }
-        self.windows.enter(mouse(MOUSEINPUT {
+        Ok(self.windows.enter(mouse(MOUSEINPUT {
             dx: across(x - left, width),
             dy: across(y - top, height),
             dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             ..MOUSEINPUT::default()
-        }));
-        Ok(())
+        })))
     }
 
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
@@ -631,7 +625,7 @@ mod tests {
         let actions: [fn(&mut Injector); 5] = [
             |viewer| viewer.key(A, true).unwrap(),
             |viewer| viewer.button(0, true).unwrap(),
-            |viewer| viewer.point(5, 5).unwrap(),
+            |viewer| assert!(viewer.point(5, 5).is_ok()),
             |viewer| viewer.turn_wheel(1, 0).unwrap(),
             |viewer| viewer.turn_wheel(0, 1).unwrap(),
         ];

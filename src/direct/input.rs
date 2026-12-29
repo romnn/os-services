@@ -12,11 +12,12 @@
 //! display sleeps, its keys and the moves of its mouse still arrive, which
 //! wakes the display. It clicks and scrolls nothing that it does not see.
 //!
-//! When another display takes over, or the same one in another size, the viewer
-//! still sees the old picture for a moment. So the pictures of each name positions
-//! of their own (`video::message`), which the viewer spreads its pointer over, and
-//! each report tells by its position which picture it was made on. One that was
-//! made on a picture that is gone moves and presses nothing, and only lets go.
+//! When another display takes over, or the same one has another place or size, the
+//! viewer still sees the old picture for a moment. So the pictures of each name
+//! positions of their own (`video::message`), which the viewer spreads its pointer
+//! over, and a report tells by its position which picture it was made on. It counts
+//! only for the newest, and only while the display is still where it was then,
+//! which is looked up right before. Any other report just lets go.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -24,6 +25,11 @@ mod linux;
 mod macos;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(target_os = "linux")]
+pub use linux::Place;
+#[cfg(target_os = "macos")]
+pub use macos::bounds;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
@@ -60,8 +66,8 @@ const FIRST_MODIFIER: u8 = 0xE0;
 /// and forward.
 const BUTTONS: usize = 5;
 
-/// The positions that one display after the other gets. When the first one comes again,
-/// the viewer has long seen a picture of those in between.
+/// The positions that one display after the other gets. The fifth one gets those of the
+/// first again.
 const QUARTERS: [Reach; 4] = {
     let (first, second) = ((0, 0x3fff), (0x4000, 0x7fff));
     [
@@ -101,8 +107,8 @@ const STUCK: Duration = Duration::from_secs(5);
 /// The network's end of a viewer's input. Once it is dropped, what the
 /// viewer holds is released, and what still waits is not entered.
 pub struct Input {
-    /// The display that the viewer sees or saw last, and its size.
-    shown: Option<(Source, (usize, usize))>,
+    /// What the pictures show, or showed last.
+    source: Option<Source>,
     /// How often one took the place of another.
     changes: usize,
     orders: Orders,
@@ -229,8 +235,6 @@ enum Order {
     Enter(Vec<u8>),
     /// The viewer gets pictures of this from now on, or none.
     Show(Option<Shown>),
-    /// What the viewer sees is no longer there, until the next `Show`.
-    Outdate,
     ReleaseAll,
 }
 
@@ -274,7 +278,7 @@ impl Input {
         };
         let orders = Orders(queue);
         let input = Self {
-            shown: None,
+            source: None,
             changes: 0,
             orders,
             reports,
@@ -299,27 +303,24 @@ impl Input {
         self.reports.try_recv().ok().transpose()
     }
 
-    /// The viewer gets pictures of this display in this size from now on. Returns the
-    /// positions that they have to name.
-    pub fn show(&mut self, source: Source, size: (usize, usize)) -> Reach {
-        let now = (source.clone(), size);
-        if self.shown.as_ref().is_some_and(|shown| *shown != now) {
+    /// The viewer gets pictures of this display from now on.
+    pub fn show(&mut self, source: Source) {
+        if self.source.as_ref().is_some_and(|last| *last != source) {
             self.changes += 1;
         }
-        self.shown = Some(now);
-        let reach = QUARTERS[self.changes % QUARTERS.len()];
+        self.source = Some(source.clone());
+        let reach = self.reach();
         self.orders.add(Order::Show(Some(Shown { source, reach })));
-        reach
+    }
+
+    /// The positions that these pictures name.
+    pub fn reach(&self) -> Reach {
+        QUARTERS[self.changes % QUARTERS.len()]
     }
 
     /// The viewer gets no pictures until the next `show`.
     pub fn show_nothing(&self) {
         self.orders.add(Order::Show(None));
-    }
-
-    /// What the viewer sees is no longer there, until the next `show`.
-    pub fn outdate(&self) {
-        self.orders.add(Order::Outdate);
     }
 
     pub fn release_all(&self) {
@@ -376,7 +377,6 @@ impl Session {
             match &order {
                 Some(Order::Enter(message)) => desktop.enter(message)?,
                 Some(Order::Show(shown)) => desktop.show(shown.clone())?,
-                Some(Order::Outdate) => desktop.is_outdated = true,
                 Some(Order::ReleaseAll) => desktop.release_all()?,
                 None => {}
             }
@@ -398,16 +398,26 @@ impl Session {
 /// The first and the last position in the shown display, from left to right
 /// and from top to bottom, in the numbers of the device that takes them.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Bounds {
-    x: (i32, i32),
-    y: (i32, i32),
+pub struct Bounds {
+    pub x: (i32, i32),
+    pub y: (i32, i32),
+}
+
+impl Bounds {
+    /// The pixels or points from `x`,`y` on.
+    pub fn new((x, y): (i32, i32), (width, height): (i32, i32)) -> Self {
+        Self {
+            x: (x, x + width - 1),
+            y: (y, y + height - 1),
+        }
+    }
 }
 
 /// What takes the keys, the pointer and the buttons.
 trait Device {
     /// The viewer sees this display from now on.
     fn show(&mut self, source: &Source) -> Result<(), Box<dyn Error>>;
-    /// Where the display is, if the pointer can reach it.
+    /// Where the display is now, if the pointer can reach it.
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>>;
     /// Whether the desktop has said where the display is, or that the pointer
     /// cannot reach it. An X server does so at once.
@@ -427,8 +437,9 @@ trait Device {
     fn repeat_key(&mut self) -> Result<Option<Duration>, Box<dyn Error>> {
         Ok(None)
     }
-    /// Moves the pointer to a position within the bounds.
-    fn point(&mut self, x: i32, y: i32) -> Result<(), Box<dyn Error>>;
+    /// Moves the pointer to a position within the bounds. False when the desktop did not
+    /// take that.
+    fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>>;
     /// Presses or releases the button with this bit in a pointer report.
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>>;
     /// Turns the wheel by these notches, up and to the right.
@@ -442,17 +453,12 @@ struct Desktop<'a> {
     /// Whether the pointer reached the display at the last look; None until
     /// that is known of the first one.
     mouse: Option<bool>,
-    /// Whether the viewer sees a picture.
-    seen: bool,
-    /// Whether what the viewer sees is no longer there.
-    is_outdated: bool,
-    /// What the viewer sees or saw last, and since when; None before the first
-    /// picture.
+    /// What the viewer sees, and since when; None while it gets no picture.
     shown: Option<Shown>,
     since: Instant,
-    /// Whether the viewer's pointer has yet to come to the display that took
-    /// another one's place, so that the wheel would turn somewhere else.
-    pointer_is_behind: bool,
+    /// Whether the viewer has moved the pointer onto that display. Until then the
+    /// wheel would turn somewhere else.
+    is_pointer_there: bool,
     next_look: Instant,
     /// The USB usages of the keys that are down.
     keys: BTreeSet<u8>,
@@ -475,11 +481,9 @@ impl<'a> Desktop<'a> {
         Self {
             device,
             mouse: None,
-            seen: false,
-            is_outdated: false,
             shown: None,
             since: Instant::now(),
-            pointer_is_behind: false,
+            is_pointer_there: false,
             next_look: Instant::now(),
             keys: BTreeSet::new(),
             buttons: 0,
@@ -488,20 +492,17 @@ impl<'a> Desktop<'a> {
     }
 
     fn show(&mut self, shown: Option<Shown>) -> Result<(), Box<dyn Error>> {
-        self.seen = shown.is_some();
-        self.is_outdated = false;
-        let Some(shown) = shown else {
-            return Ok(());
-        };
-        if self.shown.as_ref() != Some(&shown) {
-            // What the viewer drags stays on the display where it began.
-            self.hold_buttons(0)?;
-            self.pointer_is_behind = self.shown.is_some();
-        } else if self.look()?.is_some() {
+        // The encoder can begin anew for the same display.
+        if self.shown == shown && self.look()?.is_some() {
             return Ok(());
         }
-        self.device.show(&shown.source)?;
-        self.shown = Some(shown);
+        // What the viewer drags stays on the display where it began.
+        self.hold_buttons(0)?;
+        self.is_pointer_there = false;
+        if let Some(shown) = &shown {
+            self.device.show(&shown.source)?;
+        }
+        self.shown = shown;
         self.since = Instant::now();
         self.look()?;
         Ok(())
@@ -536,6 +537,22 @@ impl<'a> Desktop<'a> {
         Ok(waits.fold(look, Duration::min))
     }
 
+    /// The positions of the viewer's mouse that count now, and what they are spread over.
+    /// None while the display is not where it was for the pictures that the viewer gets.
+    fn place(&mut self) -> Result<Option<(Reach, Bounds)>, Box<dyn Error>> {
+        let now = self.look()?;
+        Ok(match &self.shown {
+            Some(Shown { source, reach }) => {
+                let place = now.filter(|_| source.bounds() == now);
+                place.map(|place| (*reach, place))
+            }
+            // Any move wakes the display, wherever it goes. Nothing is held then.
+            None => now
+                .or_else(|| self.device.whole())
+                .map(|place| (Reach::ALL, place)),
+        })
+    }
+
     /// Enters what a HID message says; a message of another type is ignored.
     fn enter(&mut self, message: &[u8]) -> Result<(), Box<dyn Error>> {
         match *message {
@@ -552,36 +569,26 @@ impl<'a> Desktop<'a> {
                 }
             }
             [POINTER_REPORT, x0, x1, x2, x3, y0, y1, y2, y3, buttons] => {
-                let bounds = match self.look()? {
-                    // Any move wakes the display, wherever it goes. What is
-                    // held does not go there with it.
-                    None if !self.seen => {
-                        self.hold_buttons(0)?;
-                        self.device.whole()
-                    }
-                    bounds => bounds,
+                let (x, y) = (
+                    u32::from_be_bytes([x0, x1, x2, x3]),
+                    u32::from_be_bytes([y0, y1, y2, y3]),
+                );
+                let moved = match self.place()? {
+                    Some((reach, Bounds { x: across, y: down })) if reach.has(x, y) => self
+                        .device
+                        .point(spread(x, reach.x, across), spread(y, reach.y, down))?,
+                    _ => false,
                 };
-                // Without a picture, all of the viewer's window is a place to move over.
-                let shown = self.shown.as_ref().filter(|_| self.seen);
-                let reach = shown.map_or(Reach::ALL, |shown| shown.reach);
-                let x = u32::from_be_bytes([x0, x1, x2, x3]);
-                let y = u32::from_be_bytes([y0, y1, y2, y3]);
-                let bounds = bounds.filter(|_| reach.has(x, y) && !self.is_outdated);
                 let mut held = buttons & self.buttons;
-                if self.seen && bounds.is_some() {
+                if moved && self.shown.is_some() {
+                    self.is_pointer_there = true;
                     held |= buttons & !self.reported;
                 }
                 self.reported = buttons;
-                if let Some(bounds) = bounds {
-                    let x = spread(x, reach.x, bounds.x);
-                    let y = spread(y, reach.y, bounds.y);
-                    self.device.point(x, y)?;
-                    self.pointer_is_behind = false;
-                }
                 self.hold_buttons(held)
             }
-            [WHEEL_REPORT, vertical, horizontal] => match self.look()? {
-                Some(_) if self.seen && !self.is_outdated && !self.pointer_is_behind => {
+            [WHEEL_REPORT, vertical, horizontal] => match self.place()? {
+                Some(_) if self.is_pointer_there => {
                     self.device.turn_wheel(vertical as i8, horizontal as i8)
                 }
                 _ => Ok(()),
@@ -692,6 +699,29 @@ mod tests {
         lines: mpsc::Sender<String>,
         shows: bool,
         answered: bool,
+        screen: Arc<Mutex<Screen>>,
+    }
+
+    /// The screen of the computer, which a test can change.
+    struct Screen {
+        place: Option<Bounds>,
+        /// As Windows does while it asks for a permission.
+        refuses_moves: bool,
+    }
+
+    /// Where every display is that a test does not put somewhere else.
+    const PLACE: Bounds = Bounds {
+        x: (100, 299),
+        y: (0, 99),
+    };
+    /// The last position that the pictures of the first display name.
+    pub const LAST: u32 = QUARTERS[0].x.1 as u32;
+
+    impl Source {
+        /// The tests only tell one display from another.
+        pub fn numbered(number: u32) -> Self {
+            Self::placed(number, PLACE)
+        }
     }
 
     impl Paper {
@@ -700,11 +730,9 @@ mod tests {
         }
     }
 
-    const SIZE: (usize, usize) = (1920, 1080);
-
-    /// A display whose pictures name all positions.
-    pub fn all_of(source: Source) -> Shown {
-        let reach = Reach::ALL;
+    /// The first display that the viewer sees.
+    pub fn first(source: Source) -> Shown {
+        let reach = QUARTERS[0];
         Shown { source, reach }
     }
 
@@ -768,8 +796,7 @@ mod tests {
         }
 
         fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
-            let (x, y) = ((100, 299), (0, 99));
-            Ok(self.shows.then_some(Bounds { x, y }))
+            Ok(self.screen.lock().unwrap().place.filter(|_| self.shows))
         }
 
         fn answered(&self) -> bool {
@@ -780,8 +807,12 @@ mod tests {
             self.write(format!("{}{usage}", if down { '+' } else { '-' }))
         }
 
-        fn point(&mut self, x: i32, y: i32) -> Result<(), Box<dyn Error>> {
-            self.write(format!("{x},{y}"))
+        fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
+            if self.screen.lock().unwrap().refuses_moves {
+                return Ok(false);
+            }
+            self.write(format!("{x},{y}"))?;
+            Ok(true)
         }
 
         fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
@@ -809,12 +840,32 @@ mod tests {
     }
 
     fn paper(lines: mpsc::Sender<String>, answered: bool) -> &'static mut dyn Device {
-        let shows = false;
-        Box::leak(Box::new(Paper {
+        let (paper, _) = paper_and_screen(lines, answered);
+        Box::leak(paper)
+    }
+
+    fn paper_and_screen(
+        lines: mpsc::Sender<String>,
+        answered: bool,
+    ) -> (Box<Paper>, Arc<Mutex<Screen>>) {
+        let screen = Arc::new(Mutex::new(Screen {
+            place: Some(PLACE),
+            refuses_moves: false,
+        }));
+        let paper = Paper {
             lines,
-            shows,
+            shows: false,
             answered,
-        }))
+            screen: screen.clone(),
+        };
+        (Box::new(paper), screen)
+    }
+
+    /// A desktop whose screen can change.
+    fn desktop_and_screen() -> (Desktop<'static>, mpsc::Receiver<String>, Arc<Mutex<Screen>>) {
+        let (sender, lines) = mpsc::channel();
+        let (paper, screen) = paper_and_screen(sender, true);
+        (Desktop::new(Box::leak(paper)), lines, screen)
     }
 
     pub fn waker() -> (mio::Poll, Arc<Waker>) {
@@ -887,9 +938,9 @@ mod tests {
         let (sender, lines) = mpsc::channel();
         let mut desktop = desktop_on(sender.clone(), true);
         let left = (-1_i8).to_be_bytes()[0];
-        desktop.show(Some(all_of(Source::numbered(1)))).unwrap();
+        desktop.show(Some(first(Source::numbered(1)))).unwrap();
         desktop.enter(&pointer_report(0, 0, 0b101)).unwrap();
-        desktop.enter(&pointer_report(32_767, 0, 0b100)).unwrap();
+        desktop.enter(&pointer_report(LAST, 0, 0b100)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
         let entered = "100,0 +b0 +b2 299,0 -b0 up 2 right -1";
         assert_eq!(read(&lines), format!("display {entered}"));
@@ -904,99 +955,161 @@ mod tests {
         assert_eq!(read(&lines), "-b2");
     }
 
+    /// The middle of the picture whose pictures name these positions.
+    fn middle(Reach { x, y }: Reach, buttons: u8) -> Vec<u8> {
+        let [x, y] = [x, y].map(|(first, last)| (u32::from(first) + u32::from(last)) / 2);
+        pointer_report(x, y, buttons)
+    }
+
     #[test]
     fn a_press_is_for_the_display_whose_picture_the_viewer_sees() {
         let (sender, lines) = mpsc::channel();
         let (_poll, waker) = waker();
         let (mut input, session) = Input::new(waker);
-        let middle = |Reach { x, y }, buttons| {
-            let [x, y] = [x, y].map(|(first, last)| (u32::from(first) + u32::from(last)) / 2);
-            pointer_report(x, y, buttons)
-        };
         thread::scope(|scope| {
             scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
-            let mut before = input.show(Source::numbered(1), SIZE);
+            input.show(Source::numbered(1));
+            let before = input.reach();
             input.enter(middle(before, 1));
             assert_eq!(wait_for(3, &lines), "display 199,49 +b0");
-            for (source, size) in [
-                (Source::numbered(2), SIZE),
-                (Source::numbered(2), (2560, 1440)),
-            ] {
-                let now = input.show(source, size);
-                // The viewer still sees the picture from before, where the button is
-                // down, lets go, clicks and scrolls.
-                for buttons in [1, 0, 1, 0] {
-                    input.enter(middle(before, buttons));
-                }
-                input.enter(vec![WHEEL_REPORT, 1, 0]);
-                input.enter(middle(now, 1));
-                input.enter(vec![WHEEL_REPORT, 2, 0]);
-                let entered = "-b0 display 199,49 +b0 up 2 right 0";
-                assert_eq!(wait_for(5, &lines), entered);
-                before = now;
+            input.show(Source::numbered(2));
+            // The viewer still sees the picture from before, where the button is down,
+            // lets go, clicks and scrolls.
+            for buttons in [1, 0, 1, 0] {
+                input.enter(middle(before, buttons));
             }
+            input.enter(vec![WHEEL_REPORT, 1, 0]);
+            input.enter(middle(input.reach(), 1));
+            input.enter(vec![WHEEL_REPORT, 2, 0]);
+            let entered = "-b0 display 199,49 +b0 up 2 right 0";
+            assert_eq!(wait_for(5, &lines), entered);
             drop(input);
         });
         assert_eq!(read(&lines), "-b0");
     }
 
-    /// Its capture has ended, and the next one can show another display.
+    /// The encoder can begin anew at any time, also when it refuses a bitrate later.
     #[test]
-    fn what_the_viewer_enters_on_an_outdated_picture_only_lets_go() {
+    fn another_capture_of_the_same_display_changes_nothing() {
         let (sender, lines) = mpsc::channel();
         let (_poll, waker) = waker();
         let (mut input, session) = Input::new(waker);
         thread::scope(|scope| {
             scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
-            input.show(Source::numbered(1), SIZE);
-            input.enter(pointer_report(0, 0, 0b11));
-            assert_eq!(wait_for(4, &lines), "display 100,0 +b0 +b1");
-            input.outdate();
-            // It lets go of the left button, presses the middle one and scrolls.
-            input.enter(pointer_report(1, 0, 0b110));
+            input.show(Source::numbered(1));
+            let before = input.reach();
+            input.enter(middle(before, 1));
+            input.show(Source::numbered(1));
+            input.enter(middle(before, 0));
+            input.enter(middle(before, 1));
             input.enter(vec![WHEEL_REPORT, 1, 0]);
-            // It is the same display, so the right button is still down.
-            input.show(Source::numbered(1), SIZE);
-            input.enter(pointer_report(0, 0, 0b110));
-            input.enter(vec![WHEEL_REPORT, 2, 0]);
-            assert_eq!(wait_for(3, &lines), "-b0 100,0 up 2 right 0");
+            assert_eq!(input.reach(), before);
+            let entered = "display 199,49 +b0 199,49 -b0 199,49 +b0 up 1 right 0";
+            assert_eq!(wait_for(8, &lines), entered);
             drop(input);
         });
-        assert_eq!(read(&lines), "-b1");
     }
 
-    /// Another capture of the same display changes nothing for a press on its way.
     #[test]
-    fn only_another_display_or_size_gets_other_positions() {
+    fn each_display_and_each_place_of_it_gets_other_positions() {
         let (_poll, waker) = waker();
         let (mut input, _session) = Input::new(waker);
+        let elsewhere = Source::placed(2, Bounds::new((0, 0), (200, 100)));
         let mut reaches = Vec::new();
-        for (number, size) in [(1, SIZE), (2, SIZE), (2, (2560, 1440)), (1, SIZE)] {
-            let reach = input.show(Source::numbered(number), size);
+        let displays = [1, 2].map(Source::numbered);
+        let [one, two] = displays;
+        for source in [one.clone(), two, elsewhere, one] {
+            input.show(source.clone());
+            let reach = input.reach();
             input.show_nothing();
-            assert_eq!(input.show(Source::numbered(number), size), reach);
-            assert!(!reaches.contains(&reach));
+            input.show(source);
+            assert_eq!(input.reach(), reach);
             reaches.push(reach);
         }
-        // No position belongs to two of them.
-        for (x, y) in [(0, 0), (0x3fff, 0x4000), (0x4000, 0x3fff), (0x7fff, 0x7fff)] {
+        let ends = [0, 0x3fff, 0x4000, 0x7fff];
+        for (x, y) in ends.into_iter().flat_map(|x| ends.map(|y| (x, y))) {
             let count = reaches.iter().filter(|reach| reach.has(x, y)).count();
             assert_eq!(count, 1, "{x},{y}");
+        }
+    }
+
+    /// The desktop can change before the capture finds out, and with it what is under
+    /// the pointer.
+    #[test]
+    fn nothing_is_pressed_on_a_display_that_is_not_where_it_was() {
+        let bigger = Bounds::new((100, 0), (400, 200));
+        for now in [None, Some(bigger)] {
+            let (mut desktop, lines, screen) = desktop_and_screen();
+            desktop.show(Some(first(Source::numbered(1)))).unwrap();
+            desktop.enter(&pointer_report(0, 0, 0b11)).unwrap();
+            assert_eq!(read(&lines), "display 100,0 +b0 +b1");
+
+            screen.lock().unwrap().place = now;
+            desktop.enter(&pointer_report(LAST, 0, 0b11)).unwrap();
+            desktop.enter(&pointer_report(LAST, 0, 0b110)).unwrap();
+            desktop.enter(&[WHEEL_REPORT, 1, 0]).unwrap();
+            assert_eq!(read(&lines), "-b0");
+
+            // It is back before the capture began anew. The middle button is still
+            // the press from before.
+            screen.lock().unwrap().place = Some(PLACE);
+            desktop.enter(&pointer_report(LAST, 0, 0b110)).unwrap();
+            assert_eq!(read(&lines), "299,0");
+        }
+    }
+
+    #[test]
+    fn nothing_is_pressed_or_scrolled_where_the_pointer_did_not_go() {
+        let (mut desktop, lines, screen) = desktop_and_screen();
+        desktop.show(Some(first(Source::numbered(1)))).unwrap();
+        // The pointer can be on another display since before the viewer came.
+        desktop.enter(&[WHEEL_REPORT, 1, 0]).unwrap();
+        screen.lock().unwrap().refuses_moves = true;
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        desktop.enter(&[WHEEL_REPORT, 1, 0]).unwrap();
+        assert_eq!(read(&lines), "display");
+
+        screen.lock().unwrap().refuses_moves = false;
+        desktop.enter(&pointer_report(0, 0, 0)).unwrap();
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        desktop.enter(&[WHEEL_REPORT, 1, 0]).unwrap();
+        assert_eq!(read(&lines), "100,0 100,0 +b0 up 1 right 0");
+    }
+
+    /// The display sleeps, is locked or goes away while the viewer drags something. The
+    /// report that ends the drag has a position of its own, where the pointer must not
+    /// go with the button down.
+    #[test]
+    fn a_drag_ends_when_the_picture_does() {
+        for is_gone in [false, true] {
+            let (mut desktop, lines, screen) = desktop_and_screen();
+            desktop.show(Some(first(Source::numbered(1)))).unwrap();
+            desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+            assert_eq!(read(&lines), "display 100,0 +b0");
+            if is_gone {
+                screen.lock().unwrap().place = None;
+            }
+            desktop.show(None).unwrap();
+            assert_eq!(read(&lines), "-b0");
+            desktop.enter(&pointer_report(LAST, 0, 1)).unwrap();
+            desktop.enter(&pointer_report(LAST, 0, 0)).unwrap();
+            let entered = read(&lines);
+            assert!(!entered.contains('b'), "{entered}");
         }
     }
 
     #[test]
     fn a_button_stays_down_on_its_own_display_alone() {
         let (mut desktop, lines) = desktop();
-        desktop.show(Some(all_of(Source::numbered(1)))).unwrap();
+        desktop.show(Some(first(Source::numbered(1)))).unwrap();
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         assert_eq!(read(&lines), "display 100,0 +b0");
         // Another capture of the same display
-        desktop.show(Some(all_of(Source::numbered(1)))).unwrap();
+        desktop.show(Some(first(Source::numbered(1)))).unwrap();
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         assert_eq!(read(&lines), "100,0");
 
-        desktop.show(Some(all_of(Source::numbered(2)))).unwrap();
+        desktop.show(Some(first(Source::numbered(2)))).unwrap();
         assert_eq!(read(&lines), "-b0 display");
         // It is still the press from before.
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
@@ -1007,37 +1120,22 @@ mod tests {
     }
 
     #[test]
-    fn without_a_picture_the_mouse_only_moves_and_lets_go() {
+    fn without_a_picture_the_mouse_only_moves() {
         let (mut desktop, lines) = desktop();
         // The viewer comes while the display sleeps, and wakes it with a click.
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 1, 0]).unwrap();
         assert_eq!(read(&lines), "0,0");
-        desktop.show(Some(all_of(Source::numbered(1)))).unwrap();
+        desktop.show(Some(first(Source::numbered(1)))).unwrap();
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         assert_eq!(read(&lines), "display 100,0");
 
-        // The display falls asleep while the right button is held.
-        desktop.enter(&pointer_report(0, 0, 0b10)).unwrap();
-        assert_eq!(read(&lines), "100,0 +b1");
+        // It falls asleep again.
         desktop.show(None).unwrap();
+        desktop.enter(&pointer_report(0, 0, 0)).unwrap();
         desktop.enter(&pointer_report(0, 0, 0b11)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 1, 0]).unwrap();
-        desktop.enter(&pointer_report(0, 0, 0b1)).unwrap();
-        assert_eq!(read(&lines), "100,0 100,0 -b1");
-    }
-
-    #[test]
-    fn a_button_stays_behind_when_its_display_is_gone() {
-        let (sender, lines) = mpsc::channel();
-        let mut desktop = desktop_on(sender.clone(), true);
-        desktop.show(Some(all_of(Source::numbered(1)))).unwrap();
-        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
-        assert_eq!(read(&lines), "display 100,0 +b0");
-        desktop.show(None).unwrap();
-        desktop.device = paper(sender, true);
-        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
-        assert_eq!(read(&lines), "-b0 0,0");
+        assert_eq!(read(&lines), "100,0 100,0");
     }
 
     #[test]
@@ -1051,7 +1149,7 @@ mod tests {
             input.enter(vec![KEYPRESS_REPORT, A, 1]);
             // It goes silent: the key goes up by itself, Shift does not.
             assert_eq!(wait_for(3, &lines), "+225 +4 -4");
-            input.show(Source::numbered(1), SIZE);
+            input.show(Source::numbered(1));
             input.enter(pointer_report(0, 0, 1));
             assert_eq!(wait_for(3, &lines), "display 100,0 +b0");
             drop(input);
@@ -1131,7 +1229,7 @@ mod tests {
             let (mut input, session) = Input::new(waker);
             input.enter(vec![KEYPRESS_REPORT, A, 1]);
             input.enter(vec![KEYPRESS_KEEP_ALIVE]);
-            input.show(Source::numbered(1), SIZE);
+            input.show(Source::numbered(1));
             pass(KEY_TIMEOUT, &input);
             if goes_on {
                 input.enter(vec![KEYPRESS_KEEP_ALIVE]);
@@ -1162,7 +1260,7 @@ mod tests {
             scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
             // Nothing is said about the mouse before a display is shown.
             input.enter(pointer_report(0, 0, 0));
-            input.show(Source::numbered(1), SIZE);
+            input.show(Source::numbered(1));
             let (keyboard, mouse) = (true, true);
             assert_eq!(next(&input), Control { keyboard, mouse });
             // The thread ends once the viewer is gone.
@@ -1187,7 +1285,7 @@ mod tests {
     #[test]
     fn a_key_goes_up_although_the_desktop_does_not_answer() {
         let (mut desktop, lines) = desktop_that_answers(false);
-        desktop.show(Some(all_of(Source::numbered(1)))).unwrap();
+        desktop.show(Some(first(Source::numbered(1)))).unwrap();
         desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
         let heard = Instant::now() - KEY_TIMEOUT;
         assert!(desktop.do_what_is_due(heard).unwrap() <= ANSWER_LOOK);

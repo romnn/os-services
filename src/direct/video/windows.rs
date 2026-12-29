@@ -5,7 +5,10 @@ use super::{
     encoder::{failed, Encoder, FRAME},
     Capture, Dark, Failure, Order, Picture, FPS,
 };
-use crate::direct::{input, screen};
+use crate::direct::{
+    input::{self, Bounds},
+    screen,
+};
 use crate::protocol::VideoCodec;
 use crate::video::{
     clock::now_us,
@@ -53,13 +56,24 @@ impl Source {
         }
     }
 
-    /// The tests only tell one display from another.
+    /// Where the mouse has to go for it.
+    pub fn bounds(&self) -> Option<Bounds> {
+        let (width, height) = self.size;
+        Some(Bounds::new(self.origin, (width as i32, height as i32)))
+    }
+
+    /// Whether the display is still there, and as it was.
+    pub fn is_there(&self) -> bool {
+        display_at(self.origin).is_some_and(|target| Self::of(&target) == *self)
+    }
+
     #[cfg(test)]
-    pub fn numbered(number: i32) -> Self {
+    pub fn placed(number: u32, Bounds { x, y }: Bounds) -> Self {
+        let length = |(first, last): (i32, i32)| (last - first + 1) as usize;
         Self {
             name: number.to_string(),
-            origin: (0, 0),
-            size: (1920, 1080),
+            origin: (x.0, y.0),
+            size: (length(x), length(y)),
         }
     }
 }
@@ -92,29 +106,34 @@ fn display() -> Result<Display, Failure> {
     super::choose(displays).ok_or(Failure::Dark(NONE))
 }
 
-/// Whether the display at the place of `target` still has its name and its
-/// rectangle.
+/// The display at this place of the desktop, or the primary one while none is there.
 /// Windows has these at hand, while to list the displays takes longer than a
 /// picture may.
-fn is_there(target: &Target) -> bool {
+fn display_at((x, y): (i32, i32)) -> Option<Target> {
     let mut found = MONITORINFOEXW::default();
     found.monitorInfo.cbSize = size_of_val(&found) as u32;
-    let (left, top) = target.origin;
     // SAFETY: `found` has the size that it says, and lives until the call returns.
     let asked = unsafe {
-        let monitor = MonitorFromPoint(POINT { x: left, y: top }, MONITOR_DEFAULTTOPRIMARY);
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY);
         GetMonitorInfoW(monitor, (&raw mut found).cast())
     };
-    let (width, height) = target.size;
-    let (right, bottom) = (left + width as i32, top + height as i32);
-    let place = RECT {
+    let RECT {
         left,
         top,
         right,
         bottom,
-    };
+    } = found.monitorInfo.rcMonitor;
     let name = found.szDevice.iter().copied().take_while(|&unit| unit != 0);
-    asked.as_bool() && found.monitorInfo.rcMonitor == place && name.eq(target.name.encode_utf16())
+    asked.as_bool().then(|| Target {
+        name: String::from_utf16_lossy(&name.collect::<Vec<_>>()),
+        origin: (left, top),
+        size: ((right - left) as usize, (bottom - top) as usize),
+    })
+}
+
+/// Whether the display is still there, and as it was.
+fn is_there(target: &Target) -> bool {
+    display_at(target.origin).as_ref() == Some(target)
 }
 
 /// The end of a capture whose display is another one now.

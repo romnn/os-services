@@ -6,6 +6,7 @@
 //! The mouse is absolute, so the desktop spreads its positions over all
 //! displays, as it does those of a KVM's mouse.
 
+use super::place::on_wayland;
 use crate::direct::{
     input::{self, key_map, Bounds, Device, Source},
     logind,
@@ -81,12 +82,13 @@ impl Uinput {
     }
 
     /// Enters these events, unless they would go to the desktop of another
-    /// user.
-    fn emit(&mut self, events: &[InputEvent]) -> io::Result<()> {
+    /// user. False then.
+    fn emit(&mut self, events: &[InputEvent]) -> io::Result<bool> {
         if logind::is_anothers() {
-            return Ok(());
+            return Ok(false);
         }
-        self.device.emit(events)
+        self.device.emit(events)?;
+        Ok(true)
     }
 
     /// Presses or releases a key or a button. A release always goes to the
@@ -94,7 +96,7 @@ impl Uinput {
     fn press(&mut self, key: KeyCode, down: bool) -> io::Result<()> {
         let event = KeyEvent::new(key, down.into()).into();
         if down {
-            self.emit(&[event])
+            self.emit(&[event]).map(drop)
         } else {
             self.device.emit(&[event])
         }
@@ -117,15 +119,7 @@ impl Device for Uinput {
     }
 
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
-        let reach = self.place.as_mut().and_then(Place::reach);
-        // GNOME has a barrier on the edge between two displays, beside its
-        // top bar. It holds a pointer that is right there.
-        let along =
-            |(first, last): (u16, u16)| (i32::from(first) + i32::from(first > 0), last.into());
-        Ok(reach.map(|reach| Bounds {
-            x: along(reach.x),
-            y: along(reach.y),
-        }))
+        Ok(self.place.as_mut().and_then(on_wayland))
     }
 
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
@@ -135,17 +129,16 @@ impl Device for Uinput {
         Ok(())
     }
 
-    fn point(&mut self, x: i32, y: i32) -> Result<(), Box<dyn Error>> {
+    fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
         let moved = |axis, to| -> InputEvent { AbsoluteAxisEvent::new(axis, to).into() };
-        self.emit(&[
+        Ok(self.emit(&[
             // The kernel drops a position that is the mouse's last one. But
             // the pointer can be elsewhere: another mouse moved it, or the
             // desktop did not know this one yet.
             moved(AbsoluteAxisCode::ABS_X, x ^ 1),
             moved(AbsoluteAxisCode::ABS_X, x),
             moved(AbsoluteAxisCode::ABS_Y, y),
-        ])?;
-        Ok(())
+        ])?)
     }
 
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
