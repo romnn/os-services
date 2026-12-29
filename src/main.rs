@@ -48,6 +48,14 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     #[cfg(target_os = "linux")]
+    if args == [direct::WATCH_INPUT] {
+        if let Err(error) = direct::watch_input() {
+            eprintln!("direct: could not watch the X11 keys and buttons: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
     if args
         .first()
         .is_some_and(|arg| arg.as_os_str() == video::kms::capture_test::FLAG)
@@ -71,6 +79,10 @@ fn main() {
     if action != Action::Run {
         std::process::exit(action.perform());
     }
+    run();
+}
+
+fn run() {
     // Task Scheduler does not start a failed program again. The process
     // that it starts keeps the service running, and the service is a child
     // process.

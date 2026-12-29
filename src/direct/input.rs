@@ -27,7 +27,7 @@ mod macos;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::Place;
+pub use linux::{watch_input, Place, WATCH_INPUT};
 #[cfg(target_os = "macos")]
 pub use macos::bounds;
 
