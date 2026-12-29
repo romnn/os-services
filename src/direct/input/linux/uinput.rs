@@ -6,13 +6,12 @@
 //! The mouse is absolute, so the desktop spreads its positions over all
 //! displays, as it does those of a KVM's mouse.
 
-use super::place::on_wayland;
 use crate::direct::{
     input::{self, key_map, whole_steps, Bounds, Device, Source, NOTCH},
     logind, Stage,
 };
 use crate::supervisor::linux::INPUT_ACCESS_FLAG;
-use crate::video::{display::Display, wayland};
+use crate::video::display::Display;
 use evdev::{
     uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AbsoluteAxisEvent, AttributeSet, BusType,
     InputEvent, InputId, KeyCode, KeyEvent, RelativeAxisCode, RelativeAxisEvent, UinputAbsSetup,
@@ -65,14 +64,14 @@ pub struct Uinput {
 }
 
 enum Place {
-    Wayland(wayland::Place),
+    Wayland(super::Place),
     SignIn(Source),
 }
 
 impl Place {
     fn bounds(&mut self) -> Option<Bounds> {
         match self {
-            Self::Wayland(place) => on_wayland(place),
+            Self::Wayland(place) => place.bounds(),
             Self::SignIn(source) => source.sign_in_bounds(),
         }
     }
@@ -83,6 +82,7 @@ impl Bounds {
         Self {
             x: (0, POINTER_RANGE),
             y: (0, POINTER_RANGE),
+            transposed: false,
             size: (display.width() as i32, display.height() as i32),
         }
     }
@@ -148,7 +148,7 @@ impl Device for Uinput {
     fn show(&mut self, source: &Source) -> Result<(), Box<dyn Error>> {
         self.place = match self.stage {
             Stage::Ordinary | Stage::SignedIn(_) => {
-                wayland::Place::follow(&source.name).map(Place::Wayland)
+                super::Place::follow(&source.name, source.plane.clone()).map(Place::Wayland)
             }
             Stage::SignIn(_) => Some(Place::SignIn(source.clone())),
         };

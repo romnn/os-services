@@ -661,8 +661,8 @@ int32_t kms_vaapi_dimensions(void *handle, int32_t *width, int32_t *height) {
   return 0;
 }
 
-int kms_vaapi_crtc(void *handle, uint32_t *id) {
-  return static_cast<KmsEncoder *>(handle)->capture.crtc(id);
+int kms_vaapi_crtc(void *handle, Crtc *out) {
+  return static_cast<KmsEncoder *>(handle)->capture.crtc(out);
 }
 
 // Retargets the running encoder to `kbs` at `framerate` and keeps its
@@ -760,13 +760,10 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
 int32_t kms_vaapi_snapshot(void *handle, uint8_t *out, size_t len,
                            int32_t pointer) {
   auto self = static_cast<KmsEncoder *>(handle);
-  const Drmtap *lib = self->capture.lib;
   drmtap_cursor_info cursor = {};
-  const bool read = pointer && lib->get_cursor(self->capture.ctx, &cursor) >= 0;
-  int32_t result =
-      self->capture.snapshot(out, len, read ? cursor : drmtap_cursor_info{});
-  lib->cursor_release(self->capture.ctx, &cursor);
-  return result;
+  if (pointer && self->hw_cursor.read(self->capture, cursor) < 0)
+    cursor = {};
+  return self->capture.snapshot(out, len, cursor);
 }
 
 // The encoder the pipeline opened: the VAAPI encoder it was given, or

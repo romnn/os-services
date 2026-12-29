@@ -146,6 +146,12 @@ struct KmsFrame {
 
 class KmsCursor;
 
+// The connector's fixed panel orientation and the property IDs needed to
+// follow the primary plane's rotation. The Rust side mirrors this in refresh.rs.
+struct Crtc {
+  uint32_t id, panel_orientation, primary, prop_crtc, prop_rotation;
+};
+
 // A capture of one display. The geometry and fourcc describe the pipeline
 // at open; the modifier describes the latest grab.
 struct KmsCapture {
@@ -153,9 +159,9 @@ struct KmsCapture {
 
   const Drmtap *lib = nullptr;
   drmtap_ctx *ctx = nullptr;
-  // The CRTC behind the connector the capture was opened for; 0 when
+  // The CRTC behind the selected connector. Its ID is zero when
   // libdrmtap chose the display.
-  uint32_t crtc_id = 0;
+  Crtc display = {};
   int width = 0;
   int height = 0;
   uint32_t fourcc = 0;
@@ -225,8 +231,8 @@ struct KmsCapture {
   // The next wait_for_frame waits `delay_us` for its slot.
   void set_slot(uint32_t delay_us, uint32_t window_us);
   // Borrows the file descriptor for the CRTC behind this capture.
-  int crtc(uint32_t *id) const {
-    *id = crtc_id;
+  int crtc(Crtc *out) const {
+    *out = display;
     return lib->drm_fd(ctx);
   }
   // The last grab carries another modifier than the pipeline was built
@@ -261,11 +267,11 @@ class KmsCursor {
   KmsCursor &operator=(const KmsCursor &) = delete;
   ~KmsCursor();
 
-  // Finds the cursor planes of an open `capture`, for the cursor of its CRTC
-  // (0: the first CRTC with a cursor). On a driver without atomic plane
-  // properties, every read goes through libdrmtap.
-  void open(const KmsCapture &capture);
-  // The cursor as the scanout shows it now. `out.pixels` points into this
+  // Finds the primary and cursor planes of an open capture. With no CRTC
+  // selected, the first visible cursor wins. On a driver without atomic
+  // plane properties, every cursor read goes through libdrmtap.
+  void open(KmsCapture &capture);
+  // The cursor in framebuffer coordinates. `out.pixels` points into this
   // object and stays valid until the next read; `out` is not for
   // drmtap_cursor_release.
   int read(const KmsCapture &capture, drmtap_cursor_info &out);
@@ -284,14 +290,14 @@ class KmsCursor {
  private:
   void run_watch();
   bool bound(uint64_t plane_crtc) const;
-  bool load_planes();
+  bool load_planes(Crtc &display);
   bool same_cursor();
   // False on a query failure. A successful read with fb == 0 means hidden.
   bool cursor_state(uint64_t &fb, int32_t &x, int32_t &y);
   // The framebuffer, CRTC and position of `plane`.
   bool plane_state(uint32_t plane, uint64_t &fb, uint64_t &plane_crtc,
                    int32_t &x, int32_t &y);
-  int fetch_image(const KmsCapture &capture);
+  int fetch_image(const KmsCapture &capture, uint32_t rotation);
 
   std::thread watcher;
   std::mutex watch_mutex;
@@ -308,8 +314,10 @@ class KmsCursor {
   // Every cursor plane of the device; the one last bound to the CRTC first.
   std::vector<uint32_t> planes;
   uint32_t prop_fb = 0, prop_crtc = 0, prop_x = 0, prop_y = 0;
-  // The framebuffer the kept image came from, and when; 0 when none is kept.
+  // The cursor image is cached in framebuffer order, but movement is
+  // detected in the original CRTC coordinates. A zero ID means no cache.
   uint64_t image_fb = 0;
+  uint32_t image_rotation = 0;
   std::chrono::steady_clock::time_point image_at;
   drmtap_cursor_info image = {};
   std::vector<uint32_t> pixels;
