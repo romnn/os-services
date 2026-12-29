@@ -166,10 +166,21 @@ struct Mistake {
 }
 
 fn parse<T: DeserializeOwned>(text: &str) -> Result<T, Mistake> {
-    toml::from_str(text).map_err(|error| Mistake {
-        line: line_at(text, error.span().map_or(0, |span| span.start)),
-        reason: error.message().to_owned(),
-    })
+    parse_with(text, |_| {})
+}
+
+/// Reads `text` and tells `ignored` of each key in it that `T` has not, such as
+/// one of a newer version.
+fn parse_with<T: DeserializeOwned>(
+    text: &str,
+    mut ignored: impl FnMut(String),
+) -> Result<T, Mistake> {
+    toml::Deserializer::parse(text)
+        .and_then(|text| serde_ignored::deserialize(text, |key| ignored(key.to_string())))
+        .map_err(|error| Mistake {
+            line: line_at(text, error.span().map_or(0, |span| span.start)),
+            reason: error.message().to_owned(),
+        })
 }
 
 /// The viewers of a table, each of which is there once.

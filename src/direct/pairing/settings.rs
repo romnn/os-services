@@ -31,18 +31,20 @@ pub struct Settings {
     pub audio: Audio,
     /// The viewers that the user lets in.
     pub viewers: Vec<Listed>,
+    /// The keys that this version does not know, such as those of a newer one.
+    unknown: Vec<String>,
 }
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub struct Audio {
     pub speakers: Option<String>,
     pub microphone: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 struct Text {
     allow_terminal: bool,
     allow_file_copy: bool,
@@ -63,12 +65,19 @@ impl Settings {
         Self::load(&path)
     }
 
-    /// Reports a mistake to the user and denies all permissions in that case.
+    /// Reports a mistake to the user and denies all permissions in that case. A
+    /// key that this version does not know changes nothing.
     pub fn load(path: &Path) -> Self {
-        Self::read(path).unwrap_or_else(|unreadable| {
+        let settings = Self::read(path).unwrap_or_else(|unreadable| {
             eprintln!("ipkvm-os-services: the settings do not count: {unreadable}");
             Self::default()
-        })
+        });
+        for key in &settings.unknown {
+            eprintln!(
+                "ipkvm-os-services: this version ignores the setting {key}, which it does not know"
+            );
+        }
+        settings
     }
 
     /// Where the user sets it. None for a user without a home folder.
@@ -107,6 +116,7 @@ impl Settings {
     }
 
     fn parse(text: &str) -> Result<Self, Mistake> {
+        let mut unknown = Vec::new();
         let Text {
             allow_terminal,
             allow_file_copy,
@@ -116,7 +126,7 @@ impl Settings {
             #[cfg(target_os = "linux")]
             audio,
             viewers,
-        } = super::parse(text)?;
+        } = super::parse_with(text, |key| unknown.push(key))?;
         Ok(Self {
             allow_terminal,
             allow_file_copy,
@@ -126,6 +136,7 @@ impl Settings {
             #[cfg(target_os = "linux")]
             audio,
             viewers: super::listed(text, viewers)?,
+            unknown,
         })
     }
 }
@@ -197,7 +208,6 @@ mod tests {
             ("allow-terminal = 1\n".to_owned(), 1),
             ("allow-sound = 'false'".to_owned(), 1),
             ("allow-microphone = 0".to_owned(), 1),
-            ("\nallow-terminals = true\n".to_owned(), 2),
             ("[viewers]\nlaptop = \"pair_short\"\n".to_owned(), 2),
             (format!("[viewers]\nlaptop = \"{private}\"\n"), 2),
             (twice, 4),
@@ -215,6 +225,18 @@ mod tests {
             unreadable.told,
             "The settings of OS Services on this computer have a mistake in line 4"
         );
+    }
+
+    /// A file for a newer version still lets its viewers in.
+    #[test]
+    fn a_key_of_a_newer_version_changes_nothing() {
+        let text = format!(
+            "allow-terminal = true\nholograms = true\n\n[smell]\nstrength = 3\n\n[viewers]\nlaptop = \"{KEY}\"\n"
+        );
+        let settings = Settings::parse(&text).unwrap();
+        assert!(settings.allow_terminal);
+        assert_eq!(settings.viewers[0].name.as_str(), "laptop");
+        assert_eq!(settings.unknown, ["holograms", "smell"]);
     }
 
     /// As `Set-Content -Encoding UTF8` of Windows PowerShell writes it.

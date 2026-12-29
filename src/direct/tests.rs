@@ -1665,7 +1665,7 @@ fn sound_and_the_microphone_need_separate_permission() {
             Direction::Inactive,
         ),
         (
-            "allow-sound = true\nallow-microphone = true\ntypo = 1",
+            "allow-sound = true\nallow-microphone = true\nallow-terminal = 1",
             Direction::Inactive,
         ),
     ] {
