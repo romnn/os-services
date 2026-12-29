@@ -172,14 +172,15 @@ time.sleep(.3)
 assert recording(test, "headless").count(-16384) > 4800
 unplug("speakers")
 wait_for(lambda: "speakers" not in nodes())
-assert "ipkvm.output" in nodes()
 finish(viewer)
-wait_for(lambda: "ipkvm.output" not in nodes())
+assert "ipkvm.output" in nodes()
 sp.run(["pw-cli", "create-node", "adapter", speakers], check=True)
 sp.run(["pw-cli", "create-node", "adapter", mic], check=True)
 wait_for(local)
+# The output stays chosen while its speakers are away.
 unplug("speakers")
-wait_for(lambda: "ipkvm.output" not in nodes())
+wait_for(lambda: "speakers" not in nodes())
+assert "ipkvm.output" in nodes()
 sp.run(["pw-cli", "create-node", "adapter", speakers], check=True)
 wait_for(local)
 assert nodes()["mic"] == "suspended"

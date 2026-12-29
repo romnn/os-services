@@ -73,10 +73,8 @@ the viewer. If the desktop switches away, select them again by hand.
 The viewer can confirm speaker takeover while the virtual output is selected.
 Run `sudo ipkvm-os-services --install-sound` again if the installed client
 predates those reports.
-The service never changes the selection. If neither the configured speakers
-nor a viewer can play sound, the output disappears so the desktop can use
-another device. It returns when either is available again. The virtual
-microphone works even on a computer without a physical microphone.
+The service never changes the selection. The devices stay while the configured
+speakers or microphone are unplugged, and use them again once they are back.
 Ordinary updates leave the module and saved names in place.
 
 With these devices a newer viewer takes over the output and microphone while it
