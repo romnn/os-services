@@ -116,6 +116,8 @@ pub struct Voice {
     waiting: Weak<Mutex<VecDeque<Packet>>>,
     /// Whether the viewer knows when the service ends the voice.
     can_end: bool,
+    #[cfg(target_os = "macos")]
+    lost_screen: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One packet of Opus. They come as the network has them: out of order, some
@@ -165,6 +167,8 @@ impl Microphone {
         let voice = self.waiting.as_ref().map(|waiting| Voice {
             waiting: Arc::downgrade(waiting),
             can_end: notify_ended,
+            #[cfg(target_os = "macos")]
+            lost_screen: Arc::default(),
         });
         let _ = self.requests.send(Request { call, voice });
     }
@@ -266,6 +270,9 @@ fn give(voice: &Voice, answer: impl FnOnce(Result<(), String>)) -> Result<(), St
     let mut deadline = None;
     let mut result = play(output, voice, &mut deadline);
     while let Err(error) = result {
+        // A change of user ends this voice even if the driver comes back.
+        #[cfg(target_os = "macos")]
+        voice.check_screen()?;
         let until = deadline.get_or_insert_with(|| {
             eprintln!("direct: the microphone is gone: {error}");
             Instant::now() + PATIENCE
@@ -317,6 +324,8 @@ fn play(
             if !voice.is_on() {
                 return Ok(());
             }
+            #[cfg(target_os = "macos")]
+            voice.check_screen()?;
             output.write(block)?;
         }
     }
