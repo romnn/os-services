@@ -252,14 +252,15 @@ pub struct VideoStatus {
     pub error_code: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum GuestOs {
     Windows = 1,
     MacOs = 2,
     Linux = 3,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct ClipboardCapabilities {
     pub read: bool,
     pub write: bool,

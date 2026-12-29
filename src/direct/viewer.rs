@@ -482,7 +482,7 @@ struct VideoInputState<'a> {
     guest_input: Option<Control>,
     /// Also signals support for consumer-key reports when the keyboard is available.
     guest_system: &'static str,
-    guest_clipboard: Option<GuestClipboard>,
+    guest_clipboard: Option<ClipboardCapabilities>,
     guest_file: GuestFile,
     guest_sound_allowed: bool,
     guest_microphone_allowed: bool,
@@ -495,12 +495,6 @@ struct VideoInputState<'a> {
     /// At the sign-in screen there is only the picture and the input.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     before_sign_in: bool,
-}
-
-#[derive(Serialize)]
-struct GuestClipboard {
-    read: bool,
-    write: bool,
 }
 
 #[derive(Serialize)]
@@ -1295,16 +1289,13 @@ impl<'a> Viewer<'a> {
         let (width, height) = picture.map(|picture| picture.size).unwrap_or_default();
         let shown = picture.and_then(|picture| picture.display.as_deref());
         let desktop = self.phase.desktop();
-        let clipboard = self.clipboard.map(|allowed| {
-            let ClipboardCapabilities { read, write, .. } = allowed;
-            GuestClipboard { read, write }
-        });
         let audio = desktop.map(|shared| &shared.workers.audio);
         let before_sign_in = self.threads.desktop.is_none();
-        let no_clipboard = before_sign_in.then_some(GuestClipboard {
-            read: false,
-            write: false,
-        });
+        let clipboard = if before_sign_in {
+            Some(crate::services::clipboard::unavailable())
+        } else {
+            self.clipboard
+        };
         VideoInputState {
             ready: picture.is_some() && self.control.is_some(),
             width,
@@ -1318,7 +1309,7 @@ impl<'a> Viewer<'a> {
                 Some(Control::NONE)
             },
             guest_system: std::env::consts::OS,
-            guest_clipboard: clipboard.or(no_clipboard),
+            guest_clipboard: clipboard,
             guest_file: GuestFile {
                 receive: desktop.is_some(),
                 send: desktop.is_some_and(|shared| shared.workers.copies.is_some()),

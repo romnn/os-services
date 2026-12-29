@@ -37,7 +37,6 @@ cc = "1.4"
 
 [dependencies]
 nusb = "0.2"
-arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
@@ -74,6 +73,8 @@ if-addrs = "0.16"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # How the service and a viewer know each other, with both roles.
 jetkvm-desktop-pairing = { git = "https://github.com/romnn/jetkvm-desktop-rs", rev = "0cf7b294a25d2d5d6ea731358066afae2fd93463" }
+# The clipboard with the marks of a secret, which the viewer reads the same way.
+jetkvm-desktop-clipboard = { git = "https://github.com/romnn/jetkvm-desktop-rs", rev = "2184a86061eab971ed9da5e1522e4123dae01678" }
 # The image of the pointer, for a viewer that draws it.
 base64 = "0.22"
 png = "0.18"
@@ -96,10 +97,6 @@ str0m = { git = "https://github.com/romnn/str0m", rev = "2f5da40f871716aac6a7d77
 # The sound that the computer plays, and the viewer's voice for programs.
 wasapi = "0.28"
 winapi = { version = "0.3", features = ["accctrl", "aclapi", "consoleapi", "d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgiformat", "dxgitype", "handleapi", "jobapi2", "libloaderapi", "memoryapi", "processenv", "processthreadsapi", "sddl", "securitybaseapi", "softpub", "synchapi", "timeapi", "unknwnbase", "winbase", "wincon", "wincrypt", "winerror", "wingdi", "wintrust", "winuser"] }
-
-# The clipboard, held open from the check for a secret until the text is read.
-# arboard uses the same crate, and closes the clipboard after each call.
-clipboard-win = "5"
 
 # The UI service reads the controls of the windows through UI Automation,
 # whose COM interfaces winapi does not declare. The direct connection uses the
@@ -172,8 +169,7 @@ security-framework = "3"
 # Which networks have a router.
 system-configuration = "0.8"
 objc2 = { version = "0.6.4", default-features = false, features = ["std"] }
-# How the user set the keyboard and the mouse, for a viewer's input, and the rate
-# of a display. arboard uses the same crates.
+# Keyboard and mouse settings for a viewer's input, and the display refresh rate.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSGraphics", "NSScreen"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDictionary", "NSString", "NSValue", "NSAppleEventDescriptor", "objc2-core-services"] }
 # Power requests go to loginwindow in the user's session.
@@ -187,8 +183,10 @@ objc2-core-audio = { version = "0.3.2", default-features = false, features = ["s
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 rtrb = "0.4.1"
 
-# The clipboard's concealed-content check lists the offered types, which
-# arboard does not expose. arboard uses the same crates.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+# The shared clipboard crate handles text. File lists use the native clipboard.
+arboard = { version = "3.7", default-features = false }
+
 [target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
 x11rb = { version = "0.13", features = ["damage", "dri3", "randr", "render", "screensaver", "shm", "sync", "xfixes", "xinput", "xtest"] }
 wl-clipboard-rs = "0.9"

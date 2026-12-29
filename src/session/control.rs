@@ -2,12 +2,12 @@
 //! KVM's records at USB speed, and the link through which the streaming
 //! thread serves them, with the shells and the clipboard it answers.
 
-use super::{worker::Worker, CONTROL_POLL};
+use super::{clipboard, worker::Worker, CONTROL_POLL};
 use crate::approval::Approval;
 use crate::protocol::{
     ControlRecord, NotApproved, ServiceReply, SessionSettings, UsbRx, VideoConfig,
 };
-use crate::services::{accessibility, clipboard, file_transfer, terminal, update};
+use crate::services::{accessibility, file_transfer, terminal, update};
 use crate::supervisor::update::Staged;
 use crate::video::display;
 use std::{
@@ -185,19 +185,13 @@ pub struct ControlLink<'a> {
     /// The same for the schedule flag.
     video_schedule: bool,
     deferred: VecDeque<ControlRecord>,
-    /// The KVM answers the clipboard registration with its setting.
-    clipboard_enabled: bool,
-    /// The KVM said at the session's start that it takes the
-    /// primary-selection flag in clipboard.capabilities.
-    clipboard_primary: bool,
+    pub(super) clipboard: clipboard::Clipboard,
     next_report: Instant,
     shutdown: &'a AtomicBool,
     /// The update package that completed; the session ends to install it.
     staged: update::StagedUpdate,
     /// The user's approval of this KVM; the session ends when it is gone.
     approval: Approval,
-    /// A clipboard that did not open at the session's start is probed again.
-    clipboard_retry: clipboard::Retry,
     /// The KVM allows the accessibility service.
     accessibility_enabled: bool,
     accessibility_withdrawals: accessibility::Withdrawals,
@@ -225,13 +219,11 @@ impl<'a> ControlLink<'a> {
             video_schedule: settings.video_schedule,
             capture_stop,
             deferred: VecDeque::new(),
-            clipboard_enabled: false,
-            clipboard_primary: settings.clipboard_primary,
+            clipboard: clipboard::Clipboard::default(),
             next_report: Instant::now(),
             shutdown,
             staged,
             approval,
-            clipboard_retry: clipboard::Retry::default(),
             accessibility_enabled: settings.accessibility_enabled,
             accessibility_withdrawals: accessibility::Withdrawals::default(),
         }
@@ -327,9 +319,6 @@ impl<'a> ControlLink<'a> {
             worker.reply(ServiceReply::SessionInfo { displays });
             self.next_report = Instant::now() + SESSION_INFO_INTERVAL;
         }
-        if self.clipboard_retry.due(Instant::now()) {
-            self.retry_clipboard(worker);
-        }
         // Shell output that collects for its interval ends the wait when
         // the interval does.
         if let Some(due) = self.terminals.output_due_in() {
@@ -347,32 +336,6 @@ impl<'a> ControlLink<'a> {
             worker.reply(ServiceReply::Terminal(reply));
         }
         Ok(())
-    }
-
-    /// Registers the clipboard at the session's start. A desktop that is
-    /// still starting may not open its clipboard yet, so a failed probe is
-    /// tried again later in the session instead of leaving it off.
-    pub fn register_clipboard(&mut self, worker: &Worker) {
-        let capabilities = clipboard::capabilities(self.clipboard_primary);
-        if !capabilities.read {
-            eprintln!("ipkvm-os-services: clipboard not available at session start; trying again");
-            self.clipboard_retry.failed(Instant::now());
-        }
-        worker.register(crate::protocol::Registration::Clipboard(capabilities));
-    }
-
-    /// One probe of the retry. When it finds read access, its own result
-    /// registers the clipboard again, so the retry never ends with a
-    /// clipboard that is registered without read access.
-    fn retry_clipboard(&mut self, worker: &Worker) {
-        let capabilities = clipboard::recheck(self.clipboard_primary);
-        if capabilities.read {
-            eprintln!("ipkvm-os-services: clipboard available now; registering it again");
-            self.clipboard_retry = clipboard::Retry::default();
-            worker.register(crate::protocol::Registration::Clipboard(capabilities));
-        } else if !self.clipboard_retry.failed(Instant::now()) {
-            eprintln!("ipkvm-os-services: clipboard still not available; stopped trying");
-        }
     }
 
     /// Registers the accessibility service for a KVM that allows it. Another KVM gets
@@ -396,7 +359,15 @@ impl<'a> ControlLink<'a> {
             ControlRecord::SessionConfig(settings) => {
                 self.apply_session_config(settings, worker, replies)
             }
-            ControlRecord::ClipboardConfig { enabled } => self.clipboard_enabled = enabled,
+            ControlRecord::ClipboardConfig { enabled } => self.clipboard.enable(enabled),
+            ControlRecord::ClipboardGet { request_id } => {
+                self.clipboard
+                    .request(request_id, clipboard::Operation::Get, worker)
+            }
+            ControlRecord::ClipboardSet { request_id, text } => {
+                self.clipboard
+                    .request(request_id, clipboard::Operation::Set(text), worker)
+            }
             record if record.is_terminal() => self.terminals.handle(record, replies),
             // A KVM that did not ask for snapshots does not know the answer.
             ControlRecord::VideoSnapshot(_) if !self.video_snapshot => {}
@@ -417,10 +388,7 @@ impl<'a> ControlLink<'a> {
                 self.deferred.clear();
                 self.deferred.push_back(record);
             }
-            record => match clipboard::answer(&record, self.clipboard_enabled) {
-                Some(reply) => worker.reply(ServiceReply::Clipboard(reply)),
-                None => self.deferred.push_back(record),
-            },
+            record => self.deferred.push_back(record),
         }
     }
 
@@ -622,6 +590,107 @@ mod tests {
             capture_stop,
         );
         (kvm, link)
+    }
+
+    #[test]
+    fn capture_keeps_running_while_the_clipboard_owner_renders_text() {
+        let (written, wire) = mpsc::channel();
+        let worker = Worker::spawn(Recorder {
+            written,
+            cancelled: Arc::default(),
+        });
+        let shutdown = AtomicBool::new(false);
+        let mut stop = CaptureStop::default();
+        let (kvm, mut link) = test_link("clipboard", &shutdown, &mut stop);
+        link.next_report = Instant::now() + SESSION_INFO_INTERVAL;
+        let (reading, release) = link.clipboard.hold_first_read(worker.replier());
+        let send = |record| kvm.send(Input::Record(Ok(record))).unwrap();
+        let copy = |request_id: u32| {
+            send(ControlRecord::ClipboardSet {
+                request_id,
+                text: request_id.to_string(),
+            })
+        };
+        let expect = |request_id, status| {
+            let reply = ServiceReply::Clipboard(ClipboardReply::Status { request_id, status });
+            assert_eq!(
+                wire.recv_timeout(Duration::from_secs(5)).unwrap(),
+                crate::protocol::codec::service_reply(&reply).unwrap()
+            );
+        };
+
+        copy(1);
+        send(ControlRecord::ClipboardConfig { enabled: true });
+        copy(2);
+        assert!(link.next(&worker, Duration::ZERO).unwrap().is_none());
+        expect(1, ClipboardStatus::Unsupported);
+        reading.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Each pass returns to capture while the read is held, even
+        // when the clipboard queue fills.
+        copy(3);
+        copy(4);
+        copy(5);
+        for _ in 0..3 {
+            send(ControlRecord::KeyframeRequest);
+            assert_eq!(
+                link.next(&worker, Duration::ZERO).unwrap(),
+                Some(ControlRecord::KeyframeRequest)
+            );
+        }
+        expect(5, ClipboardStatus::Failed);
+        release.send(()).unwrap();
+        expect(2, ClipboardStatus::Ok);
+        expect(3, ClipboardStatus::Ok);
+        expect(4, ClipboardStatus::Ok);
+    }
+
+    #[test]
+    fn turning_sharing_back_on_does_not_authorize_earlier_clipboard_requests() {
+        let (written, wire) = mpsc::channel();
+        let worker = Worker::spawn(Recorder {
+            written,
+            cancelled: Arc::default(),
+        });
+        let shutdown = AtomicBool::new(false);
+        let mut stop = CaptureStop::default();
+        let (kvm, mut link) = test_link("sharing", &shutdown, &mut stop);
+        link.next_report = Instant::now() + SESSION_INFO_INTERVAL;
+        let (reading, release) = link.clipboard.hold_first_read(worker.replier());
+        let send = |record| kvm.send(Input::Record(Ok(record))).unwrap();
+        send(ControlRecord::ClipboardConfig { enabled: true });
+        send(ControlRecord::ClipboardSet {
+            request_id: 1,
+            text: "new".into(),
+        });
+        link.serve(&worker).unwrap();
+        reading.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Both the write waiting for the old owner and the read queued
+        // behind it belong to the original grant.
+        send(ControlRecord::ClipboardGet { request_id: 2 });
+        send(ControlRecord::ClipboardConfig { enabled: false });
+        send(ControlRecord::ClipboardConfig { enabled: true });
+        link.serve(&worker).unwrap();
+        release.send(()).unwrap();
+        let status = ClipboardStatus::Failed;
+        for reply in [
+            ClipboardReply::Status {
+                request_id: 1,
+                status,
+            },
+            ClipboardReply::Content {
+                request_id: 2,
+                status,
+                truncated: false,
+                text: String::new(),
+            },
+        ] {
+            assert_eq!(
+                wire.recv_timeout(Duration::from_secs(5)).unwrap(),
+                crate::protocol::codec::service_reply(&ServiceReply::Clipboard(reply)).unwrap()
+            );
+        }
     }
 
     fn paused_config() -> VideoConfig {

@@ -94,7 +94,6 @@ fn build_macos_helpers() {
         "src/macos/event_loop.m",
         "src/macos/media_key.m",
         "src/macos/message.m",
-        "src/macos/pasteboard.m",
         "src/macos/pointer.m",
     ];
     cc::Build::new().files(sources).compile("macos_helpers");
