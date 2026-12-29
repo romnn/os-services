@@ -9,11 +9,18 @@ use str0m::{net::Transmit, PacerReason, Reason, Rtc};
 const MOST: usize = 64;
 const MOST_BYTES: usize = 65_507;
 
+/// Older kernels can ignore `UDP_SEGMENT` and send the whole burst as one
+/// datagram. Ask before sending any packets together.
+pub fn supported(udp: &UdpSocket) -> bool {
+    use nix::sys::socket::{getsockopt, sockopt::UdpGsoSegment};
+
+    getsockopt(udp, UdpGsoSegment).is_ok()
+}
+
 /// One viewer's packets, in the order str0m gave them out.
 #[derive(Default)]
 pub struct Burst {
     packets: Vec<Transmit>,
-    refused: bool,
 }
 
 impl Burst {
@@ -25,10 +32,6 @@ impl Burst {
     pub fn add(&mut self, packet: Transmit, udp: &UdpSocket) {
         if !self.takes(&packet) {
             self.send(udp);
-        }
-        if self.refused {
-            send_one(&packet, udp);
-            return;
         }
         let size = packet.contents.len();
         self.packets.push(packet);
@@ -50,25 +53,14 @@ impl Burst {
     }
 
     pub fn send(&mut self, udp: &UdpSocket) {
-        if self.packets.len() > 1 {
-            if send_together(&self.packets, udp).is_ok() {
-                self.packets.clear();
-                return;
-            }
-            // This path cannot send a burst. Send this one and all that
-            // follow on the connection one packet at a time.
-            self.refused = true;
+        if self.packets.len() > 1 && send_together(&self.packets, udp).is_ok() {
+            self.packets.clear();
+            return;
         }
         for packet in self.packets.drain(..) {
-            send_one(&packet, udp);
+            super::send_one(&packet, udp);
         }
     }
-}
-
-fn send_one(packet: &Transmit, udp: &UdpSocket) {
-    // A packet the system does not take is lost like one the network drops,
-    // and is asked for again.
-    let _ = udp.send_to(&packet.contents, packet.destination);
 }
 
 /// Sends packets that `Burst::takes` allows, all of them or none.
@@ -156,6 +148,7 @@ mod tests {
     #[test]
     fn a_picture_leaves_in_one_call() {
         let (udp, viewer) = sockets();
+        assert!(supported(&udp));
         setsockopt(&viewer, UdpGroSegment, &true).unwrap();
         let mut burst = Burst::default();
         let mut sizes = [1_166; 54];
@@ -181,8 +174,9 @@ mod tests {
     }
 
     #[test]
-    fn after_a_refusal_packets_leave_one_by_one() {
+    fn only_the_refused_burst_leaves_one_packet_at_a_time() {
         let (udp, viewer) = sockets();
+        setsockopt(&viewer, UdpGroSegment, &true).unwrap();
         let mut burst = Burst::default();
         let sent = packets(&[1_166, 1_166, 1_166, 700]);
 
@@ -194,12 +188,9 @@ mod tests {
             assert_eq!(&read(&viewer), packet);
         }
 
-        // Even when the system would take them together again, each packet
-        // leaves at once, without waiting for the end of the burst.
         skip_checksums(&udp, 0);
-        for packet in sent {
-            add(&mut burst, &udp, &viewer, std::slice::from_ref(&packet));
-            assert_eq!(read(&viewer), packet);
-        }
+        add(&mut burst, &udp, &viewer, &sent);
+        burst.send(&udp);
+        assert_eq!(read(&viewer), sent.concat());
     }
 }

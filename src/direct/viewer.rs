@@ -477,13 +477,10 @@ impl<'a> Viewer<'a> {
                     self.rtc.handle_input(str0m::Input::Timeout(now))?;
                 }
                 #[cfg(target_os = "linux")]
-                str0m::Output::Transmit(packet) => self.burst.add(packet, &self.door.udp),
-                #[cfg(not(target_os = "linux"))]
-                str0m::Output::Transmit(packet) => {
-                    // A packet the system does not take is lost like one the
-                    // network drops, and is asked for again.
-                    let _ = self.door.udp.send_to(&packet.contents, packet.destination);
+                str0m::Output::Transmit(packet) if self.door.udp_segment => {
+                    self.burst.add(packet, &self.door.udp);
                 }
+                str0m::Output::Transmit(packet) => super::send_one(&packet, &self.door.udp),
                 str0m::Output::Event(event) => {
                     // What it starts can take a while.
                     #[cfg(target_os = "linux")]
