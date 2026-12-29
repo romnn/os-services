@@ -15,10 +15,10 @@
 //	mac asleep              whether the display is asleep
 //	mac unplug              takes all displays away until its standard input ends, or
 //	                        says that this Mac is unable to
+//	mac running uid         whether any program has started this device
 //	mac listen uid file     records from a microphone until its input ends, 16 bits on
-//	                        one channel at 48 kHz. The file has for each part when
-//	                        its last sample was recorded, in seconds since 1970, and
-//	                        the samples in Base64
+//	                        one channel at 48 kHz. The file has the start time and,
+//	                        for each part, its end time and samples in Base64.
 import AppKit
 import AVFoundation
 import CoreAudio
@@ -325,12 +325,17 @@ func ask<Value>(
     return value
 }
 
-// listen records from the first channel of the microphone with this UID.
-func listen(_ uid: String, _ path: String) throws {
+func microphone(_ uid: String) throws -> AudioObjectID {
     let system = AudioObjectID(kAudioObjectSystemObject)
     let device = try ask(
         system, kAudioHardwarePropertyTranslateUIDToDevice, AudioObjectID(kAudioObjectUnknown), about: uid)
     guard device != kAudioObjectUnknown else { throw Failure(text: "no microphone: \(uid)") }
+    return device
+}
+
+// listen records from the first channel of the microphone with this UID.
+func listen(_ uid: String, _ path: String) throws {
+    let device = try microphone(uid)
     let rate = try ask(device, kAudioDevicePropertyNominalSampleRate, Float64(0))
     guard rate == 48000 else { throw Failure(text: "the microphone runs at \(rate) Hz") }
 
@@ -346,17 +351,20 @@ func listen(_ uid: String, _ path: String) throws {
             Int16(max(-1, min(1, data[$0])) * 32767)
         }
         let now = Date().timeIntervalSince1970
-        let age = AudioConvertHostTimeToNanos(mach_absolute_time() - time.pointee.mHostTime)
-        let end = now - Double(age) / 1e9 + Double(samples.count) / rate
+        let hostNow = Double(AudioConvertHostTimeToNanos(mach_absolute_time()))
+        let hostStart = Double(AudioConvertHostTimeToNanos(time.pointee.mHostTime))
+        let end = now + (hostStart - hostNow) / 1e9 + Double(samples.count) / rate
         parts.append([end, samples.withUnsafeBytes { Data($0) }.base64EncodedString()])
         if parts.count == 1 { say("records") }
     }
+    let started = Date().timeIntervalSince1970
     guard made == 0, AudioDeviceStart(device, procedure) == 0 else { throw Failure(text: "nothing records") }
     // Until nobody has anything more to say.
     while readLine() != nil {}
     AudioDeviceStop(device, procedure)
     try queue.sync {
-        try JSONSerialization.data(withJSONObject: parts).write(to: URL(fileURLWithPath: path))
+        let recording: [String: Any] = ["started": started, "parts": parts]
+        try JSONSerialization.data(withJSONObject: recording).write(to: URL(fileURLWithPath: path))
     }
 }
 
@@ -374,8 +382,11 @@ do {
     case "asleep": say("\(CGDisplayIsAsleep(CGMainDisplayID()) != 0)")
     case "unplug": try unplug()
     case "windows" where arguments.count == 3: windows(of: arguments[2])
+    case "running" where arguments.count == 3:
+        let running = try ask(microphone(arguments[2]), kAudioDevicePropertyDeviceIsRunningSomewhere, UInt32(0))
+        say(running == 0 ? "idle" : "running")
     case "listen" where arguments.count == 4: try listen(arguments[2], arguments[3])
-    default: throw Failure(text: "usage: mac facts | window | pointer | pictures file place png | shape png | lock | asleep | unplug | windows pid | listen uid file")
+    default: throw Failure(text: "usage: mac facts | window | pointer | pictures file place png | shape png | lock | asleep | unplug | windows pid | running uid | listen uid file")
     }
 } catch let unable as Unable {
     say("unable: \(unable.text)")

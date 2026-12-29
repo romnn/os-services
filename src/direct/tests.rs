@@ -162,6 +162,26 @@ struct Unheard {
     displays: mpsc::Receiver<displays::Session>,
 }
 
+fn audio(
+    settings: &Settings,
+    sounds: mpsc::Sender<sound::Session>,
+    microphones: mpsc::Sender<microphone::Session>,
+) -> Audio {
+    Audio::new(
+        settings,
+        || {
+            Some(Sounds {
+                sessions: sounds,
+                is_available: || true,
+            })
+        },
+        || Microphones {
+            sessions: microphones,
+            missing: || Some("Install the driver"),
+        },
+    )
+}
+
 /// Serves those who arrive until the end, with the look at the lists as the only
 /// thread behind it.
 fn serve_arrivals<'scope>(
@@ -191,19 +211,7 @@ fn serve_arrivals<'scope>(
         copies: None,
         files,
         displays,
-        audio: Audio::new(
-            &settings,
-            || {
-                Some(Sounds {
-                    sessions: sounds,
-                    is_available: || true,
-                })
-            },
-            || Microphones {
-                sessions: microphones,
-                missing: || Some("Install the driver"),
-            },
-        ),
+        audio: audio(&settings, sounds, microphones),
         pointers: Some(pointers),
         terminal: settings.allow_terminal,
     };
@@ -215,7 +223,16 @@ fn serve_arrivals<'scope>(
         waker: waker.clone(),
     };
     scope.spawn(move || watch::run(taken, &house.store, waker));
-    scope.spawn(move || serve_viewers(&mut poll, &arrivals, &threads, shutdown));
+    scope.spawn(move || {
+        serve_viewers(
+            &mut poll,
+            &arrivals,
+            &threads,
+            shutdown,
+            #[cfg(target_os = "macos")]
+            None,
+        )
+    });
     Unheard {
         waker: waker.clone(),
         #[cfg(target_os = "linux")]

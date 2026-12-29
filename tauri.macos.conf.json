@@ -5,6 +5,7 @@
       "packaging/icons/icon-macos@2x.png"
     ],
     "macOS": {
+      "entitlements": "packaging/macos/entitlements.plist",
       "infoPlist": "packaging/macos/Info.plist",
       "minimumSystemVersion": "12.3"
     }

@@ -182,7 +182,8 @@ objc2-core-services = { version = "0.3.2", default-features = false, features = 
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 # The viewer's voice for programs, and its way to the thread of the sound system,
 # which must never wait.
-objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "AudioHardware", "objc2-core-audio-types"] }
+block2 = "0.6"
+objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "AudioHardware", "block2", "dispatch2", "objc2", "objc2-core-audio-types"] }
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 rtrb = "0.4.1"
 

@@ -30,7 +30,7 @@ use macos as platform;
 use windows as platform;
 
 #[cfg(target_os = "macos")]
-pub use macos::driver;
+pub use macos::{driver, local::Local, RoomExclusion};
 use mio::Waker;
 use platform::Output;
 use serde_json::Value;

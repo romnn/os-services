@@ -243,6 +243,8 @@ pub struct Viewer<'a> {
     /// Stopping either stream in the menu bar ends sharing for this viewer.
     #[cfg(target_os = "macos")]
     refusal: Arc<crate::macos::screen_capture::Refusal>,
+    #[cfg(target_os = "macos")]
+    room_exclusion: Option<super::microphone::RoomExclusion>,
     /// The track for the video, if the viewer wants any.
     track: Option<Mid>,
     /// The track for the sound, if the viewer wants any.
@@ -539,9 +541,13 @@ impl<'a> Viewer<'a> {
         let mut viewer = Self::new(connection, seat, door, threads);
         // The one before is watched until this one has the place. Somebody can have
         // removed this one since its offer was checked, which the first look finds.
-        let accepted = viewer
-            .accept(offer)
-            .and_then(|()| Ok(threads.seats.send(watched)?));
+        let accepted = viewer.accept(offer).and_then(|()| {
+            #[cfg(target_os = "macos")]
+            {
+                viewer.room_exclusion = Some(super::microphone::RoomExclusion::enter()?);
+            }
+            Ok(threads.seats.send(watched)?)
+        });
         if let Err(error) = accepted {
             viewer.connection.refuse(&*error);
             return None;
@@ -566,6 +572,8 @@ impl<'a> Viewer<'a> {
             phase: Phase::Setup { until: now + SETUP },
             #[cfg(target_os = "macos")]
             refusal: Arc::default(),
+            #[cfg(target_os = "macos")]
+            room_exclusion: None,
             track: None,
             sound_track: None,
             audio: AudioRoute::Legacy(AudioSession::default()),
