@@ -1,0 +1,14 @@
+{
+  "name": "libaspl",
+  "version": "3.1.2",
+  "description": "C++17 library for creating macOS Audio Server plugins",
+  "homepage": "https://github.com/gavv/libASPL",
+  "license": "MIT",
+  "supports": "osx",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

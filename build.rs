@@ -1,10 +1,17 @@
-use std::path::{Path, PathBuf};
-use std::{env, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 #[path = "xtask/src/vcpkg_layout.rs"]
 mod vcpkg_layout;
 
+const DRIVER: &str = "jetkvm-desktop.driver";
+
 fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let archive = out.join(format!("{DRIVER}.tar"));
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     // Clippy links nothing, so it can check the code for another system without
     // that system's headers and its FFmpeg.
@@ -12,6 +19,10 @@ fn main() {
         .is_some_and(|wrapper| Path::new(&wrapper).ends_with("clippy-driver"));
     if clippy && target_os != env::consts::OS {
         println!("cargo:rerun-if-env-changed=RUSTC_WORKSPACE_WRAPPER");
+        if target_os == "macos" {
+            // include_bytes! still needs a file when Clippy skips the native driver.
+            fs::write(archive, []).expect("the driver archive for Clippy");
+        }
         return;
     }
     require_nasm();
@@ -43,6 +54,7 @@ fn main() {
         for source in sources.iter().chain(&captures) {
             println!("cargo:rerun-if-changed={source}");
         }
+        build_microphone_driver(&out, &archive);
     }
     if target_os == "windows" {
         // The manifest declares per-monitor DPI awareness. Without it Windows
@@ -100,6 +112,55 @@ fn build_ffmpeg_users(target_os: &str) {
     }
     for library in system {
         println!("cargo:rustc-link-lib={library}");
+    }
+}
+
+/// Builds the driver of the microphone, a plug-in of macOS, and packs it into an
+/// archive that the program has in itself.
+fn build_microphone_driver(out: &Path, archive: &Path) {
+    let sources = Path::new("src/direct/microphone/macos");
+    println!("cargo:rerun-if-changed={}", sources.display());
+    let contents = out.join(DRIVER).join("Contents");
+    fs::create_dir_all(contents.join("MacOS")).expect("the folder of the driver");
+    fs::copy(sources.join("Info.plist"), contents.join("Info.plist")).expect("its Info.plist");
+
+    let installed = vcpkg_installed("macos");
+    let library = installed.join("lib").join("libASPL.a");
+    println!("cargo:rerun-if-changed={}", library.display());
+    let mut compiler = cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .include(installed.join("include"))
+        .get_compiler()
+        .to_command();
+    run(compiler
+        .arg("-bundle")
+        .arg(sources.join("driver.cpp"))
+        .arg(library)
+        .args(["-framework", "CoreFoundation", "-o"])
+        .arg(contents.join("MacOS").join("jetkvm-desktop")));
+    // Apple silicon runs nothing without a signature. This one names nobody, which
+    // is enough for the driver on GitHub's Macs. A type check on another system has
+    // no codesign.
+    if cfg!(target_os = "macos") {
+        run(Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(out.join(DRIVER)));
+    }
+    run(Command::new("tar")
+        // Without the attributes of the files, which would become files.
+        .env("COPYFILE_DISABLE", "1")
+        .arg("-cf")
+        .arg(archive)
+        .arg("-C")
+        .arg(out)
+        .arg(DRIVER));
+}
+
+fn run(command: &mut Command) {
+    let status = command.status();
+    if !status.as_ref().is_ok_and(|status| status.success()) {
+        panic!("{command:?}: {status:?}");
     }
 }
 

@@ -15,7 +15,13 @@
 //	mac asleep              whether the display is asleep
 //	mac unplug              takes all displays away until its standard input ends, or
 //	                        says that this Mac is unable to
+//	mac listen uid file     records from a microphone until its input ends, 16 bits on
+//	                        one channel at 48 kHz. The file has for each part when
+//	                        its last sample was recorded, in seconds since 1970, and
+//	                        the samples in Base64
 import AppKit
+import AVFoundation
+import CoreAudio
 import VideoToolbox
 
 struct Failure: Error { let text: String }
@@ -40,6 +46,7 @@ func facts() throws {
         "refresh rate": String(Int(isFixed ? mode.refreshRate.rounded() : 0)),
         "record the screen": CGPreflightScreenCaptureAccess(),
         "use the keyboard and the mouse": CGPreflightPostEventAccess(),
+        "use a microphone": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
     ]
     say(String(decoding: try JSONSerialization.data(withJSONObject: facts), as: UTF8.self))
 }
@@ -282,6 +289,61 @@ func windows(of process: String) {
     say("\(shown.filter { "\($0[kCGWindowOwnerPID as String] ?? "")" == process }.count)")
 }
 
+// ask gets a property of a sound object, in the place of a value.
+func ask<Value>(
+    _ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ value: Value, about name: String? = nil
+) throws -> Value {
+    var address = AudioObjectPropertyAddress(
+        mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var value = value
+    var size = UInt32(MemoryLayout<Value>.size)
+    let status: OSStatus
+    if let name {
+        var qualifier = name as CFString
+        let length = UInt32(MemoryLayout<CFString>.size)
+        status = AudioObjectGetPropertyData(object, &address, length, &qualifier, &size, &value)
+    } else {
+        status = AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value)
+    }
+    guard status == 0 else { throw Failure(text: "the sound system does not say \(selector): \(status)") }
+    return value
+}
+
+// listen records from the first channel of the microphone with this UID.
+func listen(_ uid: String, _ path: String) throws {
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    let device = try ask(
+        system, kAudioHardwarePropertyTranslateUIDToDevice, AudioObjectID(kAudioObjectUnknown), about: uid)
+    guard device != kAudioObjectUnknown else { throw Failure(text: "no microphone: \(uid)") }
+    let rate = try ask(device, kAudioDevicePropertyNominalSampleRate, Float64(0))
+    guard rate == 48000 else { throw Failure(text: "the microphone runs at \(rate) Hz") }
+
+    // When the last sample of each part was recorded, and the part.
+    var parts: [[Any]] = []
+    var procedure: AudioDeviceIOProcID?
+    let queue = DispatchQueue(label: "listen")
+    let made = AudioDeviceCreateIOProcIDWithBlock(&procedure, device, queue) { _, input, time, _, _ in
+        let buffer = input.pointee.mBuffers
+        guard let data = buffer.mData?.assumingMemoryBound(to: Float32.self) else { return }
+        let count = Int(buffer.mDataByteSize) / MemoryLayout<Float32>.size
+        let samples = stride(from: 0, to: count, by: Int(buffer.mNumberChannels)).map {
+            Int16(max(-1, min(1, data[$0])) * 32767)
+        }
+        let now = Date().timeIntervalSince1970
+        let age = AudioConvertHostTimeToNanos(mach_absolute_time() - time.pointee.mHostTime)
+        let end = now - Double(age) / 1e9 + Double(samples.count) / rate
+        parts.append([end, samples.withUnsafeBytes { Data($0) }.base64EncodedString()])
+        if parts.count == 1 { say("records") }
+    }
+    guard made == 0, AudioDeviceStart(device, procedure) == 0 else { throw Failure(text: "nothing records") }
+    // Until nobody has anything more to say.
+    while readLine() != nil {}
+    AudioDeviceStop(device, procedure)
+    try queue.sync {
+        try JSONSerialization.data(withJSONObject: parts).write(to: URL(fileURLWithPath: path))
+    }
+}
+
 let arguments = CommandLine.arguments
 do {
     switch arguments.dropFirst().first {
@@ -296,7 +358,8 @@ do {
     case "asleep": say("\(CGDisplayIsAsleep(CGMainDisplayID()) != 0)")
     case "unplug": try unplug()
     case "windows" where arguments.count == 3: windows(of: arguments[2])
-    default: throw Failure(text: "usage: mac facts | window | pointer | pictures file place png | shape png | lock | asleep | unplug | windows pid")
+    case "listen" where arguments.count == 4: try listen(arguments[2], arguments[3])
+    default: throw Failure(text: "usage: mac facts | window | pointer | pictures file place png | shape png | lock | asleep | unplug | windows pid | listen uid file")
     }
 } catch let unable as Unable {
     say("unable: \(unable.text)")

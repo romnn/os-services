@@ -8,7 +8,7 @@
 //! comes. Neither says how much of the voice it still has, so it gets exactly
 //! as much of it as time has passed.
 
-use super::{BLOCK, RATE};
+use super::{Voice, BLOCK, RATE};
 use crate::direct::pulse::{Call, Connection, Module, PATIENCE};
 use pulseaudio::protocol::{
     ChannelMap, ChannelVolume, Command, CreateRecordStreamReply, LookupReply, ProtocolError,
@@ -61,22 +61,20 @@ enum State {
 }
 
 impl Tunnel {
-    /// Adds the microphone to the sound server, unless it is not `wanted` any
-    /// more meanwhile.
-    pub fn open(wanted: impl Fn() -> bool) -> Result<Self, Box<dyn Error>> {
-        let still_wanted = || wanted().then_some(()).ok_or("the viewer turned it off");
+    /// Adds the microphone to the sound server while the viewer still wants it.
+    pub fn open(voice: &Voice) -> Result<Self, Box<dyn Error>> {
         let mut control = Connection::open()?;
         let is_pipewire = control.is_pipewire()?;
 
-        still_wanted()?;
+        voice.still_wanted()?;
         let socket = control.load_module(c"module-tunnel-source", |address| {
             arguments(address, is_pipewire)
         })?;
         let deadline = Instant::now() + 2 * PATIENCE;
-        still_wanted()?;
+        voice.still_wanted()?;
         let mut tunnel = Self::new(Module::start(socket)?)?;
         while tunnel.state == State::Connected {
-            still_wanted()?;
+            voice.still_wanted()?;
             if Instant::now() > deadline {
                 return Err("the sound server takes too long".into());
             }
@@ -391,6 +389,19 @@ pub mod tests {
         pub fn pause(&mut self, cork: bool) {
             self.tell(&corked(cork));
             while self.next_block().unwrap().is_some() {}
+        }
+
+        /// Queue one tick of pause requests before playback starts. Once the
+        /// server has read the replies, the next tick sees the disconnect.
+        pub fn pause_for_one_tick(mut self) -> impl FnOnce() {
+            for _ in 0..REQUESTS_AT_ONCE {
+                self.tell(&corked(true));
+            }
+            move || {
+                for _ in 0..REQUESTS_AT_ONCE {
+                    assert!(self.next_block().unwrap().is_none());
+                }
+            }
         }
 
         /// Waits for the next block of the voice. None if an answer comes first.

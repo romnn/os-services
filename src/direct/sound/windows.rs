@@ -6,20 +6,18 @@
 //! that: after a crash or a power cut the computer would stay silent.
 
 use super::{CHANNELS, RATE};
-use crate::direct::screen;
+use crate::direct::{
+    com::{Com, DefaultOutput},
+    screen,
+};
 use std::{
     collections::VecDeque,
     error::Error,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
     time::{Duration, Instant},
 };
 use wasapi::{
-    deinitialize, initialize_mta, AudioCaptureClient, AudioClient, Device, DeviceEnumerator,
-    DeviceEventCallbacks, DeviceEventRegistration, Direction, Handle, Role, SampleType, StreamMode,
-    WasapiError, WaveFormat,
+    AudioCaptureClient, AudioClient, Device, DeviceEnumerator, Direction, Handle, Role, SampleType,
+    StreamMode, WasapiError, WaveFormat,
 };
 
 /// The longest that a read waits for sound, in milliseconds. Windows sends none
@@ -38,23 +36,6 @@ pub fn is_available() -> bool {
             .and_then(|all| default(&all))
             .is_ok()
     })
-}
-
-/// COM on this thread, until the value drops. What came from COM has to go first.
-struct Com;
-
-impl Com {
-    fn start() -> Result<Self, WasapiError> {
-        initialize_mta().ok()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        // SAFETY: this ends what `start` began on this thread.
-        unsafe { deinitialize() };
-    }
 }
 
 fn default(all: &DeviceEnumerator) -> Result<Device, WasapiError> {
@@ -78,9 +59,7 @@ pub struct Capture {
     sound: AudioCaptureClient,
     /// Tells that there is sound to read.
     ready: Handle,
-    /// Whether another output became the default.
-    changed: Arc<AtomicBool>,
-    _changes: DeviceEventRegistration,
+    default: DefaultOutput,
     next_look: Instant,
     bytes: VecDeque<u8>,
     /// The last field, since the fields drop in their order.
@@ -93,19 +72,7 @@ impl Capture {
         // The first of these, since the last one drops first.
         let com = Com::start()?;
         let all = DeviceEnumerator::new()?;
-        // Comes before the output is looked up, or a change in between is missed.
-        let changed = Arc::new(AtomicBool::new(false));
-        let mut callbacks = DeviceEventCallbacks::new();
-        callbacks.set_default_device_callback({
-            let changed = changed.clone();
-            move |direction, role, _| {
-                if (direction, role) == (Direction::Render, Role::Console) {
-                    changed.store(true, Ordering::Relaxed);
-                }
-            }
-        });
-        let changes = all.register_notification_callback(callbacks)?;
-
+        let watch = DefaultOutput::watch(&all, &[Role::Console])?;
         let device = default(&all)?;
         let mut client = device.get_iaudioclient()?;
         let format = WaveFormat::new(32, 32, SampleType::Float, RATE as usize, CHANNELS, None);
@@ -124,8 +91,7 @@ impl Capture {
             client,
             sound,
             ready,
-            changed,
-            _changes: changes,
+            default: watch,
             next_look: Instant::now() + LOOK,
             bytes: VecDeque::new(),
             _com: com,
@@ -141,7 +107,7 @@ impl Capture {
     /// for a while, as while nothing plays.
     pub fn read(&mut self, samples: &mut Vec<f32>) -> Result<bool, Box<dyn Error>> {
         let ready = self.ready.wait_for_event(PATIENCE_MS);
-        if self.changed.load(Ordering::Relaxed) {
+        if self.default.has_changed() {
             return Err("another output is the default".into());
         }
         if self.next_look <= Instant::now() {

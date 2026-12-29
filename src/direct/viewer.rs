@@ -9,7 +9,7 @@ use super::{
     files::{self, Files},
     input::{self, Control, Input},
     load::Load,
-    microphone::{self, Answer, Microphone, Microphones},
+    microphone::{self, Microphone, Microphones, News},
     newcomer::{Arrival, Caller, Connection},
     pairing::watch::Seat,
     pointer::{self, Pointer},
@@ -101,8 +101,9 @@ const NO_VIDEO: &str = "the viewer takes no more video";
 /// The JSON-RPC errors that a KVM gives too.
 const METHOD_NOT_FOUND: (i32, &str) = (-32601, "Method not found");
 pub(super) const INVALID_PARAMS: (i32, &str) = (-32602, "Invalid params");
-const NO_MICROPHONE: (i32, &str) = (-32000, "The sound server adds no microphone");
 const NO_LOAD: (i32, &str) = (-32000, "The load of the processor cannot be watched");
+/// Its message says what someone has to do.
+const NO_MICROPHONE: i32 = -32000;
 
 /// The ways to the other threads, each of which serves one viewer after
 /// another.
@@ -127,8 +128,7 @@ pub struct Desktop {
     pub displays: Option<mpsc::Sender<displays::Session>>,
     /// None on a system whose sound the service cannot capture.
     pub sounds: Option<Sounds>,
-    /// None on a system where the service cannot add a microphone.
-    pub microphones: Option<Microphones>,
+    pub microphones: Microphones,
     /// None on a system whose pictures always have the pointer.
     pub pointers: Option<mpsc::Sender<pointer::Session>>,
     /// Whether a viewer can open a shell.
@@ -231,17 +231,16 @@ struct Shared<'a> {
     shells: Shells,
     /// None while the viewer has no track for it that takes Opus.
     sound: Option<(Pt, Sound)>,
-    /// None where the service cannot add a microphone.
+    /// None once the thread that serves it is gone.
     microphone: Option<Microphone>,
 }
 
 impl Shared<'_> {
     fn microphone_state(&self) -> Result<Value, (i32, &'static str)> {
-        let microphones = self.workers.microphones.as_ref();
-        if self.microphone.is_some() && microphones.is_some_and(|all| (all.is_available)()) {
-            Ok(json!({"enabled": true}))
-        } else {
-            Err(METHOD_NOT_FOUND)
+        self.microphone.as_ref().ok_or(METHOD_NOT_FOUND)?;
+        match (self.workers.microphones.missing)() {
+            None => Ok(json!({"enabled": true})),
+            Some(remedy) => Err((NO_MICROPHONE, remedy)),
         }
     }
 
@@ -709,7 +708,7 @@ impl<'a> Viewer<'a> {
                 .sounds
                 .as_ref()
                 .and_then(|sounds| self.start_sound(sounds)),
-            microphone: desktop.microphones.as_ref().and_then(Microphones::open),
+            microphone: desktop.microphones.open(),
             load: Load::default(),
             #[cfg(target_os = "linux")]
             power: desktop
@@ -897,9 +896,11 @@ impl<'a> Viewer<'a> {
                     ..
                 }),
             ) => match params["enabled"].as_bool() {
-                Some(true) if self.voice_track.is_none() => Err(NO_MICROPHONE),
+                Some(true) if self.voice_track.is_none() => {
+                    Err((NO_MICROPHONE, "The viewer has no line for its voice"))
+                }
                 Some(on) => {
-                    microphone.turn(on, id.clone());
+                    microphone.turn(on, params["notifyEnded"] == true, id.clone());
                     return None;
                 }
                 None => Err(INVALID_PARAMS),
@@ -1137,13 +1138,23 @@ impl<'a> Viewer<'a> {
         while let Some(Shared {
             microphone: Some(microphone),
             ..
-        }) = self.phase.desktop()
+        }) = self.phase.desktop_mut()
         {
-            let Some(Answer { call, done }) = microphone.answer() else {
+            let Some(news) = microphone.news() else {
                 break;
             };
-            let result = done.then_some(Value::Null).ok_or(NO_MICROPHONE);
-            self.tell(&answer(&call, result));
+            match news {
+                News::Answer { call, result } => {
+                    let result = match &result {
+                        Ok(()) => Ok(Value::Null),
+                        Err(reason) => Err((NO_MICROPHONE, reason.as_str())),
+                    };
+                    self.tell(&answer(&call, result));
+                }
+                News::Ended { reason, .. } => {
+                    self.notify("guestMicrophoneEnded", &json!({"reason": reason}));
+                }
+            }
         }
     }
 

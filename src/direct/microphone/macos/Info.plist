@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>jetkvm-desktop</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.jetkvm.os-services.microphone</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>jetkvm-desktop</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<!-- The function that macOS calls, and that it is a plug-in of the sound system. -->
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>7C1B6C9E-3E0B-4C57-9D0A-5B1F6E2A8D43</key>
+		<string>make_microphone</string>
+	</dict>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+		<array>
+			<string>7C1B6C9E-3E0B-4C57-9D0A-5B1F6E2A8D43</string>
+		</array>
+	</dict>
+</dict>
+</plist>

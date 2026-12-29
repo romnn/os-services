@@ -1,0 +1,125 @@
+# Says whether programs on Windows hear a viewer of `--serve`, through VB-CABLE, which
+# this installs as a user does. It builds the service and the viewer's client, so it
+# runs only for what is about the microphone.
+name: Windows microphone
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/direct/microphone.rs
+      - src/direct/microphone/speech.rs
+      - src/direct/microphone/windows.rs
+      - src/direct/com.rs
+      - tools/windows-microphone/**
+      - tools/tone.py
+      - .github/workflows/windows-microphone.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Named as in build.yml, whose cache of the crates this one restores: the name
+  # is a part of its key.
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2025, arch: x86_64 }
+          - { runner: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      MSYS_NO_PATHCONV: 1
+      VCPKG_BINARY_SOURCES: 'clear;files,C:\vcpkg-cache,readwrite'
+    steps:
+      # The same steps as in build.yml, up to the setup.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check the timing of the recording
+        run: python tools/windows-microphone/test_tone.py
+      - id: image
+        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: C:\vcpkg-cache
+          key: vcpkg-windows-${{ matrix.arch }}-${{ hashFiles('vendor/vcpkg/**') }}-${{ steps.image.outputs.version }}
+          restore-keys: |
+            vcpkg-windows-${{ matrix.arch }}-${{ hashFiles('vendor/vcpkg/**') }}-
+            vcpkg-windows-${{ matrix.arch }}-
+      - name: Create the vcpkg binary cache folder
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force C:\vcpkg-cache | Out-Null
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
+      # In PowerShell as in build.yml: the Bash of Git has a link.exe of its own.
+      - name: Set up
+        shell: pwsh
+        run: cargo xtask setup
+      - name: Build the service
+        shell: pwsh
+        run: cargo build --release --locked --package ipkvm-os-services --bins
+
+      # Only now, because the key of the cache above counts every manifest.
+      - name: Check out the viewer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: romnn/jetkvm-desktop-rs
+          ref: f07d6952331eb3396f2d399bfe5f9a9d83b88c90 # as in mac-session.yml
+          path: viewer
+          persist-credentials: false
+      - name: Build the example that speaks
+        shell: pwsh
+        working-directory: viewer
+        run: cargo +stable build --locked --package jetkvm-desktop-client --example microphone
+      # Voicemeeter stands in for the speakers, which GitHub's computers do not have.
+      - name: Get VB-CABLE, Voicemeeter and FFmpeg
+        run: |
+          mkdir programs && cd programs
+          download() {
+            curl -fsSL --retry 5 -o "$1" "https://$2"
+            echo "$3  $1" | sha256sum --check
+          }
+          download ffmpeg.7z github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z \
+            835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
+          7z e -r ffmpeg.7z ffmpeg.exe
+          download cable.zip download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip \
+            bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90
+          7z x -ocable cable.zip
+          download voicemeeter.zip download.vb-audio.com/Download_CABLE/VoicemeeterSetup_v1122.zip \
+            4d63bfe2a5eaea8ccf6ea8abe27c053c05689ccc11bf365130c6b246973ba4fa
+          7z x -ovoicemeeter voicemeeter.zip
+          download cmdlets.zip www.powershellgallery.com/api/v2/package/AudioDeviceCmdlets/3.1.0.2 \
+            f4911b867c01fd6b391c51024131007598a81782a7b9d3ae77d6e266d5780dac
+          7z x -oAudioDeviceCmdlets cmdlets.zip
+          cygpath -w "$PWD" >> "$GITHUB_PATH"
+      # A server has the sound off, and either can keep programs from a microphone.
+      - name: Turn on the sound
+        shell: powershell
+        run: |
+          Set-Service AudioEndpointBuilder -StartupType Automatic
+          Set-Service Audiosrv -StartupType Automatic
+          Start-Service Audiosrv
+          $allowed = 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+          foreach ($key in "HKLM:\$allowed", "HKCU:\$allowed", "HKCU:\$allowed\NonPackaged") {
+            if (-not (Test-Path $key)) { New-Item -Force $key | Out-Null }
+            Set-ItemProperty $key Value Allow
+          }
+      - name: Let programs hear the viewer
+        timeout-minutes: 20
+        run: |
+          python tools/windows-microphone/check.py target/release/ipkvm-os-services.exe \
+            viewer/target/debug/examples/microphone.exe programs | tr -d '\r' | tee results.txt
+          grep -qx PASSED results.txt
