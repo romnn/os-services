@@ -465,7 +465,7 @@ impl Screen {
 
     /// Waits until the screen changes, until `deadline` at the latest, and
     /// tells whether it changed since the last wait that a change ended.
-    fn change_by(&mut self, deadline: Instant) -> Result<bool, Box<dyn Error>> {
+    pub fn change_by(&mut self, deadline: Instant) -> Result<bool, Box<dyn Error>> {
         let mut socket = libc::pollfd {
             fd: self.connection.stream().as_raw_fd(),
             events: libc::POLLIN,

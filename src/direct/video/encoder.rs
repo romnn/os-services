@@ -128,14 +128,14 @@ impl Encoder {
         let encoded = encoded.map_err(|error| Failure::Changed(error.to_string()));
         for packet in encoded? {
             let pointer = pointer_at(&mut self.pointers, packet.pts_ms);
+            let current = packet.pts_ms == pts_ms;
             // A delayed packet has its own RTP timestamp. The time the
             // screen showed the current picture says nothing about it.
-            let (captured_us, shown_us) = if packet.pts_ms == pts_ms {
+            let (captured_us, shown_us) = if current {
                 (self.last_us, shown_us)
             } else {
                 (packet.pts_ms as u64 * 1_000, None)
             };
-            let current = packet.pts_ms == pts_ms;
             let unit = self.encoder.unit(packet).map_err(failed)?;
             pictures.push(Picture {
                 data: unit.data,

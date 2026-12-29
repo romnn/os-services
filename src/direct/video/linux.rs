@@ -3,7 +3,7 @@
 
 mod layout;
 
-use super::{Capture, Dark, Failure, Order, Picture, Target, FPS};
+use super::{Capture, Dark, Failure, FrameRate, Order, Picture, Target, FPS};
 use crate::direct::{
     input::{Bounds, Place},
     logind, Stage,
@@ -108,6 +108,7 @@ struct Screen {
     capture: Box<dyn kms::Capture>,
     baseline: i32,
     fps: i32,
+    kbps: i32,
     stage: Stage,
 }
 
@@ -219,6 +220,7 @@ pub fn open(
                     capture,
                     baseline: fps,
                     fps,
+                    kbps: order.kbps,
                     stage,
                     sign_in,
                 },
@@ -261,12 +263,19 @@ impl Capture for Screen {
         }
     }
 
-    fn set_rate(&mut self, kbps: i32, fps: i32) -> bool {
-        let fps = if fps <= FPS { self.baseline } else { fps };
+    fn set_rate(&mut self, kbps: i32, fps: FrameRate) -> bool {
+        let fps = match fps {
+            FrameRate::Adapted(fps) if fps > FPS => fps,
+            _ => self.baseline,
+        };
+        if (fps, kbps) == (self.fps, self.kbps) {
+            return true;
+        }
         if !self.capture.set_rate(fps, kbps) {
             return false;
         }
         self.fps = fps;
+        self.kbps = kbps;
         true
     }
 

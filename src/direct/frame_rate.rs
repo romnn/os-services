@@ -1,4 +1,4 @@
-use super::video::FPS;
+use super::video::{FrameRate, FPS};
 use serde::Deserialize;
 use std::{
     collections::VecDeque,
@@ -116,7 +116,7 @@ impl Rate {
         while self
             .sent
             .front()
-            .is_some_and(|p| now.duration_since(p.sent_at) >= FRESH)
+            .is_some_and(|p| now.duration_since(p.sent_at) >= FRESH + TICK)
         {
             self.sent.pop_front();
         }
@@ -174,7 +174,7 @@ impl Rate {
             return;
         }
 
-        let proposed = (self.fps + STEP).min(self.cap()).max(FPS);
+        let proposed = (self.fps + STEP).min(self.cap());
         let Some(start) = previous.filter(|&start| start >= self.changed && at - start < FRESH)
         else {
             self.clean = Sample::default();
@@ -187,6 +187,8 @@ impl Rate {
         let (sent, work, bits) = motion(pictures);
         let cost = self.measured_cost(now, sent, work, bits, cost);
         if cap_changed
+            || now < self.until
+            || self.fps >= proposed
             || pace != self.fps
             || sent == 0
             || cost.is_none_or(|cost| cost >= HEADROOM / f64::from(proposed))
@@ -207,14 +209,14 @@ impl Rate {
         }
         let first = &self.sent[first];
         let last = &self.sent[last];
-        (now.duration_since(first.captured) < FRESH
+        (last.captured >= first.captured
             && now.duration_since(last.captured) < FRESH
             && self.reported_through.is_none_or(|end| first.captured > end))
         .then_some((first, last))
     }
 
-    pub(super) fn feedback(&mut self, now: Instant) {
-        self.last_twcc = Some(now);
+    pub(super) fn feedback(&mut self, at: Instant) {
+        self.last_twcc = Some(at);
     }
 
     pub(super) fn estimate(&mut self, estimate: f64, initial: f64) {
@@ -287,14 +289,14 @@ impl Rate {
         self.measured_cost(now, count, work, bits, viewer)
     }
 
-    pub(super) fn order(&mut self, now: Instant, queue_seconds: f64) -> Option<i32> {
+    pub(super) fn order(&mut self, now: Instant, queue_seconds: f64) -> Option<FrameRate> {
         if !self.supported() && self.report.is_some() {
             self.withdraw(now);
         }
         if let Some(report) = &self.report {
             if now.duration_since(report.captured) >= FRESH {
                 if self.moving(now) {
-                    self.pressure(now, 0.0);
+                    self.until = now + COOLDOWN;
                 }
                 self.withdraw(now);
             } else if self.fps > self.cap() {
@@ -302,11 +304,12 @@ impl Rate {
             }
         }
         let queued = queue_seconds > 1.0 / f64::from(self.fps);
+        let queue_pressure = queued && self.bandwidth.is_some();
         if self.report.is_none() {
-            if queued && now >= self.next_sample {
+            if queue_pressure && now >= self.next_sample {
                 self.pressure(now, 0.0);
             }
-            return Some(FPS);
+            return Some(FrameRate::Baseline);
         }
 
         let moving = self.moving(now);
@@ -314,32 +317,38 @@ impl Rate {
             .last_twcc
             .is_none_or(|at| now.duration_since(at) >= FRESH);
         if now >= self.next_sample {
-            self.next_sample = now + TICK;
-            let cost = self.cost(now);
-            if queued
-                || (stale_twcc && moving)
-                || cost.is_some_and(|cost| cost > PRESSURE / f64::from(self.fps))
-            {
-                self.pressure(now, cost.unwrap_or_default());
-            } else if !moving {
-                self.change(FPS, now);
-            } else if self.clean.time >= CLEAN {
-                let proposed = (self.fps + STEP).min(self.cap());
-                if !self.clean.paced(self.fps) {
-                    self.clean = Sample::default();
-                } else if now >= self.until
-                    && self.fps < proposed
-                    && cost.is_some_and(|cost| cost < HEADROOM / f64::from(proposed))
-                {
-                    self.change(proposed, now);
-                }
-            }
+            self.sample(now, queue_pressure, moving, stale_twcc);
         }
         if stale_twcc && self.fps > FPS {
-            self.pressure(now, 0.0);
+            if moving {
+                self.until = now + COOLDOWN;
+            }
             self.change(FPS, now);
         }
-        (self.fps == FPS || !queued).then_some(self.fps)
+        (self.fps == FPS || !queued).then_some(FrameRate::Adapted(self.fps))
+    }
+
+    fn sample(&mut self, now: Instant, queue_pressure: bool, moving: bool, stale_twcc: bool) {
+        self.next_sample = now + TICK;
+        let cost = self.cost(now);
+        if queue_pressure
+            || (stale_twcc && moving)
+            || cost.is_some_and(|cost| cost > PRESSURE / f64::from(self.fps))
+        {
+            self.pressure(now, cost.unwrap_or_default());
+        } else if !moving {
+            self.change(FPS, now);
+        } else if self.clean.time >= CLEAN {
+            let proposed = (self.fps + STEP).min(self.cap());
+            if !self.clean.paced(self.fps) {
+                self.clean = Sample::default();
+            } else if now >= self.until
+                && self.fps < proposed
+                && cost.is_some_and(|cost| cost < HEADROOM / f64::from(proposed))
+            {
+                self.change(proposed, now);
+            }
+        }
     }
 
     fn moving(&self, now: Instant) -> bool {
@@ -442,7 +451,7 @@ mod tests {
         decoder_credit: i32,
         misses: u64,
         pending: Vec<u32>,
-        trace: Vec<(u64, i32)>,
+        trace: Vec<(u64, FrameRate)>,
     }
 
     impl Screen {
@@ -478,9 +487,10 @@ mod tests {
                 if self.ms.is_multiple_of(100) {
                     self.report(now);
                 }
-                if let Some(fps) = self.rate.order(now, 0.0).filter(|_| elapsed >= self.next) {
+                if let Some(ordered) = self.rate.order(now, 0.0).filter(|_| elapsed >= self.next) {
+                    let fps = ordered.fps();
                     if self.moving || self.ms.is_multiple_of(250) {
-                        self.capture(now, fps);
+                        self.capture(now, ordered);
                     }
                     self.next += Duration::from_secs(1) / fps as u32;
                 }
@@ -488,10 +498,11 @@ mod tests {
             }
         }
 
-        fn capture(&mut self, now: Instant, fps: i32) {
+        fn capture(&mut self, now: Instant, ordered: FrameRate) {
+            let fps = ordered.fps();
             // Start immediately before an RTP wrap.
             let rtp = (u32::MAX - 2_500).wrapping_add(self.ms as u32 * 90);
-            self.trace.push((self.ms, fps));
+            self.trace.push((self.ms, ordered));
             self.rate.sent(
                 now,
                 now,
@@ -545,8 +556,8 @@ mod tests {
             screen.trace
         };
         let normal = baseline(60, 60);
-        for rates in [(144, 60), (60, 144), (0, 144), (144, 0)] {
-            assert_eq!(baseline(rates.0, rates.1), normal, "{rates:?}");
+        for (source, remote) in [(144, 60), (60, 144), (0, 144), (144, 0)] {
+            assert_eq!(baseline(source, remote), normal, "{source}/{remote}");
         }
     }
 
@@ -556,7 +567,7 @@ mod tests {
             let mut screen = Screen::new(144, remote);
             screen.advance(15_000);
             assert_eq!(screen.rate.fps, remote as i32);
-            assert!(screen.rate.sent.len() <= 45);
+            assert!(screen.rate.sent.len() <= 60);
             assert_eq!(
                 screen.trace.iter().filter(|(at, _)| *at >= 14_000).count(),
                 remote as usize
@@ -611,7 +622,7 @@ mod tests {
         let done = taken + Duration::from_millis(150);
         rate.feedback(done);
         rate.sent(done, taken, 451, 120, Some(done - taken), 800);
-        assert_eq!(rate.order(done, 0.0), Some(FPS));
+        assert_eq!(rate.order(done, 0.0), Some(FrameRate::Adapted(FPS)));
     }
 
     #[test]
@@ -657,22 +668,26 @@ mod tests {
         rate.sent(start, start, before, FPS, work, 800);
         let second = start + Duration::from_millis(20);
         rate.sent(second, second, after, FPS, work, 800);
+        // Freshness depends on the last picture's capture time, not the first.
+        rate.report(
+            report(&[before, after], 144),
+            start + Duration::from_millis(320),
+        );
+        assert!(rate.report.is_none());
         rate.report(
             report(&[before, after], 144),
             start + Duration::from_millis(300),
         );
-        assert!(rate.report.is_none());
-        rate.report(report(&[after], 144), start + Duration::from_millis(301));
         assert!(rate.report.is_some());
         rate.fps = 66;
         rate.last_twcc = Some(start + Duration::from_millis(305));
         assert_eq!(
             rate.order(start + Duration::from_millis(319), 0.0),
-            Some(66)
+            Some(FrameRate::Adapted(66))
         );
         assert_eq!(
             rate.order(start + Duration::from_millis(320), 0.0),
-            Some(FPS)
+            Some(FrameRate::Baseline)
         );
         let new = start + Duration::from_millis(321);
         rate.capture(new);
@@ -686,6 +701,72 @@ mod tests {
     }
 
     #[test]
+    fn idle_stale_twcc_initial_queue_and_cooldown_do_not_corrupt_rate_state() {
+        let start = Instant::now();
+        let mut rate = Rate::new(start);
+        rate.limit(144, 144, 144);
+        let work = Some(Duration::from_millis(2));
+
+        // Queue depth computed against the unmeasured initial estimate must not
+        // start a cooldown.
+        assert_eq!(rate.order(start + TICK, 0.2), Some(FrameRate::Baseline));
+        assert_eq!(rate.until, start);
+
+        // Reversed capture timestamps within an interval are rejected.
+        let t1 = start + Duration::from_millis(200);
+        rate.sent(t1, t1, 10, FPS, work, 800);
+        rate.sent(
+            t1 + Duration::from_millis(5),
+            t1 - Duration::from_millis(5),
+            20,
+            FPS,
+            work,
+            800,
+        );
+        rate.report(report(&[10, 20], 144), t1 + Duration::from_millis(10));
+        assert!(rate.report.is_none());
+
+        // Stale TWCC after motion already stopped drops to baseline without a
+        // 30-second cooldown.
+        let t2 = start + Duration::from_secs(1);
+        rate.estimate(80_000_000.0, 10_000_000.0);
+        rate.feedback(t2);
+        rate.sent(t2, t2, 100, 120, work, 800);
+        rate.sent(
+            t2 + Duration::from_millis(250),
+            t2 + Duration::from_millis(250),
+            200,
+            120,
+            None,
+            800,
+        );
+        rate.report(report(&[200], 144), t2 + Duration::from_millis(260));
+        rate.fps = 120;
+        rate.next_sample = t2 + Duration::from_millis(400);
+        let idle = t2 + Duration::from_millis(310);
+        assert_eq!(rate.order(idle, 0.0), Some(FrameRate::Adapted(FPS)));
+        assert_eq!(rate.until, start);
+
+        // Reports during cooldown do not accumulate into the clean window.
+        let cool = start + Duration::from_secs(2);
+        rate.pressure(cool, 0.0);
+        let mut rtp = 1_000;
+        for step in 1..=10 {
+            let at = cool + TICK * step;
+            rate.feedback(at);
+            let mut batch = Vec::new();
+            for frame in 0..6 {
+                let cap = at - TICK + Duration::from_millis(16 * frame);
+                rtp += 1_500;
+                rate.sent(cap, cap, rtp, FPS, work, 800);
+                batch.push(rtp);
+            }
+            rate.report(report(&batch, 144), at);
+        }
+        assert_eq!(rate.clean.time, Duration::ZERO);
+    }
+
+    #[test]
     fn failed_steps_are_spaced_thirty_seconds_apart_and_can_recover() {
         for (limit, refused, cap) in [(120, 126, 144), (80, 90, 90), (62, 65, 65)] {
             let mut screen = Screen::new(144, cap);
@@ -696,8 +777,11 @@ mod tests {
             screen.advance(600_000);
             let mut starts = Vec::new();
             for pair in screen.trace.windows(2) {
-                if pair[0].1 < refused && pair[1].1 == refused {
-                    starts.push(pair[1].0);
+                let [(_, before), (at, after)] = *pair else {
+                    continue;
+                };
+                if before.fps() < refused && after.fps() == refused {
+                    starts.push(at);
                 }
             }
             assert!(starts.len() >= 18, "{limit}: {starts:?}");

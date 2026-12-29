@@ -19,7 +19,7 @@ use crate::video::{
 };
 use std::{
     error::Error,
-    mem, ptr,
+    mem, ptr, thread,
     time::{Duration, Instant},
 };
 
@@ -323,8 +323,19 @@ impl Capture for X11Encoder {
         longest_wait: Duration,
         callback: &mut dyn FnMut(AccessUnit<'_>),
     ) -> Pull {
-        let wait = |from, until| {
-            logged(self.screen.change_between(from, until), "wait for").ok_or(Pull::GrabFailed)
+        let refresh_hz = self.screen.shown().refresh_hz;
+        // On displays above 60 Hz, discarding damage up to `from` drops
+        // refreshes whenever the target frame rate is below the display rate,
+        // quantizing or timing out intermediate steps.
+        let keep_early = refresh_hz > 60 && refresh_hz > self.pace.framerate() as u32;
+        let wait = |from: Instant, until| {
+            let changed = if keep_early {
+                thread::sleep(from.saturating_duration_since(Instant::now()));
+                self.screen.change_by(until)
+            } else {
+                self.screen.change_between(from, until)
+            };
+            logged(changed, "wait for").ok_or(Pull::GrabFailed)
         };
         let changed = match self
             .pace

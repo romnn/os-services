@@ -15,6 +15,8 @@ pub(super) const REST_PERIOD: Duration = Duration::from_millis(50);
 /// Schedules copies of the screen at the frame rate of the stream. A change can
 /// bring the next copy forward.
 pub(super) struct Pace {
+    /// The frame rate of the stream.
+    framerate: i32,
     /// The time from one copy to the next while nothing changes.
     period: Duration,
     /// The earliest time that a change starts a copy. One that comes sooner
@@ -31,8 +33,10 @@ pub(super) struct Pace {
 
 impl Pace {
     pub(super) fn new(framerate: i32) -> Self {
+        let framerate = framerate.max(1);
         let now = Instant::now();
         Self {
+            framerate,
             period: period(framerate),
             allowed: now,
             due: now,
@@ -41,11 +45,17 @@ impl Pace {
         }
     }
 
+    pub(super) fn framerate(&self) -> i32 {
+        self.framerate
+    }
+
     /// Takes a new frame rate, which starts a new schedule. The same one leaves
     /// the schedule as it is.
     pub(super) fn set_framerate(&mut self, framerate: i32, now: Instant) {
+        let framerate = framerate.max(1);
         let period = period(framerate);
         if period != self.period {
+            self.framerate = framerate;
             self.period = period;
             self.restart(now);
         }
@@ -88,7 +98,11 @@ impl Pace {
             return Ok(false);
         }
         let deadline = until.min(now + longest_wait);
-        let changed = change_between(from.min(deadline), deadline)?;
+        if deadline < from {
+            thread::sleep(deadline.saturating_duration_since(now));
+            return Err(Pull::Idle);
+        }
+        let changed = change_between(from, deadline)?;
         let now = Instant::now();
         // A slot can ask for a copy before it is due, except at rest.
         let resting = last_change.is_some_and(|last| now >= last + REST_AFTER);
@@ -401,6 +415,66 @@ mod tests {
             }
             // The first copies can come early.
             assert!((most..=most + 2).contains(&copies), "{period_us}: {copies}");
+        }
+    }
+
+    /// On displays faster than 60 Hz, keeping earlier damage while sleeping to
+    /// `allowed` lets every intermediate step below `refresh_hz` hold its pace,
+    /// and returning to discarding at `refresh_hz` still locks to each refresh.
+    #[test]
+    fn fast_displays_hold_every_intermediate_step_without_discarding_refreshes() {
+        for refresh_hz in [75_u32, 90, 100, 120, 144, 165, 240] {
+            let refresh = Duration::from_secs(1) / refresh_hz;
+            let cap = refresh_hz.min(144) as i32;
+            let mut fps = 60;
+            loop {
+                let keep_early = refresh_hz > 60 && refresh_hz > fps as u32;
+                let mut pace = Pace::new(fps);
+                let start = pace.due;
+                let mut now = start;
+                let mut next_refresh = start;
+                let mut pending = false;
+                let mut moving = 0_usize;
+                let end = start + Duration::from_secs(1);
+                while now < end {
+                    if now < pace.allowed {
+                        now = pace.allowed;
+                        while next_refresh <= now {
+                            pending = true;
+                            next_refresh += refresh;
+                        }
+                        if !keep_early {
+                            pending = false;
+                        }
+                    }
+                    let changed = if pending {
+                        pending = false;
+                        true
+                    } else if next_refresh < now.max(pace.due) {
+                        now = now.max(next_refresh);
+                        while next_refresh <= now {
+                            next_refresh += refresh;
+                        }
+                        true
+                    } else {
+                        now = now.max(pace.due);
+                        false
+                    };
+                    pace.copied(now, changed);
+                    if now < end && changed {
+                        moving += 1;
+                    }
+                    now += Duration::from_millis(2);
+                }
+                assert!(
+                    moving as f64 >= f64::from(fps) * 0.95,
+                    "{refresh_hz} Hz at {fps} fps delivered only {moving} moving copies"
+                );
+                if fps == cap {
+                    break;
+                }
+                fps = (fps + 6).min(cap);
+            }
         }
     }
 }

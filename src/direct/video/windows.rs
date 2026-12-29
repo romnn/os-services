@@ -3,7 +3,7 @@
 
 use super::{
     encoder::{failed, period, Encoder},
-    Capture, Dark, Failure, Order, Picture, FPS,
+    Capture, Dark, Failure, FrameRate, Order, Picture, FPS,
 };
 use crate::direct::{
     input::{self, Bounds},
@@ -17,10 +17,7 @@ use crate::video::{
     ram::{cursor::CursorCompositor, dxgi::Desktop},
     stream::capture_size,
 };
-use std::{
-    io, thread,
-    time::{Duration, Instant},
-};
+use std::{io, thread, time::Instant};
 use windows::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY},
@@ -182,11 +179,10 @@ impl Capture for Screen {
         self.encoder.fps_limit()
     }
 
-    fn set_rate(&mut self, kbps: i32, fps: i32) -> bool {
-        let fps = if fps <= FPS {
-            self.baseline
-        } else {
-            fps as u64
+    fn set_rate(&mut self, kbps: i32, fps: FrameRate) -> bool {
+        let fps = match fps {
+            FrameRate::Adapted(fps) if fps > FPS => fps as u64,
+            _ => self.baseline,
         };
         self.encoder.set_rate(kbps, fps)
     }
@@ -249,8 +245,7 @@ impl Capture for Screen {
             encoded = true;
         }
         if encoded {
-            let spacing = Duration::from_micros(period.as_micros() as u64 * 19 / 20);
-            self.due = (self.due + period).clamp(taken, taken + spacing);
+            self.due = (self.due + period).clamp(taken, taken + period * 19 / 20);
         }
         Ok(())
     }

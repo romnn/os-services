@@ -1414,7 +1414,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "is"
 version = "0.12.1"
-source = "git+https://github.com/romnn/str0m?rev=2f5da40f871716aac6a7d776fe811e819cfaff45#2f5da40f871716aac6a7d776fe811e819cfaff45"
+source = "git+https://github.com/romnn/str0m?rev=3411309e4b09bd514c8992f67e9edf7e432d9f5c#3411309e4b09bd514c8992f67e9edf7e432d9f5c"
 dependencies = [
  "crc",
  "serde",
@@ -2846,7 +2846,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "str0m"
 version = "0.26.0"
-source = "git+https://github.com/romnn/str0m?rev=2f5da40f871716aac6a7d776fe811e819cfaff45#2f5da40f871716aac6a7d776fe811e819cfaff45"
+source = "git+https://github.com/romnn/str0m?rev=3411309e4b09bd514c8992f67e9edf7e432d9f5c#3411309e4b09bd514c8992f67e9edf7e432d9f5c"
 dependencies = [
  "arrayvec",
  "base64ct",
@@ -2867,7 +2867,7 @@ dependencies = [
 [[package]]
 name = "str0m-openssl"
 version = "0.7.0"
-source = "git+https://github.com/romnn/str0m?rev=2f5da40f871716aac6a7d776fe811e819cfaff45#2f5da40f871716aac6a7d776fe811e819cfaff45"
+source = "git+https://github.com/romnn/str0m?rev=3411309e4b09bd514c8992f67e9edf7e432d9f5c#3411309e4b09bd514c8992f67e9edf7e432d9f5c"
 dependencies = [
  "libc",
  "openssl",
@@ -2879,7 +2879,7 @@ dependencies = [
 [[package]]
 name = "str0m-proto"
 version = "0.8.0"
-source = "git+https://github.com/romnn/str0m?rev=2f5da40f871716aac6a7d776fe811e819cfaff45#2f5da40f871716aac6a7d776fe811e819cfaff45"
+source = "git+https://github.com/romnn/str0m?rev=3411309e4b09bd514c8992f67e9edf7e432d9f5c#3411309e4b09bd514c8992f67e9edf7e432d9f5c"
 dependencies = [
  "base64ct",
  "dimpl",
@@ -2893,7 +2893,7 @@ dependencies = [
 [[package]]
 name = "str0m-wincrypto"
 version = "0.9.0"
-source = "git+https://github.com/romnn/str0m?rev=2f5da40f871716aac6a7d776fe811e819cfaff45#2f5da40f871716aac6a7d776fe811e819cfaff45"
+source = "git+https://github.com/romnn/str0m?rev=3411309e4b09bd514c8992f67e9edf7e432d9f5c#3411309e4b09bd514c8992f67e9edf7e432d9f5c"
 dependencies = [
  "dimpl",
  "str0m-proto",

@@ -5,7 +5,7 @@
 use super::{
     encoder::{period, Encoder},
     feed::{self, Next, Selection, System},
-    Capture, Dark, Failure, Order, Picture, Target, FPS,
+    Capture, Dark, Failure, FrameRate, Order, Picture, Target, FPS,
 };
 use crate::direct::input::{self, Bounds};
 use crate::macos::screen_capture::{self, Frame, Refusal, ScreenCapture};
@@ -136,12 +136,16 @@ impl Capture for Screen<'_> {
         self.encoder.fps_limit()
     }
 
-    fn set_rate(&mut self, kbps: i32, fps: i32) -> bool {
+    fn set_rate(&mut self, kbps: i32, fps: FrameRate) -> bool {
         let old = self.feed.system.fps;
-        if !self.feed.set_capture_fps(fps) {
+        let capture = capture_fps(self.refresh_hz(), fps);
+        if !self.feed.set_capture_fps(capture) {
             return false;
         }
-        if self.encoder.set_rate(kbps, fps as u64) {
+        if self.encoder.set_rate(kbps, fps.fps() as u64) {
+            if capture > FPS && old <= FPS {
+                self.due = Instant::now();
+            }
             return true;
         }
         if !self.feed.set_capture_fps(old) {
@@ -155,8 +159,8 @@ impl Capture for Screen<'_> {
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
-        let fps = self.encoder.fps();
-        if fps > FPS as u64 {
+        let paced = self.feed.system.fps > FPS;
+        if paced {
             thread::sleep(self.due.saturating_duration_since(Instant::now()));
         }
         let wait = self.encoder.due_in(keyframe);
@@ -176,8 +180,8 @@ impl Capture for Screen<'_> {
         let encoded = self
             .encoder
             .encode(picture, shown_us, keyframe, work, pictures);
-        if fps > FPS as u64 {
-            let period = period(fps);
+        if paced {
+            let period = period(self.encoder.fps().max(FPS as u64));
             self.due = (self.due + period).clamp(taken, taken + period * 19 / 20);
         }
         encoded.map_err(|err| {
@@ -485,6 +489,16 @@ fn fixed_rate(id: CGDirectDisplayID) -> Arc<OnceLock<Option<bool>>> {
     answer
 }
 
+/// The ScreenCaptureKit cadence for `fps`: baseline 60 fps when not adapting,
+/// or the display's native refresh rate while viewer reports are active so
+/// `Screen::due` paces every step without per-step reconfigurations.
+fn capture_fps(refresh_hz: u32, fps: FrameRate) -> i32 {
+    match fps {
+        FrameRate::Baseline => FPS,
+        FrameRate::Adapted(_) => refresh_hz.clamp(FPS as u32, 1000) as i32,
+    }
+}
+
 fn pixels((width, height): (f64, f64), scale: f64) -> Option<(usize, usize)> {
     // The encoders take even sizes only.
     let even = |points: f64| (points * scale).round() as usize & !1;
@@ -505,5 +519,16 @@ mod tests {
         // A display that is gone.
         assert_eq!(pixels((0.0, 0.0), 2.0), None);
         assert_eq!(pixels((1512.0, 982.0), f64::NAN), None);
+    }
+
+    #[test]
+    fn screen_capture_stays_at_native_cadence_while_adapting() {
+        for hz in [75, 90, 100, 120, 144, 165, 240] {
+            assert_eq!(capture_fps(hz, FrameRate::Baseline), FPS);
+            assert_eq!(capture_fps(hz, FrameRate::Adapted(FPS)), hz as i32);
+            assert_eq!(capture_fps(hz, FrameRate::Adapted(66)), hz as i32);
+            assert_eq!(capture_fps(hz, FrameRate::Adapted(144)), hz as i32);
+        }
+        assert_eq!(capture_fps(0, FrameRate::Adapted(FPS)), FPS);
     }
 }

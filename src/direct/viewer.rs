@@ -45,7 +45,6 @@ use str0m::{
     format::{Codec, PayloadParams},
     media::{Direction, Frequency, MediaData, MediaKind, MediaTime, Mid, Pt},
     net::{Protocol, Receive},
-    rtp::{rtcp::Rtcp, RawPacket},
     Candidate, Event, IceConnectionState, Rtc,
 };
 use tungstenite::Message;
@@ -827,12 +826,9 @@ impl<'a> Viewer<'a> {
                 }
                 str0m::Output::Transmit(packet) => super::send_one(&packet, &self.door.udp),
                 str0m::Output::Event(event) => {
-                    // Observing packets must leave a pending UDP burst intact.
+                    // Stats events must leave a pending UDP burst intact.
                     #[cfg(target_os = "linux")]
-                    if !matches!(
-                        event,
-                        Event::RawPacket(_) | Event::PeerStats(_) | Event::MediaEgressStats(_)
-                    ) {
+                    if !matches!(event, Event::PeerStats(_) | Event::MediaEgressStats(_)) {
                         self.burst.send(&self.door.udp);
                     }
                     self.on_event(event)?;
@@ -862,10 +858,8 @@ impl<'a> Viewer<'a> {
                     self.rate
                         .estimate(estimate.as_f64(), FIRST_ESTIMATE.as_f64());
                 }
-            }
-            Event::RawPacket(packet) if matches!(*packet, RawPacket::RtcpRx(Rtcp::Twcc(_))) => {
-                if let Some(arrived) = self.heard {
-                    self.rate.feedback(arrived);
+                if let Some(at) = stats.last_twcc_received_at {
+                    self.rate.feedback(at);
                 }
             }
             Event::MediaEgressStats(stats) if Some(stats.mid) == self.track => {
@@ -1733,11 +1727,10 @@ impl<'a> Viewer<'a> {
         );
         let bytes = picture.data.len();
         let now = Instant::now();
+        let now_us = crate::video::clock::now_us();
         writer.write(format.payload, now, time, marked.unwrap_or(picture.data))?;
         if self.rate.supported() {
-            let age = Duration::from_micros(
-                crate::video::clock::now_us().saturating_sub(picture.captured_us),
-            );
+            let age = Duration::from_micros(now_us.saturating_sub(picture.captured_us));
             if let Some(captured) = now.checked_sub(age) {
                 let rtp = time.rebase(Frequency::NINETY_KHZ).numer() as u32;
                 self.rate.sent(now, captured, rtp, fps, picture.work, bytes);
@@ -1794,7 +1787,6 @@ fn peer(audio: bool, now: Instant) -> Rtc {
         .enable_h265(true)
         .set_rtcp_report_interval_video(REPORT_INTERVAL)
         .set_stats_interval(Some(frame_rate::TICK))
-        .enable_raw_packets(true)
         // Each packet of sound repeats the one before, so that a loss is made
         // good 10 ms later instead of heard.
         .enable_opus(audio, true)
@@ -1946,10 +1938,10 @@ mod tests {
                             now,
                         );
                     }
-                    Event::RawPacket(packet)
-                        if matches!(*packet, RawPacket::RtcpRx(Rtcp::Twcc(_))) =>
-                    {
-                        rate.feedback(now);
+                    Event::PeerStats(stats) => {
+                        if let Some(at) = stats.last_twcc_received_at {
+                            rate.feedback(at);
+                        }
                     }
                     _ => {}
                 }
@@ -1959,7 +1951,7 @@ mod tests {
                 submitted.clear();
             }
             if let Some(at) = next.filter(|&at| now >= at) {
-                let fps = rate.order(now, 0.0).unwrap();
+                let fps = rate.order(now, 0.0).unwrap().fps();
                 fastest = fastest.max(fps);
                 let time = MediaTime::from_micros(47_721_700_000 + ms * 1_000);
                 let unit = vec![0, 0, 0, 1, 0x65, 0x88];
