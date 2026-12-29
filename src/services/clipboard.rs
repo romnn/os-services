@@ -7,7 +7,10 @@
 use crate::protocol::{ClipboardCapabilities, ClipboardStatus, GuestOs, CLIPBOARD_MAX_TEXT};
 use jetkvm_desktop_clipboard::{Clipboard, Error, Held};
 #[cfg(not(windows))]
-use std::sync::LazyLock;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    LazyLock,
+};
 use std::{
     path::PathBuf,
     sync::{mpsc, Arc, Mutex, OnceLock, Weak},
@@ -96,43 +99,65 @@ fn read_text(read: impl FnOnce() -> Result<Held, Error>) -> Option<String> {
 /// Where a pending read leaves the writer free, give each selection
 /// one reader so a slow owner cannot hold up either write.
 #[cfg(not(windows))]
-struct Comparison(mpsc::SyncSender<mpsc::Sender<String>>);
+struct Comparison {
+    send: mpsc::Sender<mpsc::Sender<String>>,
+    busy: Arc<AtomicBool>,
+}
 
 #[cfg(not(windows))]
 impl Comparison {
     fn new(read: impl Fn() -> Result<Held, Error> + Send + 'static) -> Self {
-        let (send, requests) = mpsc::sync_channel::<mpsc::Sender<String>>(1);
+        let (send, requests) = mpsc::channel::<mpsc::Sender<String>>();
+        let busy = Arc::new(AtomicBool::new(false));
+        let reading = Arc::clone(&busy);
         // If the thread cannot start, the channel closes and writes
         // proceed without a comparison.
         let _ = thread::Builder::new()
             .name("clipboard comparison".into())
             .spawn(move || {
                 for reply in requests {
-                    if let Some(text) = read_text(&read) {
+                    let text = read_text(&read);
+                    // Clear before replying so the next paste does not race
+                    // the thread back to its loop.
+                    reading.store(false, Ordering::Release);
+                    if let Some(text) = text {
                         let _ = reply.send(text);
                     }
                 }
             });
-        Self(send)
+        Self { send, busy }
     }
 
     fn current(&self) -> Option<String> {
+        self.current_within(Duration::from_millis(50))
+    }
+
+    fn current_within(&self, wait: Duration) -> Option<String> {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return None;
+        }
         let (send, reply) = mpsc::channel();
-        self.0.try_send(send).ok()?;
-        reply.recv_timeout(Duration::from_millis(50)).ok()
+        if self.send.send(send).is_err() {
+            return None;
+        }
+        reply.recv_timeout(wait).ok()
     }
 }
 
 /// A second clipboard bridge can echo a write back to us. Check each
 /// selection separately, since a terminal can change just the primary.
 fn write(clipboard: &mut Clipboard, text: &str, primary: bool, access: &Access) -> ClipboardStatus {
-    let regular = put(clipboard, text, access, current, Clipboard::copy);
-    let selection = if primary {
-        write_primary(clipboard, text, access)
-    } else {
-        Ok(())
-    };
-    match regular.and(selection) {
+    let result = write_selections(
+        clipboard,
+        primary,
+        |clipboard| put(clipboard, text, access, current, Clipboard::copy),
+        |clipboard| write_primary(clipboard, text, access),
+    );
+    match result {
         Ok(()) => ClipboardStatus::Ok,
         Err(err) => {
             eprintln!(
@@ -142,6 +167,19 @@ fn write(clipboard: &mut Clipboard, text: &str, primary: bool, access: &Access) 
             ClipboardStatus::Failed
         }
     }
+}
+
+fn write_selections<C>(
+    clipboard: &mut C,
+    primary: bool,
+    regular: impl FnOnce(&mut C) -> Result<(), Error>,
+    selection: impl FnOnce(&mut C) -> Result<(), Error>,
+) -> Result<(), Error> {
+    regular(clipboard)?;
+    if primary {
+        selection(clipboard)?;
+    }
+    Ok(())
 }
 
 // Windows keeps the clipboard open until the owner renders the text.
@@ -167,6 +205,9 @@ fn put<C>(
     read: impl FnOnce(&mut C) -> Option<String>,
     write: impl FnOnce(&mut C, &str) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    if !access.active() {
+        return Err(Error::Silent);
+    }
     let current = read(clipboard);
     if !access.active() {
         return Err(Error::Silent);
@@ -573,7 +614,106 @@ mod tests {
             deadline: Instant::now(),
             sharing: None,
         };
-        assert!(put(&mut (), "a", &expired, |_| None, |_, _| panic!()).is_err());
+        assert!(put(&mut (), "a", &expired, |_| panic!(), |_, _| panic!()).is_err());
+    }
+
+    #[test]
+    fn a_failed_write_never_touches_the_primary_selection() {
+        let active = &Access::default();
+        let failed = write_selections(
+            &mut (),
+            true,
+            |clipboard| {
+                put(
+                    clipboard,
+                    "new",
+                    active,
+                    |_| None,
+                    |_, _| Err(Error::Silent),
+                )
+            },
+            |_| panic!("primary must not be touched after a failed write"),
+        );
+        assert!(failed.is_err());
+
+        for primary in [true, false] {
+            let mut written = Vec::new();
+            let set = |name| {
+                move |written: &mut Vec<&str>| {
+                    put(
+                        written,
+                        "new",
+                        active,
+                        |_| None,
+                        |written, _| {
+                            written.push(name);
+                            Ok(())
+                        },
+                    )
+                }
+            };
+            write_selections(&mut written, primary, set("regular"), set("primary")).unwrap();
+            let expected: &[&str] = if primary {
+                &["regular", "primary"]
+            } else {
+                &["regular"]
+            };
+            assert_eq!(written, expected);
+        }
+    }
+
+    #[test]
+    fn a_revoked_write_never_touches_the_primary_selection() {
+        let expired = Access {
+            deadline: Instant::now(),
+            sharing: None,
+        };
+        let result = write_selections(
+            &mut (),
+            true,
+            |clipboard| put(clipboard, "new", &expired, |_| panic!(), |_, _| panic!()),
+            |_| panic!("expired write must not touch primary"),
+        );
+        assert!(result.is_err());
+
+        for revoke_on_read in [true, false] {
+            let grant = Arc::new(());
+            let access = Access::shared(&grant);
+            let mut grant = Some(grant);
+            let result = write_selections(
+                &mut grant,
+                true,
+                |grant| {
+                    put(
+                        grant,
+                        "new",
+                        &access,
+                        |grant| {
+                            if revoke_on_read {
+                                grant.take();
+                            }
+                            Some("old".into())
+                        },
+                        |grant, _| {
+                            assert!(!revoke_on_read);
+                            grant.take();
+                            Ok(())
+                        },
+                    )
+                },
+                |grant| {
+                    assert!(!revoke_on_read);
+                    put(
+                        grant,
+                        "new",
+                        &access,
+                        |_| panic!("revoked write must not read primary"),
+                        |_, _| panic!("revoked write must not write primary"),
+                    )
+                },
+            );
+            assert!(result.is_err());
+        }
     }
 
     #[cfg(not(windows))]
@@ -599,6 +739,48 @@ mod tests {
         .unwrap();
         assert!(written);
         release.send(()).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_second_paste_does_not_wait_on_a_stalled_comparison() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (started_tx, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let reads = AtomicUsize::new(0);
+        let slow = Comparison::new(move || {
+            let number = reads.fetch_add(1, Ordering::Relaxed) + 1;
+            if number == 1 {
+                let _ = started_tx.send(());
+                let _ = wait.recv_timeout(2 * CALL_TIMEOUT);
+            }
+            Ok(Held::Text(number.to_string()))
+        });
+
+        assert_eq!(slow.current(), None);
+        started.recv_timeout(CALL_TIMEOUT).unwrap();
+
+        // While the first read hangs, a second paste skips comparison instead
+        // of waiting or queueing another read.
+        let second = Instant::now();
+        assert_eq!(slow.current_within(CALL_TIMEOUT), None);
+        assert!(second.elapsed() < CALL_TIMEOUT);
+
+        // Once the stalled read finishes, the next paste reads again without
+        // an abandoned comparison running in between, and an immediate next
+        // paste does not miss the comparison either.
+        release.send(()).unwrap();
+        let until = Instant::now() + CALL_TIMEOUT;
+        let next = loop {
+            if let Some(text) = slow.current_within(CALL_TIMEOUT) {
+                break text;
+            }
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        };
+        assert_eq!(next, "2");
+        assert_eq!(slow.current_within(CALL_TIMEOUT).as_deref(), Some("3"));
     }
 
     #[test]
