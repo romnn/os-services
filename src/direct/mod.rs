@@ -7,13 +7,14 @@
 //! of the viewer (`viewer`), one the capture and its encoder (`video`), one
 //! enters keyboard and mouse input (`input`), one reads and writes the
 //! clipboard (`clipboard`), one writes the files that the viewer drops
-//! (`files`), and one looks whether the viewer is still known
-//! (`pairing::watch`). On a system where the service can, one more captures the
-//! sound (`sound`), one gives programs the viewer's microphone (`microphone`),
-//! and one tracks the pointer (`pointer`). On Linux one asks the desktop to
-//! stay awake (`awake`). When the viewer asks, a thread measures CPU usage
-//! (`load`). Each shell of the viewer (`shells`) has threads of its own, and
-//! each connection has one until it is a viewer's (`newcomer`).
+//! (`files`), one can send what the user copied (`copied`), and one looks
+//! whether the viewer is still known (`pairing::watch`). On a system where
+//! the service can, one more captures the sound (`sound`), one gives programs
+//! the viewer's microphone (`microphone`), and one tracks the pointer
+//! (`pointer`). On Linux one asks the desktop to stay awake (`awake`). When
+//! the viewer asks, a thread measures CPU usage (`load`). Each shell of the
+//! viewer (`shells`) has threads of its own, and each connection has one
+//! until it is a viewer's (`newcomer`).
 
 mod access;
 #[cfg(target_os = "linux")]
@@ -21,6 +22,7 @@ mod awake;
 #[cfg(target_os = "linux")]
 mod burst;
 mod clipboard;
+mod copied;
 mod files;
 mod input;
 mod load;
@@ -254,6 +256,11 @@ fn serve(
         scope.spawn(|| video::run(wanted, &waker));
         scope.spawn(|| input::run(sessions));
         scope.spawn(|| clipboard::run(shared, &waker));
+        let copies = settings.allow_file_copy.then(|| {
+            let (copies, requests) = mpsc::sync_channel(1);
+            scope.spawn(|| copied::run(requests, &waker));
+            copies
+        });
         scope.spawn(|| files::run(received, &waker));
         scope.spawn(|| watch::run(taken, &house.store, &waker));
         let threads = Threads {
@@ -262,6 +269,7 @@ fn serve(
             streams,
             inputs,
             clipboards,
+            copies,
             files,
             seats,
             sounds: sound::start(scope, &waker, settings.keep_speakers_on),

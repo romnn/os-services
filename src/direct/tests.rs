@@ -18,7 +18,7 @@ use std::{
 };
 use str0m::{
     change::{SdpAnswer, SdpPendingOffer},
-    channel::ChannelId,
+    channel::{ChannelConfig, ChannelId},
     crypto::{
         dtls::SrtpProfile, CryptoProvider, SrtpProvider, SupportedAeadAes128Gcm,
         SupportedAeadAes256Gcm, SupportedAes128CmSha1_80,
@@ -185,6 +185,7 @@ fn serve_arrivals<'scope>(
         streams,
         inputs,
         clipboards,
+        copies: None,
         files,
         seats,
         sounds: Some(Sounds {
@@ -1275,6 +1276,20 @@ fn a_packet_from_elsewhere_ends_nothing() {
     });
 }
 
+#[test]
+fn a_paired_viewer_cannot_open_a_copy_without_permission() {
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("viewer"));
+        let id = client.rtc.direct_api().create_data_channel(ChannelConfig {
+            label: copied::LABEL.into(),
+            ..ChannelConfig::default()
+        });
+        client.wait_until(|client| client.channels.contains_key(copied::LABEL));
+        client.wait_until(|client| client.rtc.channel(id).is_none());
+        assert!(client.rtc.is_alive());
+    });
+}
+
 /// What an older viewer relies on, and what a newer one may try: the two may
 /// have any versions with the same major number.
 #[test]
@@ -1318,7 +1333,7 @@ fn a_viewer_of_another_version_is_understood() {
         let state = client.call(3, "getVideoState", &json!({}))["result"].clone();
         let whole = json!({
             "ready": false, "width": 0, "height": 0, "fps": 0, "source": "guest", "error": null,
-            "guestInput": null, "guestClipboard": null, "guestFile": {"receive": true},
+            "guestInput": null, "guestClipboard": null, "guestFile": {"receive": true, "send": false},
             "guestCreditTerminal": false,
         });
         assert_eq!(state, whole);

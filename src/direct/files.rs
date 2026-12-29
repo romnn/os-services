@@ -16,6 +16,7 @@ use str0m::channel::{ChannelData, ChannelId};
 pub struct Files {
     records: mpsc::Sender<FileRecord>,
     replies: mpsc::Receiver<FileReply>,
+    pub copy: Option<super::copied::Copy>,
     last_id: u32,
     /// The files whose channel is not open yet.
     announced: Vec<DroppedFile>,
@@ -46,6 +47,7 @@ impl Files {
         let files = Self {
             records,
             replies,
+            copy: None,
             last_id: 0,
             announced: Vec::new(),
             transfers: Vec::new(),
@@ -110,6 +112,7 @@ impl Files {
 
     /// Ends the transfer of a closed channel. A complete file stays.
     pub fn channel_closed(&mut self, channel: ChannelId) {
+        self.copy.take_if(|copy| copy.channel == channel);
         let mut transfers = self.transfers.iter();
         if let Some(at) = transfers.position(|transfer| transfer.channel == channel) {
             let transfer_id = self.transfers.swap_remove(at).id;
