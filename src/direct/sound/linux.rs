@@ -9,8 +9,9 @@ use crate::direct::pulse::{Connection, COMMANDS};
 use output::{Deadline, Output, Program};
 use pulseaudio::protocol::{
     stream::{BufferAttr, StreamFlags},
-    ChannelMap, ChannelVolume, Command, CreateRecordStreamReply, RecordStreamParams, SampleFormat,
-    SampleSpec, ServerInfo, SubscriptionMask, TagStructReader,
+    ChannelMap, ChannelVolume, Command, CorkStreamParams, CreateRecordStreamReply, GetSourceInfo,
+    RecordStreamParams, SampleFormat, SampleSpec, ServerInfo, SourceInfo, SubscriptionMask,
+    TagStructReader,
 };
 use std::{
     borrow::Cow,
@@ -20,6 +21,7 @@ use std::{
 };
 
 /// Numbers for the requests whose answers come between the sound.
+const START: u32 = 99;
 const SUBSCRIBE: u32 = 100;
 const DEFAULT_OUTPUT: u32 = 101;
 
@@ -45,16 +47,14 @@ impl Capture {
         let (mut own, name) = Output::open(&mut connection, &deadline)?;
         own.lead_programs(&mut program, &name, &deadline)?;
         deadline.check()?;
-        let mut capture = Self::record(connection, name)?;
-        capture.silence = Some((own, program));
-        Ok(capture)
+        Self::record(connection, name, Some((own, program)))
     }
 
     /// Starts the stream of the output that is the default.
     fn of_default(mut connection: Connection) -> Result<Self, Box<dyn Error>> {
         let server: ServerInfo = connection.ask(&Command::GetServerInfo)?;
         let output = server.default_sink_name.ok_or("there is no output")?;
-        let mut capture = Self::record(connection, output)?;
+        let mut capture = Self::record(connection, output, None)?;
         // The answers come between the sound. The second one tells of an
         // output that became the default before the first one counted.
         let subscribe = Command::Subscribe(SubscriptionMask::SERVER);
@@ -63,19 +63,41 @@ impl Capture {
         Ok(capture)
     }
 
-    fn record(mut connection: Connection, output: CString) -> Result<Self, Box<dyn Error>> {
+    fn record(
+        mut connection: Connection,
+        output: CString,
+        silence: Option<(Output, Program)>,
+    ) -> Result<Self, Box<dyn Error>> {
         let monitor = CString::new([output.as_bytes(), b".monitor"].concat())?;
-        let request = Command::CreateRecordStream(stream(monitor.clone()));
+        let request = Command::CreateRecordStream(stream(monitor));
         let stream: CreateRecordStreamReply = connection.ask(&request)?;
-        // A rule of the sound server can pick another source for this program,
-        // which can be a microphone.
-        if stream.sink_name != Some(monitor) {
-            return Err(format!("the sound server gave {:?} instead", stream.sink_name).into());
+
+        // WirePlumber can give us the monitor of a filter in front of the
+        // default output. Check what the source monitors before recording,
+        // since even a microphone can have the name we asked for.
+        let source: SourceInfo = connection.ask(&Command::GetSourceInfo(GetSourceInfo {
+            index: Some(stream.sink_index),
+            name: None,
+        }))?;
+        if source.index != stream.sink_index
+            || stream.sink_name.as_ref() != Some(&source.name)
+            || source.monitor_of_sink_index.is_none()
+        {
+            return Err(format!("{:?} is not an output monitor", source.name).into());
         }
+        // Only our own output takes the sound away from the speakers.
+        if silence.is_some() && source.monitor_of_sink_name.as_ref() != Some(&output) {
+            return Err("the sound server did not give us our own output".into());
+        }
+        let start = Command::CorkRecordStream(CorkStreamParams {
+            channel: stream.channel,
+            cork: false,
+        });
+        connection.tell(START, &start)?;
         Ok(Self {
             connection,
             output,
-            silence: None,
+            silence,
         })
     }
 
@@ -166,6 +188,7 @@ fn stream(monitor: CString) -> RecordStreamParams {
             ..BufferAttr::default()
         },
         flags: StreamFlags {
+            start_corked: true,
             // The output works in steps of a packet then.
             adjust_latency: true,
             // PulseAudio moves the stream of an output that is gone to the
@@ -198,6 +221,17 @@ mod tests {
     use std::{ffi::CStr, io::BufReader, os::unix::net::UnixStream, thread};
 
     const VERSION: u16 = protocol::MAX_VERSION;
+    const RECORDING: u32 = 7;
+
+    fn monitor(output: &str) -> SourceInfo {
+        SourceInfo {
+            index: 42,
+            name: CString::new(format!("{output}.monitor")).unwrap(),
+            monitor_of_sink_index: Some(3),
+            monitor_of_sink_name: Some(CString::new(output).unwrap()),
+            ..SourceInfo::default()
+        }
+    }
 
     /// The server's end of a connection.
     struct Server {
@@ -241,22 +275,6 @@ mod tests {
             self.reply(number, &info);
         }
 
-        /// Answers all that a capture asks for as it starts, with a stream of
-        /// this source, and returns the stream that it wants.
-        fn accept(&mut self, source: &CStr) -> RecordStreamParams {
-            self.introduce();
-            self.name_default("speakers");
-            let stream = self.start_stream(source);
-            if stream.source_name.as_deref() != Some(source) {
-                return stream;
-            }
-            let (number, request) = self.expect();
-            assert_eq!(request, Command::Subscribe(SubscriptionMask::SERVER));
-            protocol::write_ack_message(self.capture.get_mut(), number).unwrap();
-            self.name_default("speakers");
-            stream
-        }
-
         fn introduce(&mut self) {
             let (number, _) = self.expect();
             let auth = AuthReply {
@@ -268,39 +286,74 @@ mod tests {
             self.reply(number, &SetClientNameReply { client_id: 1 });
         }
 
-        /// Answers the request for a stream with one of this source, and returns the
-        /// stream that the capture wants.
-        fn start_stream(&mut self, source: &CStr) -> RecordStreamParams {
+        /// Offers this source and returns the stream the capture asked for.
+        fn offer(&mut self, source: &SourceInfo) -> RecordStreamParams {
             let (number, request) = self.expect();
             let Command::CreateRecordStream(stream) = request else {
                 panic!("not a stream: {request:?}");
             };
+            assert!(stream.flags.start_corked);
+            assert!(stream.flags.no_move);
             let answer = CreateRecordStreamReply {
-                sink_name: Some(source.into()),
+                channel: RECORDING,
+                sink_index: source.index,
+                sink_name: Some(source.name.clone()),
                 ..CreateRecordStreamReply::default()
             };
             self.reply(number, &answer);
+            let (number, request) = self.expect();
+            let query = GetSourceInfo {
+                index: Some(source.index),
+                name: None,
+            };
+            assert_eq!(request, Command::GetSourceInfo(query));
+            self.reply(number, source);
+            stream
+        }
+
+        fn start_stream(&mut self, output: &str) -> RecordStreamParams {
+            let stream = self.offer(&monitor(output));
+            let (number, request) = self.expect();
+            let start = CorkStreamParams {
+                channel: RECORDING,
+                cork: false,
+            };
+            assert_eq!(request, Command::CorkRecordStream(start));
+            protocol::write_ack_message(self.capture.get_mut(), number).unwrap();
             stream
         }
     }
 
-    /// Runs `serve` as the server of a capture that started.
-    fn with_server(
-        serve: impl FnOnce(&mut Server) + Send + 'static,
-    ) -> (Capture, thread::JoinHandle<()>) {
+    fn serve<T: Send + 'static>(
+        answer: impl FnOnce(Server) -> T + Send + 'static,
+    ) -> (Connection, thread::JoinHandle<T>) {
         let (socket, other) = UnixStream::pair().unwrap();
         socket.set_read_timeout(Some(PATIENCE)).unwrap();
         let mut server = Server {
             capture: BufReader::new(other),
         };
         let server = thread::spawn(move || {
-            let stream = server.accept(c"speakers.monitor");
-            // Never a microphone: neither by name nor after the output is gone.
-            assert_eq!(stream.source_name, Some(c"speakers.monitor".into()));
-            assert!(stream.flags.no_move);
-            serve(&mut server);
+            server.introduce();
+            answer(server)
         });
-        let connection = Connection::start(socket).unwrap();
+        (Connection::start(socket).unwrap(), server)
+    }
+
+    /// Runs `send` once the capture of the default output has started.
+    fn with_server(
+        output: &'static str,
+        send: impl FnOnce(&mut Server) + Send + 'static,
+    ) -> (Capture, thread::JoinHandle<()>) {
+        let (connection, server) = serve(move |mut server| {
+            server.name_default("speakers");
+            let stream = server.start_stream(output);
+            assert_eq!(stream.source_name.as_deref(), Some(c"speakers.monitor"));
+            let (number, request) = server.expect();
+            assert_eq!(request, Command::Subscribe(SubscriptionMask::SERVER));
+            protocol::write_ack_message(server.capture.get_mut(), number).unwrap();
+            server.name_default("speakers");
+            send(&mut server);
+        });
         (Capture::of_default(connection).unwrap(), server)
     }
 
@@ -316,10 +369,10 @@ mod tests {
     }
 
     #[test]
-    fn captures_until_another_output_is_the_default() {
-        let (mut capture, server) = with_server(|server| {
+    fn captures_a_filter_until_another_output_is_the_default() {
+        let (mut capture, server) = with_server("filter", |server| {
             let sound: Vec<_> = [0.5_f32, -0.25].map(f32::to_le_bytes).concat();
-            write_memblock(server.capture.get_mut(), 0, &sound, 0).unwrap();
+            write_memblock(server.capture.get_mut(), RECORDING, &sound, 0).unwrap();
             let changed = Command::SubscribeEvent(SubscriptionEvent {
                 event_facility: SubscriptionEventFacility::Server,
                 event_type: SubscriptionEventType::Changed,
@@ -328,7 +381,7 @@ mod tests {
             // Something else of the server changes first.
             server.say(&changed);
             server.name_default("speakers");
-            write_memblock(server.capture.get_mut(), 0, &sound, 0).unwrap();
+            write_memblock(server.capture.get_mut(), RECORDING, &sound, 0).unwrap();
             server.say(&changed);
             server.name_default("headphones");
             // The capture leaves before the server does.
@@ -342,24 +395,9 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// A capture of our own output, with PipeWire's end of it and the server's ends of
-    /// the stream and of the program that shows where the others play.
-    fn silent() -> (Capture, output::tests::Player, Server, Server) {
+    fn redirect() -> (Output, Program, output::tests::Player, Server) {
         let (mut own, player) = output::tests::play();
-        let serve = |answer: fn(&mut Server)| {
-            let (socket, other) = UnixStream::pair().unwrap();
-            socket.set_read_timeout(Some(PATIENCE)).unwrap();
-            let mut server = Server {
-                capture: BufReader::new(other),
-            };
-            let server = thread::spawn(move || {
-                server.introduce();
-                answer(&mut server);
-                server
-            });
-            (Connection::start(socket).unwrap(), server)
-        };
-        let (connection, programs) = serve(|server| {
+        let (connection, programs) = serve(|mut server| {
             let (number, request) = server.expect();
             let Command::CreatePlaybackStream(stream) = request else {
                 panic!("expected a playback stream");
@@ -372,19 +410,37 @@ mod tests {
             };
             server.reply(number, &answer);
             server.move_to(c"ours");
+            server
         });
         let mut program = Program::start(connection).unwrap();
         own.lead_programs(&mut program, c"ours", &Deadline::new(&|| true))
             .unwrap();
-        let (connection, stream) = serve(|server| {
-            let stream = server.start_stream(c"ours.monitor");
-            assert_eq!(stream.source_name.as_deref(), Some(c"ours.monitor"));
-            assert!(stream.flags.no_move);
+        (own, program, player, programs.join().unwrap())
+    }
+
+    #[test]
+    fn releases_the_speakers_if_given_another_monitor() {
+        let (own, program, mut player, _programs) = redirect();
+        let (connection, server) = serve(|mut server| {
+            server.offer(&monitor("filter"));
+            assert!(server.capture.fill_buf().unwrap().is_empty());
         });
-        let mut capture = Capture::record(connection, c"ours".into()).unwrap();
-        capture.silence = Some((own, program));
-        let (stream, programs) = (stream.join().unwrap(), programs.join().unwrap());
-        (capture, player, stream, programs)
+        assert!(Capture::record(connection, c"ours".into(), Some((own, program))).is_err());
+        player.expect_end();
+        server.join().unwrap();
+    }
+
+    /// A capture of our own output, with PipeWire's end of it and the server's ends of
+    /// the stream and of the program that shows where the others play.
+    fn silent() -> (Capture, output::tests::Player, Server, Server) {
+        let (own, program, player, programs) = redirect();
+        let (connection, stream) = serve(|mut server| {
+            let stream = server.start_stream("ours");
+            assert_eq!(stream.source_name.as_deref(), Some(c"ours.monitor"));
+            server
+        });
+        let capture = Capture::record(connection, c"ours".into(), Some((own, program))).unwrap();
+        (capture, player, stream.join().unwrap(), programs)
     }
 
     /// The speakers are silent only as long as all that takes the sound to the viewer
@@ -394,9 +450,12 @@ mod tests {
         let end = |capture: &mut Capture| read_all(capture).1;
 
         let (mut capture, _player, mut stream, _programs) = silent();
-        let sound: Vec<_> = [0.5_f32, -0.25].map(f32::to_le_bytes).concat();
-        write_memblock(stream.capture.get_mut(), 0, &sound, 0).unwrap();
         let mut samples = Vec::new();
+        // The server acknowledges the start before sending the first samples.
+        assert!(capture.read(&mut samples).unwrap());
+        assert!(samples.is_empty());
+        let sound: Vec<_> = [0.5_f32, -0.25].map(f32::to_le_bytes).concat();
+        write_memblock(stream.capture.get_mut(), RECORDING, &sound, 0).unwrap();
         assert!(capture.read(&mut samples).unwrap());
         assert_eq!(samples, [0.5, -0.25]);
         drop(stream);
@@ -481,9 +540,9 @@ mod tests {
         let waker = Waker::new(poll.registry(), Token(0)).unwrap();
         let (sound, session) = Sound::new();
         let mut viewer = Some(sound);
-        let (capture, server) = with_server(|server| {
+        let (capture, server) = with_server("filter", |server| {
             let packet = vec![0; PACKET_FRAMES * CHANNELS * size_of::<f32>()];
-            write_memblock(server.capture.get_mut(), 0, &packet, 0).unwrap();
+            write_memblock(server.capture.get_mut(), RECORDING, &packet, 0).unwrap();
         });
         let mut first = Some(capture);
         let mut refused = false;
@@ -509,19 +568,22 @@ mod tests {
     }
 
     #[test]
-    fn never_captures_another_source() {
-        let (socket, other) = UnixStream::pair().unwrap();
-        let mut server = Server {
-            capture: BufReader::new(other),
-        };
-        let server = thread::spawn(move || server.accept(c"microphone"));
-        let connection = Connection::start(socket).unwrap();
+    fn never_captures_a_microphone() {
+        let (connection, server) = serve(|mut server| {
+            server.name_default("speakers");
+            // Even with the requested name a microphone must stay paused.
+            server.offer(&SourceInfo {
+                name: c"speakers.monitor".into(),
+                ..SourceInfo::default()
+            });
+            assert!(server.capture.fill_buf().unwrap().is_empty());
+        });
         assert!(Capture::of_default(connection).is_err());
         server.join().unwrap();
 
-        let (mut capture, server) = with_server(|server| {
+        let (mut capture, server) = with_server("speakers", |server| {
             server.say(&Command::RecordStreamMoved(RecordStreamMovedParams {
-                stream_index: 0,
+                stream_index: RECORDING,
                 device_index: 1,
                 device_name: c"microphone".into(),
                 device_suspended: false,
@@ -531,14 +593,14 @@ mod tests {
         });
         let (samples, end) = read_all(&mut capture);
         assert!(samples.is_empty());
-        assert_eq!(end, "the sound server moved it to \"microphone\"");
+        assert_eq!(end, r#"the sound server moved it to "microphone""#);
         server.join().unwrap();
     }
 
     #[test]
     fn ends_when_the_output_or_the_server_is_gone() {
-        let (mut capture, server) = with_server(|server| {
-            server.say(&Command::RecordStreamKilled(0));
+        let (mut capture, server) = with_server("speakers", |server| {
+            server.say(&Command::RecordStreamKilled(RECORDING));
         });
         for expected in ["the output is gone", "the sound server left"] {
             let (samples, end) = read_all(&mut capture);
