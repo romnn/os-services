@@ -370,9 +370,9 @@ impl Session {
     /// can control: once the place of a display is known, and each change.
     fn control(&self, mut desktop: Desktop<'_>) -> Result<(), Box<dyn Error>> {
         let mut wait = Duration::ZERO;
+        let mut reported = None;
         loop {
             self.orders.wait(wait);
-            let before = desktop.mouse;
             let order = self.orders.first();
             match &order {
                 Some(Order::Enter(message)) => desktop.enter(message)?,
@@ -387,9 +387,10 @@ impl Session {
             if order.is_some() {
                 self.orders.first_is_done();
             }
-            if let Some(mouse) = desktop.mouse.filter(|_| desktop.mouse != before) {
-                let keyboard = true;
-                self.report(Ok(Control { keyboard, mouse }));
+            let current = desktop.control();
+            if let Some(control) = current.filter(|_| current != reported) {
+                self.report(Ok(control));
+                reported = current;
             }
         }
     }
@@ -423,6 +424,12 @@ trait Device {
     fn show(&mut self, source: &Source) -> Result<(), Box<dyn Error>>;
     /// Where the display is now, if the pointer can reach it.
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>>;
+    /// Checks whether the desktop takes input when there is no event to enter.
+    fn check_input(&mut self) {}
+    /// What the last event or check said. Only Windows refuses input for a while.
+    fn takes_input(&self) -> bool {
+        true
+    }
     /// Whether the desktop has said where the display is, or that the pointer
     /// cannot reach it. An X server does so at once.
     fn answered(&self) -> bool {
@@ -454,8 +461,7 @@ trait Device {
 /// is dropped.
 struct Desktop<'a> {
     device: &'a mut dyn Device,
-    /// Whether the pointer reached the display at the last look; None until
-    /// that is known of the first one.
+    /// Whether the pointer reached the display at the last look, once known.
     mouse: Option<bool>,
     /// What the viewer sees, and since when; None while it gets no picture.
     shown: Option<Shown>,
@@ -513,9 +519,21 @@ impl<'a> Desktop<'a> {
         Ok(())
     }
 
+    fn look(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
+        self.device.check_input();
+        self.bounds()
+    }
+
+    fn control(&self) -> Option<Control> {
+        let reachable = self.mouse?;
+        let keyboard = self.device.takes_input();
+        let mouse = keyboard && reachable;
+        Some(Control { keyboard, mouse })
+    }
+
     /// Looks where the display is. While that is not known the mouse clicks and
     /// scrolls nothing, since it could hit anything.
-    fn look(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
+    fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
         let bounds = self.device.bounds()?;
         let known = self.device.answered() || self.since.elapsed() > ANSWER_TIMEOUT;
         if let Some(Shown { source, .. }) = &self.shown {
@@ -550,7 +568,7 @@ impl<'a> Desktop<'a> {
     /// The positions of the viewer's mouse that count now, and what they are spread over.
     /// None while the display is not where it was for the pictures that the viewer gets.
     fn place(&mut self) -> Result<Option<(Reach, Bounds)>, Box<dyn Error>> {
-        let now = self.look()?;
+        let now = self.bounds()?;
         Ok(match &self.shown {
             Some(Shown { source, reach }) => {
                 let place = now.filter(|_| source.bounds() == now);
@@ -710,6 +728,8 @@ mod tests {
         shows: bool,
         answered: bool,
         screen: Arc<Mutex<Screen>>,
+        checks: VecDeque<bool>,
+        takes_input: bool,
     }
 
     /// The screen of the computer, which a test can change.
@@ -809,6 +829,14 @@ mod tests {
             Ok(self.screen.lock().unwrap().place.filter(|_| self.shows))
         }
 
+        fn check_input(&mut self) {
+            self.takes_input = self.checks.pop_front().unwrap_or(true);
+        }
+
+        fn takes_input(&self) -> bool {
+            self.takes_input
+        }
+
         fn answered(&self) -> bool {
             self.answered
         }
@@ -818,7 +846,8 @@ mod tests {
         }
 
         fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
-            if self.screen.lock().unwrap().refuses_moves {
+            self.check_input();
+            if !self.takes_input || self.screen.lock().unwrap().refuses_moves {
                 return Ok(false);
             }
             self.write(format!("{x},{y}"))?;
@@ -830,7 +859,11 @@ mod tests {
         }
 
         fn turn_wheel(&mut self, up: i8, right: i8) -> Result<(), Box<dyn Error>> {
-            self.write(format!("up {up} right {right}"))
+            self.check_input();
+            if self.takes_input {
+                self.write(format!("up {up} right {right}"))?;
+            }
+            Ok(())
         }
     }
 
@@ -867,6 +900,8 @@ mod tests {
             shows: false,
             answered,
             screen: screen.clone(),
+            checks: VecDeque::new(),
+            takes_input: true,
         };
         (Box::new(paper), screen)
     }
@@ -960,7 +995,8 @@ mod tests {
         desktop.enter(&pointer_report(0, 0, 0b101)).unwrap();
         desktop.enter(&[WHEEL_REPORT, 2, left]).unwrap();
         assert_eq!(read(&lines), "");
-        assert_eq!(desktop.mouse, Some(false));
+        let (keyboard, mouse) = (true, false);
+        assert_eq!(desktop.control(), Some(Control { keyboard, mouse }));
         desktop.enter(&pointer_report(0, 0, 0)).unwrap();
         assert_eq!(read(&lines), "-b2");
     }
@@ -1330,6 +1366,29 @@ mod tests {
         });
     }
 
+    /// Each move or scroll checks the foreground once. When the viewer switches
+    /// to a KVM, only the periodic check can tell it to switch back.
+    #[test]
+    fn the_viewer_learns_when_the_desktop_refuses_input_and_when_it_takes_it_again() {
+        for report in [pointer_report(0, 0, 0), vec![WHEEL_REPORT, 1, 0]] {
+            let (sender, lines) = mpsc::channel();
+            let (mut paper, _) = paper_and_screen(sender, true);
+            paper.checks = [true, true, false, true].into();
+            let mut desktop = Desktop::new(&mut *paper);
+            let (keyboard, mouse) = (true, true);
+            desktop.show(Some(first(Source::numbered(1)))).unwrap();
+            // The wheel only turns after a move onto this display.
+            desktop.enter(&pointer_report(0, 0, 0)).unwrap();
+            assert_eq!(desktop.control(), Some(Control { keyboard, mouse }));
+            desktop.enter(&report).unwrap();
+            assert_eq!(desktop.control(), Some(Control::NONE));
+            assert_eq!(read(&lines), "display 100,0");
+            desktop.next_look = Instant::now();
+            desktop.do_what_is_due(Instant::now()).unwrap();
+            assert_eq!(desktop.control(), Some(Control { keyboard, mouse }));
+        }
+    }
+
     #[test]
     fn keep_alives_do_not_put_the_look_off() {
         let (mut desktop, _lines) = desktop();
@@ -1352,6 +1411,6 @@ mod tests {
         let heard = Instant::now() - KEY_TIMEOUT;
         assert!(desktop.do_what_is_due(heard).unwrap() <= ANSWER_LOOK);
         assert_eq!(read(&lines), "display +4 -4");
-        assert_eq!(desktop.mouse, None);
+        assert_eq!(desktop.control(), None);
     }
 }

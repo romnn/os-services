@@ -29,7 +29,7 @@ use std::{
     process::{Child, Command, ExitStatus},
     ptr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -45,9 +45,10 @@ use winapi::{
     um::{
         accctrl::SE_KERNEL_OBJECT,
         aclapi::GetSecurityInfo,
-        handleapi::CloseHandle,
+        handleapi::{CloseHandle, INVALID_HANDLE_VALUE},
         jobapi2::{AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject},
         libloaderapi::GetModuleHandleW,
+        memoryapi::{CreateFileMappingW, MapViewOfFile, FILE_MAP_ALL_ACCESS},
         processthreadsapi::{GetCurrentProcess, OpenProcessToken},
         securitybaseapi::{EqualSid, GetTokenInformation},
         synchapi::{CreateEventW, OpenEventW, SetEvent, WaitForSingleObject},
@@ -56,7 +57,8 @@ use winapi::{
             JobObjectExtendedLimitInformation, TokenOwner, TokenUser, EVENT_MODIFY_STATE, HANDLE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
-            OWNER_SECURITY_INFORMATION, PSID, SYNCHRONIZE, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+            OWNER_SECURITY_INFORMATION, PAGE_READWRITE, PSID, SYNCHRONIZE, TOKEN_INFORMATION_CLASS,
+            TOKEN_QUERY,
         },
         winuser::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
@@ -76,13 +78,16 @@ const EXIT_POLL: Duration = Duration::from_millis(20);
 const END_SESSION_WAIT: Duration = Duration::from_secs(3);
 /// The variable that a keeper sets for the sender that it starts. Its value
 /// is the process ID of the keeper.
-const KEPT: &str = "IPKVM_OS_SERVICES_KEEPER";
+pub(crate) const KEPT: &str = "IPKVM_OS_SERVICES_KEEPER";
 /// The time between a failure of the sender and its next start, as
 /// RestartSec in the systemd unit.
 const RESTART_DELAY: Duration = Duration::from_secs(2);
 /// How often the keeper looks whether the sender has exited and whether it
 /// is asked to stop.
 const KEEPER_POLL: Duration = Duration::from_millis(100);
+
+/// The size of the memory that a keeper has for its sender.
+pub const KEPT_BYTES: usize = 1024;
 
 /// Whether this `--run` process is the keeper: Task Scheduler or the user
 /// started it, not a keeper.
@@ -93,12 +98,43 @@ pub fn keeper_needed() -> bool {
 /// The ID of the process that the task runs for this sender: its keeper, or
 /// the sender itself when it has none. The task accepts a new start only
 /// after this process has exited.
-#[cfg(target_arch = "x86_64")]
 pub fn task_process_id() -> u32 {
     std::env::var(KEPT)
         .ok()
         .and_then(|keeper| keeper.parse().ok())
         .unwrap_or_else(std::process::id)
+}
+
+/// Memory for what a sender leaves to the one after it, also when it crashes. It
+/// starts as zeroes, and lasts as long as the keeper, or as this process without
+/// one.
+pub fn kept_memory() -> io::Result<&'static [AtomicU8; KEPT_BYTES]> {
+    memory_of(task_process_id())
+}
+
+/// The memory that this process keeps for its senders, or that it is the sender of.
+/// Whoever comes first makes it.
+fn memory_of(keeper: u32) -> io::Result<&'static [AtomicU8; KEPT_BYTES]> {
+    let name = wide(&format!("Local\\ipkvm-os-services-kept-{keeper}"));
+    let size = KEPT_BYTES as u32;
+    // Neither the handle nor the view is closed, so both last until this process ends.
+    unsafe {
+        let mapping = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            ptr::null_mut(),
+            PAGE_READWRITE,
+            0,
+            size,
+            name.as_ptr(),
+        );
+        if mapping.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, KEPT_BYTES);
+        view.cast::<[AtomicU8; KEPT_BYTES]>()
+            .as_ref()
+            .ok_or_else(io::Error::last_os_error)
+    }
 }
 
 /// Keeps the sender running until it ends successfully or this process is
@@ -107,6 +143,13 @@ pub fn keep(service: Service) {
     let shutdown = Arc::new(AtomicBool::new(false));
     watch_stop_requests(service, &shutdown);
     let log = |line: &str| super::append_to_log(service, line);
+    if service == Service::Direct {
+        if let Err(error) = memory_of(std::process::id()) {
+            log(&format!(
+                "a key that is held when the service crashes stays held: {error}"
+            ));
+        }
+    }
     let job = sender_job();
     if let Err(error) = &job {
         log(&format!(
@@ -573,6 +616,17 @@ mod tests {
         // that the job ended it and not the minute.
         sender.wait().unwrap();
         assert!(let_go.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_sender_finds_what_the_one_before_it_left() {
+        // No process has this number.
+        let keeper = 1;
+        let [first, second] = [(); 2].map(|()| memory_of(keeper).unwrap());
+        assert!(!ptr::eq(first, second));
+        assert_eq!(second[7].load(Ordering::Relaxed), 0);
+        first[7].store(1, Ordering::Relaxed);
+        assert_eq!(second[7].load(Ordering::Relaxed), 1);
     }
 
     #[test]

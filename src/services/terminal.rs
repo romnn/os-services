@@ -556,6 +556,8 @@ fn shell_command() -> CommandBuilder {
 fn shell_command() -> CommandBuilder {
     let mut command = CommandBuilder::new("powershell.exe");
     command.arg("-NoLogo");
+    // A sender started from the shell must not release this sender's keys.
+    command.env_remove(crate::supervisor::windows::KEPT);
     if let Ok(home) = std::env::var("USERPROFILE") {
         command.cwd(home);
     }

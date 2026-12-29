@@ -27,9 +27,6 @@ function Stop-Task {
 }
 
 if ($env:OS_SERVICES_INSTALL -eq '1') {
-    if (Stop-Task) {
-        $folder.DeleteTask($name, 0)
-    }
     $user = $identity.Name
     $action = New-ScheduledTaskAction -Execute $env:OS_SERVICES_EXECUTABLE -Argument $env:OS_SERVICES_ARGUMENTS
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
@@ -39,7 +36,9 @@ if ($env:OS_SERVICES_INSTALL -eq '1') {
     $settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -RestartCount 255 -RestartInterval (New-TimeSpan -Minutes 1) `
         -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger `
+    # A missing task tells the next update that the user removed the service.
+    Stop-Task | Out-Null
+    Register-ScheduledTask -Force -TaskName $name -Action $action -Trigger $trigger `
         -Principal $principal -Settings $settings | Out-Null
     # A task that an elevated installer registers gives the user only read
     # access. Full access lets a later update or removal without elevation

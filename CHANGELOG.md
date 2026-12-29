@@ -5,6 +5,10 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 ## Unreleased
 
 - **On Windows, a busy computer delays the picture less:** the service runs at normal priority, where Windows had put it below that, and the direct connection asks for the processor and the graphics card as early as the one for a KVM. The setup takes care of it. If you replace the program by hand, run `ipkvm-os-services --install-service` once, with `--serve` for the direct connection.
+- **On Windows, the viewer hears when it cannot control the computer:** while a program that runs as an administrator is in front, such as Task Manager, it says so and changes to your JetKVM if there is one.
+- **On Windows, no key stays held when the service crashes:** it is released as soon as the service runs again, after about two seconds.
+- **On Windows, Hangul, Hanja and Zenkaku/Hankaku switch only once,** however long you hold them. A separate Zenkaku/Hankaku key works too.
+- **On Windows, an update leaves out the service for a KVM** if you removed it with `--uninstall-service`. The setup starts the registered services and leaves the box to open the app unchecked.
 - **A slow desktop keeps up with the mouse** of a direct connection: of the positions that wait for it, only the newest counts. Newer viewers send up to 250 a second.
 - **Breaking: a KVM opens no shell until you allow it.** As for a direct connection, that takes `allow-terminal = true` in [the settings](https://romnn.github.io/jetkvm-desktop-rs/docs/settings/os-services/) of this computer. Without the line, the terminal in the JetKVM's web page is off too. It counts from the next connection with the KVM.
 - **On a Mac, the direct connection survives Quit & Reopen:** its service comes back by itself after macOS quits it for a permission. Opening the app no longer starts the service for a KVM on a Mac that has only the one for a direct connection. After the update, run `ipkvm-os-services --install-service --serve` once.
