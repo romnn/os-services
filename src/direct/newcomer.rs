@@ -229,7 +229,8 @@ fn pair(
     house: &House,
     request: PairRequest,
 ) -> Result<Caller, Box<dyn Error>> {
-    let House { store, codes, .. } = house;
+    let (codes, _) = house.pairing.as_ref().ok_or(End::NoCode)?;
+    let store = &house.store;
     let exchange = codes.use_valid(store, |code| code.answer(request));
     let exchange = exchange.and_then(Result::ok).ok_or(End::NoCode)?;
     socket.send(Message::text(exchange.message()))?;

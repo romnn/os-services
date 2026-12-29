@@ -22,6 +22,8 @@ mod authenticode;
 #[cfg(windows)]
 pub mod console;
 #[cfg(target_os = "linux")]
+mod desktop;
+#[cfg(target_os = "linux")]
 mod installed;
 #[cfg(target_os = "linux")]
 pub mod keeper;
@@ -29,6 +31,8 @@ pub mod keeper;
 pub mod linux;
 #[cfg(target_os = "linux")]
 mod publisher;
+#[cfg(target_os = "linux")]
+mod sign_in;
 mod unit_files;
 pub mod update;
 #[cfg(windows)]
@@ -80,6 +84,10 @@ pub enum Action {
         /// None for this computer's address in its tailnet.
         address: Option<std::net::SocketAddr>,
     },
+    /// Do the same from the start of the computer on: show the sign-in screen while
+    /// the user has no desktop.
+    #[cfg(target_os = "linux")]
+    ServeBeforeSignIn,
     /// Do the same as the registered service, which writes to its log.
     #[cfg(windows)]
     RunDirect,
@@ -94,6 +102,9 @@ pub enum Action {
     /// Register and start the service that serves viewers over the network,
     /// beside or without the one that serves the KVM.
     InstallDirectService,
+    /// Register it to start with the computer, before anybody has signed in.
+    #[cfg(target_os = "linux")]
+    InstallBeforeSignIn,
     UninstallDirectService,
     /// Show a code that lets one viewer in.
     Pair,
@@ -131,16 +142,23 @@ pub enum Action {
     /// mouse input, and add the user who ran sudo to it. Needs root.
     #[cfg(target_os = "linux")]
     InstallInputAccess,
+    /// Give this account the right to show the sign-in screen. Needs root, and
+    /// asks first.
+    #[cfg(target_os = "linux")]
+    InstallSignInAccess(String),
+    /// Take that right back. Needs root.
+    #[cfg(target_os = "linux")]
+    RemoveSignInAccess,
+    /// Have the service of this user start with the desktop again, as part of that.
+    #[cfg(target_os = "linux")]
+    StartWithDesktop,
 }
 
 impl Action {
     /// The action for the arguments after the program name.
     pub fn from_args(args: &[OsString]) -> Result<Self, String> {
-        let args: Vec<&str> = args
-            .iter()
-            .map(|arg| arg.to_str().unwrap_or_default())
-            .collect();
-        match args[..] {
+        let args = args.iter().map(|arg| arg.to_str().unwrap_or_default());
+        match args.collect::<Vec<_>>()[..] {
             [] => Ok(Self::Open),
             ["--run"] => Ok(Self::Run),
             #[cfg(windows)]
@@ -152,6 +170,12 @@ impl Action {
                 }),
                 Err(_) => Err(format!("{address} is not an address and a port")),
             },
+            #[cfg(target_os = "linux")]
+            ["--serve", unit_files::BEFORE_SIGN_IN_FLAG] => Ok(Self::ServeBeforeSignIn),
+            #[cfg(target_os = "linux")]
+            ["--install-service", "--serve", unit_files::BEFORE_SIGN_IN_FLAG] => {
+                Ok(Self::InstallBeforeSignIn)
+            }
             [VERSION_FLAG] => Ok(Self::Version),
             #[cfg(windows)]
             ["--stop"] => Ok(Self::Stop(Service::Kvm)),
@@ -179,6 +203,12 @@ impl Action {
             [linux::ACCESS_FLAG] => Ok(Self::InstallAccess),
             #[cfg(target_os = "linux")]
             [linux::INPUT_ACCESS_FLAG] => Ok(Self::InstallInputAccess),
+            #[cfg(target_os = "linux")]
+            [sign_in::INSTALL_FLAG, account] => Ok(Self::InstallSignInAccess(account.into())),
+            #[cfg(target_os = "linux")]
+            [sign_in::REMOVE_FLAG] => Ok(Self::RemoveSignInAccess),
+            #[cfg(target_os = "linux")]
+            [sign_in::WITH_DESKTOP_FLAG] => Ok(Self::StartWithDesktop),
             _ => Err(USAGE.into()),
         }
     }
@@ -189,6 +219,8 @@ impl Action {
             Self::Open => open(),
             Self::Run => Ok(()),
             Self::Serve { address } => platform::serve(address),
+            #[cfg(target_os = "linux")]
+            Self::ServeBeforeSignIn => platform::serve_before_sign_in(),
             #[cfg(windows)]
             Self::RunDirect => platform::run_direct(),
             Self::Version => {
@@ -199,7 +231,9 @@ impl Action {
             Self::Stop(service) => windows::stop_sender(service),
             Self::InstallService => install_service(true),
             Self::UninstallService => install_service(false),
-            Self::InstallDirectService => install_direct_service(),
+            Self::InstallDirectService => install_direct_service(platform::install_direct),
+            #[cfg(target_os = "linux")]
+            Self::InstallBeforeSignIn => install_direct_service(platform::install_before_sign_in),
             Self::UninstallDirectService => uninstall_direct_service(),
             Self::Pair => about_viewers("pair", commands::pair),
             Self::PrintKey => about_viewers("print the key", commands::print_key),
@@ -227,13 +261,23 @@ impl Action {
             Self::InstallAccess => linux::install_access(),
             #[cfg(target_os = "linux")]
             Self::InstallInputAccess => linux::install_input_access(),
+            #[cfg(target_os = "linux")]
+            Self::InstallSignInAccess(account) => sign_in::install(&account),
+            #[cfg(target_os = "linux")]
+            Self::RemoveSignInAccess => sign_in::remove(),
+            #[cfg(target_os = "linux")]
+            Self::StartWithDesktop => platform::start_with_desktop(),
         };
-        match result {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("ipkvm-os-services: {error}");
-                1
-            }
+        exit_code(result)
+    }
+}
+
+fn exit_code(result: Result<(), Box<dyn Error>>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("ipkvm-os-services: {error}");
+            1
         }
     }
 }
@@ -293,13 +337,15 @@ fn install_service(enable: bool) -> Result<(), Box<dyn Error>> {
 /// The service for viewers after its setup.
 struct DirectService {
     program: PathBuf,
-    /// Whether it runs already. Else it starts with the desktop.
+    /// Whether it runs on a desktop that can accept a pairing code.
     runs: bool,
 }
 
-fn install_direct_service() -> Result<(), Box<dyn Error>> {
+fn install_direct_service(
+    install: impl FnOnce() -> Result<DirectService, Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     refuse_root("install the service")?;
-    let DirectService { program, runs } = platform::install_direct()?;
+    let DirectService { program, runs } = install()?;
     let pair = command(std::env::args_os().next(), &program, "--pair");
     match commands::after_setup(runs, &pair)? {
         AfterSetup::Code(text) => show(&text),
@@ -392,10 +438,12 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::{
-        installed, keeper, run,
-        unit_files::{self, Service},
+        desktop::{self, Run},
+        installed, keeper, run, sign_in,
+        unit_files::{self, Service, Start},
         DirectService, Error,
     };
+    use crate::direct;
     use std::{
         ffi::{c_char, CStr, OsStr},
         fs,
@@ -407,6 +455,7 @@ mod platform {
     /// The files that register a service for this user.
     struct Registration {
         service: Service,
+        start: Start,
         unit: PathBuf,
         autostart: PathBuf,
         /// The entry in the applications menu, which only the KVM's has.
@@ -414,7 +463,7 @@ mod platform {
     }
 
     impl Registration {
-        fn of_user(service: Service) -> Result<Self, Box<dyn Error>> {
+        fn of_user(service: Service, start: Start) -> Result<Self, Box<dyn Error>> {
             let config = dirs::config_dir().ok_or("no user configuration directory")?;
             let menu = match service {
                 Service::Kvm => {
@@ -425,23 +474,40 @@ mod platform {
             };
             Ok(Self {
                 service,
+                start,
                 unit: config.join("systemd/user").join(service.unit()),
                 autostart: config.join("autostart").join(service.autostart_file()),
                 menu,
             })
+        }
+
+        fn installed_unit(&self) -> std::io::Result<Option<String>> {
+            match fs::read_to_string(&self.unit) {
+                Ok(unit) => Ok(Some(unit)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
         }
     }
 
     /// Serves viewers over the network until the process is asked to stop.
     pub fn serve(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
         super::linux::announce_bundled_paths();
-        crate::direct::run(address)
+        direct::run(address)
+    }
+
+    /// Serves viewers until the desktop of this user comes, goes or is another one.
+    /// systemd then starts this anew.
+    pub fn serve_before_sign_in() -> Result<(), Box<dyn Error>> {
+        super::linux::announce_bundled_paths();
+        let run = Run::start()?;
+        direct::run_stage(run.stage(), || run.is_over())
     }
 
     /// Registers the service for this user and starts it, or removes the
     /// registration.
     pub fn install(enable: bool) -> Result<(), Box<dyn Error>> {
-        let registration = Registration::of_user(Service::Kvm)?;
+        let registration = Registration::of_user(Service::Kvm, Start::WithDesktop)?;
         if enable {
             let program = register(&registration)?;
             // A keeper that this process starts has the session's variables.
@@ -472,15 +538,34 @@ mod platform {
     /// if the desktop runs. On a computer without systemd, it is started by hand.
     pub fn install_direct() -> Result<DirectService, Box<dyn Error>> {
         needs_systemd()?;
-        let registration = Registration::of_user(Service::Direct)?;
+        let registration = Registration::of_user(Service::Direct, Start::WithDesktop)?;
+        if let Some(restored) = restore_desktop(&registration)? {
+            return Ok(restored);
+        }
         let program = register(&registration)?;
-        // Without the desktop's variables it would have no keyboard and
-        // mouse, and the sign-in does not start it a second time.
-        let runs = |unit| run("systemctl", &["--user", "--quiet", "is-active", unit]).is_ok();
-        let desktop = in_desktop() || runs("graphical-session.target");
-        let runs = desktop || runs(registration.service.unit());
+        let active = |unit| run("systemctl", &["--user", "--quiet", "is-active", unit]).is_ok();
+        let runs = in_desktop()
+            || active("graphical-session.target")
+            || active(registration.service.unit());
+        start_direct(program, runs)
+    }
+
+    /// A running boot service says nothing about who is at the screen now.
+    fn restore_desktop(
+        registration: &Registration,
+    ) -> Result<Option<DirectService>, Box<dyn Error>> {
+        let earlier = registration.installed_unit()?;
+        if earlier.as_deref().map(Start::of_unit) != Some(Start::BeforeSignIn) {
+            return Ok(None);
+        }
+        let program = register(registration)?;
+        let runs = desktop::active(registration.start);
+        start_direct(program, runs).map(Some)
+    }
+
+    fn start_direct(program: PathBuf, runs: bool) -> Result<DirectService, Box<dyn Error>> {
         if runs {
-            start(registration.service)?;
+            start(Service::Direct)?;
             println!("the service was started");
         } else {
             println!(
@@ -491,14 +576,44 @@ mod platform {
         Ok(DirectService { program, runs })
     }
 
+    /// Registers it to start with the computer. It starts now too, and shows what it
+    /// has the right to.
+    pub fn install_before_sign_in() -> Result<DirectService, Box<dyn Error>> {
+        needs_systemd()?;
+        if !sign_in::of_user()?.is_some_and(|record| record.complete) {
+            return Err(format!(
+                "this account has no right to the sign-in screen yet; run: {}",
+                sign_in::install_command()
+            )
+            .into());
+        }
+        let registration = Registration::of_user(Service::Direct, Start::BeforeSignIn)?;
+        let program = register(&registration)?;
+        start(registration.service)?;
+        println!("the service was started, and starts with the computer from now on");
+        Ok(DirectService {
+            program,
+            runs: desktop::active(registration.start),
+        })
+    }
+
+    /// Has the service start with the desktop again, if it starts before the sign-in.
+    pub fn start_with_desktop() -> Result<(), Box<dyn Error>> {
+        let registration = Registration::of_user(Service::Direct, Start::WithDesktop)?;
+        restore_desktop(&registration).map(drop)
+    }
+
     pub fn uninstall_direct() -> Result<(), Box<dyn Error>> {
         needs_systemd()?;
-        let registration = Registration::of_user(Service::Direct)?;
+        let registration = Registration::of_user(Service::Direct, Start::WithDesktop)?;
         if registration.autostart.exists() {
             fs::remove_file(&registration.autostart)?;
         }
         if registration.unit.exists() {
             remove_user_unit(&registration)?;
+        }
+        if sign_in::of_user()?.is_some() {
+            sign_in::remove_as_root()?;
         }
         Ok(())
     }
@@ -523,6 +638,9 @@ mod platform {
             None => started_as()?,
         };
         if keeper::systemd() {
+            // A standalone window manager may leave this to the installer.
+            // Restoration asks systemd for the desktop before starting the unit.
+            announce_desktop()?;
             point_unit(registration, &program)?;
         }
         complete(registration, folder.as_deref(), &program)?;
@@ -560,8 +678,20 @@ mod platform {
     fn point_unit(registration: &Registration, program: &Path) -> Result<(), Box<dyn Error>> {
         let program = program.to_str().ok_or("executable path is not UTF-8")?;
         let unit = &registration.unit;
-        let text = unit_files::systemd_unit(registration.service, program)?;
-        let earlier = fs::read(unit).ok();
+        let text = unit_files::systemd_unit(registration.service, registration.start, program)?;
+        let earlier = registration.installed_unit()?;
+        // A boot link must never start the desktop unit, even if installation
+        // stops halfway. Disabling also removes links the user made, so leave
+        // them alone on a reinstall.
+        if earlier
+            .as_deref()
+            .is_some_and(|old| Start::of_unit(old) != registration.start)
+        {
+            run(
+                "systemctl",
+                &["--user", "disable", "--now", registration.service.unit()],
+            )?;
+        }
         write(unit, &text)?;
         if let Err(error) = run("systemctl", &["--user", "daemon-reload"]) {
             let _ = match earlier {
@@ -625,7 +755,7 @@ mod platform {
         let Some(image) = std::env::var_os("APPIMAGE") else {
             return;
         };
-        let Ok(registration) = Registration::of_user(Service::Kvm) else {
+        let Ok(registration) = Registration::of_user(Service::Kvm, Start::WithDesktop) else {
             return;
         };
         let started_by_unit = fs::read_to_string(&registration.unit)
@@ -663,13 +793,15 @@ mod platform {
     /// Whether this program runs in the desktop. SSH can give it a `DISPLAY`
     /// too, which is the one at the other end.
     fn in_desktop() -> bool {
-        let named = |name| std::env::var_os(name).is_some();
         !named("SSH_CONNECTION") && (named("DISPLAY") || named("WAYLAND_DISPLAY"))
     }
 
-    /// Restarts the service, for the desktop if this program runs in it.
+    fn named(variable: &str) -> bool {
+        std::env::var_os(variable).is_some()
+    }
+
+    /// Restarts the registered service.
     fn start(service: Service) -> Result<(), Box<dyn Error>> {
-        announce_desktop()?;
         run("systemctl", &["--user", "restart", service.unit()]).map_err(Into::into)
     }
 
@@ -1362,5 +1494,38 @@ mod tests {
             Ok(Action::StartService(unit.into()))
         );
         assert_eq!(action(&[unit_files::START_FLAG]), Err(USAGE.into()));
+    }
+
+    /// The right to the sign-in screen is for an account that the administrator
+    /// names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sign_in_screen_has_flags_of_its_own() {
+        for (args, expected) in [
+            (
+                &["--serve", "--before-sign-in"][..],
+                Action::ServeBeforeSignIn,
+            ),
+            (
+                &["--install-service", "--serve", "--before-sign-in"],
+                Action::InstallBeforeSignIn,
+            ),
+            (
+                &[sign_in::INSTALL_FLAG, "anna"],
+                Action::InstallSignInAccess("anna".into()),
+            ),
+            (&[sign_in::REMOVE_FLAG], Action::RemoveSignInAccess),
+            (&[sign_in::WITH_DESKTOP_FLAG], Action::StartWithDesktop),
+        ] {
+            assert_eq!(action(args), Ok(expected));
+        }
+        for args in [
+            &[sign_in::INSTALL_FLAG][..],
+            &["--before-sign-in"],
+            &["--install-service", "--before-sign-in"],
+            &["--uninstall-service", "--serve", "--before-sign-in"],
+        ] {
+            assert_eq!(action(args), Err(USAGE.into()));
+        }
     }
 }

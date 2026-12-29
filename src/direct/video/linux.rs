@@ -1,15 +1,22 @@
 //! The picture of a Linux computer, through the captures for a KVM
 //! (`video::kms`).
 
-use super::{Capture, Dark, Failure, Order, Picture, FPS};
+mod layout;
+
+use super::{Capture, Dark, Failure, Order, Picture, Target, FPS};
 use crate::direct::{
     input::{Bounds, Place},
-    logind,
+    logind, Stage,
 };
 use crate::protocol::VideoCodec;
 use crate::video::display::{CaptureTarget, Display};
 use crate::video::kms::{self, KmsFailure, Pull, GOP_FRAMES};
-use std::time::Duration;
+use crate::video::x11;
+use layout::Layout;
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 /// The longest that a pull waits for a still screen to change, and with it a
 /// keyframe that the viewer asks for meanwhile.
@@ -24,23 +31,54 @@ const NONE: Dark = Dark {
     reason: "no display is connected, or it sleeps; a key or a mouse move may wake it",
     takes_input: true,
 };
-const ANOTHERS: Dark = Dark {
-    reason: logind::ANOTHERS,
-    takes_input: false,
+/// What the viewer reads while a desktop or a sign-in screen starts, and for as long
+/// as there is one that does not draw, but writes text.
+const STARTING: Dark = Dark {
+    reason: "nothing is on the screen yet that the service can show",
+    takes_input: true,
 };
 
+/// What the viewer reads while this user does not have the screen.
+fn anothers(stage: &Stage) -> Dark {
+    let reason = match stage {
+        Stage::Ordinary | Stage::SignedIn(_) => {
+            "another user has the screen, or nobody; the picture comes back with your own desktop"
+        }
+        Stage::SignIn(_) => "another user is signed in, or the sign-in screen is not there yet",
+    };
+    Dark {
+        reason,
+        takes_input: false,
+    }
+}
+
 /// The display that the pictures show.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Source {
     pub name: String,
     pub target: CaptureTarget,
     pub bounds: Option<Bounds>,
+    /// Only the capture owns the mapping. A change of scanout retires it
+    /// even while the viewer still has the last picture.
+    pub sign_in: Weak<Layout>,
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.target == other.target && self.bounds == other.bounds
+    }
 }
 
 impl Source {
     /// Where the mouse has to go for it. None while that is not known.
     pub fn bounds(&self) -> Option<Bounds> {
         self.bounds
+    }
+
+    /// The range of the mouse while this capture still has the only display.
+    pub fn sign_in_bounds(&self) -> Option<Bounds> {
+        let bounds = self.bounds?;
+        (!self.sign_in.upgrade()?.changed()).then_some(bounds)
     }
 
     #[cfg(test)]
@@ -53,6 +91,7 @@ impl Source {
                 nvidia: false,
             },
             bounds: Some(bounds),
+            sign_in: Weak::new(),
         }
     }
 }
@@ -63,37 +102,88 @@ struct Screen {
     place: Option<Place>,
     source: Source,
     refresh: kms::RefreshRate,
+    sign_in: Option<Arc<Layout>>,
     capture: Box<dyn kms::Capture>,
     fps: i32,
-    shared: bool,
+    stage: Stage,
 }
 
-/// Whether what is captured is the monitor, which the desktops of all users
-/// share. An X server draws only the desktop of its own user.
-fn is_shared(display: &Display) -> bool {
-    matches!(display.target(), CaptureTarget::Drm { .. })
+/// Whether this run may open a graphics card now, which must never keep it from the
+/// desktop or the sign-in screen that is about to draw with it. The desktop that
+/// started this run draws already.
+fn may_open(card: &str, stage: &Stage) -> bool {
+    logind::can_show(stage) && (stage.has_desktop() || logind::has_taken(card))
+}
+
+/// The display to show and whether it is the only one with a picture.
+fn probe(stage: &Stage, target: &Target) -> Result<(Display, bool), Failure> {
+    let is_anothers = !logind::can_show(stage);
+    if *stage != Stage::Ordinary && is_anothers {
+        return Err(Failure::Dark(anothers(stage)));
+    }
+    let mut waits = false;
+    let allowed = |card: &str| {
+        let may = may_open(card, stage);
+        waits |= !may;
+        may
+    };
+    let outputs = if stage.has_desktop() {
+        x11::outputs()
+    } else {
+        Ok(None)
+    };
+    let (displays, failure) = match outputs {
+        Ok(Some(screen)) => (Display::on_x11(screen, &[]), None),
+        Ok(None) => Display::on_cards(allowed),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let dark = match () {
+        () if is_anothers => anothers(stage),
+        () if !displays.is_empty() => ASLEEP,
+        () if waits => STARTING,
+        () => NONE,
+    };
+    let alone = !waits
+        && failure.is_none()
+        && displays
+            .iter()
+            .filter(|display| display.is_online())
+            .count()
+            == 1;
+    let unavailable = match failure {
+        Some(failure) if !is_anothers => Failure::Fatal(failure),
+        _ => Failure::Dark(dark),
+    };
+    let display = super::choose(displays, target, unavailable)?;
+    Ok((display, alone))
 }
 
 /// Opens the capture of the display to show, and its encoder.
 pub fn open(
     codec: VideoCodec,
     order: Order,
-    target: &super::Target,
+    target: &Target,
+    stage: Stage,
 ) -> Result<(Display, impl Capture), Failure> {
-    let (mut displays, failure) = Display::probe();
-    let anothers = logind::can_show_anothers();
-    if anothers {
-        displays.retain(|display| !is_shared(display));
-    }
-    let dark = if displays.is_empty() { NONE } else { ASLEEP };
-    let unavailable = match failure {
-        // A user can have no right to the graphics card meanwhile.
-        _ if anothers => Failure::Dark(ANOTHERS),
-        Some(failure) => Failure::Fatal(failure),
-        None => Failure::Dark(dark),
+    let sign_in = if matches!(stage, Stage::SignIn(Some(_))) {
+        match Layout::watch() {
+            Ok(Some(layout)) => Some(Arc::new(layout)),
+            Ok(None) => return Err(Failure::Changed("a connector went away".into())),
+            Err(error) => {
+                eprintln!("direct: cannot follow the sign-in displays: {error}");
+                None
+            }
+        }
+    } else {
+        None
     };
-    let display = super::choose(displays, target, unavailable)?;
-    let shared = is_shared(&display);
+    let (display, alone) = probe(&stage, target)?;
+    // The look at the displays took a while.
+    if let CaptureTarget::Drm { device, .. } = display.target() {
+        if !may_open(device, &stage) {
+            return Err(Failure::Changed("the screen changed hands".into()));
+        }
+    }
     let fps = display.shown_fps(FPS as u64) as i32;
     match display.target().open(codec, fps, order.kbps, GOP_FRAMES) {
         Ok(capture) => {
@@ -101,16 +191,21 @@ pub fn open(
             let (name, target) = (display.name(), display.target().clone());
             let (bounds, place) = match capture.area() {
                 Some(area) => (Some(Bounds::on_the_x_screen(area)), None),
-                None => {
+                None if stage.has_desktop() => {
                     let mut place = Place::follow(&name);
                     let bounds = place.as_mut().and_then(Place::wait);
                     (bounds, place)
+                }
+                None => {
+                    let only = alone && sign_in.as_ref().is_some_and(|layout| layout.alone(&name));
+                    (only.then(|| Bounds::whole_display(&display)), None)
                 }
             };
             let source = Source {
                 name,
                 target,
                 bounds,
+                sign_in: sign_in.as_ref().map(Arc::downgrade).unwrap_or_default(),
             };
             let screen = Screen {
                 place,
@@ -118,7 +213,8 @@ pub fn open(
                 refresh,
                 capture,
                 fps,
-                shared,
+                stage,
+                sign_in,
             };
             Ok((display, screen))
         }
@@ -167,8 +263,11 @@ impl Capture for Screen {
         // Asked after the capture, since the screen can change hands at any time,
         // and there and back between two captures. Even without a picture the
         // encoder can have one of the other desktop, which it would hand out later.
-        if self.shared && logind::can_show_anothers() {
-            return Err(Failure::Changed(logind::ANOTHERS.into()));
+        if (self.stage != Stage::Ordinary
+            || matches!(self.source.target, CaptureTarget::Drm { .. }))
+            && !logind::can_show(&self.stage)
+        {
+            return Err(Failure::Changed("the screen changed hands".into()));
         }
         // Even where the capture itself goes on, as when another display is connected.
         let bounds = self.source.bounds;
@@ -176,6 +275,7 @@ impl Capture for Screen {
             .place
             .as_mut()
             .is_some_and(|place| place.is_no_longer(bounds))
+            || self.sign_in.as_ref().is_some_and(|layout| layout.changed())
         {
             return Err(Failure::Changed("the display has another place".into()));
         }
@@ -186,5 +286,48 @@ impl Capture for Screen {
                 "the capture failed ({ended:?}); the log has why"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Another monitor can be primary when the capture reopens, and the
+    /// same RandR output can have lost its connector information.
+    #[test]
+    fn the_monitor_that_was_shown_stays_for_as_long_as_it_is_there() {
+        let output = |name: &str, primary, connector| x11::Output {
+            name: name.into(),
+            primary,
+            connector,
+            edid: Vec::new(),
+            shown: Some(x11::Shown::default()),
+        };
+        let shown = |outputs, target: &Target| {
+            let screen = x11::Outputs {
+                outputs,
+                nvidia: false,
+            };
+            let displays = Display::on_x11(screen, &[]);
+            super::super::choose(displays, target, Failure::Dark(NONE))
+                .unwrap()
+                .name()
+        };
+        let panel = |primary, connector| output("eDP-1", primary, connector);
+        let external = || output("DP-1", true, Some(95));
+        let first = shown(
+            vec![panel(true, Some(103)), output("DP-1", false, Some(95))],
+            &Target::Automatic,
+        );
+        assert_eq!(first, "x11-eDP-1");
+        let last = Target::LastX11(first.clone());
+        for connector in [None, Some(103)] {
+            assert_eq!(
+                shown(vec![external(), panel(false, connector)], &last),
+                first
+            );
+        }
+        assert_eq!(shown(vec![external()], &last), "x11-DP-1");
     }
 }

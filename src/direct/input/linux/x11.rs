@@ -405,6 +405,7 @@ mod tests {
             name: String::new(),
             target,
             bounds: Some(bounds),
+            sign_in: Default::default(),
         };
         desktop.show(Some(first(source.clone()))).unwrap();
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();

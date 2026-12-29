@@ -69,11 +69,30 @@ impl Service {
     }
 }
 
+/// When the user's systemd starts the service for viewers.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    WithDesktop,
+    /// With the computer, for an account whose systemd starts then too. It ends when
+    /// the desktop comes or goes, and has to start anew each time: whoever is far
+    /// away cannot do it.
+    BeforeSignIn,
+}
+
+/// Has `--serve` show the sign-in screen while the user has no desktop.
+#[cfg(any(target_os = "linux", test))]
+pub const BEFORE_SIGN_IN_FLAG: &str = "--before-sign-in";
+
 /// The systemd user unit that starts the service with the graphical session.
 /// It skips system accounts, such as the display manager's login screen,
 /// which would otherwise run the service before anyone logs in.
 #[cfg(any(target_os = "linux", test))]
-pub fn systemd_unit(service: Service, executable: &str) -> Result<String, &'static str> {
+pub fn systemd_unit(
+    service: Service,
+    start: Start,
+    executable: &str,
+) -> Result<String, &'static str> {
     // systemd refuses a command path that contains one of these characters,
     // with or without an escape.
     if executable.contains(|c: char| c.is_ascii_control() || matches!(c, '"' | '\'' | '\\')) {
@@ -84,24 +103,36 @@ pub fn systemd_unit(service: Service, executable: &str) -> Result<String, &'stat
     // systemd expands percent specifiers in the command path. It does not
     // expand dollar variables there, so a dollar sign stands for itself.
     let quoted = executable.replace('%', "%%");
+    let mut arguments = service.arguments().join(" ");
+    let (lifetime, restart, target) = match start {
+        Start::WithDesktop => (
+            "After=graphical-session.target\nPartOf=graphical-session.target\n",
+            "on-failure\nRestartSec=2",
+            "graphical-session.target",
+        ),
+        Start::BeforeSignIn => {
+            arguments = format!("{arguments} {BEFORE_SIGN_IN_FLAG}");
+            (
+                "StartLimitIntervalSec=0\n",
+                "always\nRestartSec=500ms",
+                "default.target",
+            )
+        }
+    };
     Ok(format!(
         "[Unit]
 Description=IP-KVM OS Services
-After=graphical-session.target
-PartOf=graphical-session.target
-ConditionUser=!@system
+{lifetime}ConditionUser=!@system
 
 [Service]
 ExecStart=\"{quoted}\" {arguments}
-Restart=on-failure
-RestartSec=2
+Restart={restart}
 KillMode=mixed
 TimeoutStopSec=10
 
 [Install]
-WantedBy=graphical-session.target
-",
-        arguments = service.arguments().join(" ")
+WantedBy={target}
+"
     ))
 }
 
@@ -137,6 +168,23 @@ NoDisplay=true
 ",
         program = exec_argument(program)?
     ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Start {
+    /// When the installed unit starts the service.
+    pub fn of_unit(unit: &str) -> Self {
+        let mut commands = unit
+            .lines()
+            .filter_map(|line| line.strip_prefix("ExecStart="));
+        if commands
+            .any(|command| command.split_whitespace().next_back() == Some(BEFORE_SIGN_IN_FLAG))
+        {
+            Self::BeforeSignIn
+        } else {
+            Self::WithDesktop
+        }
+    }
 }
 
 /// Whether a systemd unit starts this program.
@@ -269,7 +317,8 @@ mod tests {
     #[test]
     fn systemd_unit_quotes_the_executable() {
         for (service, arguments) in [(Service::Kvm, "--run"), (Service::Direct, "--serve")] {
-            let unit = systemd_unit(service, "/opt/a b/100% $HOME ${HOME}/svc").unwrap();
+            let program = "/opt/a b/100% $HOME ${HOME}/svc";
+            let unit = systemd_unit(service, Start::WithDesktop, program).unwrap();
             let start = r#"ExecStart="/opt/a b/100%% $HOME ${HOME}/svc""#;
             assert!(unit.contains(&format!("{start} {arguments}\n")), "{unit}");
         }
@@ -284,14 +333,41 @@ mod tests {
             "/opt/a\nb/svc",
             "/opt/a\x7fb/svc",
         ] {
-            assert!(systemd_unit(Service::Kvm, path).is_err(), "{path:?}");
+            let unit = systemd_unit(Service::Kvm, Start::WithDesktop, path);
+            assert!(unit.is_err(), "{path:?}");
         }
+    }
+
+    /// Only the one that starts with the computer goes on after a sign-out, and starts
+    /// again by itself.
+    #[test]
+    fn a_unit_lives_as_long_as_the_desktop_or_the_computer() {
+        let unit = |start| systemd_unit(Service::Direct, start, "/x").unwrap();
+        let with_desktop = unit(Start::WithDesktop);
+        assert_eq!(Start::of_unit(&with_desktop), Start::WithDesktop);
+        for line in [
+            "PartOf=graphical-session.target",
+            "Restart=on-failure",
+            "WantedBy=graphical-session.target",
+        ] {
+            assert!(with_desktop.contains(&format!("\n{line}\n")), "{line}");
+        }
+        let before_sign_in = unit(Start::BeforeSignIn);
+        assert_eq!(Start::of_unit(&before_sign_in), Start::BeforeSignIn);
+        for line in [
+            "ExecStart=\"/x\" --serve --before-sign-in",
+            "Restart=always",
+            "WantedBy=default.target",
+        ] {
+            assert!(before_sign_in.contains(&format!("\n{line}\n")), "{line}");
+        }
+        assert!(!before_sign_in.contains("graphical-session"));
     }
 
     #[test]
     fn a_unit_starts_the_program_that_its_command_names() {
         let image = "/home/u/Down loads/100% x.AppImage";
-        let unit = systemd_unit(Service::Kvm, image).unwrap();
+        let unit = systemd_unit(Service::Kvm, Start::WithDesktop, image).unwrap();
         assert!(unit_starts(&unit, image));
         assert!(!unit_starts(&unit, "/home/u/Down loads/100% x"));
         assert!(!unit_starts(&unit, "/home/u/.local/share/app/AppRun"));

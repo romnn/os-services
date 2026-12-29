@@ -212,7 +212,7 @@ pub fn capture_command() -> Option<String> {
     this_program().map(|program| terminal_command(&program, linux::CAPTURE_ACCESS_FLAG))
 }
 
-fn this_program() -> Option<PathBuf> {
+pub fn this_program() -> Option<PathBuf> {
     installer(std::env::var_os("APPIMAGE"), std::env::current_exe().ok())
 }
 
@@ -227,7 +227,7 @@ fn installer(appimage: Option<OsString>, executable: Option<PathBuf>) -> Option<
 }
 
 /// The command that does the install of `flag` from a terminal.
-fn terminal_command(program: &Path, flag: &str) -> String {
+pub fn terminal_command(program: &Path, flag: &str) -> String {
     format!("sudo {} {flag}", shell_quote(&program.to_string_lossy()))
 }
 

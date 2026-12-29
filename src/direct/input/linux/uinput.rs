@@ -9,10 +9,10 @@
 use super::place::on_wayland;
 use crate::direct::{
     input::{self, key_map, whole_steps, Bounds, Device, Source, NOTCH},
-    logind,
+    logind, Stage,
 };
 use crate::supervisor::linux::INPUT_ACCESS_FLAG;
-use crate::video::wayland::Place;
+use crate::video::{display::Display, wayland};
 use evdev::{
     uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AbsoluteAxisEvent, AttributeSet, BusType,
     InputEvent, InputId, KeyCode, KeyEvent, RelativeAxisCode, RelativeAxisEvent, UinputAbsSetup,
@@ -55,6 +55,7 @@ const WHEELS: [[RelativeAxisCode; 2]; 2] = [
 /// so a click could overtake the Ctrl before it when both come at once.
 pub struct Uinput {
     device: VirtualDevice,
+    stage: Stage,
     /// When each button was released last.
     released: [Option<Instant>; input::BUTTONS],
     /// The place of the display that the viewer sees.
@@ -63,9 +64,33 @@ pub struct Uinput {
     left: [i32; 2],
 }
 
+enum Place {
+    Wayland(wayland::Place),
+    SignIn(Source),
+}
+
+impl Place {
+    fn bounds(&mut self) -> Option<Bounds> {
+        match self {
+            Self::Wayland(place) => on_wayland(place),
+            Self::SignIn(source) => source.sign_in_bounds(),
+        }
+    }
+}
+
+impl Bounds {
+    pub fn whole_display(display: &Display) -> Self {
+        Self {
+            x: (0, POINTER_RANGE),
+            y: (0, POINTER_RANGE),
+            size: (display.width() as i32, display.height() as i32),
+        }
+    }
+}
+
 impl Uinput {
-    pub fn open() -> Result<Self, Box<dyn Error>> {
-        Self::create().map_err(|error| {
+    pub fn open(stage: Stage) -> Result<Self, Box<dyn Error>> {
+        Self::create(stage).map_err(|error| {
             let help = format!(
                 "run this program with sudo and {INPUT_ACCESS_FLAG}, then restart the computer"
             );
@@ -73,7 +98,7 @@ impl Uinput {
         })
     }
 
-    fn create() -> io::Result<Self> {
+    fn create(stage: Stage) -> io::Result<Self> {
         let keys: AttributeSet<KeyCode> = (0..=u8::MAX).filter_map(key).chain(BUTTONS).collect();
         let axis = |axis| {
             let range = AbsInfo::new(0, 0, POINTER_RANGE, 0, 0, 0);
@@ -90,6 +115,7 @@ impl Uinput {
             .build()?;
         Ok(Self {
             device,
+            stage,
             released: [None; input::BUTTONS],
             place: None,
             left: [0; 2],
@@ -99,7 +125,7 @@ impl Uinput {
     /// Enters these events, unless they would go to the desktop of another
     /// user. False then.
     fn emit(&mut self, events: &[InputEvent]) -> io::Result<bool> {
-        if logind::is_anothers() {
+        if !logind::has_screen(&self.stage) {
             return Ok(false);
         }
         self.device.emit(events)?;
@@ -120,7 +146,12 @@ impl Uinput {
 
 impl Device for Uinput {
     fn show(&mut self, source: &Source) -> Result<(), Box<dyn Error>> {
-        self.place = Place::follow(&source.name);
+        self.place = match self.stage {
+            Stage::Ordinary | Stage::SignedIn(_) => {
+                wayland::Place::follow(&source.name).map(Place::Wayland)
+            }
+            Stage::SignIn(_) => Some(Place::SignIn(source.clone())),
+        };
         Ok(())
     }
 
@@ -130,11 +161,14 @@ impl Device for Uinput {
     }
 
     fn answered(&self) -> bool {
-        self.place.as_ref().is_none_or(Place::answered)
+        match &self.place {
+            Some(Place::Wayland(place)) => place.answered(),
+            _ => true,
+        }
     }
 
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
-        Ok(self.place.as_mut().and_then(on_wayland))
+        Ok(self.place.as_mut().and_then(Place::bounds))
     }
 
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
@@ -240,7 +274,7 @@ mod tests {
     #[test]
     #[ignore = "connects an input device to this computer; needs root, signed in at its screen"]
     fn the_kernel_gets_what_the_viewer_does() {
-        let mut input = Uinput::open().unwrap();
+        let mut input = Uinput::open(Stage::Ordinary).unwrap();
         let mut node = node(&mut input.device);
         let (x, y) = (AbsoluteAxisCode::ABS_X.0, AbsoluteAxisCode::ABS_Y.0);
         input.point(32_767, 32_767).unwrap();

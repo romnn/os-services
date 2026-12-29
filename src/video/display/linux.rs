@@ -64,32 +64,37 @@ impl Display {
         }
     }
 
-    /// The displays, none when they cannot be listed.
+    /// The displays for a KVM, which remembers connector names across X11
+    /// and Wayland. Only the X server knows which outputs it shows.
     pub fn all() -> io::Result<Vec<Self>> {
-        Ok(Self::probe().0)
+        let Ok(outputs) = x11::outputs() else {
+            return Ok(Vec::new());
+        };
+        let (connectors, _) = Self::on_cards(|_| true);
+        Ok(match outputs {
+            Some(outputs) => Self::on_x11(outputs, &connectors),
+            None => connectors,
+        })
     }
 
-    /// The displays, and why one can be missing.
-    ///
-    /// Under X11 they are the outputs of the X screen, and no connector counts
-    /// beside them: only the X server knows which part of its screen each one
-    /// shows (`video::x11`).
-    pub fn probe() -> (Vec<Self>, Option<String>) {
-        let outputs = match x11::outputs() {
-            Ok(outputs) => outputs,
-            Err(error) => return (Vec::new(), Some(error)),
-        };
-        let (connectors, failure) = drm::Display::all();
-        let connectors: Vec<_> = connectors.into_iter().map(Self::from).collect();
-        let Some(Outputs { outputs, nvidia }) = outputs else {
-            return (connectors, failure.map(|failure| failure.to_string()));
-        };
-        let outputs = outputs.into_iter();
-        let mut displays: Vec<_> = outputs
-            .map(|output| Self::of_x11(output, nvidia, &connectors))
+    /// A direct connection always remembers the RandR name. Access to the
+    /// card can come and go while the same output stays connected.
+    pub fn on_x11(screen: Outputs, connectors: &[Self]) -> Vec<Self> {
+        let mut displays: Vec<_> = screen
+            .outputs
+            .into_iter()
+            .map(|output| Self::of_x11(output, screen.nvidia, connectors))
             .collect();
         displays.sort_by_key(Self::name);
-        (displays, None)
+        displays
+    }
+
+    /// The displays on the cards alone. An X server behind the sign-in
+    /// screen can still answer for the desktop it shows.
+    pub fn on_cards(may_open: impl FnMut(&str) -> bool) -> (Vec<Self>, Option<String>) {
+        let (connectors, failure) = drm::Display::all(may_open);
+        let displays = connectors.into_iter().map(Self::from).collect();
+        (displays, failure.map(|failure| failure.to_string()))
     }
 
     /// An output of the X screen. It has the name of its connector, which it also

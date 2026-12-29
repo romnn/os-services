@@ -76,6 +76,7 @@ pub struct Output {
 
 /// What an output shows while it is on. The events of the X server about
 /// the output and its CRTC tell when it no longer does.
+#[cfg_attr(test, derive(Default))]
 #[derive(Clone, Copy, PartialEq)]
 pub struct Shown {
     output: randr::Output,

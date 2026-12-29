@@ -1,0 +1,13 @@
+# Lets the member of ipkvm-sign-in open the graphics cards at any time, which
+# `ipkvm-os-services --serve --before-sign-in` does to show the sign-in screen.
+# Every program of that account can then read the screen, whoever is signed in.
+#
+# logind gives the cards to whoever has the screen, and takes its own entry in
+# their access list away again. This one stays. Cards of another seat are left out:
+# they show the desktop of whoever sits there.
+SUBSYSTEM!="drm", GOTO="ipkvm_sign_in_end"
+KERNEL!="card[0-9]|card[0-9][0-9]|renderD[0-9]*", GOTO="ipkvm_sign_in_end"
+ENV{ID_SEAT}=="?*", ENV{ID_SEAT}!="seat0", RUN+="@SETFACL@ -x g:ipkvm-sign-in $devnode"
+ENV{ID_SEAT}=="?*", ENV{ID_SEAT}!="seat0", GOTO="ipkvm_sign_in_end"
+RUN+="@SETFACL@ -m g:ipkvm-sign-in:rw $devnode"
+LABEL="ipkvm_sign_in_end"
