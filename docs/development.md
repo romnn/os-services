@@ -30,6 +30,40 @@ This document tells you how to build and test the service.
 
 `cargo xtask setup` builds FFmpeg with vcpkg. On Linux, it also builds libdrmtap.
 
+## PipeWire devices for a direct connection
+
+Install a C compiler, pkg-config, the PipeWire utilities and development
+headers (on Debian, `gcc libc6-dev pkg-config pipewire-bin libpipewire-0.3-dev`).
+Run `sudo ipkvm-os-services --install-sound` once for the computer. It builds
+the server module and its client against the installed version, outside
+the AppImage.
+Run it again after a PipeWire version change. An incompatible or missing
+module leaves the sound server free to start with just the ordinary devices.
+
+Run `ipkvm-os-services --install-service --serve` as the desktop user with
+PipeWire running. It saves the names of the current defaults in that user's
+PipeWire configuration. To override either name, use the device's `node.name`
+from `pw-dump` in the service's `config.toml`, then repeat the user step.
+
+```toml
+[audio]
+speakers = "desk-output"
+microphone = "desk-input"
+```
+
+Restart the user session and select **jetkvm-desktop** once as both output
+and microphone. If the desktop switches away, select them again by hand.
+The service never changes the selection. If neither the configured speakers
+nor a viewer can play sound, the output disappears so the desktop can use
+another device. It returns when either is available again. The virtual
+microphone works even on a computer without a physical microphone.
+Ordinary updates leave the module and saved names in place.
+
+Run `ipkvm-os-services --uninstall-service --serve` to remove that user's
+startup entry and `sudo ipkvm-os-services --uninstall-sound` to remove the
+module for all users. The running server keeps its local links until it
+restarts. The [isolated bench](../tools/sound-bench) tests these devices.
+
 ## Lint all three systems on Linux
 
 After setup, run `mise install --locked` and then `task lint:fc`.

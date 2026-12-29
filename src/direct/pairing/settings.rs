@@ -28,8 +28,19 @@ pub struct Settings {
     pub allow_microphone: bool,
     /// Whether the speakers go on playing while a viewer hears the sound.
     pub keep_speakers_on: bool,
+    /// The devices behind the PipeWire output and microphone.
+    #[cfg(target_os = "linux")]
+    pub audio: Audio,
     /// The viewers that the user lets in.
     pub viewers: Vec<Listed>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Audio {
+    pub speakers: Option<String>,
+    pub microphone: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -41,6 +52,8 @@ struct Text {
     allow_sound: Option<bool>,
     allow_microphone: Option<bool>,
     keep_speakers_on: bool,
+    #[cfg(target_os = "linux")]
+    audio: Audio,
     viewers: BTreeMap<String, Spanned<PublicKey>>,
 }
 
@@ -104,6 +117,8 @@ impl Settings {
             allow_sound,
             allow_microphone,
             keep_speakers_on,
+            #[cfg(target_os = "linux")]
+            audio,
             viewers,
         } = super::parse(text)?;
         Ok(Self {
@@ -113,6 +128,8 @@ impl Settings {
             allow_sound: allow_sound.unwrap_or(true),
             allow_microphone: allow_microphone.unwrap_or(true),
             keep_speakers_on,
+            #[cfg(target_os = "linux")]
+            audio,
             viewers: super::listed(text, viewers)?,
         })
     }
