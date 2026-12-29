@@ -17,7 +17,7 @@ mod x11_nvenc;
 mod x11_vaapi;
 
 pub use capture::{h265_enabled, probe, KmsFailure, Probed, Pull};
-pub use refresh::RefreshRate;
+pub use refresh::{DisplayWatch, Orientation, PrimaryPlane};
 pub use target::{AccessUnit, Capture};
 
 use super::{

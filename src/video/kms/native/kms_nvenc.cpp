@@ -402,8 +402,8 @@ int32_t kms_nvenc_dimensions(void *handle, int32_t *width, int32_t *height) {
   return 0;
 }
 
-int kms_nvenc_crtc(void *handle, uint32_t *id) {
-  return static_cast<KmsNvenc *>(handle)->capture.crtc(id);
+int kms_nvenc_crtc(void *handle, Crtc *out) {
+  return static_cast<KmsNvenc *>(handle)->capture.crtc(out);
 }
 
 // A new bitrate for the running encoder. Before each frame, FFmpeg's NVENC

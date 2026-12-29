@@ -5,20 +5,61 @@
 //! for the compositor.
 
 use super::display::Area;
+use super::kms::Orientation;
 use super::message::Reach;
 use std::{error::Error, io::ErrorKind};
 use wayland_client::{
     backend::WaylandError,
     protocol::{
-        wl_output::{self, WlOutput},
+        wl_output::{self, Transform, WlOutput},
         wl_registry::{self, WlRegistry},
     },
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_manager_v1::ZxdgOutputManagerV1,
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
+
+/// Mutter reports only the logical transform on GNOME and Pantheon. KWin
+/// already includes the panel mounting, even when automatic rotation cancels it out.
+pub enum TransformSpace {
+    Logical,
+    Scanout,
+}
+
+impl TransformSpace {
+    pub fn of(desktops: &str) -> Self {
+        if desktops
+            .split(':')
+            .any(|name| name.eq_ignore_ascii_case("GNOME") || name.eq_ignore_ascii_case("Pantheon"))
+        {
+            Self::Logical
+        } else {
+            Self::Scanout
+        }
+    }
+
+    /// The part of the DRM orientation left to apply to the reported transform.
+    pub fn remaining(&self, orientation: Orientation) -> Orientation {
+        match self {
+            Self::Logical => orientation,
+            Self::Scanout => Orientation {
+                panel: 0,
+                ..orientation
+            },
+        }
+    }
+}
+
+/// Where a scanout lies in the logical desktop, from one set of committed
+/// output events.
+#[derive(Debug, PartialEq)]
+pub struct Mapping {
+    pub reach: Reach,
+    pub size: (u32, u32),
+    pub transform: Transform,
+}
 
 /// Follows the place of one display.
 pub struct Place {
@@ -27,6 +68,7 @@ pub struct Place {
     desktop: Desktop,
     /// The connector of the display, such as "HDMI-A-1".
     connector: String,
+    pub transform_space: TransformSpace,
 }
 
 impl Place {
@@ -42,14 +84,23 @@ impl Place {
             events,
             desktop: Desktop::default(),
             connector: connector.into(),
+            transform_space: TransformSpace::of(
+                &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+            ),
         };
         place.take_events().ok()?;
         Some(place)
     }
 
-    /// The positions of the mouse that reach the display, as of the events
-    /// that arrived. None until the compositor has placed every display.
+    /// A KVM can tell the viewer the range of each axis, but cannot swap
+    /// or reverse them in a mouse report.
     pub fn reach(&mut self) -> Option<Reach> {
+        let mapping = self.mapping()?;
+        (mapping.transform == Transform::Normal).then_some(mapping.reach)
+    }
+
+    /// None until the compositor has placed every display.
+    pub fn mapping(&mut self) -> Option<Mapping> {
         if let Err(error) = self.take_events() {
             if !self.desktop.outputs.is_empty() {
                 eprintln!("the Wayland compositor is gone: {error}");
@@ -57,18 +108,11 @@ impl Place {
             self.desktop.outputs.clear();
         }
         let displays = self.desktop.outputs.iter();
-        reach(displays.map(|output| &output.committed), &self.connector)
+        mapping(displays.map(|output| &output.committed), &self.connector)
     }
 
-    /// The size of the display in the units of the desktop, as of the last `reach`.
-    pub fn size(&self) -> Option<(u32, u32)> {
-        let mut displays = self.desktop.outputs.iter().map(|output| &output.committed);
-        let shown = displays.find(|display| is_at(&display.name, &self.connector))?;
-        Some((shown.area.width, shown.area.height))
-    }
-
-    /// Whether the compositor has placed every display. One without a reach
-    /// is not part of the desktop then, or it is turned.
+    /// Whether the compositor has placed every display. Once it has, a
+    /// missing mapping means the mouse cannot reach this display.
     pub fn answered(&self) -> bool {
         let outputs = &self.desktop.outputs;
         !outputs.is_empty() && outputs.iter().all(|output| output.committed.area.width > 0)
@@ -114,8 +158,7 @@ struct OutputState {
     name: String,
     /// In the units of the desktop, whatever the scale of the display.
     area: Area,
-    /// Rotated or mirrored: the axes of its scanout are not the desktop's.
-    transformed: bool,
+    transform: Option<Transform>,
 }
 
 impl Desktop {
@@ -140,10 +183,10 @@ impl Desktop {
 
 /// The compositor spreads the mouse over the smallest rectangle that holds
 /// every display. None while the place of one is unknown.
-fn reach<'a>(
+fn mapping<'a>(
     displays: impl IntoIterator<Item = &'a OutputState>,
     connector: &str,
-) -> Option<Reach> {
+) -> Option<Mapping> {
     let mut shown = None;
     let (mut left, mut top) = (i32::MAX, i32::MAX);
     let (mut right, mut bottom) = (i32::MIN, i32::MIN);
@@ -160,14 +203,18 @@ fn reach<'a>(
             shown = Some(display);
         }
     }
-    let shown = shown.filter(|display| !display.transformed)?;
+    let shown = shown?;
     let desktop = Area {
         x: left,
         y: top,
         width: (right - left) as u32,
         height: (bottom - top) as u32,
     };
-    Reach::new(shown.area, desktop)
+    Some(Mapping {
+        reach: Reach::new(shown.area, desktop)?,
+        size: (shown.area.width, shown.area.height),
+        transform: shown.transform?,
+    })
 }
 
 /// Whether the compositor's `name` of a display is this connector's. Mutter
@@ -228,8 +275,7 @@ impl Dispatch<WlOutput, u32> for Desktop {
         match event {
             wl_output::Event::Name { name } => output.pending.name = name,
             wl_output::Event::Geometry { transform, .. } => {
-                output.pending.transformed =
-                    transform != WEnum::Value(wl_output::Transform::Normal);
+                output.pending.transform = transform.into_result().ok();
             }
             wl_output::Event::Done => output.committed = output.pending.clone(),
             _ => {}
@@ -281,7 +327,7 @@ mod tests {
         OutputState {
             name: name.into(),
             area,
-            transformed: false,
+            transform: Some(Transform::Normal),
         }
     }
 
@@ -290,31 +336,37 @@ mod tests {
     #[test]
     fn a_scaled_monitor_takes_its_scaled_size() {
         let monitor = display("DP-1", 0, 0, 1920, 1080);
-        let kvm = display("HDMI-1", 1920, 0, 1920, 1080);
+        let mut kvm = display("HDMI-1", 1920, 0, 1920, 1080);
         let area = |x, width| Area {
             x,
             y: 0,
             width,
             height: 1080,
         };
-        let expected = Reach::new(area(1920, 1920), area(0, 3840));
-        assert!(expected.is_some());
-        assert_eq!(reach([&monitor, &kvm], "HDMI-A-1"), expected);
+        let reach = Reach::new(area(1920, 1920), area(0, 3840)).unwrap();
+        // A half turn changes neither the size nor the range of the mouse.
+        for transform in [Transform::Normal, Transform::_180] {
+            kvm.transform = Some(transform);
+            let mapping = mapping([&monitor, &kvm], "HDMI-A-1").unwrap();
+            assert_eq!(mapping.reach, reach);
+            assert_eq!(mapping.size, (1920, 1080));
+            assert_eq!(mapping.transform, transform);
+        }
     }
 
     #[test]
     fn nothing_is_said_about_a_display_that_is_not_understood() {
         let monitor = display("DP-1", 0, 0, 1920, 1080);
         let kvm = display("HDMI-A-1", 1920, 0, 1920, 1080);
-        assert!(reach([&monitor, &kvm], "HDMI-A-1").is_some());
-        assert_eq!(reach([&monitor, &kvm], "DP-2"), None);
+        assert!(mapping([&monitor, &kvm], "HDMI-A-1").is_some());
+        assert_eq!(mapping([&monitor, &kvm], "DP-2"), None);
         // The compositor did not place every display yet.
         let unplaced = display("DP-3", 0, 0, 0, 0);
-        assert_eq!(reach([&monitor, &kvm, &unplaced], "HDMI-A-1"), None);
-        let turned = OutputState {
-            transformed: true,
+        assert_eq!(mapping([&monitor, &kvm, &unplaced], "HDMI-A-1"), None);
+        let unknown = OutputState {
+            transform: None,
             ..kvm
         };
-        assert_eq!(reach([&monitor, &turned], "HDMI-A-1"), None);
+        assert_eq!(mapping([&monitor, &unknown], "HDMI-A-1"), None);
     }
 }

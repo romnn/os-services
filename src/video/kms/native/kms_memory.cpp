@@ -341,7 +341,7 @@ struct KmsMemory {
     // A GPU can still be drawing a framebuffer when the kernel names it. So the
     // planes are watched only on a card whose pictures the CPU should draw.
     if (maps)
-      planes.open(capture.lib->drm_fd(capture.ctx), capture.crtc_id);
+      planes.open(capture.lib->drm_fd(capture.ctx), capture.display.id);
     drmtap_frame_info frame = {};
     Rows rows = {};
     const int ret = grab(frame, rows);
@@ -410,8 +410,8 @@ int32_t kms_memory_read(void *handle, const uint8_t **pixels) {
   return pull;
 }
 
-int kms_memory_crtc(void *handle, uint32_t *id) {
-  return static_cast<KmsMemory *>(handle)->capture.crtc(id);
+int kms_memory_crtc(void *handle, Crtc *out) {
+  return static_cast<KmsMemory *>(handle)->capture.crtc(out);
 }
 
 // Whether a property of the display's planes changed since the last call.

@@ -231,7 +231,7 @@ class CursorGL {
     glUniform1i(glGetUniformLocation(program, "cursor"), 1);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    // CRTC_X/Y already describe the image origin, including the hotspot.
+    // The cursor position already includes the hotspot offset.
     // DMA-BUF row zero and texture row zero share the same origin; matching
     // both quads preserves orientation and lets the viewport clip edges.
     quad(2.f * cursor.x / width - 1.f, 2.f * cursor.y / height - 1.f,

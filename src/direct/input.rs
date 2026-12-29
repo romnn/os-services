@@ -12,7 +12,7 @@
 //! display sleeps, its keys and the moves of its mouse still arrive, which
 //! wakes the display. It clicks and scrolls nothing that it does not see.
 //!
-//! When another display takes over, or the same one has another place or size, the
+//! When another display takes over, or the same one moves, turns or changes size, the
 //! viewer still sees the old picture for a moment. So the pictures of each name
 //! positions of their own (`video::message`), which the viewer spreads its pointer
 //! over, and a report tells by its position which picture it was made on. It counts
@@ -426,12 +426,14 @@ impl Session {
     }
 }
 
-/// The first and the last position in the shown display, from left to right
-/// and from top to bottom, in the numbers of the device that takes them.
+/// The device positions at the ends of each axis of the picture, from left
+/// to right and from top to bottom. Either range can run backwards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounds {
     pub x: (i32, i32),
     pub y: (i32, i32),
+    /// The horizontal axis of the picture runs along the device's Y axis.
+    transposed: bool,
     /// The size of the display in the desktop. The numbers of a device do not always
     /// have it: with Wayland, a display that is alone is the whole range in any size.
     pub size: (i32, i32),
@@ -439,11 +441,22 @@ pub struct Bounds {
 
 impl Bounds {
     /// The pixels or points from `x`,`y` on.
-    pub fn new((x, y): (i32, i32), (width, height): (i32, i32)) -> Self {
+    pub const fn new((x, y): (i32, i32), (width, height): (i32, i32)) -> Self {
         Self {
             x: (x, x + width - 1),
             y: (y, y + height - 1),
+            transposed: false,
             size: (width, height),
+        }
+    }
+
+    fn position(&self, reach: Reach, x: u32, y: u32) -> (i32, i32) {
+        let x = spread(x, reach.x, self.x);
+        let y = spread(y, reach.y, self.y);
+        if self.transposed {
+            (y, x)
+        } else {
+            (x, y)
         }
     }
 }
@@ -646,8 +659,7 @@ impl<'a> Desktop<'a> {
                 let mut held = buttons & self.buttons;
                 let place = self.place()?.filter(|(reach, _)| reach.has(x, y));
                 if let Some((reach, bounds)) = place {
-                    let x = spread(x, reach.x, bounds.x);
-                    let y = spread(y, reach.y, bounds.y);
+                    let (x, y) = bounds.position(reach, x, y);
                     let moved = self.device.point(x, y)?;
                     self.is_pointer_there = moved && self.shown.is_some();
                     if self.is_pointer_there {
@@ -768,7 +780,7 @@ fn key_map(usage: u8) -> Option<KeyMap> {
 fn spread(at: u32, (least, most): (u16, u16), (first, last): (i32, i32)) -> i32 {
     let range = i64::from(most - least);
     let at = i64::from(at) - i64::from(least);
-    first + ((at * i64::from(last - first) + range / 2) / range) as i32
+    first + (at * i64::from(last - first) + range / 2).div_euclid(range) as i32
 }
 
 #[cfg(test)]
@@ -800,11 +812,7 @@ mod tests {
     }
 
     /// Where every display is that a test does not put somewhere else.
-    const PLACE: Bounds = Bounds {
-        x: (100, 299),
-        y: (0, 99),
-        size: (200, 100),
-    };
+    const PLACE: Bounds = Bounds::new((100, 0), (200, 100));
     /// The last position that the pictures of the first display name.
     pub const LAST: u32 = QUARTERS[0].x.1 as u32;
 
@@ -1273,6 +1281,59 @@ mod tests {
         screen.lock().unwrap().place = Some(large);
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         assert_eq!(read(&lines), "display");
+    }
+
+    /// The compositor takes over a half turn from the hardware. Wayland
+    /// keeps reporting the same transform and the same desktop rectangle.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clicks_on_the_old_picture_stop_counting_after_a_half_turn() {
+        use crate::video::{kms::Orientation, wayland::Mapping};
+        use wayland_client::protocol::wl_output::Transform;
+
+        let bounds = |transform, rotation| {
+            Bounds::on_wayland(
+                Mapping {
+                    reach: Reach::ALL,
+                    size: (1920, 1080),
+                    transform,
+                },
+                Orientation {
+                    panel: 0,
+                    plane: rotation,
+                },
+            )
+        };
+        // DRM_MODE_ROTATE_180 cancels the output transform. An unreadable
+        // plane gives us no positions at all.
+        let before = bounds(Transform::_180, 4).unwrap();
+        assert_eq!(bounds(Transform::Normal, 1), Some(before));
+        assert_eq!(bounds(Transform::_180, 0), None);
+        let after = bounds(Transform::_180, 1).unwrap();
+        let (_poll, waker) = waker();
+        let (mut input, _session) = Input::new(waker);
+        let (mut desktop, lines, screen) = desktop_and_screen();
+        let source = Source::placed(1, before);
+        input.show(source.clone());
+        screen.lock().unwrap().place = Some(before);
+        desktop.show(Some(first(source))).unwrap();
+        desktop.enter(&pointer_report(0, 0, 0)).unwrap();
+        assert_eq!(read(&lines), "display 0,0");
+
+        // Input sees the turn first. A click and a scroll on the old picture
+        // must do nothing, even after the first new picture arrives.
+        screen.lock().unwrap().place = Some(after);
+        desktop.enter(&pointer_report(0, 0, 1)).unwrap();
+        desktop.enter(&SCROLLED).unwrap();
+        assert_eq!(read(&lines), "");
+        let source = Source::placed(1, after);
+        input.show(source.clone());
+        let reach = input.reach();
+        desktop.show(Some(Shown { source, reach })).unwrap();
+        desktop.enter(&pointer_report(0, 0, 0)).unwrap();
+        assert_eq!(read(&lines), "display");
+        desktop.enter(&pointer_report(LAST + 1, LAST, 1)).unwrap();
+        assert_eq!(read(&lines), "32767,0 +b0");
     }
 
     /// Its clicks could not count, so the viewer says that.

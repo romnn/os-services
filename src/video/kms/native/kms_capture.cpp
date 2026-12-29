@@ -222,6 +222,31 @@ KmsOpenFailure check_first_grab(int ret, const drmtap_frame_info &frame) {
   return KMS_NO_SCANOUT;
 }
 
+// The absence of this immutable property means an upright panel. An
+// incomplete list cannot tell us that, so leave the mouse unmapped.
+static uint32_t panel_orientation(int fd, uint32_t connector) {
+  drmModeObjectProperties *props =
+      drmModeObjectGetProperties(fd, connector, DRM_MODE_OBJECT_CONNECTOR);
+  if (!props)
+    return UINT32_MAX;
+  uint32_t orientation = 0;
+  for (uint32_t p = 0; p < props->count_props; ++p) {
+    drmModePropertyRes *prop = drmModeGetProperty(fd, props->props[p]);
+    if (!prop) {
+      orientation = UINT32_MAX;
+      continue;
+    }
+    const bool found = !strcmp(prop->name, "panel orientation");
+    drmModeFreeProperty(prop);
+    if (found) {
+      orientation = props->prop_values[p];
+      break;
+    }
+  }
+  drmModeFreeObjectProperties(props);
+  return orientation;
+}
+
 KmsOpenFailure KmsCapture::open_display(const char *device,
                                         uint32_t connector_id) {
   lib = drmtap();
@@ -254,13 +279,14 @@ KmsOpenFailure KmsCapture::open_display(const char *device,
     }
     if (!config.crtc_id)
       return KMS_NO_SCANOUT;
-    crtc_id = config.crtc_id;
+    display.id = config.crtc_id;
     lib->close(ctx);
     ctx = open_card(lib, config);
     if (!ctx) {
       log_drmtap_error(lib, nullptr, "selected CRTC open failed");
       return KMS_DEVICE_UNAVAILABLE;
     }
+    display.panel_orientation = panel_orientation(lib->drm_fd(ctx), connector_id);
   }
 
   // Establish the display configuration before publishing any captured frame.
@@ -562,12 +588,12 @@ KmsCursor::~KmsCursor() {
     watcher.join();
 }
 
-void KmsCursor::open(const KmsCapture &capture) {
-  crtc = capture.crtc_id;
+void KmsCursor::open(KmsCapture &capture) {
+  crtc = capture.display.id;
   // libdrmtap has asked the kernel for all planes, their atomic properties and
   // the cursor's hotspot, without which virtual GPUs hide the cursor's plane.
   fd = capture.lib->drm_fd(capture.ctx);
-  if (!load_planes()) {
+  if (!load_planes(capture.display)) {
     fd = -1;
     LOG_ERROR("cursor plane properties unreadable; the cursor comes through "
              "libdrmtap on every frame");
@@ -578,7 +604,36 @@ bool KmsCursor::bound(uint64_t plane_crtc) const {
   return crtc ? plane_crtc == crtc : plane_crtc != 0;
 }
 
-bool KmsCursor::load_planes() {
+// The same plane can turn without a change of mode or framebuffer. Zero
+// means that its orientation is unknown or it has left this CRTC.
+extern "C" uint32_t kms_plane_rotation(int fd, const Crtc *display) {
+  if (!display->primary)
+    return 0;
+  bool active = false;
+  // Drivers without atomic properties give the CRTC on the plane itself.
+  if (!display->prop_crtc) {
+    drmModePlane *plane = drmModeGetPlane(fd, display->primary);
+    if (!plane)
+      return 0;
+    active = plane->crtc_id == display->id && plane->fb_id;
+    drmModeFreePlane(plane);
+  }
+  drmModeObjectProperties *props =
+      drmModeObjectGetProperties(fd, display->primary, DRM_MODE_OBJECT_PLANE);
+  if (!props)
+    return 0;
+  uint32_t rotation = display->prop_rotation ? 0 : DRM_MODE_ROTATE_0;
+  for (uint32_t p = 0; p < props->count_props; ++p) {
+    if (props->props[p] == display->prop_crtc)
+      active = props->prop_values[p] == display->id;
+    if (props->props[p] == display->prop_rotation)
+      rotation = props->prop_values[p];
+  }
+  drmModeFreeObjectProperties(props);
+  return active ? rotation : 0;
+}
+
+bool KmsCursor::load_planes(Crtc &display) {
   drmModePlaneRes *resources = drmModeGetPlaneResources(fd);
   if (!resources)
     return false;
@@ -588,18 +643,24 @@ bool KmsCursor::load_planes() {
         drmModeObjectGetProperties(fd, id, DRM_MODE_OBJECT_PLANE);
     if (!props)
       continue;
-    bool cursor = false;
+    bool cursor = false, primary = false, complete = true;
+    uint32_t rotation = 0, controller = 0;
     for (uint32_t p = 0; p < props->count_props; ++p) {
       drmModePropertyRes *prop = drmModeGetProperty(fd, props->props[p]);
-      if (!prop)
+      if (!prop) {
+        complete = false;
         continue;
+      }
       std::string name = prop->name;
-      if (name == "type")
+      if (name == "type") {
         cursor = props->prop_values[p] == DRM_PLANE_TYPE_CURSOR;
+        primary = props->prop_values[p] == DRM_PLANE_TYPE_PRIMARY;
+      } else if (name == "rotation")
+        rotation = prop->prop_id;
       else if (name == "FB_ID")
         prop_fb = prop->prop_id;
       else if (name == "CRTC_ID")
-        prop_crtc = prop->prop_id;
+        controller = prop_crtc = prop->prop_id;
       else if (name == "CRTC_X")
         prop_x = prop->prop_id;
       else if (name == "CRTC_Y")
@@ -609,6 +670,12 @@ bool KmsCursor::load_planes() {
     drmModeFreeObjectProperties(props);
     if (cursor)
       planes.push_back(id);
+    // Only a complete list can tell us that a plane has no rotation.
+    if (primary && complete) {
+      Crtc candidate = {crtc, display.panel_orientation, id, controller, rotation};
+      if (kms_plane_rotation(fd, &candidate))
+        display = candidate;
+    }
   }
   drmModeFreePlaneResources(resources);
   return !planes.empty() && prop_fb && prop_crtc && prop_x && prop_y;
@@ -637,17 +704,68 @@ bool KmsCursor::plane_state(uint32_t plane, uint64_t &fb, uint64_t &plane_crtc,
   return true;
 }
 
-int KmsCursor::fetch_image(const KmsCapture &capture) {
+// The cursor plane gives its rectangle in CRTC coordinates. Both the
+// rectangle and each pixel in it must undo the primary plane's turn and
+// then its reflections before we draw on the captured framebuffer.
+struct CursorRect {
+  int x, y, width, height;
+
+  constexpr CursorRect in_framebuffer(int w, int h, uint32_t rotation) const {
+    CursorRect rect = *this;
+    switch (rotation & DRM_MODE_ROTATE_MASK) {
+    case DRM_MODE_ROTATE_90:
+      rect = {w - y - height, x, height, width};
+      break;
+    case DRM_MODE_ROTATE_180:
+      rect = {w - x - width, h - y - height, width, height};
+      break;
+    case DRM_MODE_ROTATE_270:
+      rect = {y, h - x - width, height, width};
+      break;
+    }
+    if (rotation & DRM_MODE_REFLECT_X)
+      rect.x = w - rect.x - rect.width;
+    if (rotation & DRM_MODE_REFLECT_Y)
+      rect.y = h - rect.y - rect.height;
+    return rect;
+  }
+};
+
+static_assert([] {
+  // A cursor partly off the top left extends past the bottom right after
+  // a half turn. Its first pixel becomes its last.
+  constexpr CursorRect cursor{-2, -1, 8, 6}, pixel{0, 0, 1, 1};
+  auto rect = cursor.in_framebuffer(100, 50, DRM_MODE_ROTATE_180);
+  auto corner = pixel.in_framebuffer(rect.width, rect.height, DRM_MODE_ROTATE_180);
+  if (rect.x != 94 || rect.y != 45 || corner.x != 7 || corner.y != 5)
+    return false;
+  rect = cursor.in_framebuffer(100, 50, DRM_MODE_ROTATE_90 | DRM_MODE_REFLECT_X);
+  return rect.x == -1 && rect.y == -2 && rect.width == 6 && rect.height == 8;
+}());
+
+int KmsCursor::fetch_image(const KmsCapture &capture, uint32_t rotation) {
   drmtap_cursor_info fetched = {};
   int ret = capture.lib->get_cursor(capture.ctx, &fetched);
   if (ret >= 0) {
     image = fetched;
     image.pixels = nullptr;
-    if (fetched.visible && fetched.pixels)
-      pixels.assign(fetched.pixels,
-                    fetched.pixels + size_t(fetched.width) * fetched.height);
-    else
+    image_rotation = rotation;
+    if (fetched.visible && fetched.pixels) {
+      const int width = int(fetched.width), height = int(fetched.height);
+      const auto size = CursorRect{0, 0, width, height}.in_framebuffer(
+          capture.width, capture.height, rotation);
+      pixels.resize(size_t(width) * height);
+      for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+          const auto pixel = CursorRect{x, y, 1, 1}.in_framebuffer(
+              size.width, size.height, rotation);
+          pixels[size_t(pixel.y) * size.width + pixel.x] =
+              fetched.pixels[size_t(y) * width + x];
+        }
+      }
+    } else {
       image.visible = 0;
+    }
   }
   capture.lib->cursor_release(capture.ctx, &fetched);
   return ret;
@@ -724,38 +842,41 @@ bool KmsCursor::cursor_state(uint64_t &fb, int32_t &x, int32_t &y) {
 
 int KmsCursor::read(const KmsCapture &capture, drmtap_cursor_info &out) {
   out = {};
-  uint64_t fb;
+  uint64_t fb = 0;
   int32_t x, y;
-  if (fd < 0 || !cursor_state(fb, x, y)) {
-    image_fb = 0;
-    int ret = fetch_image(capture);
-    if (ret < 0 || !image.visible)
-      return ret;
-    out = image;
-    out.pixels = pixels.data();
-    return 0;
-  }
+  const bool tracked = fd >= 0 && cursor_state(fb, x, y);
   // A hidden cursor drops the kept image, so the next one shown is read
   // again even under the same framebuffer.
-  if (!fb) {
+  if (tracked && !fb) {
     image_fb = 0;
     return 0;
   }
+  const uint32_t rotation = capture.display.prop_rotation
+      ? kms_plane_rotation(capture.lib->drm_fd(capture.ctx), &capture.display)
+      : DRM_MODE_ROTATE_0;
+  if (!rotation)
+    return 0;
   const auto now = std::chrono::steady_clock::now();
-  if (fb != image_fb || now - image_at >= CURSOR_REFRESH) {
+  if (!tracked || fb != image_fb || rotation != image_rotation ||
+      now - image_at >= CURSOR_REFRESH) {
     image_fb = 0;
-    int ret = fetch_image(capture);
-    if (ret < 0)
+    int ret = fetch_image(capture, rotation);
+    if (ret < 0 || !image.visible)
       return ret;
-    if (!image.visible)
-      return 0;
-    image_fb = fb;
+    image_fb = tracked ? fb : 0;
     image_at = now;
   }
-  image.x = x;
-  image.y = y;
-  out = image;
+  if (tracked) {
+    image.x = x;
+    image.y = y;
+  }
+  const CursorRect cursor{image.x, image.y, int(image.width), int(image.height)};
+  const auto rect = cursor.in_framebuffer(capture.width, capture.height, rotation);
   out.visible = 1;
+  out.x = rect.x;
+  out.y = rect.y;
+  out.width = rect.width;
+  out.height = rect.height;
   out.pixels = pixels.data();
   return 0;
 }

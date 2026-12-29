@@ -3,7 +3,7 @@
 
 use super::capture::{Backend, CallbackState, KmsFailure, Pull};
 use super::pace::{Pace, REST_AFTER, REST_PERIOD};
-use super::refresh::RefreshRate;
+use super::refresh::DisplayWatch;
 use super::software::{Pixels, SoftwareEncoder};
 use super::target::{cpu_replaces_gpu, AccessUnit, Capture};
 use super::{x11_nvenc::Nvenc, x11_vaapi::Vaapi};
@@ -128,7 +128,7 @@ impl Nvidia {
         let mut gpu = opened.ok()?;
         if gpu.area() != self.area()
             || gpu.size() != self.size()
-            || gpu.watch_refresh().hz() != self.watch_refresh().hz()
+            || gpu.watch_display().hz() != self.watch_display().hz()
         {
             return Some(Pull::ScanoutChanged);
         }
@@ -161,8 +161,8 @@ impl Capture for Nvidia {
         self.capture.area()
     }
 
-    fn watch_refresh(&self) -> RefreshRate {
-        self.capture.watch_refresh()
+    fn watch_display(&self) -> DisplayWatch {
+        self.capture.watch_display()
     }
 
     fn encoder_name(&self) -> String {
@@ -296,8 +296,8 @@ impl Capture for X11Encoder {
 
     /// A change of RandR mode ends the capture. The mode cannot tell us
     /// whether the driver waits for each picture, as with G-SYNC.
-    fn watch_refresh(&self) -> RefreshRate {
-        RefreshRate::fixed(self.screen.shown().refresh_hz)
+    fn watch_display(&self) -> DisplayWatch {
+        DisplayWatch::fixed(self.screen.shown().refresh_hz)
     }
 
     fn encoder_name(&self) -> String {
@@ -402,8 +402,8 @@ impl Pixels for Reads {
         Some(self.screen.shown().area)
     }
 
-    fn watch_refresh(&self) -> RefreshRate {
-        RefreshRate::fixed(self.screen.shown().refresh_hz)
+    fn watch_display(&self) -> DisplayWatch {
+        DisplayWatch::fixed(self.screen.shown().refresh_hz)
     }
 
     fn reach(&self) -> Option<Reach> {
@@ -478,8 +478,8 @@ mod tests {
             (320, 240)
         }
 
-        fn watch_refresh(&self) -> RefreshRate {
-            RefreshRate::fixed(self.hz)
+        fn watch_display(&self) -> DisplayWatch {
+            DisplayWatch::fixed(self.hz)
         }
 
         fn area(&self) -> Option<Area> {

@@ -60,6 +60,7 @@ pub struct Source {
     /// Only the capture owns the mapping. A change of scanout retires it
     /// even while the viewer still has the last picture.
     pub sign_in: Weak<Layout>,
+    pub plane: Weak<kms::PrimaryPlane>,
 }
 
 impl PartialEq for Source {
@@ -91,6 +92,7 @@ impl Source {
             },
             bounds: Some(bounds),
             sign_in: Weak::new(),
+            plane: Weak::new(),
         }
     }
 }
@@ -100,7 +102,7 @@ struct Screen {
     /// Tells when Wayland moves the display. An X11 capture ends on its own.
     place: Option<Place>,
     source: Source,
-    refresh: kms::RefreshRate,
+    watch: kms::DisplayWatch,
     sign_in: Option<Arc<Layout>>,
     capture: Box<dyn kms::Capture>,
     fps: i32,
@@ -181,12 +183,13 @@ pub fn open(
     let fps = display.shown_fps(FPS as u64) as i32;
     match display.target().open(codec, fps, order.kbps, GOP_FRAMES) {
         Ok(capture) => {
-            let refresh = capture.watch_refresh();
+            let watch = capture.watch_display();
+            let plane = watch.plane.as_ref().map(Arc::downgrade).unwrap_or_default();
             let (name, target) = (display.name(), display.target().clone());
             let (bounds, place) = match capture.area() {
                 Some(area) => (Some(Bounds::on_the_x_screen(area)), None),
                 None if stage.has_desktop() => {
-                    let mut place = Place::follow(&name);
+                    let mut place = Place::follow(&name, plane.clone());
                     let bounds = place.as_mut().and_then(Place::wait);
                     (bounds, place)
                 }
@@ -199,12 +202,13 @@ pub fn open(
                 name,
                 target,
                 bounds,
+                plane,
                 sign_in: sign_in.as_ref().map(Arc::downgrade).unwrap_or_default(),
             };
             let screen = Screen {
                 place,
                 source,
-                refresh,
+                watch,
                 capture,
                 fps,
                 stage,
@@ -226,7 +230,7 @@ impl Capture for Screen {
     }
 
     fn refresh_hz(&self) -> u32 {
-        self.refresh.hz()
+        self.watch.hz()
     }
 
     fn source(&self) -> Source {
