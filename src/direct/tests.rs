@@ -160,6 +160,7 @@ fn serve_arrivals<'scope>(
     waker: &'scope Arc<Waker>,
     mut poll: Poll,
     arrivals: mpsc::Receiver<Arrival>,
+    stage: Stage,
     shutdown: &'scope AtomicBool,
 ) -> Unheard {
     let (streams, wanted) = mpsc::channel();
@@ -168,12 +169,9 @@ fn serve_arrivals<'scope>(
     let (files, received) = mpsc::channel();
     let (seats, taken) = mpsc::channel();
     let (pointers, looks) = mpsc::channel();
-    let threads = Threads {
-        streams,
-        inputs,
+    let desktop = Desktop {
         clipboards,
         files,
-        seats,
         sounds: None,
         microphones: Some(Microphones {
             // Its thread is gone.
@@ -182,6 +180,12 @@ fn serve_arrivals<'scope>(
         }),
         pointers: Some(pointers),
         terminal: false,
+    };
+    let threads = Threads {
+        streams,
+        inputs,
+        seats,
+        desktop: (stage == Stage::Desktop).then_some(desktop),
         waker: waker.clone(),
     };
     scope.spawn(move || watch::run(taken, store, waker));
@@ -196,6 +200,10 @@ fn serve_arrivals<'scope>(
 }
 
 fn with_service(test: impl FnOnce(&Service)) {
+    with_service_at(Stage::Desktop, test);
+}
+
+fn with_service_at(stage: Stage, test: impl FnOnce(&Service)) {
     with_entrance(|entrance, end| {
         let Entrance {
             house,
@@ -211,7 +219,15 @@ fn with_service(test: impl FnOnce(&Service)) {
             test(&Service {
                 address: door.listener.local_addr().unwrap(),
                 packets: door.address,
-                threads: serve_arrivals(scope, &house.store, waker, poll, arrivals, shutdown),
+                threads: serve_arrivals(
+                    scope,
+                    &house.store,
+                    waker,
+                    poll,
+                    arrivals,
+                    stage,
+                    shutdown,
+                ),
                 key: house.key.public(),
                 store: house.store.clone(),
             });
@@ -647,7 +663,15 @@ fn a_viewer_that_was_removed_after_its_offer_is_soon_out() {
         thread::scope(|scope| {
             let _end = end_of_service;
             let Entrance { poll, waker, .. } = entrance;
-            let _threads = serve_arrivals(scope, store, waker, poll, arrivals, shutdown);
+            let _threads = serve_arrivals(
+                scope,
+                store,
+                waker,
+                poll,
+                arrivals,
+                Stage::Desktop,
+                shutdown,
+            );
             assert_eq!(end(&mut socket).0, NOT_KNOWN);
         });
     });
@@ -1028,7 +1052,15 @@ fn with_networks(
         let service = Service {
             address,
             packets,
-            threads: serve_arrivals(scope, &house.store, &waker, poll, arrivals, shutdown),
+            threads: serve_arrivals(
+                scope,
+                &house.store,
+                &waker,
+                poll,
+                arrivals,
+                Stage::Desktop,
+                shutdown,
+            ),
             key: house.key.public(),
             store: house.store.clone(),
         };
@@ -1173,7 +1205,15 @@ fn an_offer_at_a_closed_door_gets_no_place() {
         thread::scope(|scope| {
             let _end = end_of_service;
             let Entrance { poll, waker, .. } = entrance;
-            let _threads = serve_arrivals(scope, store, waker, poll, arrivals, shutdown);
+            let _threads = serve_arrivals(
+                scope,
+                store,
+                waker,
+                poll,
+                arrivals,
+                Stage::Desktop,
+                shutdown,
+            );
             // It gets no answer either.
             let Message::Close(Some(frame)) = socket.read().unwrap() else {
                 panic!("an answer");
@@ -1247,7 +1287,7 @@ fn a_viewer_of_another_version_is_understood() {
         let whole = json!({
             "ready": false, "width": 0, "height": 0, "source": "guest", "error": null,
             "guestInput": null, "guestClipboard": null, "guestFile": {"receive": true},
-            "guestCreditTerminal": false,
+            "guestCreditTerminal": false, "beforeSignIn": false,
         });
         assert_eq!(state, whole);
         // Nothing but the state came by itself.
@@ -1423,6 +1463,42 @@ fn a_viewer_is_served_without_the_microphones_thread() {
         for (id, method) in [(1, "getMicrophoneState"), (2, "guestMicrophoneSet")] {
             let answer = client.call(id, method, &json!({"enabled": true}));
             assert_eq!(answer["error"]["code"], -32601, "{method}");
+        }
+        assert!(client.is_served());
+    });
+}
+
+/// Before the sign-in, it can see and use the screen, and nothing else is there to
+/// ask for.
+#[test]
+fn a_viewer_gets_the_screen_alone_before_the_sign_in() {
+    with_service_at(Stage::SignIn, |service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let _capture = service.threads.streams.try_recv().unwrap();
+        let _input = service.threads.inputs.try_recv().unwrap();
+
+        let state = client.call(1, "getVideoState", &json!({}))["result"].clone();
+        assert_eq!(state["beforeSignIn"], json!(true), "{state}");
+        assert_eq!(
+            state["guestClipboard"],
+            json!({"read": false, "write": false})
+        );
+        assert_eq!(state["guestFile"], json!({"receive": false}));
+        assert_eq!(state["guestCreditTerminal"], json!(false));
+        let sound = client.call(2, "getAudioConfig", &json!({}));
+        assert_eq!(sound["result"], json!({"enabled": false}));
+        for (id, method) in (3..).zip([
+            "guestClipboardGet",
+            "guestClipboardSet",
+            "guestFileDrop",
+            "getMicrophoneState",
+            "guestMicrophoneSet",
+            "guestPointerSet",
+        ]) {
+            let params =
+                json!({"text": "", "name": "a", "size": 1, "enabled": true, "drawn": true});
+            let answer = client.call(id, method, &params);
+            assert_eq!(answer["error"]["code"], -32601, "{method}: {answer}");
         }
         assert!(client.is_served());
     });

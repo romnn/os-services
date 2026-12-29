@@ -25,6 +25,17 @@ The service for a KVM accepts these requests only through the USB connection of 
 
 A service that a user starts with `--serve` shows the screen to a viewer over the network, without a KVM, and enters its keyboard and mouse input. The viewer also hears the sound, reads and replaces the text on the clipboard and puts files in the Downloads folder, and with `allow-terminal = true` in the settings it can open a shell. On Linux, it can also speak into a microphone of the service. On Windows, all of these but the picture and the input go on while the computer is locked. On Linux with systemd-logind, it stops both while another user has the first seat, which is the only one that it looks at.
 
+### Before anybody has signed in
+
+On Linux, an administrator can let the service of one account show the sign-in screen, with `--install-linux-sign-in-access`. It is off without that. [ADR 45 of jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0045-the-sign-in-screen-comes-from-the-users-own-service.md) has the reasons.
+
+- **The service still runs as that user,** from the start of the computer on. The right is to open the graphics cards of the first seat at any time, through the group `ipkvm-sign-in` with this one member.
+- **Every program of that account can then read the screen whoever is signed in,** and can take a graphics card while nobody has it. Whoever takes over the account can also let viewers in. The command says so, names the other accounts, and asks.
+- **A viewer gets the picture of the sign-in screen, and its keyboard and mouse input enters there.** It gets no shell, whatever the settings say, and no files, clipboard, sound or microphone before the user has signed in.
+- **While another user is signed in,** the service shows nothing and enters nothing, also while the sign-in screen is up again.
+- **The service opens a card only after the sign-in screen or the desktop has it,** as the kernel would otherwise give it to the service, and nobody could sign in.
+- **`--remove-linux-sign-in-access` takes all of it back.** A capture that is open already ends with the restart of the computer.
+
 ### Who can connect without a KVM
 
 Only a viewer whose key the user made known, on every network and without a setting that turns this off. [ADR 38 of jetkvm-desktop](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0038-each-side-knows-the-other-by-its-key.md) specifies how, and [its crate](https://github.com/romnn/jetkvm-desktop-rs/tree/main/crates/jetkvm-desktop-pairing) does it for both programs.

@@ -47,14 +47,15 @@ pub struct Display {
 impl Display {
     /// The displays of both sources. A source that cannot be listed has none.
     pub fn all() -> io::Result<Vec<Self>> {
-        Ok(Self::probe().0)
+        Ok(Self::probe(|_| true).0)
     }
 
     /// The displays of both sources, and why one can be missing. A card does
     /// not matter where NVIDIA's X server draws the desktop: that knows its
-    /// displays without one.
-    pub fn probe() -> (Vec<Self>, Option<String>) {
-        let (connectors, failure) = drm::Display::all();
+    /// displays without one. A card that `may_open` does not allow, by its path,
+    /// stays closed, and nothing is said about it.
+    pub fn probe(may_open: impl FnMut(&str) -> bool) -> (Vec<Self>, Option<String>) {
+        let (connectors, failure) = drm::Display::all(may_open);
         let (outputs, failure) = match x11::outputs() {
             Ok(Some(outputs)) => (outputs, None),
             Ok(None) => (Vec::new(), failure.map(|failure| failure.to_string())),

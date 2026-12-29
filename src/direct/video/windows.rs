@@ -5,7 +5,7 @@ use super::{
     encoder::{failed, Encoder, FRAME},
     Capture, Dark, Failure, Order, Picture, FPS,
 };
-use crate::direct::{input, screen};
+use crate::direct::{input, screen, Stage};
 use crate::protocol::VideoCodec;
 use crate::video::{
     clock::now_us,
@@ -65,7 +65,11 @@ impl Source {
 }
 
 /// Opens the capture of the display to show, and its encoder.
-pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), Failure> {
+pub fn open(
+    codec: VideoCodec,
+    order: Order,
+    _stage: Stage,
+) -> Result<(Display, impl Capture), Failure> {
     if let Some(dark) = screen::hides_the_desktop() {
         return Err(Failure::Dark(dark));
     }

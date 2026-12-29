@@ -19,6 +19,7 @@ use macos as platform;
 #[cfg(windows)]
 use windows as platform;
 
+use super::Stage;
 use crate::protocol::VideoCodec;
 use crate::video::{display::Display, FIRST_FRAME_TIMEOUT};
 use mio::Waker;
@@ -177,11 +178,11 @@ impl Video {
 
 /// Serves the streams one after the other. `waker` tells the network of
 /// what there is for the viewer, and of the end of a stream.
-pub fn run(streams: mpsc::Receiver<Stream>, waker: &Waker) {
+pub fn run(streams: mpsc::Receiver<Stream>, stage: Stage, waker: &Waker) {
     #[cfg(windows)]
     crate::session::raise_thread_priority();
     for stream in streams {
-        if let Err(error) = stream.serve(waker) {
+        if let Err(error) = stream.serve(stage, waker) {
             let _ = stream.output.send(Err(error));
             let _ = waker.wake();
         }
@@ -192,7 +193,7 @@ impl Stream {
     /// Captures the display until the viewer is gone. While none shows a
     /// picture it waits for one, since the viewer can wake it. An error when
     /// there will be no picture.
-    fn serve(&self, waker: &Waker) -> Result<(), String> {
+    fn serve(&self, stage: Stage, waker: &Waker) -> Result<(), String> {
         let Ok(mut order) = self.orders.recv() else {
             return Ok(());
         };
@@ -202,7 +203,7 @@ impl Stream {
         // changes before it.
         let mut deadline = None;
         loop {
-            let captured = match self.open(order) {
+            let captured = match self.open(order, stage) {
                 Ok(Some((mut capture, began))) => {
                     let deadline = *deadline.get_or_insert_with(due);
                     self.fill(&mut order, &mut capture, began, deadline, waker)
@@ -242,13 +243,13 @@ impl Stream {
     /// Opens the display as `order` wants it, with the first codec that this
     /// computer has an encoder for, and says what to send with the first picture.
     /// None when the viewer is gone.
-    fn open(&self, order: Order) -> Result<Option<(impl Capture, Output)>, Failure> {
+    fn open(&self, order: Order, stage: Stage) -> Result<Option<(impl Capture, Output)>, Failure> {
         let mut missing = Failure::NoEncoder(String::new());
         for &codec in &self.codecs {
             if self.abandoned() {
                 return Ok(None);
             }
-            match platform::open(codec, order) {
+            match platform::open(codec, order, stage) {
                 Ok((display, capture)) => {
                     let (width, height) = capture.size();
                     let (name, encoder) = (display.name(), capture.encoder_name());

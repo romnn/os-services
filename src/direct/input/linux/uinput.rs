@@ -41,8 +41,11 @@ pub struct Uinput {
     device: VirtualDevice,
     /// When each button was released last.
     released: [Option<Instant>; input::BUTTONS],
-    /// The place of the display that the viewer sees.
+    /// The place of the display that the viewer sees. None without a desktop to ask,
+    /// as at the sign-in screen.
     place: Option<Place>,
+    /// Whether the viewer sees the only display, and the mouse reaches no other.
+    alone: bool,
 }
 
 impl Uinput {
@@ -75,6 +78,7 @@ impl Uinput {
             device,
             released: [None; input::BUTTONS],
             place: None,
+            alone: false,
         })
     }
 
@@ -102,6 +106,7 @@ impl Uinput {
 impl Device for Uinput {
     fn show(&mut self, source: &Source) -> Result<(), Box<dyn Error>> {
         self.place = Place::follow(&source.name);
+        self.alone = source.alone;
         Ok(())
     }
 
@@ -115,12 +120,14 @@ impl Device for Uinput {
     }
 
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
-        let reach = self.place.as_mut().and_then(Place::reach);
+        let Some(place) = &mut self.place else {
+            return Ok(self.whole().filter(|_| self.alone));
+        };
         // GNOME has a barrier on the edge between two displays, beside its
         // top bar. It holds a pointer that is right there.
         let along =
             |(first, last): (u16, u16)| (i32::from(first) + i32::from(first > 0), last.into());
-        Ok(reach.map(|reach| Bounds {
+        Ok(place.reach().map(|reach| Bounds {
             x: along(reach.x),
             y: along(reach.y),
         }))

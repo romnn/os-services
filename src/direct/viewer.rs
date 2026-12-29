@@ -103,9 +103,18 @@ const NO_MICROPHONE: (i32, &str) = (-32000, "The sound server adds no microphone
 pub struct Threads {
     pub streams: mpsc::Sender<Stream>,
     pub inputs: mpsc::Sender<input::Session>,
+    pub seats: mpsc::Sender<Weak<Seat>>,
+    /// None at the sign-in screen.
+    pub desktop: Option<Desktop>,
+    /// Wakes the network thread, for the threads of the viewer's shells.
+    pub waker: Arc<Waker>,
+}
+
+/// All that a viewer can use beside the picture, the keyboard and the mouse. It
+/// belongs to the user who is signed in, so what is new belongs here too.
+pub struct Desktop {
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
-    pub seats: mpsc::Sender<Weak<Seat>>,
     /// None on a system whose sound the service cannot capture.
     pub sounds: Option<Sounds>,
     /// None on a system where the service cannot add a microphone.
@@ -114,8 +123,6 @@ pub struct Threads {
     pub pointers: Option<mpsc::Sender<pointer::Session>>,
     /// Whether a viewer can open a shell.
     pub terminal: bool,
-    /// Wakes the network thread, for the threads of the viewer's shells.
-    pub waker: Arc<Waker>,
 }
 
 /// Something for the network to do on a channel.
@@ -180,14 +187,36 @@ enum Phase {
         /// None while the viewer has no track for it.
         video: Option<Video>,
         input: Input,
-        clipboard: Clipboard,
-        files: Files,
-        shells: Shells,
-        /// None while the viewer has no track for it that takes Opus.
-        sound: Option<(Pt, Sound)>,
-        /// None where the service cannot add a microphone.
-        microphone: Option<Microphone>,
+        /// None at the sign-in screen.
+        desktop: Option<Shared>,
     },
+}
+
+/// What one viewer uses of the [`Desktop`].
+struct Shared {
+    clipboard: Clipboard,
+    files: Files,
+    shells: Shells,
+    /// None while the viewer has no track for it that takes Opus.
+    sound: Option<(Pt, Sound)>,
+    /// None where the service cannot add a microphone.
+    microphone: Option<Microphone>,
+}
+
+impl Phase {
+    fn desktop(&self) -> Option<&Shared> {
+        match self {
+            Self::Showing { desktop, .. } => desktop.as_ref(),
+            Self::Setup { .. } => None,
+        }
+    }
+
+    fn desktop_mut(&mut self) -> Option<&mut Shared> {
+        match self {
+            Self::Showing { desktop, .. } => desktop.as_mut(),
+            Self::Setup { .. } => None,
+        }
+    }
 }
 
 /// What the viewer knows of the screen, and of what it can do here. Each of
@@ -211,6 +240,9 @@ struct VideoInputState {
     guest_file: GuestFile,
     /// Not the terminal of a KVM, which asks its viewer for no credit.
     guest_credit_terminal: bool,
+    /// Whether the user of this computer has not signed in, which is why there is
+    /// nothing but the picture and the input.
+    before_sign_in: bool,
 }
 
 #[derive(Serialize)]
@@ -269,13 +301,14 @@ impl<'a> Viewer<'a> {
 
     fn new(connection: Connection, seat: Arc<Seat>, door: Arc<Door>, threads: &'a Threads) -> Self {
         let now = Instant::now();
+        let sounds = threads.desktop.as_ref().and_then(|all| all.sounds.as_ref());
         Self {
             connection,
             seat,
             door,
             datagram: vec![0; DATAGRAM].into(),
             threads,
-            rtc: peer(threads.sounds.is_some(), now),
+            rtc: peer(sounds.is_some(), now),
             answer: String::new(),
             phase: Phase::Setup { until: now + SETUP },
             track: None,
@@ -495,13 +528,13 @@ impl<'a> Viewer<'a> {
             }
             Event::ChannelData(data) => self.on_message(data)?,
             Event::ChannelOpen(id, label) => {
-                if let Phase::Showing { files, shells, .. } = &mut self.phase {
+                if let Some(Shared { files, shells, .. }) = self.phase.desktop_mut() {
                     files.channel_opened(id, &label);
                     shells.channel_opened(id, &label);
                 }
             }
             Event::ChannelClose(id) => {
-                if let Phase::Showing { files, shells, .. } = &mut self.phase {
+                if let Some(Shared { files, shells, .. }) = self.phase.desktop_mut() {
                     files.channel_closed(id);
                     shells.channel_closed(id);
                 }
@@ -524,21 +557,27 @@ impl<'a> Viewer<'a> {
         }
         let (input, session) = Input::new(self.threads.waker.clone());
         self.threads.inputs.send(session)?;
-        let (clipboard, session) = Clipboard::new();
-        self.threads.clipboards.send(session)?;
-        let (files, session) = Files::new();
-        self.threads.files.send(session)?;
-        let microphones = self.threads.microphones.as_ref();
+        let desktop = self.threads.desktop.as_ref();
         self.phase = Phase::Showing {
             video: self.start_video()?,
             input,
-            clipboard,
-            files,
-            shells: Shells::new(self.threads.terminal, self.threads.waker.clone()),
-            sound: self.start_sound()?,
-            microphone: microphones.and_then(Microphones::open),
+            desktop: desktop.map(|all| self.share(all)).transpose()?,
         };
         Ok(())
+    }
+
+    fn share(&mut self, desktop: &Desktop) -> Result<Shared, Box<dyn Error>> {
+        let (clipboard, session) = Clipboard::new();
+        desktop.clipboards.send(session)?;
+        let (files, session) = Files::new();
+        desktop.files.send(session)?;
+        Ok(Shared {
+            clipboard,
+            files,
+            shells: Shells::new(desktop.terminal, self.threads.waker.clone()),
+            sound: self.start_sound(desktop.sounds.as_ref())?,
+            microphone: desktop.microphones.as_ref().and_then(Microphones::open),
+        })
     }
 
     /// The codecs that the viewer can decode, the better one first. Empty when it
@@ -560,9 +599,12 @@ impl<'a> Viewer<'a> {
         Ok(Some(pictures))
     }
 
-    fn start_sound(&mut self) -> Result<Option<(Pt, Sound)>, Box<dyn Error>> {
+    fn start_sound(
+        &mut self,
+        sounds: Option<&Sounds>,
+    ) -> Result<Option<(Pt, Sound)>, Box<dyn Error>> {
         let payload = self.payload(self.sound_track, Codec::Opus);
-        let (Some(payload), Some(sounds)) = (payload, &self.threads.sounds) else {
+        let (Some(payload), Some(sounds)) = (payload, sounds) else {
             return Ok(None);
         };
         let (packets, session) = Sound::new();
@@ -597,7 +639,7 @@ impl<'a> Viewer<'a> {
                 self.outgoing.push_back(Outgoing::Message(answer));
             }
         } else if self.hid != Some(message.id) {
-            if let Phase::Showing { files, shells, .. } = &mut self.phase {
+            if let Some(Shared { files, shells, .. }) = self.phase.desktop_mut() {
                 files.receive(&message);
                 shells.receive(&message);
             }
@@ -670,32 +712,33 @@ impl<'a> Viewer<'a> {
     fn answer(&mut self, call: &[u8]) -> Option<Vec<u8>> {
         let call: Value = serde_json::from_slice(call).ok()?;
         let id = call.get("id")?;
-        let microphones = self.threads.microphones.as_ref();
-        let result = match (call["method"].as_str()?, &mut self.phase) {
+        let desktop = self.threads.desktop.as_ref();
+        let sounds = desktop.and_then(|all| all.sounds.as_ref());
+        let microphones = desktop.and_then(|all| all.microphones.as_ref());
+        let result = match (call["method"].as_str()?, self.phase.desktop_mut()) {
             ("getVideoState", _) => Ok(json!(self.video_state())),
             // A KVM is also a sound card of the computer it is plugged into,
             // which the viewer must not play on. This service is not.
             ("getUsbConfig", _) => Ok(Value::Null),
             ("getAudioConfig", _) => {
-                let sounds = self.threads.sounds.as_ref();
                 let enabled = sounds.is_some_and(|sounds| (sounds.is_available)());
                 Ok(json!({"enabled": enabled}))
             }
             (
                 "getMicrophoneState",
-                Phase::Showing {
+                Some(Shared {
                     microphone: Some(_),
                     ..
-                },
+                }),
             ) if microphones.is_some_and(|all| (all.is_available)()) => {
                 Ok(json!({"enabled": true}))
             }
             (
                 "guestMicrophoneSet",
-                Phase::Showing {
+                Some(Shared {
                     microphone: Some(microphone),
                     ..
-                },
+                }),
             ) => match call["params"]["enabled"].as_bool() {
                 Some(true) if self.voice_track.is_none() => Err(NO_MICROPHONE),
                 Some(on) => {
@@ -705,11 +748,11 @@ impl<'a> Viewer<'a> {
                 None => Err(INVALID_PARAMS),
             },
             ("guestPointerSet", _) => self.set_pointer(&call["params"]),
-            ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
+            ("guestClipboardGet", Some(Shared { clipboard, .. })) => {
                 clipboard.get(id.clone());
                 return None;
             }
-            ("guestClipboardSet", Phase::Showing { clipboard, .. }) => {
+            ("guestClipboardSet", Some(Shared { clipboard, .. })) => {
                 match call["params"]["text"].as_str() {
                     Some(text) => {
                         clipboard.set(id.clone(), text.to_owned());
@@ -718,7 +761,7 @@ impl<'a> Viewer<'a> {
                     None => Err(INVALID_PARAMS),
                 }
             }
-            ("guestFileDrop", Phase::Showing { files, .. }) => {
+            ("guestFileDrop", Some(Shared { files, .. })) => {
                 files.announce(&call["params"]).ok_or(INVALID_PARAMS)
             }
             _ => Err(METHOD_NOT_FOUND),
@@ -729,7 +772,9 @@ impl<'a> Viewer<'a> {
     /// Leaves the pointer to the viewer, which hears what it looks like from then
     /// on, or draws it into the pictures again.
     fn set_pointer(&mut self, params: &Value) -> Result<Value, (i32, &'static str)> {
-        let pointers = self.threads.pointers.as_ref().ok_or(METHOD_NOT_FOUND)?;
+        let desktop = self.threads.desktop.as_ref();
+        let pointers = desktop.and_then(|all| all.pointers.as_ref());
+        let pointers = pointers.ok_or(METHOD_NOT_FOUND)?;
         let drawn = params["drawn"].as_bool().ok_or(INVALID_PARAMS)?;
         if drawn != self.pointer.is_some() {
             self.pointer = drawn.then(|| Pointer::open(pointers)).flatten();
@@ -739,14 +784,14 @@ impl<'a> Viewer<'a> {
 
     fn video_state(&self) -> VideoInputState {
         let (width, height) = self.size.unwrap_or_default();
-        let shell = match &self.phase {
-            Phase::Showing { shells, .. } => shells.are_allowed(),
-            _ => false,
-        };
+        let desktop = self.phase.desktop();
         let clipboard = self.clipboard.map(|allowed| {
             let ClipboardCapabilities { read, write, .. } = allowed;
             GuestClipboard { read, write }
         });
+        let before_sign_in = self.threads.desktop.is_none();
+        let (read, write) = (false, false);
+        let no_clipboard = before_sign_in.then_some(GuestClipboard { read, write });
         let takes_input = self.dark.is_none_or(|dark| dark.takes_input);
         VideoInputState {
             ready: self.size.is_some() && self.control.is_some(),
@@ -759,11 +804,12 @@ impl<'a> Viewer<'a> {
             } else {
                 Some(Control::NONE)
             },
-            guest_clipboard: clipboard,
+            guest_clipboard: clipboard.or(no_clipboard),
             guest_file: GuestFile {
-                receive: matches!(self.phase, Phase::Showing { .. }),
+                receive: desktop.is_some(),
             },
-            guest_credit_terminal: shell,
+            guest_credit_terminal: desktop.is_some_and(|all| all.shells.are_allowed()),
+            before_sign_in,
         }
     }
 
@@ -796,7 +842,7 @@ impl<'a> Viewer<'a> {
     }
 
     fn serve_clipboard(&mut self) {
-        while let Phase::Showing { clipboard, .. } = &self.phase {
+        while let Some(Shared { clipboard, .. }) = self.phase.desktop() {
             match clipboard.next() {
                 None => break,
                 Some(clipboard::Output::Opened(allowed)) => {
@@ -811,7 +857,7 @@ impl<'a> Viewer<'a> {
     }
 
     fn serve_files(&mut self) {
-        if let Phase::Showing { files, .. } = &self.phase {
+        if let Some(Shared { files, .. }) = self.phase.desktop() {
             while let Some((channel, message)) = files.next() {
                 self.outgoing.push_back(text(channel, &message));
             }
@@ -820,7 +866,7 @@ impl<'a> Viewer<'a> {
 
     /// Passes on what the shells print, once all else that waits is sent.
     fn serve_shells(&mut self) {
-        let Phase::Showing { shells, .. } = &mut self.phase else {
+        let Some(Shared { shells, .. }) = self.phase.desktop_mut() else {
             return;
         };
         let mut room = 0;
@@ -833,18 +879,15 @@ impl<'a> Viewer<'a> {
 
     /// How long the shells' next output can wait, and the thread at most.
     fn shells_due_in(&self) -> Duration {
-        let due = match &self.phase {
-            Phase::Showing { shells, .. } => shells.due_in(),
-            _ => None,
-        };
+        let due = self.phase.desktop().and_then(|all| all.shells.due_in());
         due.unwrap_or(SHUTDOWN_POLL)
     }
 
     fn serve_microphone(&mut self) {
-        while let Phase::Showing {
+        while let Some(Shared {
             microphone: Some(microphone),
             ..
-        } = &self.phase
+        }) = self.phase.desktop()
         {
             let Some(Answer { call, done }) = microphone.answer() else {
                 break;
@@ -917,10 +960,10 @@ impl<'a> Viewer<'a> {
     fn play_voice(&self, voice: MediaData) {
         let is_voice =
             self.voice_track == Some(voice.mid) && voice.params.spec().codec == Codec::Opus;
-        if let Phase::Showing {
+        if let Some(Shared {
             microphone: Some(microphone),
             ..
-        } = &self.phase
+        }) = self.phase.desktop()
         {
             if is_voice {
                 microphone.play(microphone::Packet {
@@ -933,10 +976,10 @@ impl<'a> Viewer<'a> {
     }
 
     fn send_sound(&mut self) -> Result<(), Box<dyn Error>> {
-        while let Phase::Showing {
+        while let Some(Shared {
             sound: Some((payload, sound)),
             ..
-        } = &self.phase
+        }) = self.phase.desktop()
         {
             let Some(packet) = sound.next() else {
                 break;

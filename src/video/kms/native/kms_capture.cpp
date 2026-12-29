@@ -107,11 +107,21 @@ bool packed_rgb(uint32_t format) {
 // Opening a card that has no DRM master makes this program the master, and then
 // no compositor can start. libdrmtap stays master to read the scanout without
 // its helper. This capture uses the helper, so it gives the master up at once.
-// The kernel refuses that when a compositor is the master.
+// The kernel refuses that when a compositor is the master. A card that this
+// program is still the master of closes again: no picture is worth a computer
+// without a desktop.
 drmtap_ctx *open_card(const Drmtap *lib, const drmtap_config &config) {
   drmtap_ctx *ctx = lib->open(&config);
-  if (ctx)
-    drmDropMaster(lib->drm_fd(ctx));
+  if (!ctx)
+    return nullptr;
+  const int card = lib->drm_fd(ctx);
+  if (drmDropMaster(card) == 0) {
+    LOG_ERROR("gave a card back that no desktop had");
+  } else if (drmIsMaster(card)) {
+    LOG_ERROR("the kernel does not take the card back");
+    lib->close(ctx);
+    return nullptr;
+  }
   return ctx;
 }
 

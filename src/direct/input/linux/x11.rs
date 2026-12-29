@@ -315,7 +315,13 @@ mod tests {
             output: String::from_utf8(output.name.clone()).unwrap(),
         };
         let name = String::new();
-        desktop.show(Some(Source { name, target })).unwrap();
+        desktop
+            .show(Some(Source {
+                name,
+                target,
+                alone: true,
+            }))
+            .unwrap();
         desktop.enter(&pointer_report(0, 0, 1)).unwrap();
         observer.expect("+b1");
         connection.grab_server().unwrap().check().unwrap();

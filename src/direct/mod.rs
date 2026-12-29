@@ -10,7 +10,8 @@
 //! (`files`), and one looks whether the viewer is still known
 //! (`pairing::watch`). On a system where the service can, one more captures the
 //! sound (`sound`), and one gives programs the viewer's microphone
-//! (`microphone`).
+//! (`microphone`). At the sign-in screen (`Stage`), there are only those for the
+//! network, the video, the input and the viewer's key.
 //! Each shell of the viewer (`shells`) has threads of its own, and each
 //! connection has one until it is a viewer's (`newcomer`).
 
@@ -19,7 +20,7 @@ mod clipboard;
 mod files;
 mod input;
 #[cfg(target_os = "linux")]
-mod logind;
+pub mod logind;
 mod microphone;
 mod newcomer;
 pub mod pairing;
@@ -64,7 +65,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use viewer::{Threads, Viewer};
+use viewer::{Desktop, Threads, Viewer};
 
 /// The port without a port in the arguments. Viewers look for the service here.
 const PORT: u16 = 8080;
@@ -78,6 +79,24 @@ const MOST_NEWCOMERS: usize = 8;
 /// The longest that a thread waits before it looks for a shutdown.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 
+/// What a run of the service is for, from its start to its end: it starts anew when
+/// this changes. So one run never has to notice that a desktop came or went, and
+/// keeps nothing of the one before.
+///
+/// Whatever belongs to a desktop is in [`Desktop`], which only a run for one has. So
+/// what is new there is off at the sign-in screen by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The desktop of the user who runs the service.
+    Desktop,
+    /// The sign-in screen, while this user has no desktop.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(dead_code, reason = "only Linux has a service there")
+    )]
+    SignIn,
+}
+
 const WAKE: Token = Token(0);
 const PACKETS: Token = Token(1);
 const SIGNALS: Token = Token(2);
@@ -89,6 +108,20 @@ const CALLERS: Token = Token(3);
 /// desktop, which can be before the networks, and each of them can go, come back or
 /// change the address at any time.
 pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
+    run_until(address, Stage::Desktop, || false)
+}
+
+/// Does the same for one stage of the computer, until that `is_over`.
+#[cfg(target_os = "linux")]
+pub fn run_stage(stage: Stage, is_over: impl Fn() -> bool + Sync) -> Result<(), Box<dyn Error>> {
+    run_until(None, stage, is_over)
+}
+
+fn run_until(
+    address: Option<SocketAddr>,
+    stage: Stage,
+    is_over: impl Fn() -> bool + Sync,
+) -> Result<(), Box<dyn Error>> {
     if let Some(ip) = address.map(|address| address.ip()) {
         if !access::may_listen_on(ip) {
             return Err(format!("{ip} is not this computer's address in a tailnet").into());
@@ -96,7 +129,7 @@ pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
     }
     let store = Store::of_user()?;
     let settings = Settings::of_user();
-    if settings.allow_terminal {
+    if settings.allow_terminal && stage == Stage::Desktop {
         eprintln!("direct: viewers can open a shell");
     }
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -108,12 +141,19 @@ pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     let port = address.map_or(PORT, |address| address.port());
-    let look = || match address {
-        Some(address) => access::look_at(address.ip()),
-        None => access::look(settings.reachable_from_local_network),
+    // Asked for as often as the networks are looked at.
+    let look = || {
+        if is_over() {
+            shutdown.store(true, Ordering::Relaxed);
+        }
+        match address {
+            Some(address) => access::look_at(address.ip()),
+            None => access::look(settings.reachable_from_local_network),
+        }
     };
     let house = Arc::new(house);
-    serve(look, port, &house, settings.allow_terminal, &shutdown)
+    let terminal = settings.allow_terminal;
+    serve(look, port, &house, stage, terminal, &shutdown)
 }
 
 /// Tries again and again until it works, and says each reason once. None after
@@ -200,6 +240,7 @@ fn serve(
     look: impl Fn() -> io::Result<Look> + Send,
     port: u16,
     house: &Arc<House>,
+    stage: Stage,
     terminal: bool,
     shutdown: &AtomicBool,
 ) -> Result<(), Box<dyn Error>> {
@@ -217,8 +258,6 @@ fn serve(
     // with it the last capture.
     let (streams, wanted) = mpsc::channel();
     let (inputs, sessions) = mpsc::channel();
-    let (clipboards, shared) = mpsc::channel();
-    let (files, received) = mpsc::channel();
     let (seats, taken) = mpsc::channel();
     let mut doors = Doors {
         port,
@@ -231,21 +270,28 @@ fn serve(
     };
     thread::scope(|scope| {
         scope.spawn(move || doors.keep(look, shutdown));
-        scope.spawn(|| video::run(wanted, &waker));
+        scope.spawn(|| video::run(wanted, stage, &waker));
         scope.spawn(|| input::run(sessions));
-        scope.spawn(|| clipboard::run(shared, &waker));
-        scope.spawn(|| files::run(received, &waker));
         scope.spawn(|| watch::run(taken, &house.store, &waker));
+        let start_desktop = || {
+            let (clipboards, shared) = mpsc::channel();
+            let (files, received) = mpsc::channel();
+            scope.spawn(|| clipboard::run(shared, &waker));
+            scope.spawn(|| files::run(received, &waker));
+            Desktop {
+                clipboards,
+                files,
+                sounds: sound::start(scope, &waker),
+                microphones: microphone::start(scope, &waker),
+                pointers: pointer::start(scope, &waker),
+                terminal,
+            }
+        };
         let threads = Threads {
             streams,
             inputs,
-            clipboards,
-            files,
             seats,
-            sounds: sound::start(scope, &waker),
-            microphones: microphone::start(scope, &waker),
-            pointers: pointer::start(scope, &waker),
-            terminal,
+            desktop: (stage == Stage::Desktop).then(start_desktop),
             waker: waker.clone(),
         };
         serve_viewers(&mut poll, &arrivals, &threads, shutdown);

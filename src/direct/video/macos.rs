@@ -6,7 +6,7 @@ use super::{
     encoder::{failed, Encoder, REPEAT},
     Capture, Failure, Order, Picture, FPS,
 };
-use crate::direct::permissions;
+use crate::direct::{permissions, Stage};
 use crate::macos::screen_capture::{Next, ScreenCapture};
 use crate::protocol::VideoCodec;
 use crate::video::{clock::now_us, display::Display};
@@ -55,7 +55,11 @@ impl Source {
 }
 
 /// Opens the capture of the display to show, and its encoder.
-pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), Failure> {
+pub fn open(
+    codec: VideoCodec,
+    order: Order,
+    _stage: Stage,
+) -> Result<(Display, impl Capture), Failure> {
     permissions::screen().map_err(Failure::Fatal)?;
     let mut power = Power::default();
     let (display, size) = power.turn_on().map_err(Failure::Fatal)?;
