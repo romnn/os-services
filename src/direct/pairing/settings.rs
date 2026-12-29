@@ -26,8 +26,6 @@ pub struct Settings {
     pub allow_sound: bool,
     /// Whether programs on this computer can hear the viewer.
     pub allow_microphone: bool,
-    /// Whether a Mac keeps playing while a viewer hears the sound.
-    pub keep_speakers_on: bool,
     /// The devices behind the PipeWire output and microphone.
     #[cfg(target_os = "linux")]
     pub audio: Audio,
@@ -51,7 +49,6 @@ struct Text {
     reachable_from_local_network: bool,
     allow_sound: Option<bool>,
     allow_microphone: Option<bool>,
-    keep_speakers_on: bool,
     #[cfg(target_os = "linux")]
     audio: Audio,
     viewers: BTreeMap<String, Spanned<PublicKey>>,
@@ -116,7 +113,6 @@ impl Settings {
             reachable_from_local_network,
             allow_sound,
             allow_microphone,
-            keep_speakers_on,
             #[cfg(target_os = "linux")]
             audio,
             viewers,
@@ -127,7 +123,6 @@ impl Settings {
             reachable_from_local_network,
             allow_sound: allow_sound.unwrap_or(true),
             allow_microphone: allow_microphone.unwrap_or(true),
-            keep_speakers_on,
             #[cfg(target_os = "linux")]
             audio,
             viewers: super::listed(text, viewers)?,
@@ -154,7 +149,6 @@ mod tests {
             assert!(!settings.allow_terminal);
             assert!(!settings.allow_file_copy);
             assert!(!settings.reachable_from_local_network);
-            assert!(!settings.keep_speakers_on);
             assert!(settings.viewers.is_empty());
         }
     }
@@ -174,21 +168,19 @@ mod tests {
         let text = format!(
             "allow-terminal = true\n\
              allow-file-copy = true\n\
-             reachable-from-local-network = true\n\
-             keep-speakers-on = true\n\n\
+             reachable-from-local-network = true\n\n\
              [viewers]\n\
              \"my laptop\" = \"{KEY}\"\n"
         );
         let settings = Settings::parse(&text).unwrap();
         assert!(settings.allow_file_copy);
         assert!(settings.allow_terminal && settings.reachable_from_local_network);
-        assert!(settings.keep_speakers_on);
         let [viewer] = &settings.viewers[..] else {
             panic!("{settings:?}");
         };
         assert_eq!(viewer.name.as_str(), "my laptop");
         assert_eq!(viewer.key.to_string(), KEY);
-        assert_eq!(viewer.line, 7);
+        assert_eq!(viewer.line, 6);
     }
 
     /// One mistake, and the whole file declares nobody. The viewer learns the line.

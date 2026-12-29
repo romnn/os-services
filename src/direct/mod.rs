@@ -9,10 +9,10 @@
 //! clipboard (`clipboard`), one writes the files that the viewer drops
 //! (`files`), one can send what the user copied (`copied`), one lists the displays
 //! for the viewer (`displays`), and one looks whether the viewer is still
-//! known (`pairing::watch`). On a system where
-//! the service can, one more captures the sound (`sound`), one gives programs
-//! the viewer's microphone (`microphone`), and one tracks the pointer
-//! (`pointer`). PipeWire has one thread for both directions (`pipewire`).
+//! known (`pairing::watch`). On a system where the service can, one more
+//! captures the sound (`sound`), one tracks the pointer (`pointer`), and on
+//! macOS and Windows one gives programs the viewer's microphone (`microphone`).
+//! On Linux, PipeWire has one thread for both directions (`pipewire`).
 //! On Linux one asks the desktop to stay awake (`awake`). When
 //! the viewer asks, a thread measures CPU usage (`load`). Each shell of the
 //! viewer (`shells`) has threads of its own, and each connection has one

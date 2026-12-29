@@ -66,7 +66,7 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn open(_silent: bool, _wanted: &dyn Fn() -> bool) -> Result<Self, Box<dyn Error>> {
+    pub fn open() -> Result<Self, Box<dyn Error>> {
         // The first of these, since the last one drops first.
         let com = Com::start()?;
         let sessions = SessionChanges::watch()?;

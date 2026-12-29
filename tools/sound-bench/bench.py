@@ -203,7 +203,7 @@ service, client = socket.socketpair(type=socket.SOCK_SEQPACKET)
 viewer = sp.Popen(["/usr/local/libexec/ipkvm-pipewire", "both"], stdin=client)
 client.close()
 service.settimeout(3)
-assert len(service.recv(4096)) == 480 * 8 + 2
+assert len(service.recv(4096)) == 480 * 8 + 1
 assert nodes()["mic"] == "suspended"
 assert viewer.wait(timeout=6) != 0
 service.close()
@@ -290,24 +290,24 @@ for i in range(6):
 
 # The installed client uses a single socket for both directions. Silence
 # must persist with the viewer's microphone off and when playback is muted.
-for claim in ("both", "sound", "microphone"):
+for route in ("both", "sound", "microphone"):
     service, client = socket.socketpair(type=socket.SOCK_SEQPACKET)
-    viewer = sp.Popen(["/usr/local/libexec/ipkvm-pipewire", claim], stdin=client)
+    viewer = sp.Popen(["/usr/local/libexec/ipkvm-pipewire", route], stdin=client)
     client.close()
     service.settimeout(3)
     heard = []
     start = position()
     for _ in range(50):
         block = service.recv(4096)
-        assert len(block) == 480 * 8 + 2
-        heard.extend(array("f", block[:-2])[::2])
+        assert len(block) == 480 * 8 + 1
+        heard.extend(array("f", block[:-1])[::2])
         service.send(bytes(960))
     data = samples(start)
-    assert block[-2] == (claim != "sound")
-    assert any(heard) == (claim != "microphone")
-    assert any(data[1::4][-4800:]) == (claim == "microphone")
-    assert any(data[3::4][-4800:]) == (claim == "sound")
-    if claim != "sound":
+    assert block[-1] == (route != "sound")
+    assert any(heard) == (route != "microphone")
+    assert any(data[1::4][-4800:]) == (route == "microphone")
+    assert any(data[3::4][-4800:]) == (route == "sound")
+    if route != "sound":
         start = position()
         for _ in range(25):
             service.send(array("h", [-16384] * 480))

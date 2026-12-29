@@ -67,7 +67,7 @@ const SETUP: Duration = Duration::from_secs(9);
 /// What the viewer holds is released when nothing came from it for this long.
 /// It sends more often even while nothing happens, and the connection counts
 /// as lost much later.
-pub(super) const SILENCE: Duration = Duration::from_secs(4);
+const SILENCE: Duration = Duration::from_secs(4);
 /// How often the viewer hears of its video at least, even while there is no
 /// picture. A viewer that also has a KVM goes over to it when nothing arrives
 /// for two seconds, so a few of these can get lost.
@@ -104,6 +104,7 @@ pub(super) const INVALID_PARAMS: (i32, &str) = (-32602, "Invalid params");
 const NO_LOAD: (i32, &str) = (-32000, "The load of the processor cannot be watched");
 /// Its message says what someone has to do.
 const NO_MICROPHONE: i32 = -32000;
+const SILENCE_ENDED: &str = "No packets arrived for four seconds";
 
 /// The ways to the other threads, each of which serves one viewer after
 /// another.
@@ -154,7 +155,7 @@ impl Audio {
     ) -> Self {
         let audio = Self::new(
             settings,
-            || super::sound::start(scope, waker, settings.keep_speakers_on),
+            || super::sound::start(scope, waker),
             || microphone::start(scope, waker),
         );
         #[cfg(target_os = "linux")]
@@ -247,7 +248,8 @@ pub struct Viewer<'a> {
     track: Option<Mid>,
     /// The track for the sound, if the viewer wants any.
     sound_track: Option<Mid>,
-    audio: AudioRoute,
+    /// Lives with the connection until [`SILENCE`] drops it; starts again when heard.
+    audio: Option<AudioSession>,
     #[cfg(target_os = "linux")]
     pipewire: Option<&'a super::pipewire::Devices>,
     /// What brings the viewer's voice.
@@ -278,71 +280,12 @@ pub struct Viewer<'a> {
     clipboard: Option<ClipboardCapabilities>,
 }
 
-/// Older viewers need packets before they can report playback. Newer ones
-/// claim the sound before the first packet, even when muted.
-enum AudioRoute {
-    Legacy(AudioSession),
-    Standby,
-    Active {
-        until: Instant,
-        session: AudioSession,
-    },
-}
-
-#[derive(Default)]
 struct AudioSession {
     sound: Option<(Pt, Sound)>,
     microphone: Option<Microphone>,
     #[cfg(target_os = "linux")]
+    #[expect(dead_code, reason = "releases the PipeWire devices on drop")]
     claim: Option<super::pipewire::Claim>,
-}
-
-impl AudioSession {
-    fn renew(&self) -> Instant {
-        let now = Instant::now();
-        #[cfg(target_os = "linux")]
-        if let Some(claim) = &self.claim {
-            claim.renew(now);
-        }
-        now + SILENCE
-    }
-}
-
-impl AudioRoute {
-    fn session(&self) -> Option<&AudioSession> {
-        match self {
-            Self::Legacy(session) | Self::Active { session, .. } => Some(session),
-            Self::Standby => None,
-        }
-    }
-
-    fn microphone(&mut self) -> Option<&mut Microphone> {
-        match self {
-            Self::Legacy(session) | Self::Active { session, .. } => session.microphone.as_mut(),
-            Self::Standby => None,
-        }
-    }
-
-    fn set_played(&self, params: &Value) -> Result<Value, (i32, &'static str)> {
-        let Self::Legacy(session) = self else {
-            return Err(METHOD_NOT_FOUND);
-        };
-        let (_, sound) = session.sound.as_ref().ok_or(METHOD_NOT_FOUND)?;
-        sound.set_played(params["played"].as_bool().ok_or(INVALID_PARAMS)?);
-        Ok(Value::Null)
-    }
-
-    fn release(&mut self) {
-        match self {
-            Self::Legacy(session) => {
-                if let Some((_, sound)) = &session.sound {
-                    sound.set_played(false);
-                }
-            }
-            Self::Active { .. } => *self = Self::Standby,
-            Self::Standby => {}
-        }
-    }
 }
 
 /// The viewer starts its RTP clock when it gets our answer to the offer
@@ -562,7 +505,7 @@ impl<'a> Viewer<'a> {
             refusal: Arc::default(),
             track: None,
             sound_track: None,
-            audio: AudioRoute::Legacy(AudioSession::default()),
+            audio: None,
             #[cfg(target_os = "linux")]
             pipewire: None,
             voice_track: None,
@@ -583,11 +526,6 @@ impl<'a> Viewer<'a> {
 
     /// Makes the answer to its offer, which says all that the viewer wants.
     fn accept(&mut self, offer: Offer) -> Result<(), Box<dyn Error>> {
-        // The signed offer tells us before any capture starts. Older
-        // services ignore the extra SDP attribute.
-        if offer.sdp().lines().any(|line| line == "a=x-guest-audio") {
-            self.audio = AudioRoute::Standby;
-        }
         let wanted = self
             .threads
             .limit_audio(SdpOffer::from_sdp_string(offer.sdp())?);
@@ -823,14 +761,10 @@ impl<'a> Viewer<'a> {
                 self.bandwidth = estimate;
             }
             Event::ChannelOpen(id, label) if label == "rpc" => {
-                self.audio.release();
                 self.calls = Some(id);
                 self.report_state();
             }
-            Event::ChannelClose(id) if self.calls == Some(id) => {
-                self.calls = None;
-                self.audio.release();
-            }
+            Event::ChannelClose(id) if self.calls == Some(id) => self.calls = None,
             Event::ChannelOpen(id, label) if label == "hidrpc" => self.hid = Some(id),
             Event::ChannelClose(id) if self.hid == Some(id) => {
                 self.hid = None;
@@ -895,9 +829,7 @@ impl<'a> Viewer<'a> {
         {
             self.pipewire = audio.devices.as_ref().filter(|_| super::pipewire::loaded());
         }
-        if matches!(self.audio, AudioRoute::Legacy(_)) {
-            self.audio = AudioRoute::Legacy(self.start_audio(audio));
-        }
+        self.audio = Some(self.start_audio(audio));
         Ok(Shared {
             workers: desktop,
             clipboard,
@@ -938,18 +870,15 @@ impl<'a> Viewer<'a> {
     fn start_audio(&mut self, audio: &Audio) -> AudioSession {
         let payload = self.payload(self.sound_track, Codec::Opus);
         #[cfg(target_os = "linux")]
-        {
+        if let Some(devices) = self.pipewire {
             let hear = audio.sounds.is_ok() && payload.is_some();
-            // A listener still owns the microphone while muted.
-            let speak = audio.microphones.is_some() && (hear || self.voice_track.is_some());
-            if let Some(devices) = self.pipewire.filter(|_| hear || speak) {
-                let (claim, sound, microphone) = devices.open(hear, speak);
-                return AudioSession {
-                    sound: payload.zip(sound),
-                    microphone,
-                    claim,
-                };
-            }
+            let speak = audio.microphones.is_some() && self.voice_track.is_some();
+            let (claim, sound, microphone) = devices.open(hear, speak);
+            return AudioSession {
+                sound: payload.zip(sound),
+                microphone,
+                claim,
+            };
         }
         let sound = payload
             .zip(audio.sounds.as_ref().ok())
@@ -958,13 +887,16 @@ impl<'a> Viewer<'a> {
                     #[cfg(target_os = "macos")]
                     self.refusal.clone(),
                 );
-                packets.set_played(matches!(self.audio, AudioRoute::Standby));
                 sounds.sessions.send(session).ok()?;
                 Some((payload, packets))
             });
         AudioSession {
             sound,
-            microphone: audio.microphones.as_ref().and_then(Microphones::open),
+            microphone: self
+                .voice_track
+                .as_ref()
+                .and(audio.microphones.as_ref())
+                .and_then(Microphones::open),
             #[cfg(target_os = "linux")]
             claim: None,
         }
@@ -1063,55 +995,25 @@ impl<'a> Viewer<'a> {
     /// A packet that wakes us after the deadline cannot renew what the
     /// viewer held before the interruption.
     fn watch_silence(&mut self) {
-        let now = Instant::now();
-        if self.heard.is_some_and(|last| now >= last + SILENCE) {
+        if self.silence_due_in().is_zero() {
             self.heard = None;
             self.release_input();
-            if matches!(self.audio, AudioRoute::Legacy(_)) {
-                self.audio.release();
+            self.serve_microphone();
+            if let Some(audio) = self.audio.take() {
+                if audio
+                    .microphone
+                    .as_ref()
+                    .is_some_and(Microphone::notifies_ended)
+                {
+                    self.notify("guestMicrophoneEnded", &json!({"reason": SILENCE_ENDED}));
+                }
             }
-        }
-        if matches!(self.audio, AudioRoute::Active { until, .. } if now >= until) {
-            self.audio.release();
-            self.notify("guestAudioExpired", &json!({}));
         }
     }
 
     fn silence_due_in(&self) -> Duration {
-        let now = Instant::now();
-        let due = self.heard.unwrap_or(now) + SILENCE;
-        match self.audio {
-            AudioRoute::Active { until, .. } => due.min(until),
-            _ => due,
-        }
-        .saturating_duration_since(now)
-    }
-
-    fn set_audio(&mut self, audio: &Audio, params: &Value) -> Result<Value, (i32, &'static str)> {
-        if matches!(self.audio, AudioRoute::Legacy(_)) {
-            return Err(METHOD_NOT_FOUND);
-        }
-        let active = params["active"].as_bool().ok_or(INVALID_PARAMS)?;
-        self.watch_silence();
-        if active {
-            match &mut self.audio {
-                AudioRoute::Active { until, session } => *until = session.renew(),
-                _ => {
-                    let session = self.start_audio(audio);
-                    self.audio = AudioRoute::Active {
-                        until: session.renew(),
-                        session,
-                    };
-                }
-            }
-        } else {
-            self.audio.release();
-        }
-        let session = self.audio.session();
-        Ok(json!({
-            "sound": session.is_some_and(|session| session.sound.is_some()),
-            "microphone": session.is_some_and(|session| session.microphone.is_some()),
-        }))
+        self.heard
+            .map_or(SILENCE, |last| SILENCE.saturating_sub(last.elapsed()))
     }
 
     fn release_input(&self) {
@@ -1124,14 +1026,8 @@ impl<'a> Viewer<'a> {
         let Some(microphones) = &audio.microphones else {
             return Ok(json!({"enabled": false}));
         };
-        if matches!(&self.audio, AudioRoute::Legacy(session) if session.microphone.is_none()) {
-            return Err(METHOD_NOT_FOUND);
-        }
         #[cfg(target_os = "linux")]
-        if match self.audio.session() {
-            Some(session) => session.claim.is_some() && session.microphone.is_some(),
-            None => self.pipewire.is_some(),
-        } {
+        if self.pipewire.is_some() {
             return Ok(json!({"enabled": true}));
         }
         match (microphones.missing)() {
@@ -1140,16 +1036,32 @@ impl<'a> Viewer<'a> {
         }
     }
 
-    fn set_microphone(&mut self, params: &Value, id: &Value) -> Result<(), (i32, &'static str)> {
-        let microphone = self.audio.microphone().ok_or(METHOD_NOT_FOUND)?;
+    fn set_microphone(
+        &mut self,
+        audio: &Audio,
+        params: &Value,
+        id: &Value,
+    ) -> Result<(), (i32, &'static str)> {
+        let microphones = audio.microphones.as_ref().ok_or(METHOD_NOT_FOUND)?;
         let on = params["enabled"].as_bool().ok_or(INVALID_PARAMS)?;
-        if on {
-            let track = self
-                .voice_track
-                .as_mut()
-                .ok_or((NO_MICROPHONE, "The viewer has no line for its voice"))?;
-            track.start(Instant::now());
+        if let Some(track) = &mut self.voice_track {
+            if on {
+                track.start(Instant::now());
+            }
+        } else {
+            return Err(if on {
+                (NO_MICROPHONE, "The viewer has no line for its voice")
+            } else {
+                METHOD_NOT_FOUND
+            });
         }
+        let microphone = self
+            .audio
+            .as_mut()
+            .and_then(|a| a.microphone.as_mut())
+            .ok_or_else(|| {
+                (microphones.missing)().map_or(METHOD_NOT_FOUND, |r| (NO_MICROPHONE, r))
+            })?;
         microphone.turn(on, params["notifyEnded"] == true, id.clone());
         Ok(())
     }
@@ -1170,16 +1082,14 @@ impl<'a> Viewer<'a> {
                 let audio = &shared.workers.audio;
                 self.microphone_state(audio)
             }
-            ("guestMicrophoneSet", _) => match self.set_microphone(params, id) {
-                Ok(()) => return None,
-                Err(error) => Err(error),
-            },
-            ("guestPointerSet", _) => self.set_pointer(params),
-            ("guestAudioSet", Some(shared)) => {
+            ("guestMicrophoneSet", Some(shared)) => {
                 let audio = &shared.workers.audio;
-                self.set_audio(audio, params)
+                match self.set_microphone(audio, params, id) {
+                    Ok(()) => return None,
+                    Err(error) => Err(error),
+                }
             }
-            ("guestSoundSet", Some(_)) => self.audio.set_played(params),
+            ("guestPointerSet", _) => self.set_pointer(params),
             ("guestNumbers", Some(Shared { load, .. })) => {
                 match load.request(id.clone(), &self.threads.waker) {
                     Ok(()) => return None,
@@ -1238,10 +1148,7 @@ impl<'a> Viewer<'a> {
             let audio = &desktop.audio;
             audio.sounds.as_ref().is_ok_and(|worker| {
                 #[cfg(target_os = "linux")]
-                if match self.audio.session() {
-                    Some(session) => session.claim.is_some(),
-                    None => self.pipewire.is_some(),
-                } {
+                if self.pipewire.is_some() {
                     return true;
                 }
                 (worker.is_available)()
@@ -1410,7 +1317,11 @@ impl<'a> Viewer<'a> {
     }
 
     fn serve_microphone(&mut self) {
-        while let Some(news) = self.audio.microphone().and_then(Microphone::news) {
+        while let Some(news) = self
+            .audio
+            .as_mut()
+            .and_then(|audio| audio.microphone.as_mut()?.news())
+        {
             match news {
                 News::Answer { call, result } => {
                     let result = match &result {
@@ -1469,14 +1380,14 @@ impl<'a> Viewer<'a> {
             if source.ip() != self.connection.peer || !self.rtc.accepts(&input) {
                 continue;
             }
+            let silent = self.heard.is_none();
             self.heard = Some(now);
-            #[cfg(target_os = "linux")]
-            if let AudioRoute::Legacy(session) = &self.audio {
-                if let Some(claim) = &session.claim {
-                    claim.renew(now);
+            self.rtc.handle_input(input)?;
+            if silent {
+                if let Some(audio) = self.phase.desktop().map(|shared| &shared.workers.audio) {
+                    self.audio = Some(self.start_audio(audio));
                 }
             }
-            self.rtc.handle_input(input)?;
             self.drain()?;
         }
         Ok(true)
@@ -1512,7 +1423,7 @@ impl<'a> Viewer<'a> {
         if !track.accepts(position, voice.network_time) {
             return;
         }
-        if let Some(microphone) = self.audio.microphone() {
+        if let Some(microphone) = self.audio.as_ref().and_then(|a| a.microphone.as_ref()) {
             microphone.play(microphone::Packet {
                 number: **voice.seq_range.start(),
                 position,
@@ -1522,22 +1433,8 @@ impl<'a> Viewer<'a> {
     }
 
     fn send_sound(&mut self) -> Result<(), Box<dyn Error>> {
-        let speakers = match &self.audio {
-            AudioRoute::Active { session, .. } => session
-                .sound
-                .as_ref()
-                .and_then(|(_, sound)| sound.speakers()),
-            _ => None,
-        };
-        if let Some(playing) = speakers {
-            self.notify("guestSpeakers", &json!({"playing": playing}));
-        }
-        while let Some((payload, sound)) =
-            self.audio.session().and_then(|audio| audio.sound.as_ref())
-        {
-            let Some(packet) = sound.next() else {
-                break;
-            };
+        while let Some((payload, sound)) = self.audio.as_ref().and_then(|a| a.sound.as_ref()) {
+            let Some(packet) = sound.next() else { break };
             let time = MediaTime::new(packet.position, Frequency::FORTY_EIGHT_KHZ);
             let writer = self.sound_track.and_then(|track| self.rtc.writer(track));
             let writer = writer.ok_or("the viewer takes no more sound")?;
