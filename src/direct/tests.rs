@@ -13,12 +13,16 @@ use std::{
     collections::HashMap,
     fs,
     io::{Read as _, Write as _},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Instant, SystemTime},
 };
 use str0m::{
     change::{SdpAnswer, SdpPendingOffer},
     channel::ChannelId,
+    crypto::{
+        dtls::SrtpProfile, CryptoProvider, SrtpProvider, SupportedAeadAes128Gcm,
+        SupportedAeadAes256Gcm, SupportedAes128CmSha1_80,
+    },
     media::{Direction, MediaKind},
     net::{Protocol, Receive},
     Candidate, Event, Input, Output, Rtc, RtcConfig,
@@ -1396,6 +1400,92 @@ fn a_viewer_can_draw_the_pointer() {
         client.call(4, "guestPointerSet", &json!({"drawn": false}));
         while !is_drawn() {}
         assert!(pointer.abandoned());
+    });
+}
+
+/// The ciphers of a viewer, which note the one that the picture has.
+#[derive(Debug)]
+struct Noted {
+    ciphers: &'static dyn SrtpProvider,
+    used: OnceLock<SrtpProfile>,
+}
+
+impl SrtpProvider for Noted {
+    fn aes_128_cm_sha1_80(&self) -> &'static dyn SupportedAes128CmSha1_80 {
+        self.used.get_or_init(|| SrtpProfile::AES128_CM_SHA1_80);
+        self.ciphers.aes_128_cm_sha1_80()
+    }
+
+    fn aead_aes_128_gcm(&self) -> &'static dyn SupportedAeadAes128Gcm {
+        self.used.get_or_init(|| SrtpProfile::AEAD_AES_128_GCM);
+        self.ciphers.aead_aes_128_gcm()
+    }
+
+    fn aead_aes_256_gcm(&self) -> &'static dyn SupportedAeadAes256Gcm {
+        self.used.get_or_init(|| SrtpProfile::AEAD_AES_256_GCM);
+        self.ciphers.aead_aes_256_gcm()
+    }
+
+    fn srtp_aes_128_ecb_round(&self, key: &[u8], input: &[u8], output: &mut [u8]) {
+        self.ciphers.srtp_aes_128_ecb_round(key, input, output);
+    }
+
+    fn srtp_aes_256_ecb_round(&self, key: &[u8], input: &[u8], output: &mut [u8]) {
+        self.ciphers.srtp_aes_256_ecb_round(key, input, output);
+    }
+}
+
+#[test]
+fn a_viewer_gets_the_cheapest_encryption_that_it_takes() {
+    const CM_128: SrtpProfile = SrtpProfile::AES128_CM_SHA1_80;
+    const GCM_128: SrtpProfile = SrtpProfile::AEAD_AES_128_GCM;
+    const GCM_256: SrtpProfile = SrtpProfile::AEAD_AES_256_GCM;
+    with_service(|service| {
+        let laptop = service.knows("laptop");
+        for (offered, used) in [
+            // What jetkvm-desktop offers for each value of its setting
+            (&[CM_128, GCM_128, GCM_256][..], GCM_128),
+            (&[GCM_128, GCM_256], GCM_128),
+            (&[GCM_256], GCM_256),
+            // The order of the viewer does not count.
+            (&[GCM_256, GCM_128], GCM_128),
+        ] {
+            let provider = str0m::crypto::from_feature_flags();
+            let noted: &Noted = Box::leak(Box::new(Noted {
+                ciphers: provider.srtp_provider,
+                used: OnceLock::new(),
+            }));
+            let provider = CryptoProvider {
+                srtp_provider: noted,
+                ..provider
+            };
+            let takes = RtcConfig::new()
+                .set_srtp_profiles(offered)
+                .set_crypto_provider(Arc::new(provider));
+            let peer = Peer::with(takes, Some(MediaKind::Video));
+            let mut client = peer.arrive(service, &laptop, None);
+            client.take_seat();
+            assert_eq!(noted.used.get(), Some(&used), "{offered:?}");
+
+            // It can read the picture too.
+            let capture = service.threads.streams.try_recv().unwrap();
+            let began = video::Output::Began {
+                codec: crate::protocol::VideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                source: video::Source::numbered(1),
+            };
+            let picture = video::Picture {
+                data: vec![0, 0, 0, 1, 0x65, 0x88],
+                keyframe: true,
+                captured_us: now_us(),
+                shown_us: None,
+            };
+            for output in [began, video::Output::Pictures(vec![picture])] {
+                capture.output.send(Ok(output)).unwrap();
+            }
+            client.wait_until(|client| !client.pictures.is_empty());
+        }
     });
 }
 
