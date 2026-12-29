@@ -70,6 +70,12 @@ extern "C" {
     fn KBGetLayoutType(keyboard_type: i16) -> u32;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    /// The modifiers that are down, and Caps Lock while it is on.
+    fn CGEventSourceFlagsState(state: CGEventSourceStateID) -> CGEventFlags;
+}
+
 pub fn open() -> Result<Box<dyn Device>, Box<dyn Error>> {
     permissions::input()?;
     let post = |event: &CGEvent| event.post(CGEventTapLocation::Session);
@@ -82,6 +88,8 @@ pub fn open() -> Result<Box<dyn Device>, Box<dyn Error>> {
 struct Settings {
     /// Whether the keyboard is an ISO one.
     iso: bool,
+    /// Whether Caps Lock is on.
+    caps_lock: bool,
     /// The seconds until a held key repeats, and then between two times.
     repeat_delay: f64,
     repeat_interval: f64,
@@ -92,12 +100,17 @@ struct Settings {
 impl Settings {
     /// Reads them on the main thread, which runs AppKit.
     fn read() -> Self {
+        // That of the hardware: the one of the session counts what programs
+        // post too, and so the viewer before.
+        // SAFETY: it only looks something up, in any of the states.
+        let flags = unsafe { CGEventSourceFlagsState(CGEventSourceStateID::HIDSystemState) };
         run_on_main(|_| {
             // SAFETY: Carbon wants one thread only, which is the main one as
             // for AppKit. Both look something up, for any type of keyboard.
             let layout = unsafe { KBGetLayoutType(LMGetKbdType().into()) };
             Self {
                 iso: layout == ISO_KEYBOARD,
+                caps_lock: flags.contains(CGEventFlags::CGEventFlagAlphaShift),
                 repeat_delay: NSEvent::keyRepeatDelay(),
                 repeat_interval: NSEvent::keyRepeatInterval(),
                 double_click: NSEvent::doubleClickInterval(),
@@ -116,8 +129,9 @@ struct Quartz {
     display: Option<CGDisplay>,
     /// The modifiers that are down, as a keyboard report has them.
     modifiers: u8,
-    /// Whether the viewer turned it on. It counts for what the viewer types
-    /// alone: macOS has no event that turns on that of the Mac.
+    /// Whether it is on for what the viewer types: at first as on the Mac, and
+    /// then as the viewer presses it. macOS has no event that turns that of the
+    /// Mac on or off.
     caps_lock: bool,
     /// The key that was pressed last of those that repeat, while it is down.
     repeat: Option<Repeat<Key>>,
@@ -152,7 +166,7 @@ impl Quartz {
             settings,
             display: None,
             modifiers: 0,
-            caps_lock: false,
+            caps_lock: settings.caps_lock,
             repeat: None,
             at: event.location(),
             buttons: 0,
@@ -383,7 +397,9 @@ impl Key {
 
 /// macOS's code for the key with this USB usage, which goes by the place of the
 /// key as the usage does. It is the one that Apple's driver for USB keyboards
-/// has for the key.
+/// has for the key, but for the one key that is Hiragana and Katakana, which that
+/// leaves out and which is Kana here. The driver has none for F21 to F24, Henkan
+/// and Muhenkan, so on a keyboard of the Mac's own they do nothing either.
 fn virtual_key(usage: u8, iso: bool) -> Option<CGKeyCode> {
     match usage {
         // The driver swaps these two on an ISO keyboard, and the layouts
@@ -418,12 +434,14 @@ mod tests {
     const RIGHT_SHIFT: u8 = 0xE5;
     const RIGHT_OPTION: u8 = 0xE6;
 
-    /// One that writes its events down instead of posting them.
-    fn quartz() -> (Quartz, mpsc::Receiver<String>) {
+    /// One that writes its events down instead of posting them, on a Mac with Caps
+    /// Lock on or off.
+    fn quartz(caps_lock: bool) -> (Quartz, mpsc::Receiver<String>) {
         let (sender, lines) = mpsc::channel();
         let post = move |event: &CGEvent| sender.send(describe(event)).unwrap();
         let settings = Settings {
             iso: false,
+            caps_lock,
             repeat_delay: 0.5,
             repeat_interval: 0.1,
             double_click: 0.5,
@@ -484,7 +502,8 @@ mod tests {
         ] {
             assert_eq!(virtual_key(usage, false), Some(key), "{usage:#x}");
         }
-        for none in [0x00, 0x70, 0xDF, 0xE8, 0xFF] {
+        // F21 to F24, Henkan and Muhenkan, and what is no key
+        for none in [0x70, 0x71, 0x72, 0x73, 0x8A, 0x8B, 0x00, 0xDF, 0xE8, 0xFF] {
             assert_eq!(virtual_key(none, false), None, "{none:#x}");
         }
         assert_eq!(virtual_key(0x35, true), Some(KeyCode::ISO_SECTION));
@@ -494,7 +513,7 @@ mod tests {
 
     #[test]
     fn events_of_keys_name_the_modifiers() {
-        let (mut quartz, lines) = quartz();
+        let (mut quartz, lines) = quartz(false);
         let mut desktop = Desktop::new(&mut quartz);
         let mut sends = |usage, down, seen: &[&str]| {
             let message = [KEYPRESS_REPORT, usage, u8::from(down)];
@@ -532,8 +551,24 @@ mod tests {
     }
 
     #[test]
+    fn caps_lock_starts_as_on_the_mac() {
+        let (mut quartz, lines) = quartz(true);
+        quartz.key(A, true).unwrap();
+        quartz.key(CAPS_LOCK, true).unwrap();
+        quartz.key(A, false).unwrap();
+        assert_eq!(
+            read(&lines),
+            [
+                "KeyDown 0x0 [10000]",
+                "FlagsChanged 0x39 [0]",
+                "KeyUp 0x0 [0]"
+            ]
+        );
+    }
+
+    #[test]
     fn only_the_last_key_repeats() {
-        let (mut quartz, lines) = quartz();
+        let (mut quartz, lines) = quartz(false);
         assert_eq!(quartz.repeat_key().unwrap(), None);
         quartz.key(A, true).unwrap();
         quartz.key(LEFT_ARROW, true).unwrap();
@@ -558,7 +593,7 @@ mod tests {
 
     #[test]
     fn events_of_the_mouse_name_the_button_and_the_clicks() {
-        let (mut quartz, lines) = quartz();
+        let (mut quartz, lines) = quartz(false);
         quartz.at = CGPoint::new(100.0, 50.0);
         // Two clicks at one place
         for _ in 0..2 {
@@ -622,7 +657,7 @@ mod tests {
 
     #[test]
     fn the_wheel_turns_up_and_to_the_right() {
-        let (mut quartz, lines) = quartz();
+        let (mut quartz, lines) = quartz(false);
         quartz.turn_wheel(2, 0).unwrap();
         quartz.turn_wheel(-1, 1).unwrap();
         assert_eq!(
