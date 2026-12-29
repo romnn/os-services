@@ -44,6 +44,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 - **On Linux, the viewer hears the computer even when a filter sits in front of the default audio output.**
 - **On Windows, a directly connected viewer hears silence while another user is signed in,** even if that user has disconnected. Sound returns when they sign out.
 - **On a Mac and on Windows, programs hear you too** while you have the microphone on in the viewer. It takes a driver, which an administrator installs once: on a Mac the one that the service brings, with `sudo ipkvm-os-services --install-microphone`, and on Windows [VB-CABLE](https://vb-cable.com). Without one, the viewer says so. On all systems, a viewer that supports notifications stops recording and says why after five seconds without a working microphone. For older viewers, the service keeps trying to restore it.
+- **After a network stall, the viewer hears the newest sound first.** Turning the microphone off and back on filters out late packets from the previous recording.
 - **Your microphone catches up after a pause** when the computer you connect to directly falls behind while playing your voice. On Linux, a brief delay no longer cuts out part of a word.
 
 ## 1.0.0
