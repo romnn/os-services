@@ -1,0 +1,110 @@
+version: "3"
+
+tasks:
+  default:
+    cmds:
+      - task --list
+
+  setup:
+    desc: Build the native dependencies for this system
+    cmds:
+      - cargo xtask setup
+
+  format:
+    desc: Format the Rust workspace
+    cmds:
+      - cargo fmt --all
+
+  check:
+    desc: Check the workspace and its tests on this system
+    cmds:
+      - cargo check --workspace --all-targets {{.CLI_ARGS}}
+
+  lint:
+    desc: Lint the workspace and its tests on this system
+    cmds:
+      - cargo lint --workspace --all-features {{.CLI_ARGS}}
+
+  lint:fc:
+    desc: Lint the workspace and its tests for Linux, Windows and macOS
+    cmds:
+      - cargo fc lint {{.CLI_ARGS}} -- -D warnings
+
+  lint:fix:
+    desc: Apply Clippy fixes
+    aliases: [fix]
+    cmds:
+      - cargo fixit --workspace --all-features {{.CLI_ARGS}}
+
+  lint:actions:
+    desc: Check the GitHub workflows
+    cmds:
+      - actionlint {{.CLI_ARGS}}
+
+  test:
+    desc: Run the Rust tests on this system
+    aliases: [test:unit]
+    cmds:
+      - cargo nextest run -P default --retries 0 --no-tests warn --all-targets --workspace {{.CLI_ARGS}}
+
+  build:
+    desc: Build the service in debug mode
+    cmds:
+      - cargo build --all-targets {{.CLI_ARGS}}
+
+  build:release:
+    desc: Build the service in release mode
+    cmds:
+      - cargo xtask build
+
+  typos:
+    desc: Check spelling
+    aliases: [spellcheck]
+    cmds:
+      - typos {{.CLI_ARGS}}
+
+  audit:
+    desc: Check Rust dependencies for advisories
+    cmds:
+      - cargo audit {{.CLI_ARGS}}
+
+  unused:
+    desc: Find unused dependencies on this system with nightly Rust
+    aliases: [unused-dependencies]
+    cmds:
+      - cargo +nightly fc udeps --maximal-features --all-targets {{.CLI_ARGS}}
+
+  cooldown:check:
+    desc: Check the age of locked dependencies
+    cmds:
+      - cooldown check --sync {{.CLI_ARGS}}
+
+  outdated:
+    desc: List available dependency updates
+    cmds:
+      - cooldown outdated --major --sync {{.CLI_ARGS}}
+
+  outdated:minor:
+    desc: List updates within the current major version
+    cmds:
+      - cooldown outdated --no-major --sync {{.CLI_ARGS}}
+
+  upgrade:
+    desc: Update dependencies that have cleared the cooldown
+    aliases: [update]
+    cmds:
+      - cooldown upgrade --major --sync {{.CLI_ARGS}}
+
+  upgrade:minor:
+    desc: Update dependencies within the current major version
+    cmds:
+      - cooldown upgrade --no-major --sync {{.CLI_ARGS}}
+
+  mise:upgrade:
+    desc: Update development tools and refresh mise.lock
+    env:
+      MISE_FETCH_REMOTE_VERSIONS_CACHE: "0s"
+      MISE_USE_VERSIONS_HOST: "0"
+    cmds:
+      - mise upgrade {{.CLI_ARGS}}
+      - mise lock

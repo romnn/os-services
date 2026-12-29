@@ -1,4 +1,6 @@
 /target/
+/.task/
+.cooldown.lock
 /dist/
 *.log
 .DS_Store
