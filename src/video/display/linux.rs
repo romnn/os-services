@@ -79,6 +79,14 @@ impl Display {
 
     /// A direct connection always remembers the RandR name. Access to the
     /// card can come and go while the same output stays connected.
+    pub fn on_desktop(may_open: impl FnMut(&str) -> bool) -> (Vec<Self>, Option<String>) {
+        match x11::outputs() {
+            Ok(Some(screen)) => (Self::on_x11(screen, &[]), None),
+            Ok(None) => Self::on_cards(may_open),
+            Err(error) => (Vec::new(), Some(error)),
+        }
+    }
+
     pub fn on_x11(screen: Outputs, connectors: &[Self]) -> Vec<Self> {
         let mut displays: Vec<_> = screen
             .outputs

@@ -11,7 +11,6 @@ use crate::direct::{
 use crate::protocol::VideoCodec;
 use crate::video::display::{CaptureTarget, Display};
 use crate::video::kms::{self, KmsFailure, Pull, GOP_FRAMES};
-use crate::video::x11;
 use layout::Layout;
 use std::{
     sync::{Arc, Weak},
@@ -127,15 +126,10 @@ fn probe(stage: &Stage, target: &Target) -> Result<(Display, bool), Failure> {
         waits |= !may;
         may
     };
-    let outputs = if stage.has_desktop() {
-        x11::outputs()
+    let (displays, failure) = if stage.has_desktop() {
+        Display::on_desktop(allowed)
     } else {
-        Ok(None)
-    };
-    let (displays, failure) = match outputs {
-        Ok(Some(screen)) => (Display::on_x11(screen, &[]), None),
-        Ok(None) => Display::on_cards(allowed),
-        Err(error) => (Vec::new(), Some(error)),
+        Display::on_cards(allowed)
     };
     let dark = match () {
         () if is_anothers => anothers(stage),
@@ -292,6 +286,7 @@ impl Capture for Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::x11;
 
     /// Another monitor can be primary when the capture reopens, and the
     /// same RandR output can have lost its connector information.
@@ -304,13 +299,15 @@ mod tests {
             edid: Vec::new(),
             shown: Some(x11::Shown::default()),
         };
-        let shown = |outputs, target: &Target| {
+        let displays = |outputs| {
             let screen = x11::Outputs {
                 outputs,
                 nvidia: false,
             };
-            let displays = Display::on_x11(screen, &[]);
-            super::super::choose(displays, target, Failure::Dark(NONE))
+            Display::on_x11(screen, &[])
+        };
+        let shown = |outputs, target: &Target| {
+            super::super::choose(displays(outputs), target, Failure::Dark(NONE))
                 .unwrap()
                 .name()
         };
@@ -322,11 +319,17 @@ mod tests {
         );
         assert_eq!(first, "x11-eDP-1");
         let last = Target::LastX11(first.clone());
+        // The viewer can also choose the panel by its listed ID when the
+        // external monitor is primary.
+        let listed = displays(vec![panel(false, Some(103))]).pop().unwrap();
+        let chosen = Target::Wanted(listed.monitor_id().unwrap());
         for connector in [None, Some(103)] {
-            assert_eq!(
-                shown(vec![external(), panel(false, connector)], &last),
-                first
-            );
+            for target in [&last, &chosen] {
+                assert_eq!(
+                    shown(vec![external(), panel(false, connector)], target),
+                    first
+                );
+            }
         }
         assert_eq!(shown(vec![external()], &last), "x11-DP-1");
     }

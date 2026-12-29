@@ -189,7 +189,7 @@ fn serve_arrivals<'scope>(
         clipboards,
         copies: None,
         files,
-        displays: Some(displays),
+        displays,
         sounds: Some(Sounds {
             sessions: sounds,
             is_available: || true,

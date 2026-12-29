@@ -125,7 +125,7 @@ pub struct Desktop {
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
     pub copies: Option<mpsc::SyncSender<copied::Request>>,
-    pub displays: Option<mpsc::Sender<displays::Session>>,
+    pub displays: mpsc::Sender<displays::Session>,
     /// None on a system whose sound the service cannot capture.
     pub sounds: Option<Sounds>,
     pub microphones: Microphones,
@@ -977,7 +977,6 @@ impl<'a> Viewer<'a> {
     /// Acknowledges the request. Only the picture itself confirms the switch.
     fn set_display(&mut self, params: &Value) -> Result<Value, (i32, &'static str)> {
         let desktop = self.threads.desktop.as_ref().ok_or(METHOD_NOT_FOUND)?;
-        let sessions = desktop.displays.as_ref().ok_or(METHOD_NOT_FOUND)?;
         let Phase::Showing {
             video: Some(video), ..
         } = &self.phase
@@ -991,7 +990,7 @@ impl<'a> Viewer<'a> {
             .filter(|&n| n < 1 << 30 && (n != 0 || id.is_none()))
             .ok_or(INVALID_PARAMS)? as u32;
         if self.displays.is_none() {
-            self.displays = Displays::open(sessions);
+            self.displays = Displays::open(&desktop.displays);
         }
         let displays = self.displays.as_mut().ok_or(METHOD_NOT_FOUND)?;
         if displays.want(number, id) {
