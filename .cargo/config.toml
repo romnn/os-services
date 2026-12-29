@@ -1,5 +1,7 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+lint = "clippy --all-targets --no-deps"
+fixit = "clippy --fix --allow-dirty --allow-staged --all-targets --no-deps"
 
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = [

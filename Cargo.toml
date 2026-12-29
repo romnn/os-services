@@ -2,6 +2,20 @@
 members = [".", "xtask"]
 default-members = ["."]
 
+[workspace.metadata.cargo-fc]
+install_missing_targets = true
+dedupe = true
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-gnu",
+    "aarch64-apple-darwin",
+]
+
+[package.metadata.cargo-udeps.ignore]
+# On Linux the update check needs the vendored feature, but calls no
+# openssl-sys function directly.
+normal = ["openssl-sys"]
+
 # The function size limits in clippy.toml keep every function short and
 # simple; `cargo xtask lint` treats them as errors.
 [workspace.lints.clippy]

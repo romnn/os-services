@@ -30,6 +30,17 @@ This document tells you how to build and test the service.
 
 `cargo xtask setup` builds FFmpeg with vcpkg. On Linux, it also builds libdrmtap.
 
+## Lint all three systems on Linux
+
+After setup, run `mise install --locked` and then `task lint:fc`.
+Clippy checks the Rust code and tests for Linux, Windows (GNU) and macOS.
+Warnings in the service or xtask fail the task. Warnings in dependencies do not.
+The first run installs the missing Rust targets. The tests themselves still
+run on their own systems.
+
+Run `task --list` for the other development commands. `task test` runs the Rust
+tests with nextest. `task unused` needs a nightly Rust toolchain.
+
 ## Build commands
 
 | Command | What it does |
