@@ -1,6 +1,7 @@
 // Capture through ScreenCaptureKit, for screen_capture.rs. A stream of a
 // display delivers NV12 (video range, BT.601) at the configured size with the
-// pointer drawn in, so the encoder reads the frames without a conversion.
+// pointer drawn in, unless that is turned off, so the encoder reads the frames
+// without a conversion.
 // Another one delivers the sound of the Mac. Compiled with ARC.
 
 #import <CoreMedia/CoreMedia.h>
@@ -43,11 +44,14 @@ static void set_error(char *error, size_t length, NSString *text) {
     return self;
 }
 
+// Nothing comes after the end, also from a stream that goes on.
 - (void)keep:(id)buffer atMost:(NSUInteger)most {
     [condition lock];
-    if (captured.count == most) [captured removeObjectAtIndex:0];
-    [captured addObject:buffer];
-    [condition signal];
+    if (stopReason == nil) {
+        if (captured.count == most) [captured removeObjectAtIndex:0];
+        [captured addObject:buffer];
+        [condition signal];
+    }
     [condition unlock];
 }
 
@@ -80,6 +84,7 @@ static void set_error(char *error, size_t length, NSString *text) {
 
 @interface GuestCapture : NSObject
 @property(strong) SCStream *stream;
+@property(strong) SCStreamConfiguration *config;
 @property(strong) GuestCaptureOutput *output;
 @property(strong) dispatch_queue_t queue;
 // Under @synchronized(self): the start finished, or the caller stopped
@@ -126,6 +131,7 @@ static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display
                                                       excludingWindows:@[]];
     GuestCapture *capture = [GuestCapture new];
+    capture.config = config;
     capture.output = [GuestCaptureOutput new];
     capture.queue = dispatch_queue_create("ipkvm-os-services.capture", DISPATCH_QUEUE_SERIAL);
     capture.stream = [[SCStream alloc] initWithFilter:filter
@@ -177,7 +183,7 @@ static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
 // Starts a stream of the display at width x height pixels, for about fps
 // frames a second. Returns NULL and writes the reason into error on failure.
 void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int32_t fps,
-                          char *error, size_t error_length) {
+                          bool pointer, char *error, size_t error_length) {
     @autoreleasepool {
         SCDisplay *display = shareable_display(display_id, error, error_length);
         if (display == nil) return NULL;
@@ -186,7 +192,7 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
         config.height = height;
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
-        config.showsCursor = YES;
+        config.showsCursor = pointer;
         // Shorter than the frames are apart: with exactly their spacing,
         // ScreenCaptureKit holds each frame of a display that refreshes at
         // fps for up to 3 ms and drops about one in ten. At 225 Hz it still
@@ -196,6 +202,21 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
         // the stream writes into the other two.
         config.queueDepth = 4;
         return start_stream(display, config, SCStreamOutputTypeScreen, error, error_length);
+    }
+}
+
+// Draws the pointer into the frames from now on, or leaves it out. The stream goes
+// on, and the frames that follow soon show it. One that cannot change ends, so that
+// another takes over that begins as it should be.
+void guest_capture_draw_pointer(void *handle, bool drawn) {
+    @autoreleasepool {
+        GuestCapture *capture = (__bridge GuestCapture *)handle;
+        capture.config.showsCursor = drawn;
+        [capture.stream updateConfiguration:capture.config
+                          completionHandler:^(NSError *err) {
+                            if (err == nil) return;
+                            [capture.output stream:capture.stream didStopWithError:err];
+                          }];
     }
 }
 

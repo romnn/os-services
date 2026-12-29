@@ -64,7 +64,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: romnn/jetkvm-desktop-rs
-          ref: 8469f396731eb282e3c7c72ea916ff846518ad2a # v1.0.0
+          ref: b1a794db34704b22c35c382bbaad5e391e783158 # romnn/jetkvm-desktop-rs#191
           path: viewer
       - name: Build the examples of the viewer's client
         working-directory: viewer

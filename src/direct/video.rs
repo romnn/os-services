@@ -41,6 +41,9 @@ const REOPEN_DELAY: Duration = Duration::from_millis(100);
 pub struct Order {
     pub kbps: i32,
     pub keyframe: bool,
+    /// Whether the picture has the pointer in it, where the capture can leave that
+    /// out.
+    pub pointer: bool,
 }
 
 /// Why no display shows a picture for now.
@@ -91,6 +94,9 @@ trait Capture {
     fn encoder_name(&self) -> String;
     /// Changes the bitrate of the running encoder. False when it cannot.
     fn set_rate(&mut self, kbps: i32) -> bool;
+    /// Draws the pointer into the pictures from now on, or leaves it out. One that
+    /// cannot leave it out goes on as before.
+    fn draw_pointer(&mut self, _drawn: bool) {}
     /// Waits a moment for the next picture and appends it to `pictures`: none
     /// when nothing came, and one from before it when the encoder held that
     /// back. An error when the capture ended.
@@ -127,7 +133,7 @@ pub struct Video {
 pub struct Stream {
     /// What the viewer can decode, the better codec first.
     codecs: Vec<VideoCodec>,
-    orders: mpsc::Receiver<Order>,
+    pub(super) orders: mpsc::Receiver<Order>,
     /// An error is the last one, and says why the capture ended.
     pub(super) output: mpsc::Sender<Result<Output, String>>,
 }
@@ -196,7 +202,7 @@ impl Stream {
         // changes before it.
         let mut deadline = None;
         loop {
-            let captured = match self.open(order.kbps) {
+            let captured = match self.open(order) {
                 Ok(Some((mut capture, began))) => {
                     let deadline = *deadline.get_or_insert_with(due);
                     self.fill(&mut order, &mut capture, began, deadline, waker)
@@ -233,16 +239,16 @@ impl Stream {
         self.orders.try_recv() == Err(mpsc::TryRecvError::Disconnected)
     }
 
-    /// Opens the display with the first codec that this computer has an
-    /// encoder for, and says what to send with the first picture. None when
-    /// the viewer is gone.
-    fn open(&self, kbps: i32) -> Result<Option<(impl Capture, Output)>, Failure> {
+    /// Opens the display as `order` wants it, with the first codec that this
+    /// computer has an encoder for, and says what to send with the first picture.
+    /// None when the viewer is gone.
+    fn open(&self, order: Order) -> Result<Option<(impl Capture, Output)>, Failure> {
         let mut missing = Failure::NoEncoder(String::new());
         for &codec in &self.codecs {
             if self.abandoned() {
                 return Ok(None);
             }
-            match platform::open(codec, kbps) {
+            match platform::open(codec, order) {
                 Ok((display, capture)) => {
                     let (width, height) = capture.size();
                     let (name, encoder) = (display.name(), capture.encoder_name());
@@ -257,10 +263,9 @@ impl Stream {
         Err(missing)
     }
 
-    /// Fills orders from a capture that was opened at the bitrate of the
-    /// first, and sends `began` with its first picture. An order that the
-    /// capture did not fill stays in `order`, for the next capture. An error
-    /// when it gave no picture at all.
+    /// Fills orders from a capture that was opened for the first, and sends `began`
+    /// with its first picture. An order that the capture did not fill stays in
+    /// `order`, for the next capture. An error when it gave no picture at all.
     fn fill(
         &self,
         order: &mut Order,
@@ -270,12 +275,17 @@ impl Stream {
         waker: &Waker,
     ) -> Result<Filled, Failure> {
         let mut kbps = order.kbps;
+        let mut pointer = order.pointer;
         let mut began = Some(began);
         loop {
             if order.kbps != kbps && !capture.set_rate(order.kbps) {
                 return Ok(Filled::UntilCaptureEnded);
             }
             kbps = order.kbps;
+            if order.pointer != pointer {
+                capture.draw_pointer(order.pointer);
+                pointer = order.pointer;
+            }
             let pictures = match self.take(capture, order.keyframe, deadline) {
                 Err(failure) if began.is_none() => {
                     eprintln!("direct: the capture ended: {failure:?}");
@@ -418,6 +428,10 @@ mod tests {
             true
         }
 
+        fn draw_pointer(&mut self, drawn: bool) {
+            self.asked.push(format!("pointer {drawn}"));
+        }
+
         fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
             let asked = if keyframe { "keyframe" } else { "picture" };
             self.asked.push(asked.into());
@@ -475,7 +489,11 @@ mod tests {
         kbps: i32,
         keyframe: bool,
     ) -> Option<Source> {
-        let mut next = Order { kbps, keyframe };
+        let mut next = Order {
+            kbps,
+            keyframe,
+            pointer: true,
+        };
         loop {
             let Answered { began, keyframes } = order(video, poll, next);
             if !keyframes.is_empty() {
@@ -507,7 +525,12 @@ mod tests {
                 let filled = stream.fill(&mut order, first, first_began(), due(), &waker);
                 assert_eq!(filled, Ok(Filled::UntilCaptureEnded));
                 let (kbps, keyframe) = (20_000, false);
-                assert_eq!(order, Order { kbps, keyframe });
+                let expected = Order {
+                    kbps,
+                    keyframe,
+                    pointer: true,
+                };
+                assert_eq!(order, expected);
                 let filled = stream.fill(&mut order, second, first_began(), due(), &waker);
                 assert_eq!(filled, Ok(Filled::ViewerLeft));
             });
@@ -552,10 +575,12 @@ mod tests {
         let picture = Order {
             kbps,
             keyframe: false,
+            pointer: true,
         };
         let keyframe = Order {
             kbps,
             keyframe: true,
+            pointer: true,
         };
         thread::scope(|scope| {
             let capture = &mut capture;
@@ -577,6 +602,40 @@ mod tests {
 
         let asked = ["picture", "picture", "picture", "keyframe", "keyframe"];
         assert_eq!(capture.asked, asked);
+    }
+
+    /// One that takes over opens without the pointer already while the viewer draws
+    /// that.
+    #[test]
+    fn a_capture_opens_with_the_pointer_as_it_was_ordered() {
+        let mut poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let (mut video, stream) = Video::new(vec![VideoCodec::H265]);
+        let mut first = Fake::new(vec![Answer::Picture, Answer::Picture, Answer::Ended]);
+        let mut second = Fake::new(vec![Answer::Picture, Answer::Picture]);
+        thread::scope(|scope| {
+            let captures = [&mut first, &mut second];
+            scope.spawn(move || {
+                let mut next = stream.orders.recv().unwrap();
+                for capture in captures {
+                    let filled = stream.fill(&mut next, capture, first_began(), due(), &waker);
+                    assert!(filled.is_ok());
+                }
+            });
+            for pointer in [true, false, false, true] {
+                let next = Order {
+                    kbps: 7_000,
+                    keyframe: false,
+                    pointer,
+                };
+                assert_eq!(order(&mut video, &mut poll, next).keyframes, [false]);
+            }
+            drop(video);
+        });
+        let asked = ["picture", "pointer false", "picture", "picture"];
+        assert_eq!(first.asked, asked);
+        let asked = ["picture", "pointer true", "picture"];
+        assert_eq!(second.asked, asked);
     }
 
     /// The input takes its place from what began, so that comes with the first
@@ -618,6 +677,7 @@ mod tests {
         let mut order = Order {
             kbps: 7_000,
             keyframe: true,
+            pointer: true,
         };
         for (answer, failure) in [
             (Answer::Ended, Failure::Changed("it changed".into())),
@@ -650,6 +710,7 @@ mod tests {
         video.order(Order {
             kbps: 7_000,
             keyframe: true,
+            pointer: true,
         });
         drop(video);
 

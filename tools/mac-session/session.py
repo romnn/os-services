@@ -118,12 +118,16 @@ def controls():
         viewer.process.wait(LIMIT)
 
 
-def record(name):
-    """Records what a viewer sees, and returns the size of each picture and its
-    color where the window is."""
-    recording = FOLDER / f"{name}.h265"
-    run(EXAMPLES / "probe", ADDRESS, "5", recording)
-    return re.findall(r"^\d+x\d+ \w+$", run(MAC, "pictures", recording, FOLDER / f"{name}.png"), re.MULTILINE)
+def pictures(name, place):
+    """Returns the size of each picture in a recording, and its color at a place of the window."""
+    said = run(MAC, "pictures", FOLDER / f"{name}.h265", str(place), FOLDER / f"{name}.png")
+    return re.findall(r"^\d+x\d+ \w+$", said, re.MULTILINE)
+
+
+def record(name, place=0.4):
+    """Records what a viewer sees. The pointer clicks in the middle, away from the usual place."""
+    run(EXAMPLES / "probe", ADDRESS, "5", FOLDER / f"{name}.h265")
+    return pictures(name, place)
 
 
 def see_the_screen():
@@ -158,6 +162,65 @@ def click(viewer):
         lambda: [line for line in window.lines if line.endswith("focused")][-1:],
         lambda last: last == ["focused"],
     )
+
+
+def draw_the_pointer():
+    """A viewer that draws the pointer gets the shape that another program gave it, and pictures without
+    it, also while nothing else changes on the screen."""
+    if not (EXAMPLES / "pointer").exists():
+        raise NotTested("this viewer's client does not draw the pointer")
+    window.tell("own pointer")
+    try:
+        with controls() as viewer:
+            point(viewer, 0.1, 0.1)
+            # Its hot spot is in the middle of the screen from then on.
+            click(viewer)
+        until("a viewer should see the pointer", lambda: record("with-pointer", 0.5)[-1:], is_own_pointer)
+        window.tell("still")
+        shape = FOLDER / "pointer-shape.png"
+        viewer = Program("pointer", EXAMPLES / "pointer", ADDRESS, FOLDER / "pointer.h265", shape)
+        try:
+            leave_the_pointer_out(viewer, shape)
+        finally:
+            viewer.process.stdin.close()
+            viewer.process.wait(LIMIT)
+    finally:
+        for line in ("blink", "arrow"):
+            window.tell(line)
+
+
+def is_own_pointer(last):
+    """The upper half of the pointer is green, and its hot spot is there."""
+    return last == [f"{here['size']} green"]
+
+
+def is_window(last):
+    return last in ([f"{here['size']} red"], [f"{here['size']} blue"])
+
+
+def leave_the_pointer_out(viewer, shape):
+    def last():
+        # The viewer makes the file once it runs.
+        return pictures("pointer", 0.5)[-1:] if (FOLDER / "pointer.h265").exists() else []
+
+    until("the pointer should be in the picture at first", last, is_own_pointer)
+    viewer.tell("draw")
+    x, y, width, height = (int(points * here["scale"]) for points in (5, 7, 40, 30))
+    viewer.says(f"^shape {x} {y}$")
+    # Green and opaque over white and opaque.
+    if (seen := run(MAC, "shape", shape).strip()) != f"{width}x{height} 0101 1111":
+        raise Failed(f"the pointer of the window should come as it is, not as {seen}")
+    until("the pointer should leave the picture", last, is_window)
+
+    since = len(viewer.lines)
+    window.tell("hide the pointer")
+    viewer.says("^hidden$", since)
+    since = len(viewer.lines)
+    window.tell("show the pointer")
+    viewer.says(f"^shape {x} {y}$", since)
+
+    viewer.tell("leave")
+    until("the pointer should be back in the picture", last, is_own_pointer)
 
 
 def type_a_text():
@@ -384,6 +447,7 @@ CHECKS = {
     "a viewer sees the screen": see_the_screen,
     "it moves the pointer": move_the_pointer,
     "it clicks and types a text": type_a_text,
+    "it draws the pointer itself": draw_the_pointer,
     "it uses Command and Option and Control": hold_modifiers,
     "it gets the clipboard": get_the_clipboard,
     "it sets the clipboard": set_the_clipboard,

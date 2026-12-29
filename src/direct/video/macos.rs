@@ -1,10 +1,10 @@
 //! The picture of a Mac, through the capture and the encoder for a KVM:
-//! ScreenCaptureKit hands over each change of the screen with the pointer in
-//! it, and VideoToolbox encodes the newest.
+//! ScreenCaptureKit hands over each change of the screen, with the pointer in it
+//! unless the viewer draws that, and VideoToolbox encodes the newest.
 
 use super::{
     encoder::{failed, Encoder, REPEAT},
-    Capture, Failure, Picture, FPS,
+    Capture, Failure, Order, Picture, FPS,
 };
 use crate::direct::permissions;
 use crate::macos::screen_capture::{Next, ScreenCapture};
@@ -55,13 +55,14 @@ impl Source {
 }
 
 /// Opens the capture of the display to show, and its encoder.
-pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Failure> {
+pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), Failure> {
     permissions::screen().map_err(Failure::Fatal)?;
     let mut power = Power::default();
     let (display, size) = power.turn_on().map_err(Failure::Fatal)?;
-    let encoder = Encoder::open(codec, size, FPS as u64, kbps)?;
+    let encoder = Encoder::open(codec, size, FPS as u64, order.kbps)?;
     let (width, height) = size;
-    let screen = ScreenCapture::start(display.id(), width, height, FPS as u64).map_err(failed)?;
+    let screen = ScreenCapture::start(display.id(), width, height, FPS as u64, order.pointer)
+        .map_err(failed)?;
     let capture = Screen {
         display_id: display.id(),
         size,
@@ -110,6 +111,10 @@ impl Capture for Screen {
     fn set_rate(&mut self, kbps: i32) -> bool {
         self.encoder.set_rate(kbps);
         true
+    }
+
+    fn draw_pointer(&mut self, drawn: bool) {
+        self.screen.draw_pointer(drawn);
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {

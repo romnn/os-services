@@ -1,7 +1,7 @@
 //! The picture of a Linux computer, through the captures for a KVM
 //! (`video::kms`).
 
-use super::{Capture, Dark, Failure, Picture, FPS};
+use super::{Capture, Dark, Failure, Order, Picture, FPS};
 use crate::direct::logind;
 use crate::protocol::VideoCodec;
 use crate::video::display::{CaptureTarget, Display};
@@ -67,7 +67,7 @@ fn is_shared(display: &Display) -> bool {
 }
 
 /// Opens the capture of the display to show, and its encoder.
-pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Failure> {
+pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), Failure> {
     let (mut displays, failure) = Display::probe();
     let anothers = logind::can_show_anothers();
     if anothers {
@@ -82,7 +82,7 @@ pub fn open(codec: VideoCodec, kbps: i32) -> Result<(Display, impl Capture), Fai
     })?;
     let shared = is_shared(&display);
     let fps = display.shown_fps(FPS as u64) as i32;
-    match display.target().open(codec, fps, kbps, GOP_FRAMES) {
+    match display.target().open(codec, fps, order.kbps, GOP_FRAMES) {
         Ok(capture) => {
             let screen = Screen {
                 source: Source::new(&display),

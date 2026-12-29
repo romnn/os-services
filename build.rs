@@ -11,6 +11,7 @@ fn main() {
             "src/macos/event_loop.m",
             "src/macos/message.m",
             "src/macos/pasteboard.m",
+            "src/macos/pointer.m",
         ];
         cc::Build::new().files(sources).compile("macos_helpers");
         let capture = "src/macos/screen_capture.m";
