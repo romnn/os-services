@@ -27,11 +27,9 @@ use encoder::Encoder;
 use mio::Waker;
 use platform::Capture;
 use std::{
+    collections::VecDeque,
     error::Error,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Weak,
-    },
+    sync::{mpsc, Arc, Mutex, Weak},
     thread::{self, Scope},
     time::{Duration, Instant},
 };
@@ -40,8 +38,8 @@ use std::{
 /// rate whatever it encodes.
 const RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
-/// The packets that wait for the network at most. Later ones are dropped, since
-/// sound that comes late is worse than a gap.
+/// Keep only the newest packets while the network is busy. A gap is better
+/// than sound that comes late.
 const MOST_WAITING: usize = 8;
 /// How long to wait before the capture is opened again.
 const REOPEN_DELAY: Duration = Duration::from_millis(250);
@@ -60,19 +58,19 @@ pub struct Sounds {
 
 /// The network's end of a viewer's sound. The capture ends once it is
 /// dropped.
-pub struct Sound {
-    /// Whether the viewer plays it. The thread also knows by this that the viewer
-    /// is there, which `packets` does not tell while the computer is silent.
-    played: Arc<AtomicBool>,
-    packets: mpsc::Receiver<Packet>,
+pub struct Sound(Arc<Mutex<Playback>>);
+
+#[derive(Default)]
+struct Playback {
+    played: bool,
+    packets: VecDeque<Packet>,
 }
 
 /// The thread's end of a viewer's sound.
 pub struct Session {
     #[cfg(target_os = "macos")]
     refusal: Arc<crate::macos::screen_capture::Refusal>,
-    played: Weak<AtomicBool>,
-    packets: mpsc::SyncSender<Packet>,
+    playback: Weak<Mutex<Playback>>,
 }
 
 /// One encoded packet.
@@ -87,26 +85,23 @@ impl Sound {
     pub fn new(
         #[cfg(target_os = "macos")] refusal: Arc<crate::macos::screen_capture::Refusal>,
     ) -> (Self, Session) {
-        let (sender, packets) = mpsc::sync_channel(MOST_WAITING);
-        let played = Arc::default();
+        let playback = Arc::default();
         let session = Session {
             #[cfg(target_os = "macos")]
             refusal,
-            played: Arc::downgrade(&played),
-            packets: sender,
+            playback: Arc::downgrade(&playback),
         };
-        let sound = Self { played, packets };
-        (sound, session)
+        (Self(playback), session)
     }
 
     /// Whether the viewer plays it, so that the speakers here can be silent.
     pub fn set_played(&self, played: bool) {
-        self.played.store(played, Ordering::Relaxed);
+        self.0.lock().unwrap().played = played;
     }
 
     /// The next packet, if there is one.
     pub fn next(&self) -> Option<Packet> {
-        self.packets.try_recv().ok()
+        self.0.lock().unwrap().packets.pop_front()
     }
 }
 
@@ -135,7 +130,7 @@ pub fn start<'scope>(
 }
 
 /// Serves the sessions one after the other. `waker` tells the network of each
-/// packet.
+/// batch of packets.
 fn run(sessions: mpsc::Receiver<Session>, waker: &Waker, keep_speakers_on: bool) {
     for session in sessions {
         #[cfg(target_os = "macos")]
@@ -233,13 +228,26 @@ impl Session {
                     return Err("the capture stopped delivering sound".into());
                 }
             }
-            for packet in encoder.encode(&mut samples)? {
-                if self.packets.try_send(packet).is_ok() {
-                    let _ = waker.wake();
-                }
+            let packets = encoder.encode(&mut samples)?;
+            if !packets.is_empty() {
+                self.queue(packets);
+                let _ = waker.wake();
             }
         }
         Ok((capture, samples))
+    }
+
+    fn queue(&self, packets: Vec<Packet>) {
+        let Some(playback) = self.playback.upgrade() else {
+            return;
+        };
+        let mut playback = playback.lock().unwrap();
+        for packet in packets {
+            if playback.packets.len() == MOST_WAITING {
+                playback.packets.pop_front();
+            }
+            playback.packets.push_back(packet);
+        }
     }
 
     /// None when the viewer leaves or the user stops sharing.
@@ -248,6 +256,32 @@ impl Session {
         if self.refusal.reason().is_some() {
             return None;
         }
-        Some(self.played.upgrade()?.load(Ordering::Relaxed))
+        Some(self.playback.upgrade()?.lock().unwrap().played)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_a_stall_the_network_gets_the_newest_packets_in_order() {
+        let (sound, session) = Sound::new(
+            #[cfg(target_os = "macos")]
+            Arc::default(),
+        );
+        let batch = |positions: std::ops::Range<u64>| {
+            positions
+                .map(|position| Packet {
+                    position,
+                    data: Vec::new(),
+                })
+                .collect()
+        };
+        let limit = MOST_WAITING as u64;
+        session.queue(batch(0..limit));
+        session.queue(batch(limit..limit + 3));
+        let waiting = std::iter::from_fn(|| sound.next().map(|packet| packet.position));
+        assert!(waiting.eq(3..limit + 3));
     }
 }

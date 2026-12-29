@@ -226,7 +226,7 @@ pub struct Viewer<'a> {
     /// The track for the sound, if the viewer wants any.
     sound_track: Option<Mid>,
     /// What brings the viewer's voice.
-    voice_track: Option<Mid>,
+    voice_track: Option<VoiceTrack>,
     bandwidth: Bitrate,
     /// Whether the viewer needs a keyframe to go on.
     keyframe: bool,
@@ -251,6 +251,50 @@ pub struct Viewer<'a> {
     control: Option<Control>,
     /// What the viewer can do with the clipboard, once that is known.
     clipboard: Option<ClipboardCapabilities>,
+}
+
+/// The viewer starts its RTP clock when it gets our answer to the offer
+/// and keeps it across all its recordings.
+struct VoiceTrack {
+    mid: Mid,
+    offered: Instant,
+    /// How far the microphone's clock has run ahead of ours, in samples.
+    ahead: i64,
+    first: i64,
+}
+
+impl VoiceTrack {
+    fn new(mid: Mid) -> Self {
+        Self {
+            mid,
+            offered: Instant::now(),
+            ahead: 0,
+            first: 0,
+        }
+    }
+
+    fn elapsed_samples(&self, now: Instant) -> i64 {
+        MediaTime::from(now - self.offered)
+            .rebase(Frequency::FORTY_EIGHT_KHZ)
+            .numer() as i64
+    }
+
+    fn start(&mut self, now: Instant) {
+        // Count up to the call even if the last packets are still on their
+        // way. The first new packet can carry a copy of the last old one.
+        self.first = self.elapsed_samples(now) + self.ahead;
+    }
+
+    fn accepts(&mut self, position: u64, arrived: Instant) -> bool {
+        // The 32-bit RTP clock wraps about once a day, even if the viewer
+        // sends nothing. Only the difference fits in a signed 32-bit count.
+        let elapsed = self.elapsed_samples(arrived);
+        let offset = i64::from((position as u32).wrapping_sub(elapsed as u32) as i32);
+        // Count past this sample for the next recording, even while off.
+        // Keep this recording's cutoff fixed so NetEq can reorder packets.
+        self.ahead = self.ahead.max(offset + 1);
+        elapsed + offset >= self.first
+    }
 }
 
 struct PictureFormat {
@@ -495,7 +539,7 @@ impl<'a> Viewer<'a> {
                 }
             }
             if direction.is_receiving() && kind == MediaKind::Audio {
-                self.voice_track = Some(line.mid());
+                self.voice_track = Some(VoiceTrack::new(line.mid()));
             }
         }
         // There is a track also for a viewer that takes none of the codecs.
@@ -969,15 +1013,16 @@ impl<'a> Viewer<'a> {
                     microphone: Some(microphone),
                     ..
                 }),
-            ) => match params["enabled"].as_bool() {
-                Some(true) if self.voice_track.is_none() => {
-                    Err((NO_MICROPHONE, "The viewer has no line for its voice"))
-                }
-                Some(on) => {
+            ) => match (params["enabled"].as_bool(), &mut self.voice_track) {
+                (None, _) => Err(INVALID_PARAMS),
+                (Some(true), None) => Err((NO_MICROPHONE, "The viewer has no line for its voice")),
+                (Some(on), track) => {
+                    if let (true, Some(track)) = (on, track) {
+                        track.start(Instant::now());
+                    }
                     microphone.turn(on, params["notifyEnded"] == true, id.clone());
                     return None;
                 }
-                None => Err(INVALID_PARAMS),
             },
             ("guestPointerSet", _) => self.set_pointer(params),
             ("guestSoundSet", Some(shared)) => shared.set_sound(params),
@@ -1295,21 +1340,23 @@ impl<'a> Viewer<'a> {
     }
 
     /// Plays what the viewer says, while its microphone is on.
-    fn play_voice(&self, voice: MediaData) {
-        let is_voice =
-            self.voice_track == Some(voice.mid) && voice.params.spec().codec == Codec::Opus;
-        if let Some(Shared {
-            microphone: Some(microphone),
-            ..
-        }) = self.phase.desktop()
-        {
-            if is_voice {
-                microphone.play(microphone::Packet {
-                    number: **voice.seq_range.start(),
-                    position: voice.time.rebase(Frequency::FORTY_EIGHT_KHZ).numer(),
-                    data: voice.data,
-                });
-            }
+    fn play_voice(&mut self, voice: MediaData) {
+        let Some(track) = &mut self.voice_track else {
+            return;
+        };
+        if track.mid != voice.mid || voice.params.spec().codec != Codec::Opus {
+            return;
+        }
+        let position = voice.time.rebase(Frequency::FORTY_EIGHT_KHZ).numer();
+        if !track.accepts(position, voice.network_time) {
+            return;
+        }
+        if let Some(microphone) = self.phase.desktop().and_then(|all| all.microphone.as_ref()) {
+            microphone.play(microphone::Packet {
+                number: **voice.seq_range.start(),
+                position,
+                data: voice.data,
+            });
         }
     }
 
@@ -1507,6 +1554,38 @@ mod tests {
         crate::{direct::video::FPS, video::openh264::OpenH264},
         yuv::{YuvChromaSubsampling, YuvPlanarImageMut},
     };
+
+    #[test]
+    fn restarting_the_microphone_leaves_the_previous_recording_behind() {
+        let mut track = VoiceTrack::new(Mid::new());
+        let restart = track.offered + Duration::from_secs(1);
+        let before = restart - Duration::from_millis(10);
+        let after = restart + Duration::from_millis(40);
+        track.start(track.offered);
+        assert!(track.accepts(46_080, before));
+
+        // One packet arrives while the microphone is off. Its successor
+        // arrives only after it comes back on, ahead of the new voice.
+        assert!(track.accepts(46_560, before));
+        track.start(restart);
+        assert!(!track.accepts(47_040, after));
+        assert!(track.accepts(48_960, after));
+        assert!(!track.accepts(46_560, after));
+        assert!(track.accepts(48_480, after));
+    }
+
+    #[test]
+    fn a_fast_microphone_can_wrap_its_timestamp_before_the_restart() {
+        let mut track = VoiceTrack::new(Mid::new());
+        let last = u64::from(u32::MAX) + 1;
+        let before = track.offered + Duration::from_secs(last / 48_000);
+        let restart = before + Duration::from_millis(20);
+        assert!(track.accepts(last, before));
+        track.start(restart);
+        assert!(!track.accepts(last, restart));
+        assert!(!track.accepts(last + 480, restart));
+        assert!(track.accepts(1_440, restart));
+    }
 
     #[test]
     fn the_encoder_gets_its_share_within_bounds() {
