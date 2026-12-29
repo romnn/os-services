@@ -112,9 +112,8 @@ impl CaptureTarget {
 }
 
 /// Whether the CPU takes over from a GPU whose pipeline would not open, or else
-/// the failure to report. It does so for good, so only when the GPU has no
-/// encoder for the display, and not after a failure that can pass. It encodes
-/// H.264 only.
+/// the failure to report. The CPU encodes H.264 only. A capture failure
+/// still goes to the caller, which can reopen the display.
 pub(super) fn cpu_replaces_gpu(failure: KmsFailure, codec: VideoCodec) -> Result<(), KmsFailure> {
     match (failure, codec) {
         (KmsFailure::EncoderUnavailable | KmsFailure::FormatUnsupported, VideoCodec::H264) => {

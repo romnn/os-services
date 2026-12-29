@@ -61,8 +61,9 @@ void *x11_nvenc_new_encoder(uint32_t pixmap, int32_t pixmap_width,
   if (!self->gl.init_x11() ||
       !self->pixmap.emplace(&self->gl).load_pixmap(pixmap) ||
       !make_target(self)) {
+    // Only NVENC needs EGL here. The CPU can still read the X screen.
     LOG_ERROR("EGL on the X server failed");
-    *failure = KMS_PIPELINE_FAILED;
+    *failure = KMS_ENCODER_UNAVAILABLE;
   }
   if (*failure == KMS_OPENED)
     *failure = build(self);

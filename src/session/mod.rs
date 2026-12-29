@@ -276,10 +276,6 @@ fn wait_for_capture(
             Some(Ok(found)) => return Ok(Some(found)),
             Some(Err(reason)) if last_reason != Some(reason) => {
                 eprintln!("ipkvm-os-services: video not available: {reason}");
-                #[cfg(target_os = "linux")]
-                if reason == CaptureFailure::Kms(video::kms::KmsFailure::EncoderUnavailable) {
-                    video::missing_encoder::tell_once();
-                }
                 last_reason = Some(reason);
                 false
             }

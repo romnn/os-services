@@ -140,7 +140,7 @@ This works with a [JetKVM](https://github.com/jetkvm/kvm) from firmware 0.5.11 o
 
 | System | Processor | Video encoder |
 | --- | --- | --- |
-| Linux | x64 or ARM | Intel, AMD or NVIDIA graphics, or else the processor. NVIDIA under X11 needs NVENC |
+| Linux | x64 or ARM | Intel, AMD or NVIDIA graphics, or else the processor |
 | macOS 12.3 or later | Apple silicon or Intel | The Mac's own, or else the processor |
 | Windows 11 | x64 or ARM | Intel, AMD or NVIDIA graphics, or else the processor |
 
