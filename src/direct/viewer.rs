@@ -132,6 +132,8 @@ pub struct Viewer<'a> {
     /// Where it came in, and its packets do.
     door: Arc<Door>,
     datagram: Box<[u8]>,
+    #[cfg(target_os = "linux")]
+    burst: super::burst::Burst,
     threads: &'a Threads,
     rtc: Rtc,
     /// The answer to its offer, which it gets as soon as it is served.
@@ -274,6 +276,8 @@ impl<'a> Viewer<'a> {
             seat,
             door,
             datagram: vec![0; DATAGRAM].into(),
+            #[cfg(target_os = "linux")]
+            burst: super::burst::Burst::default(),
             threads,
             rtc: peer(threads.sounds.is_some(), now),
             answer: String::new(),
@@ -459,16 +463,33 @@ impl<'a> Viewer<'a> {
                 str0m::Output::Timeout(due) => {
                     let now = Instant::now();
                     if now < due || now >= end {
+                        #[cfg(target_os = "linux")]
+                        {
+                            // The pacer leaves one microsecond between packets
+                            // of a burst. Let it elapse before asking for more.
+                            if now < end && self.burst.waits_for_more(&self.rtc) {
+                                continue;
+                            }
+                            self.burst.send(&self.door.udp);
+                        }
                         return Ok(due);
                     }
                     self.rtc.handle_input(str0m::Input::Timeout(now))?;
                 }
+                #[cfg(target_os = "linux")]
+                str0m::Output::Transmit(packet) => self.burst.add(packet, &self.door.udp),
+                #[cfg(not(target_os = "linux"))]
                 str0m::Output::Transmit(packet) => {
                     // A packet the system does not take is lost like one the
                     // network drops, and is asked for again.
                     let _ = self.door.udp.send_to(&packet.contents, packet.destination);
                 }
-                str0m::Output::Event(event) => self.on_event(event)?,
+                str0m::Output::Event(event) => {
+                    // What it starts can take a while.
+                    #[cfg(target_os = "linux")]
+                    self.burst.send(&self.door.udp);
+                    self.on_event(event)?;
+                }
             }
         }
     }

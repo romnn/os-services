@@ -15,6 +15,8 @@
 //! connection has one until it is a viewer's (`newcomer`).
 
 mod access;
+#[cfg(target_os = "linux")]
+mod burst;
 mod clipboard;
 mod files;
 mod input;
