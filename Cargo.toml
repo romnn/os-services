@@ -124,8 +124,9 @@ str0m = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c418
 sequoia-openpgp = { version = "2.4", default-features = false, features = ["crypto-openssl"] }
 openssl-sys = { version = "0.9", features = ["vendored"] }
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
-# The waits for the clipboard and the sound server, and who that one is.
-nix = { version = "0.31", default-features = false, features = ["poll", "socket"] }
+# The waits for the clipboard and the sound server, who that one is, and the call
+# that sends a viewer many packets at once.
+nix = { version = "0.31", default-features = false, features = ["net", "poll", "uio"] }
 # The accessibility service reads AT-SPI over D-Bus. `default-rt` runs the
 # connection on zbus's own small runtime, without tokio; `zbus::block_on`
 # waits for each call.

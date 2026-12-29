@@ -15,6 +15,8 @@
 //! connection has one until it is a viewer's (`newcomer`).
 
 mod access;
+#[cfg(target_os = "linux")]
+mod burst;
 mod clipboard;
 mod files;
 mod input;
@@ -177,6 +179,8 @@ struct Door {
     place: Place,
     listener: TcpListener,
     udp: UdpSocket,
+    #[cfg(target_os = "linux")]
+    udp_segment: bool,
     /// Where packets arrive.
     address: SocketAddr,
     /// Each connection that came in here and is not a viewer's yet has a clone. Those
@@ -191,6 +195,12 @@ impl Door {
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
+}
+
+fn send_one(packet: &str0m::net::Transmit, udp: &UdpSocket) {
+    // A packet the system does not take is lost like one the network drops,
+    // and is asked for again.
+    let _ = udp.send_to(&packet.contents, packet.destination);
 }
 
 /// Serves one viewer after another until `shutdown`, wherever they get in. The
@@ -357,6 +367,8 @@ impl Doors {
             place,
             listener,
             address: udp.local_addr()?,
+            #[cfg(target_os = "linux")]
+            udp_segment: burst::supported(&udp),
             udp,
             admission: Admission::default(),
             closed: AtomicBool::new(false),
