@@ -29,17 +29,8 @@ extern "C" {
         error: *mut c_char,
         error_length: usize,
     ) -> *mut c_void;
-    fn guest_capture_copy(
-        frame: *mut c_void,
-        dst: *mut u8,
-        dst_length: usize,
-        width: usize,
-        height: usize,
-        y_stride: usize,
-        uv_offset: usize,
-        uv_stride: usize,
-    ) -> i32;
-    fn guest_capture_has_size(frame: *mut c_void, width: usize, height: usize) -> bool;
+    fn guest_capture_size(frame: *mut c_void, width: *mut usize, height: *mut usize) -> bool;
+    fn guest_capture_copy(frame: *mut c_void, dst: *mut u8, width: usize, height: usize) -> bool;
     fn guest_capture_create(width: usize, height: usize, nv12: *const u8) -> *mut c_void;
     fn guest_capture_shown_us(frame: *mut c_void) -> u64;
     fn guest_sound_samples(
@@ -172,14 +163,18 @@ impl ScreenCapture {
         self.stream.begin_stop()
     }
 
-    /// The newest frame, waiting up to `timeout` for one.
-    pub fn next(&mut self, timeout: Duration) -> Next {
-        match self.stream.next(timeout) {
+    /// The newest frame, waiting up to `timeout` for one. An error when it is not
+    /// NV12, which another try would not change.
+    pub fn next(&mut self, timeout: Duration) -> io::Result<Next> {
+        Ok(match self.stream.next(timeout) {
             Ok(Some(captured)) => {
-                let (width, height) = self.size;
+                let (mut width, mut height) = (0, 0);
                 // SAFETY: as below.
-                if !unsafe { guest_capture_has_size(captured.buffer, width, height) } {
-                    return Next::Resized;
+                if !unsafe { guest_capture_size(captured.buffer, &mut width, &mut height) } {
+                    return Err(io::Error::other("the captured frame is not NV12"));
+                }
+                if (width, height) != self.size {
+                    return Ok(Next::Resized);
                 }
                 // SAFETY: this only reads the frame, which `captured` keeps.
                 let shown_us = unsafe { guest_capture_shown_us(captured.buffer) };
@@ -190,7 +185,7 @@ impl ScreenCapture {
             }
             Ok(None) => Next::Idle,
             Err(reason) => Next::Stopped(reason),
-        }
+        })
     }
 }
 
@@ -222,10 +217,18 @@ unsafe impl Sync for Frame {}
 
 impl Frame {
     /// One that no stream captured, to try an encoder with: black, or the picture in
-    /// `nv12`, whose rows have no gaps. None when macOS has no buffer for it.
-    pub fn new((width, height): (usize, usize), nv12: Option<&[u8]>) -> Option<Self> {
+    /// `nv12`, whose rows have no gaps. None for a size that NV12 cannot have, and
+    /// when macOS has no buffer for it.
+    pub fn new(size: (usize, usize), nv12: Option<&[u8]>) -> Option<Self> {
+        let (width, height) = size;
+        if [width, height]
+            .iter()
+            .any(|&side| side == 0 || side % 2 != 0)
+        {
+            return None;
+        }
         let pixels = nv12.map_or(ptr::null(), |nv12| {
-            assert_eq!(nv12.len(), width * height * 3 / 2);
+            assert_eq!(nv12.len(), Nv12Layout::packed(size).buffer_len());
             nv12.as_ptr()
         });
         // SAFETY: there is a picture of this size at `pixels`, or it is null.
@@ -241,25 +244,14 @@ impl Frame {
         self.captured.buffer
     }
 
-    /// Writes the frame into `nv12` with `layout`.
-    pub fn copy_into(&self, nv12: &mut Vec<u8>, layout: &Nv12Layout) -> io::Result<()> {
-        nv12.resize(layout.buffer_len(), 0);
-        let copied = unsafe {
-            guest_capture_copy(
-                self.captured.buffer,
-                nv12.as_mut_ptr(),
-                nv12.len(),
-                layout.width,
-                layout.height,
-                layout.y_stride,
-                layout.uv_offset,
-                layout.uv_stride,
-            )
-        };
-        if copied != 0 {
+    /// Writes the frame into `nv12`, in the packed layout of its size.
+    pub fn copy_into(&self, nv12: &mut Vec<u8>, size: (usize, usize)) -> io::Result<()> {
+        let (width, height) = size;
+        nv12.resize(Nv12Layout::packed(size).buffer_len(), 0);
+        // SAFETY: `nv12` has room for a frame of this size, and others are refused.
+        if !unsafe { guest_capture_copy(self.captured.buffer, nv12.as_mut_ptr(), width, height) } {
             return Err(io::Error::other(format!(
-                "the captured frame is not {}x{} NV12",
-                layout.width, layout.height
+                "the captured frame cannot be read as {width}x{height}"
             )));
         }
         Ok(())
@@ -335,12 +327,21 @@ mod tests {
     /// macOS makes the rows of a frame longer than these.
     #[test]
     fn a_picture_comes_back_from_its_frame() {
-        let layout = Nv12Layout::packed((322, 242));
-        let nv12: Vec<u8> = (0..=250).cycle().take(layout.buffer_len()).collect();
-        let frame = Frame::new((322, 242), Some(&nv12)).unwrap();
+        let size = (322, 242);
+        let length = Nv12Layout::packed(size).buffer_len();
+        let nv12: Vec<u8> = (0..=250).cycle().take(length).collect();
+        let frame = Frame::new(size, Some(&nv12)).unwrap();
         let mut copy = Vec::new();
-        frame.copy_into(&mut copy, &layout).unwrap();
+        frame.copy_into(&mut copy, size).unwrap();
         assert!(copy == nv12);
+        assert!(frame.copy_into(&mut copy, (320, 242)).is_err());
+    }
+
+    #[test]
+    fn no_frame_has_a_size_that_is_odd_or_zero() {
+        for size in [(0, 242), (322, 0), (321, 242), (322, 241)] {
+            assert!(Frame::new(size, None).is_none(), "{size:?}");
+        }
     }
 
     #[test]

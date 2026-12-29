@@ -374,7 +374,9 @@ impl RamPipeline {
             #[cfg(windows)]
             nv12.extend_from_slice(picture);
             #[cfg(target_os = "macos")]
-            picture.copy_into(&mut nv12, &layout).ok()?;
+            picture
+                .copy_into(&mut nv12, (layout.width, layout.height))
+                .ok()?;
             Picture::nv12(nv12, layout)
         });
     }
@@ -544,8 +546,10 @@ mod tests {
     fn frame(capture_us: u64) -> FrameJob {
         // Each is another picture.
         let nv12 = vec![capture_us as u8; 320 * 240 * 3 / 2];
+        #[cfg(target_os = "macos")]
+        let nv12 = Arc::new(Image::new((320, 240), Some(&nv12)).unwrap());
         FrameJob {
-            nv12: Some(capture::image((320, 240), nv12)),
+            nv12: Some(nv12),
             fresh: true,
             ..FrameJob::idle(capture_us, Duration::ZERO)
         }

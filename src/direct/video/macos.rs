@@ -124,7 +124,7 @@ impl Capture for Screen {
         } else {
             REPEAT
         };
-        let (shown_us, still) = match self.screen.next(wait) {
+        let (shown_us, still) = match self.screen.next(wait).map_err(failed)? {
             Next::Frame(frame) => {
                 let shown_us = frame.shown_us;
                 self.last = Some(frame);

@@ -47,6 +47,8 @@ pub struct Codec {
     raw: *mut RawEncoder,
     /// The NV12 layout that `encode` reads, where a picture does not bring its own.
     pub layout: Nv12Layout,
+    /// The time of the last picture; the encoders take no two with the same.
+    last_pts_ms: i64,
 }
 
 impl Codec {
@@ -77,7 +79,11 @@ impl Codec {
                 uv_stride: uv_stride as usize,
             }
         };
-        (!raw.is_null()).then(|| Self { raw, layout })
+        (!raw.is_null()).then(|| Self {
+            raw,
+            layout,
+            last_pts_ms: -1,
+        })
     }
 
     /// Encodes one picture and returns the packets the encoder has ready.
@@ -94,12 +100,13 @@ impl Codec {
             // AVERROR(EINVAL)
             return Err(-22);
         }
+        self.last_pts_ms = pts_ms.max(self.last_pts_ms + 1);
         let mut packets = Vec::new();
         let result = unsafe {
             ipkvm_encoder_encode(
                 self.raw,
                 picture.as_ptr().cast(),
-                pts_ms,
+                self.last_pts_ms,
                 collect,
                 &mut packets as *mut Vec<Packet> as *mut c_void,
             )

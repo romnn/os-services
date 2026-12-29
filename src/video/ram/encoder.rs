@@ -232,7 +232,8 @@ impl VideoEncoder {
                 #[cfg(target_os = "macos")]
                 let picture = match picture {
                     Some(frame) => {
-                        frame.copy_into(&mut self.nv12, &codec.layout)?;
+                        let Nv12Layout { width, height, .. } = codec.layout;
+                        frame.copy_into(&mut self.nv12, (width, height))?;
                         Some(&self.nv12[..])
                     }
                     None => None,
@@ -298,7 +299,7 @@ impl VideoEncoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::capture, *};
+    use super::*;
 
     /// The encoders the probe finds on this computer, with their codecs.
     fn probed() -> Vec<(String, VideoCodec)> {
@@ -310,9 +311,9 @@ mod tests {
     }
 
     fn encode(encoder: &mut VideoEncoder, pixels: &[u8], pts_ms: i64) -> Vec<Packet> {
-        let picture = capture::image((1280, 720), pixels.to_vec());
-        let packets = encoder.encode(Some(&picture), pts_ms);
-        packets.expect("frame encodes")
+        #[cfg(target_os = "macos")]
+        let pixels = &Image::new((1280, 720), Some(pixels)).expect("a frame");
+        encoder.encode(Some(pixels), pts_ms).expect("frame encodes")
     }
 
     #[test]
@@ -327,7 +328,8 @@ mod tests {
             let mut encoder =
                 VideoEncoder::new(&name, codec, 1280, 720, quality).expect("encoder opens");
             let mut pixels = vec![128; encoder.nv12_layout().buffer_len()];
-            for pts in [0, 17, 34, 51, 2000, 2017] {
+            // A repeat and the next frame can come within a millisecond.
+            for pts in [0, 17, 17, 34, 51, 2000, 2017] {
                 pixels[..1280].fill((pts % 200 + 16) as u8);
                 let packets = encode(&mut encoder, &pixels, pts);
                 // One packet for each frame, from the first on, so the

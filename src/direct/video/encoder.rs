@@ -92,9 +92,7 @@ impl Encoder {
         if keyframe {
             self.encoder.request_keyframe();
         }
-        // The encoders take no two pictures with the same time, which is in
-        // milliseconds.
-        self.last_us = now_us().max(self.last_us + 1_000);
+        self.last_us = now_us();
         let pts_ms = self.last_us as i64 / 1_000;
         let encoded = self.encoder.encode(picture, pts_ms);
         for packet in encoded.map_err(failed)? {

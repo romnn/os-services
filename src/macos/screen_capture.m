@@ -266,41 +266,33 @@ void *guest_capture_next(void *handle, int32_t timeout_ms, int32_t *stopped, cha
     }
 }
 
-// Copies a frame from guest_capture_next into an NV12 buffer with the given
-// plane layout. Returns 0, or -1 when the frame is not width x height NV12.
-int32_t guest_capture_copy(void *frame, uint8_t *dst, size_t dst_length, size_t width,
-                           size_t height, size_t y_stride, size_t uv_offset, size_t uv_stride) {
+// The size of a frame from guest_capture_next. False when it is not NV12.
+bool guest_capture_size(void *frame, size_t *width, size_t *height) {
     CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer((CMSampleBufferRef)frame);
-    if (CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-        CVPixelBufferGetPlaneCount(pixels) != 2 ||
-        CVPixelBufferGetWidthOfPlane(pixels, 0) < width ||
-        CVPixelBufferGetHeightOfPlane(pixels, 0) < height ||
-        uv_offset + (height / 2) * uv_stride > dst_length || height * y_stride > uv_offset) {
-        return -1;
-    }
-    if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
-        return -1;
-    }
-    const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pixels, 0);
-    const uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(pixels, 1);
-    size_t y_row = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0);
-    size_t uv_row = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1);
-    for (size_t row = 0; row < height; row++) {
-        memcpy(dst + row * y_stride, y + row * y_row, width);
-    }
-    for (size_t row = 0; row < height / 2; row++) {
-        memcpy(dst + uv_offset + row * uv_stride, uv + row * uv_row, width);
-    }
-    CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
-    return 0;
+    *width = CVPixelBufferGetWidth(pixels);
+    *height = CVPixelBufferGetHeight(pixels);
+    return CVPixelBufferGetPixelFormatType(pixels) ==
+           kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 }
 
-// Whether a frame from guest_capture_next is NV12 of width x height.
-bool guest_capture_has_size(void *frame, size_t width, size_t height) {
+// Copies an NV12 frame into width * height * 3 / 2 bytes, without gaps between
+// the rows. False when it has another size, or macOS does not let it be read.
+bool guest_capture_copy(void *frame, uint8_t *dst, size_t width, size_t height) {
     CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer((CMSampleBufferRef)frame);
-    return CVPixelBufferGetPixelFormatType(pixels) ==
-               kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-           CVPixelBufferGetWidth(pixels) == width && CVPixelBufferGetHeight(pixels) == height;
+    if (CVPixelBufferGetWidth(pixels) != width || CVPixelBufferGetHeight(pixels) != height ||
+        CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return false;
+    }
+    for (size_t plane = 0; plane < 2; plane++) {
+        const uint8_t *row = CVPixelBufferGetBaseAddressOfPlane(pixels, plane);
+        for (size_t rows = height >> plane; rows > 0; rows--) {
+            memcpy(dst, row, width);
+            dst += width;
+            row += CVPixelBufferGetBytesPerRowOfPlane(pixels, plane);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+    return true;
 }
 
 // A frame like those from guest_capture_next, to try an encoder with. It is black,
