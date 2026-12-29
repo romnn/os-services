@@ -1366,6 +1366,8 @@ dependencies = [
  "nusb",
  "objc2",
  "objc2-app-kit",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
  "objc2-foundation",
  "object",
  "openh264-sys2",
@@ -1375,6 +1377,7 @@ dependencies = [
  "png",
  "portable-pty",
  "pulseaudio",
+ "rtrb",
  "same-file",
  "security-framework",
  "sequoia-openpgp",
@@ -1878,6 +1881,25 @@ dependencies = [
  "objc2",
  "objc2-core-graphics",
  "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-core-audio"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
+dependencies = [
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-core-audio-types"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a89f2ec274a0cf4a32642b2991e8b351a404d290da87bb6a9a9d8632490bd1c"
+dependencies = [
+ "bitflags 2.13.2",
 ]
 
 [[package]]
@@ -2424,6 +2446,12 @@ dependencies = [
  "cc",
  "wide",
 ]
+
+[[package]]
+name = "rtrb"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
 
 [[package]]
 name = "rustc-hash"

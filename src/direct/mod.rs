@@ -24,6 +24,8 @@ mod awake;
 #[cfg(target_os = "linux")]
 mod burst;
 mod clipboard;
+#[cfg(windows)]
+mod com;
 mod copied;
 mod displays;
 mod files;
@@ -31,7 +33,7 @@ mod input;
 mod load;
 #[cfg(target_os = "linux")]
 pub mod logind;
-mod microphone;
+pub mod microphone;
 mod newcomer;
 pub mod pairing;
 #[cfg(target_os = "macos")]

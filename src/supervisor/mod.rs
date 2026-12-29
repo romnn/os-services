@@ -38,6 +38,8 @@ pub mod update;
 #[cfg(windows)]
 pub mod windows;
 
+#[cfg(target_os = "macos")]
+use crate::direct::microphone::driver;
 use crate::{
     approval::PinStore,
     direct::pairing::commands::{self, AfterSetup},
@@ -50,7 +52,15 @@ use std::{
 };
 pub use unit_files::Service;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const USAGE: &str = "usage: ipkvm-os-services [--run | \
+                     --serve [<address:port>] | \
+                     --install-service [--serve] | \
+                     --uninstall-service [--serve] | \
+                     --install-microphone | --uninstall-microphone | \
+                     --pair | --print-key | --list-viewers | --forget-viewer <name> | \
+                     --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
+#[cfg(target_os = "linux")]
 const USAGE: &str = "usage: ipkvm-os-services [--run | \
                      --serve [<address:port>] | \
                      --install-service [--serve] | \
@@ -106,6 +116,11 @@ pub enum Action {
     #[cfg(target_os = "linux")]
     InstallBeforeSignIn,
     UninstallDirectService,
+    /// Install the driver through which programs hear a viewer. Needs root.
+    #[cfg(target_os = "macos")]
+    InstallMicrophone,
+    #[cfg(target_os = "macos")]
+    UninstallMicrophone,
     /// Show a code that lets one viewer in.
     Pair,
     /// Print the key that viewers know this computer by.
@@ -189,6 +204,10 @@ impl Action {
             ["--uninstall-service"] => Ok(Self::UninstallService),
             ["--install-service", "--serve"] => Ok(Self::InstallDirectService),
             ["--uninstall-service", "--serve"] => Ok(Self::UninstallDirectService),
+            #[cfg(target_os = "macos")]
+            ["--install-microphone"] => Ok(Self::InstallMicrophone),
+            #[cfg(target_os = "macos")]
+            ["--uninstall-microphone"] => Ok(Self::UninstallMicrophone),
             ["--pair"] => Ok(Self::Pair),
             ["--print-key"] => Ok(Self::PrintKey),
             ["--list-viewers"] => Ok(Self::ListViewers),
@@ -235,6 +254,10 @@ impl Action {
             #[cfg(target_os = "linux")]
             Self::InstallBeforeSignIn => install_direct_service(platform::install_before_sign_in),
             Self::UninstallDirectService => uninstall_direct_service(),
+            #[cfg(target_os = "macos")]
+            Self::InstallMicrophone => driver::install(),
+            #[cfg(target_os = "macos")]
+            Self::UninstallMicrophone => driver::uninstall(),
             Self::Pair => about_viewers("pair", commands::pair),
             Self::PrintKey => about_viewers("print the key", commands::print_key),
             Self::ListViewers => about_viewers("list the viewers", commands::list_viewers),

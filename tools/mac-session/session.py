@@ -15,10 +15,12 @@ Each check waits for a fact and never for a time, with a limit that is far more
 than it needs. What this Mac cannot do is not tested, and the line says why.
 """
 
+import base64
 import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import string
 import subprocess
@@ -31,6 +33,9 @@ from pathlib import Path
 
 import tone
 
+sys.path.append(str(Path(__file__).resolve().parents[2]))
+from tools import tone as microphone_tone
+
 SERVICE, EXAMPLES, MAC, FOLDER = (Path(argument).resolve() for argument in sys.argv[1:])
 ADDRESS = "127.0.0.1:8080"
 # The service has a home folder of its own, and leaves the user's settings alone.
@@ -39,6 +44,9 @@ HOME = HOMES / "service"
 LIMIT = 120
 # What macOS calls the reason that the display stays on for a viewer.
 ACTIVITY = "IP-KVM OS Services shows the screen"
+# The microphone of the service, and the driver that has it.
+MICROPHONE = "com.jetkvm.os-services.microphone"
+DRIVER = Path("/Library/Audio/Plug-Ins/HAL/jetkvm-desktop.driver")
 PRIVATE = [ipaddress.ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
 
 # USB usages of the keys on an American keyboard.
@@ -108,6 +116,11 @@ class Program:
 
     def tell(self, line):
         self.process.stdin.write(line + "\n")
+
+    def command(self, line, answer):
+        since = len(self.lines)
+        self.tell(line)
+        self.says(answer, since)
 
     def wait(self):
         try:
@@ -337,18 +350,14 @@ def listener():
             viewer.wait()
 
 
-def play(viewer, on):
-    """The viewer plays the sound from now on, or stops."""
-    since = len(viewer.lines)
-    viewer.tell("on" if on else "off")
-    viewer.says("^on$" if on else "^off$", since)
+def turn(viewer, state):
+    viewer.command(state, f"^{state}$")
 
 
 def save(viewer):
     """Starts a fresh recording and returns the previous one."""
-    file, since = FOLDER / "heard.raw", len(viewer.lines)
-    viewer.tell(f"save {file}")
-    viewer.says("^began ", since)
+    file = FOLDER / "heard.raw"
+    viewer.command(f"save {file}", "^began ")
     return file.read_bytes()
 
 
@@ -427,7 +436,7 @@ def restart_service(keep_speakers_on):
 
 def keep_the_speakers_on():
     with recorded_speakers(), listener() as viewer, playing():
-        play(viewer, True)
+        turn(viewer, "on")
         listen_together(viewer, silent=False)
 
 
@@ -440,7 +449,7 @@ def move_the_sound():
                 # The connection only stands by.
                 listen_together(viewer, silent=False)
                 since = len(service.lines)
-                play(viewer, True)
+                turn(viewer, "on")
                 service.says("whose speakers are silent|the speakers play too", since)
                 if any("does not let this program record the sound" in line for line in service.lines[since:]):
                     listen_together(viewer, silent=False)
@@ -451,18 +460,18 @@ def move_the_sound():
                     hears(viewer)
                     play_on(SPEAKERS)
                     listen_together(viewer, silent=True)
-                play(viewer, False)
+                turn(viewer, "off")
                 listen_together(viewer, silent=False)
 
                 # The viewer disappears without telling the Mac.
-                play(viewer, True)
+                turn(viewer, "on")
                 listen_together(viewer, silent=True)
                 viewer.crash()
             speakers_play()
 
             # The speakers come back before any service runs again.
             with listener() as viewer:
-                play(viewer, True)
+                turn(viewer, "on")
                 listen_together(viewer, silent=True)
                 if viewer.process.poll() is not None:
                     raise Failed("the viewer left before the service")
@@ -486,6 +495,154 @@ def learn_the_numbers():
     finally:
         viewer.process.stdin.close()
         viewer.process.wait(LIMIT)
+
+
+@contextmanager
+def speaker():
+    """A viewer with a microphone."""
+    if not (EXAMPLES / "microphone").exists():
+        raise NotTested("this viewer's client has no example that speaks")
+    viewer = Program("speaker", EXAMPLES / "microphone", ADDRESS)
+    try:
+        viewer.says("^ready$")
+        yield viewer
+    finally:
+        viewer.process.kill()
+        viewer.wait()
+
+
+@contextmanager
+def program_that_records():
+    """Records from the microphone the whole time, as a program does. Its `heard` checks how it heard the
+    viewer in these turns, after a moment in which it must hear no more."""
+    if not may_listen:
+        raise NotTested("programs on this Mac may not use a microphone")
+    recording = FOLDER / "microphone.json"
+    recorder = Program("recorder", MAC, "listen", MICROPHONE, recording)
+
+    def heard(turns):
+        time.sleep(2)
+        recorder.process.stdin.close()
+        if recorder.wait() != 0:
+            raise Failed(f"the recording failed: {recorder.lines[-1:]}")
+        parts = [(end, base64.b64decode(samples)) for end, samples in json.loads(recording.read_text())]
+        try:
+            lines = microphone_tone.check(microphone_tone.Recording(parts), turns)
+        except microphone_tone.Wrong as wrong:
+            raise Failed(str(wrong))
+        for line in lines:
+            print(f"programs hear the viewer {line}", flush=True)
+
+    try:
+        recorder.says("^records$")
+        yield heard
+    finally:
+        recorder.process.kill()
+        recorder.wait()
+
+
+def speak(viewer):
+    """Turns the microphone on for a while, and returns when that was."""
+    began = time.time()
+    turn(viewer, "on")
+    time.sleep(6.5)
+    return began
+
+
+def microphones():
+    """How often the Mac shows a sound device with the name of the viewer."""
+    return run("system_profiler", "SPAudioDataType").count(" jetkvm-desktop:")
+
+
+def say(*command):
+    """Shows in the log of the run what a program says, also when it fails."""
+    done = subprocess.run(command, capture_output=True, text=True, timeout=LIMIT)
+    print("$", *command, f"\n{done.stdout}{done.stderr}", flush=True)
+
+
+def speak_to_programs():
+    """The driver with its ad hoc signature, as a user installs it."""
+    with speaker() as viewer:
+        viewer.command("on", "^refused: .*--install-microphone")
+    # What macOS protects here, and where the program and the driver come from.
+    say("csrutil", "status")
+    say("spctl", "--status")
+    say("xattr", "-l", SERVICE)
+    # This looks first whether macOS loads the driver by itself.
+    print(run("sudo", "-n", SERVICE, "--install-microphone"), flush=True)
+    say("codesign", "--display", "--verbose=2", DRIVER)
+    say("xattr", "-lr", DRIVER)
+    # And not its output, which macOS shows to nobody.
+    if (shown := microphones()) != 1:
+        raise Failed(f"programs should find one device, not {shown}")
+    hear_a_viewer_come_and_go()
+
+
+def hear_a_viewer_come_and_go():
+    with program_that_records() as heard, speaker() as viewer:
+        time.sleep(2)
+        turns = []
+        for _ in range(2):
+            began = speak(viewer)
+            turns.append((began, time.time()))
+            turn(viewer, "off")
+            time.sleep(2)
+        began = speak(viewer)
+        turns.append((began, time.time()))
+        # It is gone without a word.
+        viewer.crash()
+        heard(turns)
+
+
+def hear_a_viewer():
+    with program_that_records() as heard, speaker() as viewer:
+        time.sleep(1)
+        began = speak(viewer)
+        off = time.time()
+        turn(viewer, "off")
+        heard([(began, off)])
+
+
+def kill_the_service():
+    """What the viewer said is gone with the service."""
+    global service
+    with program_that_records() as heard, speaker() as viewer:
+        time.sleep(1)
+        began = speak(viewer)
+        off = time.time()
+        service.crash()
+        heard([(began, off)])
+    service = start_service()
+
+
+def install_again():
+    run("sudo", "-n", SERVICE, "--install-microphone")
+    if (shown := microphones()) != 1:
+        raise Failed(f"programs should find one device, not {shown}")
+    hear_a_viewer()
+
+
+def load_with_a_certificate():
+    """The same driver, signed with a certificate that Apple does not know."""
+    if not (identity := os.environ.get("SIGNING_IDENTITY")):
+        raise NotTested("this run has no certificate")
+    signed = FOLDER / DRIVER.name
+    shutil.copytree(DRIVER, signed)
+    run("codesign", "--force", "--sign", identity, signed)
+    run("sudo", "-n", "rm", "-r", DRIVER)
+    run("sudo", "-n", "killall", "coreaudiod")
+    until("the microphone should be gone", microphones, lambda shown: shown == 0)
+    run("sudo", "-n", "cp", "-R", signed, DRIVER)
+    run("sudo", "-n", "killall", "coreaudiod")
+    until("macOS should load the driver", microphones, lambda shown: shown == 1)
+    say("codesign", "--display", "--verbose=2", DRIVER)
+    hear_a_viewer()
+
+
+def uninstall_the_microphone():
+    run("sudo", "-n", SERVICE, "--uninstall-microphone")
+    if DRIVER.exists() or microphones() != 0:
+        raise Failed("nothing of the microphone should be left")
 
 
 def let_the_display_sleep():
@@ -725,6 +882,13 @@ CHECKS = {
     "the sound moves to it and back": move_the_sound,
     "it sees the lock screen": see_the_lock_screen,
 }
+VOICE_CHECKS = {
+    "programs hear a viewer through the microphone": speak_to_programs,
+    "what a viewer said is gone with the service": kill_the_service,
+    "the microphone can be installed again": install_again,
+    "it loads with a certificate too": load_with_a_certificate,
+    "it can be removed": uninstall_the_microphone,
+}
 # These need no right of a program on this Mac.
 NETWORK_CHECKS = {
     "the service listens in the local network": listen_in_the_local_network,
@@ -793,10 +957,11 @@ def check(name, test, rights):
 FOLDER.mkdir(parents=True, exist_ok=True)
 introduce()
 here = json.loads(run(MAC, "facts"))
+may_listen = here.pop("use a microphone")
 service = start_service()
 window = Program("window", MAC, "window")
 results = []
-for checks, rights in ((NETWORK_CHECKS, {}), (CHECKS, here)):
+for checks, rights in ((NETWORK_CHECKS, {}), (VOICE_CHECKS, {}), (CHECKS, here)):
     for name, test in checks.items():
         results.append(check(name, test, rights))
         print(results[-1], flush=True)

@@ -157,6 +157,7 @@ struct Unheard {
     _files: mpsc::Receiver<files::Session>,
     pointers: mpsc::Receiver<pointer::Session>,
     sounds: mpsc::Receiver<sound::Session>,
+    microphones: mpsc::Receiver<microphone::Session>,
     displays: mpsc::Receiver<displays::Session>,
 }
 
@@ -180,6 +181,7 @@ fn serve_arrivals<'scope>(
     let (sounds, heard) = mpsc::channel();
     #[cfg(target_os = "linux")]
     let (awake, requests) = mpsc::channel();
+    let (microphones, voices) = mpsc::channel();
     let (displays, choosers) = mpsc::channel();
     let desktop = Desktop {
         #[cfg(target_os = "linux")]
@@ -192,11 +194,10 @@ fn serve_arrivals<'scope>(
             sessions: sounds,
             is_available: || true,
         }),
-        microphones: Some(Microphones {
-            // Its thread is gone.
-            sessions: mpsc::channel().0,
-            is_available: || true,
-        }),
+        microphones: Microphones {
+            sessions: microphones,
+            missing: || Some("Install the driver"),
+        },
         pointers: Some(pointers),
         terminal,
     };
@@ -218,6 +219,7 @@ fn serve_arrivals<'scope>(
         _files: received,
         pointers: looks,
         sounds: heard,
+        microphones: voices,
         displays: choosers,
     }
 }
@@ -324,7 +326,12 @@ impl Peer {
         rtc.add_local_candidate(Candidate::host(udp.local_addr().unwrap(), "udp").unwrap());
         let mut wanted = rtc.sdp_api();
         if let Some(kind) = media {
-            wanted.add_media(kind, Direction::RecvOnly, None, None, None);
+            // The line for the sound is the one for the viewer's voice too.
+            let direction = match kind {
+                MediaKind::Audio => Direction::SendRecv,
+                MediaKind::Video => Direction::RecvOnly,
+            };
+            wanted.add_media(kind, direction, None, None, None);
         }
         for label in ["rpc", "hidrpc", "of-a-later-viewer"] {
             wanted.add_channel(label.into());
@@ -1866,16 +1873,30 @@ fn a_viewer_leaves_a_desktop_that_takes_no_input() {
     });
 }
 
-/// Without the thread for it, there is no microphone here, as on a Mac.
+/// The viewer shows its user the message.
 #[test]
-fn a_viewer_is_served_without_the_microphones_thread() {
+fn a_viewer_hears_what_its_microphone_needs() {
     with_service(|service| {
-        let mut client = Client::connect(service, &service.knows("laptop"));
-        for (id, method) in [(1, "getMicrophoneState"), (2, "guestMicrophoneSet")] {
-            let answer = client.call(id, method, &json!({"enabled": true}));
-            assert_eq!(answer["error"]["code"], -32601, "{method}");
-        }
-        assert!(client.is_served());
+        let viewer = Peer::with(RtcConfig::new(), Some(MediaKind::Audio));
+        let mut client = viewer.arrive(service, &service.knows("laptop"), None);
+        client.take_seat();
+        let answer = client.call(1, "getMicrophoneState", &json!({}));
+        let expected = json!({"code": -32000, "message": "Install the driver"});
+        assert_eq!(answer["error"], expected);
+
+        // Somebody installed it since, and removed it again while the viewer speaks.
+        let session = service.threads.microphones.try_recv().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(move || session.lose("The driver is gone"));
+            let answer = client.call(
+                2,
+                "guestMicrophoneSet",
+                &json!({"enabled": true, "notifyEnded": true}),
+            );
+            assert_eq!(answer["result"], json!(null), "{answer}");
+        });
+        let told = client.hear(|message| message["method"] == "guestMicrophoneEnded");
+        assert_eq!(told["params"], json!({"reason": "The driver is gone"}));
     });
 }
 

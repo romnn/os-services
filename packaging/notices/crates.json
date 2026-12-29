@@ -20,6 +20,12 @@
   "objc2-app-kit": [
     "objc2-MIT.txt"
   ],
+  "objc2-core-audio": [
+    "objc2-MIT.txt"
+  ],
+  "objc2-core-audio-types": [
+    "objc2-MIT.txt"
+  ],
   "objc2-core-foundation": [
     "objc2-MIT.txt"
   ],

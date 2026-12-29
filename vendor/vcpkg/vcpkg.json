@@ -1,10 +1,14 @@
 {
-  "$comment": "The FFmpeg that the service links: hardware H.264 and H.265 encoders only. On Linux, FFmpeg adds the KMS capture's filters and links the computer's libva. The ports directory holds the FFmpeg port that UPSTREAM.md describes.",
+  "$comment": "The FFmpeg that the service links: hardware H.264 and H.265 encoders only. On Linux, FFmpeg adds the KMS capture's filters and links the computer's libva. The driver of the Mac's microphone links libASPL. The ports directory holds both ports, which UPSTREAM.md describes.",
   "name": "ipkvm-os-services",
   "dependencies": [
     {
       "name": "mfx-dispatch",
       "platform": "windows & !arm"
+    },
+    {
+      "name": "libaspl",
+      "platform": "osx"
     },
     {
       "name": "ffmpeg",

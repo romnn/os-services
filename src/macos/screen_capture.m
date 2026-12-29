@@ -302,6 +302,8 @@ void *guest_sound_start(void *refusal, char *error, size_t error_length) {
         config.capturesAudio = YES;
         config.sampleRate = 48000;
         config.channelCount = 2;
+        // The voice of the viewer, which it does not want to hear again.
+        config.excludesCurrentProcessAudio = YES;
         return start_stream(display, config, SCStreamOutputTypeAudio, shared, error, error_length);
     }
 }

@@ -1,17 +1,19 @@
 # Vendored vcpkg manifest and ports
 
-`vcpkg.json` lists the native libraries that the builds link: FFmpeg, and on Windows the Intel Media SDK dispatcher for QSV. `cargo xtask setup` installs them with vcpkg at the `builtin-baseline` of the manifest. The dispatcher comes from vcpkg's own port.
+`vcpkg.json` lists the native libraries that the builds link: FFmpeg, and on Windows the Intel Media SDK dispatcher for QSV. On macOS, the driver of the microphone links libASPL. `cargo xtask setup` installs them with vcpkg at the `builtin-baseline` of the manifest. The dispatcher comes from vcpkg's own port.
 
 `ports/ffmpeg` builds FFmpeg 9.0.2. Its build steps in `portfile.cmake` come from the FFmpeg port of <https://github.com/microsoft/vcpkg> (vcpkg release 2026.10.16), and so do the patches with a number. The component list, `build.sh.in` and the patches named `ffmpeg-*` are this repository's.
 
 A port of its own builds FFmpeg because vcpkg's FFmpeg port selects large groups of components, and the service needs only a few encoders.
+
+`ports/libaspl` builds [libASPL](https://github.com/gavv/libASPL) 3.1.2, whose sources are unchanged: the port only changes its build file, which asks Git for the version and which Ninja does not take. vcpkg has no port of it.
 
 ## Licenses
 
 The files in this folder are under three licenses:
 
 - `ports/ffmpeg/portfile.cmake` and `ports/ffmpeg/vcpkg.json` start from vcpkg's FFmpeg port, which is under the MIT license in [LICENSE.txt](LICENSE.txt), copyright Microsoft Corporation. This repository's changes to them are under the MIT license in the repository's [LICENSE](../../LICENSE).
-- `vcpkg.json` and `ports/ffmpeg/build.sh.in` are this repository's, under its MIT license.
+- `vcpkg.json`, `ports/libaspl` and `ports/ffmpeg/build.sh.in` are this repository's, under its MIT license.
 - Every `.patch` file changes FFmpeg's source, so it is under FFmpeg's license, the GNU LGPL version 2.1 or later. This applies to the numbered patches from vcpkg and to the `ffmpeg-*` patches of this repository. `portfile.cmake` installs FFmpeg's `COPYING.LGPLv2.1` with the built libraries, and the installers' third-party notices include it.
 
 ## Changes from upstream

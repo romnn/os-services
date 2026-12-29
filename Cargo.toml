@@ -86,11 +86,14 @@ keycode = "1.0"
 # The sound for a viewer: a port of libopus. It is Rust alone, so the program
 # links no library for it.
 opus-rs = "0.1"
+# The viewer's voice at an even pace: a port of WebRTC's NetEq, with a decoder
+# for Opus that is Rust alone as well.
+neteq = { version = "1.0", default-features = false, features = ["ropus"] }
 
 [target.'cfg(windows)'.dependencies]
 # Windows itself encrypts the direct connection.
 str0m = { git = "https://github.com/romnn/str0m", rev = "235f7b07094c16ef3d2c4184ffc2fadcd7e0c351", default-features = false, features = ["wincrypto"] }
-# The sound that the computer plays.
+# The sound that the computer plays, and the viewer's voice for programs.
 wasapi = "0.28"
 winapi = { version = "0.3", features = ["accctrl", "aclapi", "consoleapi", "d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgiformat", "dxgitype", "handleapi", "jobapi2", "libloaderapi", "memoryapi", "processenv", "processthreadsapi", "sddl", "securitybaseapi", "softpub", "synchapi", "timeapi", "unknwnbase", "winbase", "wincon", "wincrypt", "winerror", "wingdi", "wintrust", "winuser"] }
 
@@ -107,11 +110,13 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_Power",
@@ -122,6 +127,7 @@ features = [
     "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
 
@@ -154,9 +160,6 @@ evdev = "0.13"
 # The sound that the computer plays, and the viewer's microphone: the protocol
 # of PipeWire and PulseAudio. It is Rust alone too.
 pulseaudio = "0.3"
-# The viewer's voice at an even pace: a port of WebRTC's NetEq, with a decoder
-# for Opus that is Rust alone as well.
-neteq = { version = "1.0", default-features = false, features = ["ropus"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.25", features = ["highsierra"] }
@@ -173,6 +176,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDictionary", "NSString", "NSValue"] }
 # The main thread, which has to read them. ctrlc uses the same crate.
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+# The viewer's voice for programs, and its way to the thread of the sound system,
+# which must never wait.
+objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "AudioHardware", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+rtrb = "0.4.1"
 
 # The clipboard's concealed-content check lists the offered types, which
 # arboard does not expose. arboard uses the same crates.
