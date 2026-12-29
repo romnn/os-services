@@ -1,7 +1,11 @@
 //! The pointer of a Mac, whichever program has it.
 
 use super::{Look, Shape};
-use core_graphics::display::CGDisplay;
+use core_graphics::{
+    display::CGDisplay,
+    event::CGEvent,
+    event_source::{CGEventSource, CGEventSourceStateID},
+};
 
 /// The longest side of an image in pixels. The arrow has 80 on a Retina display,
 /// and a user can make it four times as large.
@@ -33,8 +37,12 @@ fn look() -> Look {
 }
 
 fn shape() -> Option<Shape> {
-    // The pictures show the main display, in its pixels.
-    let mode = CGDisplay::main().display_mode()?;
+    // The pictures have the pixels of the display that they show, which is where the
+    // viewer moves the pointer.
+    let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?;
+    let place = CGEvent::new(source).ok()?.location();
+    let (displays, _) = CGDisplay::displays_with_point(place, 1).ok()?;
+    let mode = CGDisplay::new(*displays.first()?).display_mode()?;
     let scale = mode.pixel_width() as f64 / mode.width() as f64;
     let mut pixels = vec![0; MOST_PIXELS as usize * MOST_PIXELS as usize * 4];
     let (mut width, mut height, mut x, mut y) = (0, 0, 0, 0);

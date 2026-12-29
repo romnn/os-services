@@ -1,7 +1,7 @@
 //! What a viewer learns with each picture, inside the video, so that a KVM
 //! passes it on without knowing it: which positions of the mouse reach the
-//! display, and how long the picture took here. PROTOCOL.md describes the
-//! message.
+//! display, how long the picture took here and, on a direct connection, which
+//! display choice it answers. PROTOCOL.md describes the message.
 
 use super::{annex_b::before_picture, clock::now_us};
 use crate::protocol::VideoCodec;
@@ -28,6 +28,13 @@ impl Reach {
         y: (0, MOST),
     };
 
+    /// No position, for a display that the mouse cannot get to. A viewer up to version
+    /// 1.0.0 takes a first position after the last one for all of them.
+    pub const NONE: Self = Self {
+        x: (MOST, 0),
+        y: (MOST, 0),
+    };
+
     /// Whether this position is one of them.
     pub fn has(&self, x: u32, y: u32) -> bool {
         let is_in = |at, (first, last): (u16, u16)| (first.into()..=last.into()).contains(&at);
@@ -43,13 +50,20 @@ pub fn mark(
     unit: &[u8],
     reach: Reach,
     shown_us: Option<u64>,
+    choice: Option<u32>,
 ) -> Option<Vec<u8>> {
     // For a moment that lies ahead, the time is unknown, and not zero.
     let took_us = shown_us.and_then(|shown| now_us().checked_sub(shown));
-    insert(codec, unit, reach, took_us)
+    insert(codec, unit, reach, took_us, choice)
 }
 
-fn insert(codec: VideoCodec, unit: &[u8], reach: Reach, took_us: Option<u64>) -> Option<Vec<u8>> {
+fn insert(
+    codec: VideoCodec,
+    unit: &[u8],
+    reach: Reach,
+    took_us: Option<u64>,
+    choice: Option<u32>,
+) -> Option<Vec<u8>> {
     const USER_DATA_UNREGISTERED: u8 = 5;
     // The encoder's own units before the picture stay the first ones: a
     // delimiter and a buffering period have to be.
@@ -62,8 +76,19 @@ fn insert(codec: VideoCodec, unit: &[u8], reach: Reach, took_us: Option<u64>) ->
     };
     let Reach { x, y } = reach;
     let mut fields = vec![x.0, x.1, y.0, y.1];
-    // In tenths of a millisecond.
-    fields.extend(took_us.map(|took| ((took + 50) / 100).min(MOST.into()) as u16));
+    // The choice needs a time field even when the time is unknown. Only
+    // then is the largest value reserved for that case.
+    let limit = MOST - u16::from(choice.is_some());
+    let tenths = took_us.map(|took| ((took + 50) / 100).min(limit.into()) as u16);
+    if let Some(number) = choice {
+        fields.extend([
+            tenths.unwrap_or(MOST),
+            (number >> 15) as u16,
+            number as u16 & MOST,
+        ]);
+    } else {
+        fields.extend(tenths);
+    }
     // The highest bit of each field is set, so that no two zero bytes follow
     // each other, which would need emulation prevention.
     let fields = fields.iter().map(|field| (field | 0x8000).to_be_bytes());
@@ -93,19 +118,44 @@ mod tests {
         let head = [0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x06, 0x00, 0x01, 0x80];
         let slice = [0, 0, 1, 0x65, 0x88];
         let unit = [&head[..], &slice].concat();
-        let marked = insert(VideoCodec::H264, &unit, reach, Some(7_380));
+        let marked = insert(VideoCodec::H264, &unit, reach, Some(7_380), None);
         let message = [&[0, 0, 0, 1, 0x06, 5, 26][..], &UUID, &fields].concat();
         assert_eq!(marked, Some([&head[..], &message, &slice].concat()));
 
         let slice = [0, 0, 0, 1, 0x26, 0x01, 0xaf];
-        let marked = insert(VideoCodec::H265, &slice, reach, None);
+        let marked = insert(VideoCodec::H265, &slice, reach, None, None);
         let head = [0, 0, 0, 1, 0x4e, 0x01, 5, 24];
         let message = [&head[..], &UUID, &fields[..8], &[0x80]].concat();
         assert_eq!(marked, Some([&message[..], &slice].concat()));
 
         // Parameter sets alone.
         let sets = [0, 0, 1, 0x67, 0x42];
-        assert_eq!(insert(VideoCodec::H264, &sets, reach, None), None);
+        assert_eq!(insert(VideoCodec::H264, &sets, reach, None, None), None);
+    }
+
+    #[test]
+    fn a_choice_follows_the_time_even_when_it_is_unknown() {
+        let slice = [0, 0, 1, 0x26, 1, 0xaf];
+        let choice = Some((0x4567 << 15) | 0x1234);
+        for (took, time) in [
+            (None, [0xff, 0xff]),
+            (Some(7_380), [0x80, 74]),
+            (Some(4_000_000), [0xff, 0xfe]),
+        ] {
+            let marked = insert(VideoCodec::H265, &slice, Reach::ALL, took, choice).unwrap();
+            assert_eq!(marked[7], 30);
+            let tail = [&time[..], &[0xc5, 0x67, 0x92, 0x34, 0x80], &slice].concat();
+            assert!(marked.ends_with(&tail));
+        }
+    }
+
+    /// A viewer tells it by the first position, which comes after the last one.
+    #[test]
+    fn a_display_without_the_mouse_names_no_position() {
+        let slice = [0, 0, 1, 0x65, 0x88];
+        let marked = insert(VideoCodec::H264, &slice, Reach::NONE, None, None).unwrap();
+        let fields = [0xff, 0xff, 0x80, 0x00, 0xff, 0xff, 0x80, 0x00, 0x80];
+        assert!(marked.ends_with(&[&fields[..], &slice].concat()));
     }
 
     /// A time that no field holds must not read as a short one.
@@ -117,7 +167,7 @@ mod tests {
             (u64::MAX / 2, [0xff, 0xff]),
         ] {
             let slice = [0, 0, 1, 0x65, 0x88];
-            let marked = insert(VideoCodec::H264, &slice, Reach::ALL, Some(took_us)).unwrap();
+            let marked = insert(VideoCodec::H264, &slice, Reach::ALL, Some(took_us), None).unwrap();
             let (message, _) = marked.split_at(marked.len() - slice.len());
             assert!(message.ends_with(&[field[0], field[1], 0x80]), "{took_us}");
         }
@@ -136,7 +186,7 @@ mod tests {
         for (keyframe, kinds) in [(true, &[7, 8, 6, 5][..]), (false, &[6, 1])] {
             let encoded = encoder.encode(&picture, false, keyframe, Instant::now());
             let unit = encoded.unwrap().unwrap().data;
-            let marked = insert(VideoCodec::H264, unit, Reach::ALL, Some(5_000)).unwrap();
+            let marked = insert(VideoCodec::H264, unit, Reach::ALL, Some(5_000), None).unwrap();
             let starts = marked.windows(4).filter(|bytes| bytes[..3] == [0, 0, 1]);
             let mut found: Vec<_> = starts.map(|bytes| bytes[3] & 0x1f).collect();
             // One picture can have several slices.

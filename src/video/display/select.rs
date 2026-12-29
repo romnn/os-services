@@ -230,7 +230,12 @@ pub(super) mod windows {
 
     /// The active display paths; empty when Windows will not say.
     pub fn active_paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
-        query(QDC_ONLY_ACTIVE_PATHS).unwrap_or_default()
+        match query(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_REFRESH_RATE_AWARE) {
+            // Windows 10 has no such rate, and refuses the question.
+            Err(ERROR_INVALID_PARAMETER) => query(QDC_ONLY_ACTIVE_PATHS),
+            paths => paths,
+        }
+        .unwrap_or_default()
     }
 
     /// The display paths that `flags` ask for, or the error of Windows.
@@ -271,15 +276,20 @@ pub(super) mod windows {
     /// True when the path's monitor has the KVM's EDID. The friendly name
     /// of a monitor is the monitor name in its EDID.
     pub fn is_kvm_target(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
+        monitor(path).is_some_and(|monitor| {
+            is_jetkvm_monitor_name(&wide_string(&monitor.monitorFriendlyDeviceName))
+        })
+    }
+
+    pub fn monitor(path: &DISPLAYCONFIG_PATH_INFO) -> Option<DISPLAYCONFIG_TARGET_DEVICE_NAME> {
+        // SAFETY: the fields are integers and arrays that admit zero.
         let mut target: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { mem::zeroed() };
         target.header._type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
         target.header.size = mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
         target.header.adapterId = path.targetInfo.adapterId;
         target.header.id = path.targetInfo.id;
-        if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0 {
-            return false;
-        }
-        is_jetkvm_monitor_name(&wide_string(&target.monitorFriendlyDeviceName))
+        // SAFETY: the header describes the full writable target structure.
+        (unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } == 0).then_some(target)
     }
 
     /// The width, height and refresh rate (rounded up to Hz) of the mode that
@@ -301,47 +311,32 @@ pub(super) mod windows {
         Some((mode.width, mode.height, refresh))
     }
 
-    /// The refresh rate of the display, rounded: GDI would cut 59.94 Hz to 59.
-    /// That of the fastest monitor when it shows on several, and 0 when Windows
-    /// names none.
-    pub fn refresh_hz(display_name: &str) -> u32 {
-        fastest(&showing(active_paths(), display_name))
-    }
-
     /// The fastest monitor limits the encoder even when Windows adjusts the
     /// refresh rate dynamically and there is no fixed rate to report.
-    pub fn refresh_rates(display_name: &str) -> (u32, u32) {
-        let paths = match query(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_REFRESH_RATE_AWARE) {
-            // Windows 10 has no such rate, and refuses the question.
-            Err(ERROR_INVALID_PARAMETER) => query(QDC_ONLY_ACTIVE_PATHS),
-            paths => paths,
-        };
-        rates(&showing(paths.unwrap_or_default(), display_name))
+    #[derive(Default)]
+    pub struct Refresh {
+        pub fastest: u32,
+        dynamic: bool,
     }
 
-    fn showing(
-        mut paths: Vec<DISPLAYCONFIG_PATH_INFO>,
-        display_name: &str,
-    ) -> Vec<DISPLAYCONFIG_PATH_INFO> {
-        paths.retain(|path| source_name(path).as_deref() == Some(display_name));
-        paths
-    }
+    impl Refresh {
+        pub fn include(&mut self, path: &DISPLAYCONFIG_PATH_INFO) {
+            self.dynamic |= path.flags & DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE != 0;
+            // GDI truncates 59.94 Hz to 59.
+            let rate = path.targetInfo.refreshRate;
+            if rate.Denominator != 0 {
+                let hz = (rate.Numerator + rate.Denominator / 2) / rate.Denominator;
+                self.fastest = self.fastest.max(hz);
+            }
+        }
 
-    fn fastest(paths: &[DISPLAYCONFIG_PATH_INFO]) -> u32 {
-        let rates = paths.iter().map(|path| path.targetInfo.refreshRate);
-        rates
-            .filter(|rate| rate.Denominator != 0)
-            .map(|rate| (rate.Numerator + rate.Denominator / 2) / rate.Denominator)
-            .max()
-            .unwrap_or(0)
-    }
-
-    fn rates(paths: &[DISPLAYCONFIG_PATH_INFO]) -> (u32, u32) {
-        let hz = fastest(paths);
-        let dynamic = paths
-            .iter()
-            .any(|path| path.flags & DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE != 0);
-        (hz, if dynamic { 0 } else { hz })
+        pub fn fixed(&self) -> u32 {
+            if self.dynamic {
+                0
+            } else {
+                self.fastest
+            }
+        }
     }
 
     /// The GDI device name of the path's source, which is the display's
@@ -366,6 +361,14 @@ pub(super) mod windows {
             path.targetInfo.refreshRate.Denominator = denominator;
             path.flags = flags;
             path
+        }
+
+        fn rates(paths: &[DISPLAYCONFIG_PATH_INFO]) -> (u32, u32) {
+            let mut refresh = Refresh::default();
+            for path in paths {
+                refresh.include(path);
+            }
+            (refresh.fastest, refresh.fixed())
         }
 
         #[test]

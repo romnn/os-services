@@ -24,6 +24,7 @@ pub use encoder::{forget_failures, has_h265, VideoEncoder};
 
 use super::{
     clock::now_us,
+    message::Reach,
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
     within_idr_holdoff, Configured, EncoderRequest, Pipeline, QualityTarget, FIRST_FRAME_TIMEOUT,
@@ -226,6 +227,7 @@ pub struct RamPipeline {
     encoder: Option<VideoEncoder>,
     dims: (usize, usize),
     interval: Duration,
+    reach: Reach,
     /// When the frame-rate cap next lets a frame through.
     next_emit: Option<Instant>,
     last_idr: Option<Instant>,
@@ -246,6 +248,7 @@ impl RamPipeline {
             encoder: None,
             dims: (0, 0),
             interval: Duration::ZERO,
+            reach: Reach::ALL,
             next_emit: None,
             last_idr: None,
             stages: StageWindow::new(),
@@ -331,7 +334,7 @@ impl RamPipeline {
             }
         };
         let write_started = Instant::now();
-        let written = active.write(packets, wire, job.capture_us, job.shown_us);
+        let written = active.write(packets, wire, self.reach, job.capture_us, job.shown_us);
         let Ok((bytes, keyframe)) = written else {
             return;
         };
@@ -418,6 +421,7 @@ impl Pipeline for RamPipeline {
         wire: &mut Wire,
     ) -> Result<Configured, WorkerFailure> {
         self.dims = (request.width, request.height);
+        self.reach = request.reach;
         let quality = QualityTarget::from_config(request.config, request.native_fps);
         self.replace_encoder(request.config, quality, wire)
     }

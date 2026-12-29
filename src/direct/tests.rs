@@ -157,6 +157,7 @@ struct Unheard {
     _files: mpsc::Receiver<files::Session>,
     pointers: mpsc::Receiver<pointer::Session>,
     sounds: mpsc::Receiver<sound::Session>,
+    displays: mpsc::Receiver<displays::Session>,
 }
 
 /// Serves those who arrive until the end, with the look at the lists as the only
@@ -179,6 +180,7 @@ fn serve_arrivals<'scope>(
     let (sounds, heard) = mpsc::channel();
     #[cfg(target_os = "linux")]
     let (awake, requests) = mpsc::channel();
+    let (displays, choosers) = mpsc::channel();
     let threads = Threads {
         #[cfg(target_os = "linux")]
         awake,
@@ -188,6 +190,7 @@ fn serve_arrivals<'scope>(
         copies: None,
         files,
         seats,
+        displays: Some(displays),
         sounds: Some(Sounds {
             sessions: sounds,
             is_available: || true,
@@ -212,6 +215,7 @@ fn serve_arrivals<'scope>(
         _files: received,
         pointers: looks,
         sounds: heard,
+        displays: choosers,
     }
 }
 
@@ -487,6 +491,20 @@ impl Client {
             heard.is_some()
         });
         self.told.remove(heard.unwrap())
+    }
+
+    /// Waits until it hears that the display `shown` is there, that the one it wants is
+    /// "studio", and that the one `failed` cannot be captured.
+    fn hears_of(&mut self, shown: &str, failed: &str) -> Value {
+        let is_as_said = |display: &Value| {
+            let is = |id: &str| json!(display["id"] == id);
+            let marks = [&display["shown"], &display["wanted"], &display["failed"]];
+            marks == [&is(shown), &is("studio"), &is(failed)]
+        };
+        self.hear(|message| {
+            let displays = message["params"]["guestDisplays"].as_array();
+            displays.is_some_and(|displays| !displays.is_empty() && displays.iter().all(is_as_said))
+        })
     }
 
     fn send(&mut self, label: &str, data: &[u8]) {
@@ -1334,7 +1352,7 @@ fn a_viewer_of_another_version_is_understood() {
         let whole = json!({
             "ready": false, "width": 0, "height": 0, "fps": 0, "source": "guest", "error": null,
             "guestInput": null, "guestClipboard": null, "guestFile": {"receive": true, "send": false},
-            "guestCreditTerminal": false,
+            "guestCreditTerminal": false, "guestDisplays": [],
         });
         assert_eq!(state, whole);
         // Nothing but the state came by itself.
@@ -1365,6 +1383,17 @@ fn direct_power_follows_the_terminal_permission() {
                 if allowed { -32602 } else { -32601 }
             );
         });
+    }
+}
+
+fn began(codec: crate::protocol::VideoCodec, display: &str, choice: Option<u32>) -> video::Began {
+    video::Began {
+        codec,
+        width: 1920,
+        height: 1080,
+        source: video::Source::numbered(if display == "office" { 1 } else { 2 }),
+        display: Some(display.into()),
+        choice,
     }
 }
 
@@ -1403,7 +1432,11 @@ fn a_viewer_learns_whether_its_input_can_bring_the_picture_back() {
             capture.output.send(Ok(video::Output::Dark(dark))).unwrap();
         };
         let has_a_picture = || {
-            let first = pictures(Some(crate::protocol::VideoCodec::H264), 60, vec![]);
+            let first = pictures(
+                Some(began(crate::protocol::VideoCodec::H264, "office", None)),
+                60,
+                vec![],
+            );
             capture.output.send(Ok(first)).unwrap();
         };
 
@@ -1447,7 +1480,7 @@ fn a_viewer_learns_how_long_a_picture_took() {
                 captured_us: now_us(),
                 shown_us: Some(shown_us),
             };
-            let pictures = pictures(Some(codec), 60, vec![picture]);
+            let pictures = pictures(Some(began(codec, "office", None)), 60, vec![picture]);
             capture.output.send(Ok(pictures)).unwrap();
             client.wait_until(|client| !client.pictures.is_empty());
 
@@ -1477,12 +1510,10 @@ fn a_viewer_can_draw_the_pointer() {
                 width,
                 height,
                 source: video::Source::numbered(1),
+                display: None,
+                choice: None,
             };
-            let first = video::Output::Pictures {
-                began: Some(began),
-                refresh_hz: 60,
-                pictures: vec![],
-            };
+            let first = pictures(Some(began), 60, vec![]);
             let order = capture.orders.recv_timeout(PATIENCE).unwrap();
             capture.output.send(Ok(first)).unwrap();
             client.hear(|message| message["params"]["height"] == height);
@@ -1593,7 +1624,11 @@ fn a_viewer_gets_the_cheapest_encryption_that_it_takes() {
                 captured_us: now_us(),
                 shown_us: None,
             };
-            let first = pictures(Some(crate::protocol::VideoCodec::H264), 60, vec![picture]);
+            let first = pictures(
+                Some(began(crate::protocol::VideoCodec::H264, "office", None)),
+                60,
+                vec![picture],
+            );
             capture.output.send(Ok(first)).unwrap();
             client.wait_until(|client| !client.pictures.is_empty());
         }
@@ -1640,18 +1675,11 @@ fn the_viewer_says_when_it_plays_the_sound() {
     });
 }
 
-/// An answer from the first display, with the codec when the capture begins.
 fn pictures(
-    codec: Option<crate::protocol::VideoCodec>,
+    began: Option<video::Began>,
     refresh_hz: u32,
     pictures: Vec<video::Picture>,
 ) -> video::Output {
-    let began = codec.map(|codec| video::Began {
-        codec,
-        width: 1920,
-        height: 1080,
-        source: video::Source::numbered(1),
-    });
     video::Output::Pictures {
         began,
         refresh_hz,
@@ -1676,7 +1704,11 @@ fn a_viewer_learns_the_refresh_rate_with_the_picture() {
             reason: "asleep",
             takes_input: true,
         };
-        hears(pictures(Some(H264), 144, vec![]), 1920, 144);
+        hears(
+            pictures(Some(began(H264, "office", None)), 144, vec![]),
+            1920,
+            144,
+        );
         // It goes on with a rate that varies.
         hears(pictures(None, 0, vec![]), 1920, 0);
         hears(pictures(None, 60, vec![]), 1920, 60);
@@ -1698,6 +1730,123 @@ fn a_viewer_that_asks_learns_the_load_of_the_processor() {
                 continue;
             }
             assert!((0.0..=1.0).contains(&load.as_f64().unwrap()), "{answer}");
+        }
+    });
+}
+
+#[test]
+fn asking_for_the_list_leaves_the_capture_alone() {
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let capture = service.threads.streams.try_recv().unwrap();
+        let list = json!({"id": null, "choice": 0});
+        assert_eq!(client.call(1, "guestDisplaySet", &list)["result"], true);
+        let displays = service.threads.displays.try_recv().unwrap();
+        displays.looks.try_recv().unwrap();
+        displays
+            .lists
+            .send(vec![displays::tests::listed("office")])
+            .unwrap();
+        let state = client.hear(|message| message["params"]["guestDisplays"][0]["id"] == "office");
+        assert_eq!(state["params"]["guestDisplays"][0]["wanted"], false);
+        assert!(capture.choices.try_recv().is_err());
+    });
+}
+
+/// It can ask before the first picture is there and before anybody has listed the displays.
+#[test]
+fn a_viewer_chooses_the_display_that_it_sees() {
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let capture = service.threads.streams.try_recv().unwrap();
+        let shows = |display: &str, choice| {
+            let began = began(crate::protocol::VideoCodec::H264, display, choice);
+            capture
+                .output
+                .send(Ok(pictures(Some(began), 60, vec![])))
+                .unwrap();
+        };
+        let choose = |client: &mut Client, id, params| client.call(id, "guestDisplaySet", &params);
+        let wrong = json!({"id": "studio", "choice": 1 << 30});
+        assert_eq!(choose(&mut client, 1, wrong)["error"]["code"], -32602);
+        assert!(service.threads.displays.try_recv().is_err());
+
+        let wanted = json!({"id": "studio", "choice": 1});
+        assert_eq!(choose(&mut client, 2, wanted.clone())["result"], true);
+        let displays = service.threads.displays.try_recv().unwrap();
+        displays.looks.try_recv().unwrap();
+        assert!(capture.choices.try_recv().is_err());
+        shows("office", None);
+        displays.looks.recv_timeout(PATIENCE).unwrap();
+        let there = ["office", "studio"].map(displays::tests::listed);
+        displays.lists.send(there.into()).unwrap();
+        client.hears_of("office", "");
+        let chosen = capture.choices.try_recv().unwrap();
+        assert_eq!(chosen.number, Some(1));
+        assert_eq!(chosen.target, video::Target::Wanted("studio".into()));
+
+        shows("studio", Some(1));
+        let state = client.hears_of("studio", "");
+        let studio = json!({
+            "id": "studio", "name": "Monitor studio", "width": 1920, "height": 1080,
+            "shown": true, "wanted": true, "failed": false,
+        });
+        assert_eq!(state["params"]["guestDisplays"][1], studio);
+        capture.output.send(Ok(video::Output::Refused(1))).unwrap();
+        shows("office", Some(1));
+        client.hears_of("office", "studio");
+        assert_eq!(choose(&mut client, 3, wanted)["result"], true);
+        assert!(capture.choices.try_recv().is_err());
+        let default = json!({"id": null, "choice": 2});
+        assert_eq!(choose(&mut client, 4, default)["result"], true);
+        assert_eq!(
+            capture.choices.try_recv().unwrap().target,
+            video::Target::Automatic
+        );
+    });
+}
+
+/// A reply can overtake video. Even then the number comes from the capture.
+#[test]
+fn the_first_picture_and_those_after_it_answer_the_choice() {
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let capture = service.threads.streams.try_recv().unwrap();
+        let choose = |client: &mut Client, choice| {
+            let params = json!({"id": "studio", "choice": choice});
+            assert_eq!(
+                client.call(choice, "guestDisplaySet", &params)["result"],
+                true
+            );
+        };
+        choose(&mut client, 1);
+        let displays = service.threads.displays.try_recv().unwrap();
+        displays
+            .lists
+            .send(vec![displays::tests::listed("studio")])
+            .unwrap();
+        client.hears_of("", "");
+        let slice = [0, 0, 0, 1, 0x65, 0x88];
+        for number in [1, 2] {
+            let began = began(crate::protocol::VideoCodec::H264, "studio", Some(number));
+            choose(&mut client, number + 1);
+            for first in [Some(began), None] {
+                let picture = video::Picture {
+                    data: slice.to_vec(),
+                    keyframe: true,
+                    captured_us: now_us(),
+                    shown_us: None,
+                };
+                capture
+                    .output
+                    .send(Ok(pictures(first, 60, vec![picture])))
+                    .unwrap();
+                client.wait_until(|client| !client.pictures.is_empty());
+                let unit = client.pictures.remove(0);
+                let message = unit.strip_suffix(&slice).unwrap();
+                assert!(message.ends_with(&[0xff, 0xff, 0x80, 0, 0x80, number as u8, 0x80]));
+            }
+            client.hears_of("studio", "");
         }
     });
 }

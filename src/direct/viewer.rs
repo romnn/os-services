@@ -5,6 +5,7 @@
 use super::{
     clipboard::{self, Clipboard},
     copied,
+    displays::{self, Displays, Offered},
     files::{self, Files},
     input::{self, Control, Input},
     load::Load,
@@ -22,7 +23,7 @@ use crate::protocol::{ClipboardCapabilities, VideoCodec};
 use crate::video::message::{self, Reach};
 use jetkvm_desktop_pairing::{service::Offer, Name};
 use mio::{Events, Interest, Poll, Waker};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -95,6 +96,7 @@ const HID_HANDSHAKE: [u8; 2] = [1, 1];
 
 /// Why a viewer goes whose network went.
 const CLOSED: &str = "the service no longer listens here";
+const NO_VIDEO: &str = "the viewer takes no more video";
 
 /// The JSON-RPC errors that a KVM gives too.
 const METHOD_NOT_FOUND: (i32, &str) = (-32601, "Method not found");
@@ -113,6 +115,7 @@ pub struct Threads {
     pub files: mpsc::Sender<files::Session>,
     pub copies: Option<mpsc::SyncSender<copied::Request>>,
     pub seats: mpsc::Sender<Weak<Seat>>,
+    pub displays: Option<mpsc::Sender<displays::Session>>,
     /// None on a system whose sound the service cannot capture.
     pub sounds: Option<Sounds>,
     /// None on a system where the service cannot add a microphone.
@@ -171,15 +174,24 @@ pub struct Viewer<'a> {
     heard: Option<Instant>,
     /// Why no display shows a picture, while none does.
     dark: Option<Dark>,
-    /// The size and the format of the pictures, once the capture is open.
-    size: Option<(usize, usize)>,
-    format: Option<(VideoCodec, Pt)>,
-    /// The refresh rate of the display, or 0 while there is no picture.
-    refresh_hz: u32,
+    /// What the current capture sends, from its first picture onward.
+    picture: Option<PictureFormat>,
+    /// The displays that it can choose from, once it has asked for one.
+    displays: Option<Displays>,
     /// What it can control, once that is known.
     control: Option<Control>,
     /// What the viewer can do with the clipboard, once that is known.
     clipboard: Option<ClipboardCapabilities>,
+}
+
+struct PictureFormat {
+    codec: VideoCodec,
+    payload: Pt,
+    size: (usize, usize),
+    reach: Reach,
+    refresh_hz: u32,
+    display: Option<String>,
+    choice: Option<u32>,
 }
 
 #[expect(
@@ -214,7 +226,7 @@ enum Phase {
 /// there, so it always has every part.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct VideoInputState {
+struct VideoInputState<'a> {
     /// The viewer chooses this connection once it knows the picture size and
     /// the available controls.
     ready: bool,
@@ -236,6 +248,8 @@ struct VideoInputState {
     #[cfg(target_os = "linux")]
     #[serde(skip_serializing_if = "Option::is_none")]
     guest_power: Option<super::power::Controls>,
+    /// Empty for a viewer that has not asked for one.
+    guest_displays: Vec<Offered<'a>>,
 }
 
 #[derive(Serialize)]
@@ -319,9 +333,8 @@ impl<'a> Viewer<'a> {
             outgoing: VecDeque::new(),
             heard: None,
             dark: None,
-            size: None,
-            format: None,
-            refresh_hz: 0,
+            picture: None,
+            displays: None,
             control: None,
             clipboard: None,
         }
@@ -507,6 +520,7 @@ impl<'a> Viewer<'a> {
         self.serve_microphone();
         self.serve_pointer();
         self.serve_load();
+        self.serve_displays();
         Ok(())
     }
 
@@ -836,6 +850,7 @@ impl<'a> Viewer<'a> {
                     Err(_) => Err(NO_LOAD),
                 }
             }
+            ("guestDisplaySet", _) => self.set_display(params),
             ("guestClipboardGet", Phase::Showing { clipboard, .. }) => {
                 clipboard.get(id.clone());
                 return None;
@@ -887,7 +902,7 @@ impl<'a> Viewer<'a> {
         let pointers = self.threads.pointers.as_ref().ok_or(METHOD_NOT_FOUND)?;
         let drawn = params["drawn"].as_bool().ok_or(INVALID_PARAMS)?;
         if drawn != self.pointer.is_some() {
-            let (_, height) = self.size.unwrap_or_default();
+            let height = self.picture.as_ref().map_or(0, |picture| picture.size.1);
             self.pointer = drawn.then(|| Pointer::open(pointers, height)).flatten();
         }
         Ok(Value::Null)
@@ -909,8 +924,36 @@ impl<'a> Viewer<'a> {
         json!({"enabled": enabled})
     }
 
-    fn video_state(&self) -> VideoInputState {
-        let (width, height) = self.size.unwrap_or_default();
+    /// Acknowledges the request. Only the picture itself confirms the switch.
+    fn set_display(&mut self, params: &Value) -> Result<Value, (i32, &'static str)> {
+        let sessions = self.threads.displays.as_ref().ok_or(METHOD_NOT_FOUND)?;
+        let Phase::Showing {
+            video: Some(video), ..
+        } = &self.phase
+        else {
+            return Err(METHOD_NOT_FOUND);
+        };
+        let id = Option::<String>::deserialize(params.get("id").ok_or(INVALID_PARAMS)?)
+            .map_err(|_| INVALID_PARAMS)?;
+        let number = params["choice"]
+            .as_u64()
+            .filter(|&n| n < 1 << 30 && (n != 0 || id.is_none()))
+            .ok_or(INVALID_PARAMS)? as u32;
+        if self.displays.is_none() {
+            self.displays = Displays::open(sessions);
+        }
+        let displays = self.displays.as_mut().ok_or(METHOD_NOT_FOUND)?;
+        if displays.want(number, id) {
+            displays.apply(video);
+            self.report_state();
+        }
+        Ok(json!(true))
+    }
+
+    fn video_state(&self) -> VideoInputState<'_> {
+        let picture = self.picture.as_ref();
+        let (width, height) = picture.map(|picture| picture.size).unwrap_or_default();
+        let shown = picture.and_then(|picture| picture.display.as_deref());
         let shell = match &self.phase {
             Phase::Showing { shells, .. } => shells.are_allowed(),
             _ => false,
@@ -920,10 +963,10 @@ impl<'a> Viewer<'a> {
             GuestClipboard { read, write }
         });
         VideoInputState {
-            ready: self.size.is_some() && self.control.is_some(),
+            ready: picture.is_some() && self.control.is_some(),
             width,
             height,
-            fps: self.refresh_hz,
+            fps: picture.map_or(0, |picture| picture.refresh_hz),
             source: "guest",
             error: self.dark.map(|dark| dark.reason),
             guest_input: if self.takes_input() {
@@ -942,6 +985,10 @@ impl<'a> Viewer<'a> {
                 Phase::Showing { power, .. } => power.as_ref().map(|power| power.controls),
                 _ => None,
             },
+            guest_displays: self
+                .displays
+                .as_ref()
+                .map_or_else(Vec::new, |displays| displays.offered(shown)),
         }
     }
 
@@ -959,6 +1006,21 @@ impl<'a> Viewer<'a> {
     fn tell(&mut self, message: &Value) {
         if let Some(id) = self.calls {
             self.outgoing.push_back(text(id, message));
+        }
+    }
+
+    fn serve_displays(&mut self) {
+        let Phase::Showing {
+            video: Some(video), ..
+        } = &self.phase
+        else {
+            return;
+        };
+        let Some(displays) = &mut self.displays else {
+            return;
+        };
+        if displays.next(video) {
+            self.report_state();
         }
     }
 
@@ -1152,15 +1214,19 @@ impl<'a> Viewer<'a> {
         {
             match video.next()? {
                 None => break,
+                Some(Output::Refused(number)) => {
+                    self.displays.iter_mut().for_each(|list| list.fail(number));
+                    self.report_state();
+                }
                 Some(Output::Dark(dark)) => {
+                    self.displays.iter().for_each(Displays::look);
                     input.show_nothing();
                     #[cfg(target_os = "macos")]
                     if !dark.takes_input {
                         input.release_all();
                     }
                     self.dark = Some(dark);
-                    self.size = None;
-                    self.refresh_hz = 0;
+                    self.picture = None;
                     self.report_state();
                 }
                 Some(Output::Pictures {
@@ -1168,25 +1234,31 @@ impl<'a> Viewer<'a> {
                     refresh_hz,
                     pictures,
                 }) => {
-                    let codec = began.map(|shown| {
+                    if let Some(shown) = began {
+                        self.displays.iter().for_each(Displays::look);
                         input.show(shown.source);
+                        self.picture = Some(PictureFormat {
+                            reach: input.reach(),
+                            codec: shown.codec,
+                            payload: self.video_payload(shown.codec).ok_or(NO_VIDEO)?,
+                            size: (shown.width, shown.height),
+                            refresh_hz,
+                            display: shown.display,
+                            choice: shown.choice,
+                        });
                         self.dark = None;
-                        self.size = Some((shown.width, shown.height));
                         if let Some(pointer) = &self.pointer {
                             pointer.set_height(shown.height);
                         }
-                        shown.codec
-                    });
-                    let reach = input.reach();
-                    if let Some(codec) = codec {
-                        self.format = self.video_payload(codec).map(|payload| (codec, payload));
-                    }
-                    if codec.is_some() || self.refresh_hz != refresh_hz {
-                        self.refresh_hz = refresh_hz;
                         self.report_state();
+                    } else if let Some(format) = &mut self.picture {
+                        if format.refresh_hz != refresh_hz {
+                            format.refresh_hz = refresh_hz;
+                            self.report_state();
+                        }
                     }
                     for picture in pictures {
-                        self.send_picture(picture, reach)?;
+                        self.send_picture(picture)?;
                     }
                 }
             }
@@ -1195,15 +1267,13 @@ impl<'a> Viewer<'a> {
         Ok(())
     }
 
-    fn send_picture(&mut self, picture: Picture, reach: Reach) -> Result<(), Box<dyn Error>> {
+    fn send_picture(&mut self, picture: Picture) -> Result<(), Box<dyn Error>> {
         let time = MediaTime::from_micros(picture.captured_us);
         let writer = self.track.and_then(|track| self.rtc.writer(track));
-        let (writer, (codec, payload)) = writer
-            .zip(self.format)
-            .ok_or("the viewer takes no more video")?;
+        let (writer, format) = writer.zip(self.picture.as_ref()).ok_or(NO_VIDEO)?;
         let Picture { data, shown_us, .. } = picture;
-        let marked = message::mark(codec, &data, reach, shown_us);
-        writer.write(payload, Instant::now(), time, marked.unwrap_or(data))?;
+        let marked = message::mark(format.codec, &data, format.reach, shown_us, format.choice);
+        writer.write(format.payload, Instant::now(), time, marked.unwrap_or(data))?;
         self.drain()?;
         Ok(())
     }

@@ -153,6 +153,9 @@ pub struct EncoderRequest {
     pub height: usize,
     /// The frame rate without a limit of the KVM: `Display::shown_fps`.
     pub native_fps: u64,
+    /// `Display::reach`. The KMS pipeline finds it out itself.
+    #[cfg(not(target_os = "linux"))]
+    pub reach: message::Reach,
     pub config: VideoConfig,
 }
 

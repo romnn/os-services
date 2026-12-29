@@ -1,7 +1,7 @@
 //! Windows displays: the DXGI outputs attached to the desktop, named by their
 //! GDI device name (`\\.\DISPLAYn`). Without DXGI, GDI lists them.
 
-use super::select;
+use super::{select, BUILT_IN};
 use std::{io, mem, ptr};
 use winapi::{
     shared::{
@@ -13,7 +13,10 @@ use winapi::{
     um::{
         unknwnbase::IUnknown,
         wingdi::{
-            DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER,
+            DEVMODEW, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+            DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
+            DISPLAY_DEVICE_MIRRORING_DRIVER,
         },
         winuser::{EnumDisplayDevicesW, EnumDisplaySettingsExW, ENUM_CURRENT_SETTINGS},
     },
@@ -78,18 +81,40 @@ pub struct Display {
     width: usize,
     height: usize,
     online: bool,
+    refresh: select::windows::Refresh,
+    monitor: Option<DISPLAYCONFIG_TARGET_DEVICE_NAME>,
     /// None when GDI listed the display.
     pub dxgi: Option<Output>,
 }
 
 impl Display {
-    /// The displays in GDI's order. DXGI provides the duplication of each;
-    /// when DXGI lists other displays than GDI, its list wins.
+    /// One snapshot of the active paths gives every display its monitor
+    /// and refresh rate, even when Windows is moving displays around.
     pub fn all() -> io::Result<Vec<Self>> {
+        let mut displays = Self::outputs();
+        for path in select::windows::active_paths() {
+            let Some(name) = select::windows::source_name(&path) else {
+                continue;
+            };
+            let Some(display) = displays.iter_mut().find(|display| display.name == name) else {
+                continue;
+            };
+            // A clone has the first monitor's identity and the fastest refresh rate.
+            if display.monitor.is_none() {
+                display.monitor = select::windows::monitor(&path);
+            }
+            display.refresh.include(&path);
+        }
+        Ok(displays)
+    }
+
+    /// DXGI needs only the outputs, in GDI's order when both agree on the
+    /// number of displays. Otherwise DXGI's list wins.
+    fn outputs() -> Vec<Self> {
         let gdi = gdi_displays();
         let mut dxgi = dxgi_displays().unwrap_or_default();
         if dxgi.is_empty() {
-            return Ok(gdi);
+            return gdi;
         }
         let position = |display: &Display| {
             gdi.iter()
@@ -99,7 +124,7 @@ impl Display {
         if dxgi.len() == gdi.len() {
             dxgi.sort_by_key(position);
         }
-        Ok(dxgi)
+        dxgi
     }
 
     pub fn name(&self) -> String {
@@ -115,14 +140,12 @@ impl Display {
     }
 
     pub fn refresh_hz(&self) -> u32 {
-        select::windows::refresh_hz(&self.name)
+        self.refresh.fastest
     }
 
-    /// The encoder's frame rate and the fixed refresh rate to show the viewer,
-    /// or zero for the latter when the display has none.
-    pub fn capture_rates(&self, most: u64) -> (u64, u32) {
-        let (fastest, fixed) = select::windows::refresh_rates(&self.name);
-        (super::shown_fps(most, fastest), fixed)
+    /// The refresh rate to show the viewer, or zero when it varies.
+    pub fn fixed_refresh_hz(&self) -> u32 {
+        self.refresh.fixed()
     }
 
     pub fn origin(&self) -> (i32, i32) {
@@ -137,6 +160,28 @@ impl Display {
 
     pub fn is_primary(&self) -> bool {
         self.origin == (0, 0)
+    }
+
+    /// Windows can give a GDI name to another monitor after an unplug.
+    /// Only the path of the device can be saved for another connection.
+    pub fn monitor_id(&self) -> Option<String> {
+        let id = wide_string(&self.monitor.as_ref()?.monitorDevicePath);
+        (!id.is_empty()).then_some(id)
+    }
+
+    pub fn title(&self) -> String {
+        let title = self
+            .monitor
+            .as_ref()
+            .map(|monitor| match monitor.outputTechnology {
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+                | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED => BUILT_IN.into(),
+                _ => wide_string(&monitor.monitorFriendlyDeviceName),
+            });
+        title
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.name.trim_start_matches(r"\\.\").into())
     }
 }
 
@@ -175,6 +220,8 @@ fn dxgi_displays() -> io::Result<Vec<Display>> {
                 width: (bounds.right - bounds.left) as usize,
                 height: (bounds.bottom - bounds.top) as usize,
                 online: desc.AttachedToDesktop != FALSE,
+                refresh: Default::default(),
+                monitor: None,
                 dxgi: Some(Output {
                     adapter: adapter.clone(),
                     output,
@@ -218,6 +265,8 @@ fn gdi_displays() -> Vec<Display> {
             width: mode.dmPelsWidth as usize,
             height: mode.dmPelsHeight as usize,
             online: true,
+            refresh: Default::default(),
+            monitor: None,
             dxgi: None,
         });
     }

@@ -4,6 +4,7 @@
 
 use super::{
     display::{self, describe, Display, DisplaySelector},
+    message::Reach,
     Captured, Configured, EncoderRequest, Source, FPS,
 };
 use crate::protocol::{ControlRecord, VideoConfig, VideoSchedule};
@@ -51,7 +52,7 @@ pub fn stream_video(
     let shown = Shown::by(&display);
     let (width, height) = capture_size(shown.size);
     log_startup(startup, "display_ready");
-    let request = request(selector, (width, height), shown.fps, config);
+    let request = request(selector, (width, height), shown, config);
     let configured = worker.configure(request, link)?;
     log_startup(startup, "encoder_ready");
     let source = Source::open(display, &configured)?;
@@ -82,14 +83,16 @@ pub fn stream_video(
 fn request(
     selector: &DisplaySelector,
     (width, height): (usize, usize),
-    native_fps: u64,
+    shown: Shown,
     config: VideoConfig,
 ) -> EncoderRequest {
     EncoderRequest {
         display: selector.selected_name().to_owned(),
         width,
         height,
-        native_fps,
+        native_fps: shown.fps,
+        #[cfg(not(target_os = "linux"))]
+        reach: shown.reach,
         config,
     }
 }
@@ -102,6 +105,7 @@ struct Shown {
     size: (usize, usize),
     /// The frame rate of the stream without a limit.
     fps: u64,
+    reach: Reach,
 }
 
 impl Shown {
@@ -109,6 +113,7 @@ impl Shown {
         Self {
             size: (display.width(), display.height()),
             fps: display.shown_fps(FPS),
+            reach: display.reach(),
         }
     }
 }
@@ -254,7 +259,7 @@ impl VideoStream<'_, '_> {
     /// the layout it reports.
     fn configure_encoder(&mut self) -> Result<Configured, Box<dyn Error>> {
         let size = (self.width, self.height);
-        let request = request(self.selector, size, self.shown.fps, self.config);
+        let request = request(self.selector, size, self.shown, self.config);
         self.worker.configure(request, self.link)
     }
 

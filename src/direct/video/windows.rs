@@ -78,26 +78,26 @@ impl Source {
     }
 }
 
-/// Opens the capture of the display to show, and its encoder. Windows can give the
-/// name of the last one to another, so that says nothing here.
+/// Opens the capture of the display to show, and its encoder.
 pub fn open(
     codec: VideoCodec,
     order: Order,
-    _last: Option<&str>,
+    target: &super::Target,
 ) -> Result<(Display, impl Capture), Failure> {
     if let Some(dark) = screen::hides_the_desktop() {
         return Err(Failure::Dark(dark));
     }
     let awake = Awake::new();
-    let display = display()?;
+    let displays = Display::all().map_err(failed)?;
+    let display = super::choose(displays, target, Failure::Dark(NONE))?;
     let size = capture_size((display.width(), display.height()));
-    let (fps, refresh_hz) = display.capture_rates(FPS as u64);
+    let fps = display.shown_fps(FPS as u64);
     let encoder = Encoder::open(codec, size, fps, order.kbps)?;
     let desktop = Desktop::open(&display, encoder.layout())
         .map_err(|err| unreadable(err, &display.target()))?;
     let screen = Screen {
         desktop,
-        refresh_hz,
+        refresh_hz: display.fixed_refresh_hz(),
         cursor: CursorCompositor::new().map_err(failed)?,
         draws_pointer: order.pointer,
         redraw: false,
@@ -106,12 +106,6 @@ pub fn open(
         _awake: awake,
     };
     Ok((display, screen))
-}
-
-/// The display to show now.
-fn display() -> Result<Display, Failure> {
-    let displays = Display::all().map_err(failed)?;
-    super::choose(displays, None).ok_or(Failure::Dark(NONE))
 }
 
 /// The size of the display with this name, if it is still at this place of the
@@ -263,11 +257,12 @@ impl Screen {
             return Err(changed());
         }
         if self.desktop.dxgi_due(Instant::now()) {
-            let display = display()?;
-            if !self.desktop.try_dxgi(&display) {
-                return Err(changed());
-            }
-            (_, self.refresh_hz) = display.capture_rates(FPS as u64);
+            let display = Display::all()
+                .map_err(failed)?
+                .into_iter()
+                .find(|display| self.desktop.try_dxgi(display))
+                .ok_or_else(changed)?;
+            self.refresh_hz = display.fixed_refresh_hz();
         }
         Ok(())
     }

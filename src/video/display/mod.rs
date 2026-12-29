@@ -23,6 +23,7 @@ pub use select::DisplaySelector;
 #[cfg(windows)]
 pub use windows::{Com, Display, Output};
 
+use super::message::Reach;
 use std::io;
 
 /// How the monitor name starts in each EDID that a JetKVM presents, for
@@ -37,17 +38,35 @@ pub fn is_jetkvm_monitor_name(name: &str) -> bool {
         .is_some_and(|start| start.eq_ignore_ascii_case(JETKVM_MONITOR_NAME))
 }
 
-/// The monitor name in an EDID: the text of the display descriptor with
-/// tag 0xFC in the base block, up to its line feed.
+/// The monitor name in an EDID.
 #[cfg(any(target_os = "linux", test))]
 pub fn edid_monitor_name(edid: &[u8]) -> Option<String> {
+    edid_text(edid, 0xfc)
+}
+
+/// The maker, model and serial number follow the monitor between connectors.
+/// Some monitors share the numeric serial but have distinct text serials.
+#[cfg(any(target_os = "linux", test))]
+fn edid_monitor(edid: &[u8]) -> Option<String> {
+    let numbers = edid.get(8..16)?.iter().map(|byte| format!("{byte:02x}"));
+    let serial = edid_text(edid, 0xff).unwrap_or_default();
+    Some(format!("{}-{serial}", numbers.collect::<String>()))
+}
+
+/// The text of the display descriptor with this tag in the base block, up to its line
+/// feed.
+#[cfg(any(target_os = "linux", test))]
+fn edid_text(edid: &[u8], tag: u8) -> Option<String> {
     let descriptor = edid
         .get(54..126)?
         .chunks_exact(18)
-        .find(|descriptor| descriptor[..4] == [0, 0, 0, 0xfc])?;
+        .find(|descriptor| descriptor[..4] == [0, 0, 0, tag])?;
     let text = descriptor[5..].split(|&byte| byte == b'\n').next()?;
     Some(String::from_utf8_lossy(text).trim_end().to_string())
 }
+
+/// The panel of a laptop often has no monitor name in its EDID.
+const BUILT_IN: &str = "Built-in display";
 
 impl Display {
     /// The frame rate of a stream of this display that may have up to `most`
@@ -55,6 +74,18 @@ impl Display {
     /// a part of its bitrate, because it shares that out over them.
     pub fn shown_fps(&self, most: u64) -> u64 {
         shown_fps(most, self.refresh_hz())
+    }
+
+    /// The positions of the KVM's mouse that reach this display. Windows and macOS
+    /// spread an absolute mouse over the main display alone, whose corner is where
+    /// their desktop begins, as is that of its mirrors. On Linux, the capture finds
+    /// them out itself (`video::pointer`).
+    pub fn reach(&self) -> Reach {
+        if cfg!(target_os = "linux") || self.origin() == (0, 0) {
+            Reach::ALL
+        } else {
+            Reach::NONE
+        }
     }
 }
 
@@ -65,6 +96,19 @@ fn shown_fps(most: u64, refresh_hz: u32) -> u64 {
         0 => most,
         refresh_hz => most.min(refresh_hz.into()),
     }
+}
+
+/// Prefer an exact ID. A monitor at a different connector counts only if
+/// no other connected monitor has the same EDID identity.
+pub fn find<'a>(ids: impl Iterator<Item = &'a str> + Clone, wanted: &str) -> Option<&'a str> {
+    let monitor = |id: &'a str| id.rsplit_once('@').map(|(monitor, _)| monitor);
+    ids.clone().find(|id| *id == wanted).or_else(|| {
+        let (known, _) = wanted
+            .rsplit_once('@')
+            .filter(|(known, _)| !known.is_empty())?;
+        let mut same = ids.filter(|id| monitor(id) == Some(known));
+        same.next().filter(|_| same.next().is_none())
+    })
 }
 
 /// The online display with this name.
@@ -140,7 +184,43 @@ mod tests {
     }
 
     #[test]
+    fn a_monitor_has_the_same_identity_at_every_connector() {
+        let dell = edid_monitor(&bytes(DELL)).unwrap();
+        assert_eq!(dell, "10ac132045393639-3S5GQ23");
+        assert_ne!(edid_monitor(&bytes(JETKVM_GUEST)), Some(dell));
+    }
+
+    #[test]
+    fn a_display_is_found_again_by_its_monitor() {
+        let found = |ids: &[&str], wanted| {
+            let found = find(ids.iter().copied(), wanted);
+            found.map(ToOwned::to_owned)
+        };
+        let twins = ["dell@DP-1", "dell@DP-2", "@Virtual-1"];
+        for (ids, wanted, expected) in [
+            (&twins[..], "dell@DP-2", Some("dell@DP-2")),
+            // It is at another connector.
+            (&twins[1..], "dell@DP-1", Some("dell@DP-2")),
+            // Either of them could be it.
+            (&twins, "dell@DP-3", None),
+            (&twins, "lg@DP-1", None),
+            // Nothing tells a display without a monitor from another.
+            (&twins, "@Virtual-2", None),
+            // Windows and macOS have IDs of their own.
+            (&["8F2C", "8F2D"], "8F2D", Some("8F2D")),
+            (&["8F2C"], "8F2D", None),
+        ] {
+            assert_eq!(
+                found(ids, wanted).as_deref(),
+                expected,
+                "{wanted} in {ids:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_connector_without_an_edid_has_no_monitor_name() {
         assert_eq!(edid_monitor_name(&[]), None);
+        assert_eq!(edid_monitor(&[]), None);
     }
 }
