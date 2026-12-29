@@ -336,7 +336,7 @@ pub mod tests {
         self, AuthParams, AuthReply, CommandReply, CorkStreamParams, LatencyParams,
     };
     use socket2::{Domain, Socket, Type};
-    use std::{io::BufReader, os::unix::net::UnixStream};
+    use std::{io::BufReader, net::Shutdown, os::unix::net::UnixStream};
 
     const VERSION: u16 = protocol::MAX_VERSION;
 
@@ -439,6 +439,12 @@ pub mod tests {
             assert_eq!(protocol::read_ack_message(&mut self.socket).unwrap(), 1);
         }
 
+        /// Ends the connection. A child that another test starts right now has a copy of
+        /// the socket for a moment, so dropping it would not always end it.
+        pub fn leave(self) {
+            self.socket.get_ref().shutdown(Shutdown::Both).unwrap();
+        }
+
         /// How many bytes it is asked for.
         fn wanted(&mut self) -> u32 {
             let (_, wanted) = protocol::read_command_message(&mut self.socket, VERSION).unwrap();
@@ -479,7 +485,7 @@ pub mod tests {
     fn ends_with_the_sound_server() {
         let (mut output, player) = play();
         output.swallow().unwrap();
-        drop(player);
+        player.leave();
         assert!(output.swallow().is_err());
     }
 }
