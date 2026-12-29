@@ -30,7 +30,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -62,8 +62,16 @@ use winapi::{
         },
         winuser::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-            WM_CLOSE, WM_ENDSESSION, WNDCLASSW,
+            WM_CLOSE, WM_ENDSESSION, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_CONNECT,
+            WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOGOFF,
+            WTS_SESSION_LOGON,
         },
+    },
+};
+use windows::Win32::{
+    Foundation::HWND as Window,
+    System::RemoteDesktop::{
+        WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_ALL_SESSIONS,
     },
 };
 
@@ -276,11 +284,14 @@ pub fn watch_stop_requests(service: Service, shutdown: &Arc<AtomicBool>) {
         Ok(event) => watch_stop_event(event, shutdown.clone()),
         Err(error) => eprintln!("ipkvm-os-services: --stop cannot reach this service: {error}"),
     }
-    if let Err(error) = stop_window(shutdown.clone()) {
-        eprintln!(
+    match stop_window(shutdown.clone()) {
+        Ok(window) => {
+            let _ = STOP_WINDOW.set(window);
+        }
+        Err(error) => eprintln!(
             "ipkvm-os-services: Task Scheduler and a sign-out end this service without \
              closing its session: {error}"
-        );
+        ),
     }
 }
 
@@ -451,6 +462,40 @@ fn wait_until_gone(name: &[u16], timeout: Duration) -> io::Result<bool> {
     Ok(true)
 }
 
+static STOP_WINDOW: OnceLock<usize> = OnceLock::new();
+static SESSIONS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// The sound thread watches all sessions through the service's stop window.
+pub struct SessionChanges(Window);
+
+impl SessionChanges {
+    /// Start watching before asking who is signed in. That first answer covers
+    /// any changes left over from the previous capture.
+    pub fn watch() -> io::Result<Self> {
+        let handle = STOP_WINDOW
+            .get()
+            .ok_or_else(|| io::Error::other("no stop window"))?;
+        let window = Window(*handle as _);
+        SESSIONS_CHANGED.store(false, Ordering::Relaxed);
+        // SAFETY: the stop window lives until this process exits.
+        unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_ALL_SESSIONS)? };
+        Ok(Self(window))
+    }
+
+    pub fn changed(&self) -> bool {
+        SESSIONS_CHANGED.swap(false, Ordering::Relaxed)
+    }
+}
+
+impl Drop for SessionChanges {
+    fn drop(&mut self) {
+        // SAFETY: the window outlives this registration.
+        unsafe {
+            let _ = WTSUnRegisterSessionNotification(self.0);
+        }
+    }
+}
+
 thread_local! {
     /// The flag that the window of this thread sets.
     static WINDOW_SHUTDOWN: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
@@ -528,6 +573,20 @@ unsafe extern "system" fn window_procedure(
         });
     };
     match message {
+        WM_WTSSESSION_CHANGE => {
+            if matches!(
+                wparam,
+                WTS_CONSOLE_CONNECT
+                    | WTS_CONSOLE_DISCONNECT
+                    | WTS_REMOTE_CONNECT
+                    | WTS_REMOTE_DISCONNECT
+                    | WTS_SESSION_LOGON
+                    | WTS_SESSION_LOGOFF
+            ) {
+                SESSIONS_CHANGED.store(true, Ordering::Relaxed);
+            }
+            0
+        }
         // The window stays: the process exits when the session has closed.
         WM_CLOSE => {
             stop();
