@@ -48,6 +48,7 @@ use x11rb::{
         Event,
     },
     rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
 };
 
 /// How the name of a RandR provider starts when it is NVIDIA's proprietary
@@ -272,12 +273,20 @@ fn watch(connection: &RustConnection, root: u32) -> Result<damage::Damage, Box<d
     Ok(id)
 }
 
-/// Has the server tell of each move of the pointer, whichever window it is over.
-fn watch_pointer(connection: &RustConnection, root: u32) -> Result<(), Box<dyn Error>> {
-    connection.xinput_xi_query_version(2, 2)?.reply()?;
+/// Has the server tell of each move of the pointer, or stops those events.
+fn watch_pointer(
+    connection: &RustConnection,
+    root: u32,
+    watch: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mask = if watch {
+        vec![XIEventMask::RAW_MOTION]
+    } else {
+        Vec::new()
+    };
     let moves = xinput::EventMask {
         deviceid: Device::ALL_MASTER.into(),
-        mask: vec![XIEventMask::RAW_MOTION],
+        mask,
     };
     connection
         .xinput_xi_select_events(root, &[moves])?
@@ -384,6 +393,13 @@ pub struct Screen {
     /// The output shows something else, somewhere else or nothing, or the X
     /// server gave the screen away.
     ended: bool,
+    /// Whether this capture draws the pointer into its pictures.
+    draws_pointer: bool,
+    /// Whether a pointer move counts as a screen change while `draws_pointer`.
+    follows_pointer: bool,
+    /// The pointer setting changed since the last copy, so even a still desktop
+    /// needs a fresh picture.
+    redraw: bool,
     /// None until it is read, and when the server shows another one.
     cursor: Option<CursorImage>,
     /// Where the pointer was at the last copy, on the X screen.
@@ -423,17 +439,68 @@ impl Screen {
             damage,
             changed: false,
             ended: false,
+            draws_pointer: true,
+            follows_pointer: false,
+            redraw: false,
             cursor: None,
             pointer: (0, 0),
         }))
     }
 
     /// From now on, a move of the pointer counts as a change of the screen too,
-    /// for pictures that have the pointer in them.
-    pub fn follow_pointer(&self) {
-        if let Err(error) = watch_pointer(&self.connection, self.root.root) {
+    /// while the capture draws the pointer.
+    pub fn follow_pointer(&mut self) {
+        let ready = self
+            .connection
+            .xinput_xi_query_version(2, 2)
+            .map_err(Box::<dyn Error>::from)
+            .and_then(|cookie| Ok(cookie.reply()?));
+        if let Err(error) = ready {
             eprintln!("the X server does not tell of the pointer's moves: {error}");
+            return;
         }
+        self.follows_pointer = true;
+        if self.draws_pointer {
+            if let Err(error) = watch_pointer(&self.connection, self.root.root, true) {
+                eprintln!("the X server does not tell of the pointer's moves: {error}");
+            }
+        }
+    }
+
+    pub fn draws_pointer(&self) -> bool {
+        self.draws_pointer
+    }
+
+    /// Includes or omits the pointer in later copies, and marks a redraw so a
+    /// still desktop sends a picture with the new setting right away.
+    pub fn set_draws_pointer(&mut self, drawn: bool) {
+        if drawn == self.draws_pointer {
+            return;
+        }
+        self.draws_pointer = drawn;
+        self.redraw = true;
+        self.cursor = None;
+        let mask = if drawn {
+            CursorNotifyMask::DISPLAY_CURSOR
+        } else {
+            CursorNotifyMask::default()
+        };
+        let selected = self
+            .connection
+            .xfixes_select_cursor_input(self.root.root, mask)
+            .and_then(|_| self.connection.flush());
+        if let Err(error) = selected {
+            eprintln!("could not change XFixes cursor events: {error}");
+        }
+        if self.follows_pointer {
+            if let Err(error) = watch_pointer(&self.connection, self.root.root, drawn) {
+                eprintln!("the X server does not tell of the pointer's moves: {error}");
+            }
+        }
+    }
+
+    pub fn clear_redraw(&mut self) {
+        self.redraw = false;
     }
 
     pub fn shown(&self) -> &Shown {
@@ -474,7 +541,7 @@ impl Screen {
         loop {
             self.take_events()?;
             let left = deadline.saturating_duration_since(Instant::now());
-            if self.changed || self.ended || left.is_zero() {
+            if self.changed || self.redraw || self.ended || left.is_zero() {
                 break;
             }
             let timeout = libc::timespec {
@@ -499,17 +566,23 @@ impl Screen {
             connection.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?;
             connection.flush()?;
         }
-        Ok(changed || self.ended)
+        Ok(changed || self.redraw || self.ended)
     }
 
     /// Waits for the copy that was requested last, and notes the pointer and the
-    /// cursor for it. False when the output no longer shows its area: the copy is
-    /// then no picture of it, and this capture never has one again.
-    fn finish_copy(&mut self) -> Result<bool, Box<dyn Error>> {
-        // Every change of the output and every error up to the copy arrive
-        // before the answer.
-        let pointer = self.connection.query_pointer(self.root.root)?.reply()?;
-        self.pointer = (pointer.root_x.into(), pointer.root_y.into());
+    /// cursor when `need_cursor` is true. With `sync` true, performs a round trip
+    /// so every change of the output and every error up to the copy arrive first.
+    /// False when the output no longer shows its area: the copy is then no
+    /// picture of it, and this capture never has one again.
+    fn finish_copy(&mut self, sync: bool, need_cursor: bool) -> Result<bool, Box<dyn Error>> {
+        if need_cursor {
+            // Every change of the output and every error up to the copy arrive
+            // before the answer.
+            let pointer = self.connection.query_pointer(self.root.root)?.reply()?;
+            self.pointer = (pointer.root_x.into(), pointer.root_y.into());
+        } else if sync {
+            self.connection.sync()?;
+        }
         self.take_events()?;
         if self.reach.is_none() && !self.ended {
             self.look_again()?;
@@ -517,7 +590,7 @@ impl Screen {
         if self.ended {
             return Ok(false);
         }
-        if self.cursor.is_none() {
+        if need_cursor && (self.cursor.is_none() || !self.draws_pointer) {
             let connection = &self.connection;
             let image = connection.xfixes_get_cursor_image()?.reply()?;
             self.cursor = Some(CursorImage {
@@ -608,9 +681,10 @@ impl Screen {
                 }
                 Event::XfixesCursorNotify(_) => {
                     self.cursor = None;
-                    self.changed = true;
+                    self.changed |= self.draws_pointer;
                 }
-                Event::DamageNotify(_) | Event::XinputRawMotion(_) => self.changed = true,
+                Event::XinputRawMotion(_) => self.changed |= self.draws_pointer,
+                Event::DamageNotify(_) => self.changed = true,
                 _ => {}
             }
         }

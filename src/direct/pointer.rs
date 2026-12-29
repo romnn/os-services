@@ -3,10 +3,10 @@
 //! as they are. A thread of its own looks, as a look can take longer than a picture
 //! may.
 
-#[cfg(target_os = "linux")]
-mod absent;
 #[cfg(any(windows, test))]
 mod inverting;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(not(target_os = "linux"))]
@@ -20,7 +20,7 @@ use macos as platform;
 use windows as platform;
 
 #[cfg(target_os = "linux")]
-use absent as watch;
+use linux as watch;
 #[cfg(not(target_os = "linux"))]
 use polled as watch;
 
@@ -45,12 +45,22 @@ pub struct Pointer {
     looks: mpsc::Receiver<Value>,
     /// The newest one, until the network has room for it.
     waiting: Option<Value>,
+    /// Closing this end wakes an event-driven watcher as soon as the viewer stops
+    /// drawing the pointer.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        dead_code,
+        reason = "the peer receives POLLHUP when this socket drops with the pointer"
+    )]
+    stop: Option<std::os::unix::net::UnixStream>,
 }
 
 /// The thread's end.
 pub struct Session {
     height: Weak<AtomicUsize>,
     looks: mpsc::Sender<Value>,
+    #[cfg(target_os = "linux")]
+    stop: Option<std::os::unix::net::UnixStream>,
 }
 
 /// How the pointer looks.
@@ -86,14 +96,20 @@ impl Pointer {
     fn new(height: usize) -> (Self, Session) {
         let (sender, looks) = mpsc::channel();
         let height = Arc::new(AtomicUsize::new(height));
+        #[cfg(target_os = "linux")]
+        let (stop_tx, stop_rx) = std::os::unix::net::UnixStream::pair().ok().unzip();
         let session = Session {
             height: Arc::downgrade(&height),
             looks: sender,
+            #[cfg(target_os = "linux")]
+            stop: stop_rx,
         };
         let pointer = Self {
             height,
             looks,
             waiting: None,
+            #[cfg(target_os = "linux")]
+            stop: stop_tx,
         };
         (pointer, session)
     }
@@ -116,6 +132,13 @@ impl Session {
     /// The current frame height, or None once the viewer has left.
     pub fn height(&self) -> Option<usize> {
         Some(self.height.upgrade()?.load(Ordering::Relaxed))
+    }
+
+    /// Readable end whose peer closes when the viewer stops drawing the pointer.
+    #[cfg(target_os = "linux")]
+    pub(super) fn stop_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        self.stop.as_ref().map(AsFd::as_fd)
     }
 
     /// Has the viewer told of this look. The image is compressed here already, on the

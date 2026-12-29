@@ -41,10 +41,6 @@ pub mod pairing;
 pub mod permissions;
 #[cfg(target_os = "linux")]
 pub(crate) mod pipewire;
-#[cfg_attr(
-    not(any(target_os = "macos", windows, test)),
-    expect(dead_code, reason = "no thread looks at the pointer here")
-)]
 mod pointer;
 mod power;
 #[cfg(target_os = "linux")]

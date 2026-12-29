@@ -181,46 +181,50 @@ pub fn open(
         }
     }
     let fps = display.shown_fps(FPS as u64) as i32;
-    match display.target().open(codec, fps, order.kbps, GOP_FRAMES) {
-        Ok(capture) => {
-            let watch = capture.watch_display();
-            let plane = watch.plane.as_ref().map(Arc::downgrade).unwrap_or_default();
-            let (name, target) = (display.name(), display.target().clone());
-            let (bounds, place) = match capture.area() {
-                Some(area) => (Some(Bounds::on_the_x_screen(area)), None),
-                None if stage.has_desktop() => {
-                    let mut place = Place::follow(&name, plane.clone());
-                    let bounds = place.as_mut().and_then(Place::wait);
-                    (bounds, place)
-                }
-                None => {
-                    let only = alone && sign_in.as_ref().is_some_and(|layout| layout.alone(&name));
-                    (only.then(|| Bounds::whole_display(&display)), None)
-                }
-            };
-            let source = Source {
-                name,
-                target,
-                bounds,
-                plane,
-                sign_in: sign_in.as_ref().map(Arc::downgrade).unwrap_or_default(),
-            };
-            let screen = Screen {
-                place,
-                source,
-                watch,
-                capture,
-                fps,
-                stage,
-                sign_in,
-            };
-            Ok((display, screen))
+    let mut capture = display
+        .target()
+        .open(codec, fps, order.kbps, GOP_FRAMES)
+        .map_err(open_failure)?;
+    capture.draw_pointer(order.pointer);
+    let watch = capture.watch_display();
+    let plane = watch.plane.as_ref().map(Arc::downgrade).unwrap_or_default();
+    let (name, target) = (display.name(), display.target().clone());
+    let (bounds, place) = match capture.area() {
+        Some(area) => (Some(Bounds::on_the_x_screen(area)), None),
+        None if stage.has_desktop() => {
+            let mut place = Place::follow(&name, plane.clone());
+            let bounds = place.as_mut().and_then(Place::wait);
+            (bounds, place)
         }
-        Err(KmsFailure::NoScanout) => Err(Failure::Dark(ASLEEP)),
-        Err(failure @ KmsFailure::EncoderUnavailable) => {
-            Err(Failure::NoEncoder(failure.to_string()))
+        None => {
+            let only = alone && sign_in.as_ref().is_some_and(|layout| layout.alone(&name));
+            (only.then(|| Bounds::whole_display(&display)), None)
         }
-        Err(failure) => Err(Failure::Fatal(failure.to_string())),
+    };
+    let source = Source {
+        name,
+        target,
+        bounds,
+        plane,
+        sign_in: sign_in.as_ref().map(Arc::downgrade).unwrap_or_default(),
+    };
+    let screen = Screen {
+        place,
+        source,
+        watch,
+        capture,
+        fps,
+        stage,
+        sign_in,
+    };
+    Ok((display, screen))
+}
+
+fn open_failure(failure: KmsFailure) -> Failure {
+    match failure {
+        KmsFailure::NoScanout => Failure::Dark(ASLEEP),
+        KmsFailure::EncoderUnavailable => Failure::NoEncoder(failure.to_string()),
+        _ => Failure::Fatal(failure.to_string()),
     }
 }
 
@@ -249,13 +253,17 @@ impl Capture for Screen {
         self.capture.set_rate(self.fps, kbps)
     }
 
+    fn draw_pointer(&mut self, drawn: bool) {
+        self.capture.draw_pointer(drawn);
+    }
+
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
         let pull = self.capture.next(keyframe, PULL_WAIT, &mut |unit| {
             pictures.push(Picture {
                 data: unit.data.to_vec(),
                 keyframe: unit.keyframe,
                 captured_us: unit.captured_us,
-                pointer: true,
+                pointer: unit.pointer,
                 shown_us: Some(unit.captured_us),
             });
         });

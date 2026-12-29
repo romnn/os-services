@@ -140,7 +140,7 @@ impl Copies {
         let area = screen.shown().area;
         let copied = match &mut self.target {
             Target::Memory(memory) => {
-                let copied = memory.copy(screen).unwrap();
+                let copied = memory.copy(screen, false).unwrap();
                 if copied {
                     let size = memory.size();
                     check(memory.pixels(), size, area, canvas);

@@ -284,6 +284,7 @@ impl KmsPipeline {
                 keyframe,
                 captured_us,
                 reach,
+                pointer,
             } = unit;
             let reach = reach.or_else(|| place.as_mut()?.reach());
             let marked = message::mark(
@@ -292,7 +293,7 @@ impl KmsPipeline {
                 reach.unwrap_or(Reach::ALL),
                 Some(captured_us),
                 None,
-                true,
+                pointer,
             );
             let data = marked.as_deref().unwrap_or(data);
             let parameter_sets = unit_has_parameter_sets(codec, data);
