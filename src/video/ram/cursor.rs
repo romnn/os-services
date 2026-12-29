@@ -13,16 +13,13 @@ use std::{
     ptr, slice,
 };
 use winapi::{
-    shared::windef::{HBITMAP, HCURSOR, HDC, HGDIOBJ, POINT},
+    shared::windef::{HBITMAP, HCURSOR, HDC, HGDIOBJ},
     um::{
         wingdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetObjectW,
             SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         },
-        winuser::{
-            DrawIconEx, GetCursorInfo, GetIconInfo, GetMonitorInfoW, MonitorFromPoint, CURSORINFO,
-            CURSOR_SHOWING, ICONINFO, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-        },
+        winuser::{DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, ICONINFO},
     },
 };
 
@@ -76,7 +73,7 @@ pub(crate) struct Surface {
 }
 
 impl Surface {
-    pub(crate) fn new() -> io::Result<Self> {
+    pub(super) fn new() -> io::Result<Self> {
         let dc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
         if dc.is_null() {
             return Err(io::Error::last_os_error());
@@ -168,18 +165,25 @@ pub struct Drawn<'a> {
     pub on_white: &'a [u8],
 }
 
-impl Surface {
-    /// The pointer now, in the size that `CursorCompositor` gives it on the display
-    /// where it is. None while it is hidden.
-    pub fn on_black_and_white(&mut self) -> io::Result<Option<Drawn<'_>>> {
-        let info = cursor_info()?;
-        if !is_shown(&info) {
-            return Ok(None);
-        }
-        let shape = read_shape(info.hCursor)?.for_frame_height(height_at(info.ptScreenPos)?);
-        self.draw_on_both(shape).map(Some)
+/// The pointer at the same size as in a frame of this height. A hidden
+/// pointer needs no drawing surface.
+pub fn on_black_and_white(
+    surface: &mut Option<Surface>,
+    height: usize,
+) -> io::Result<Option<Drawn<'_>>> {
+    let info = cursor_info()?;
+    if !is_shown(&info) {
+        return Ok(None);
     }
+    let shape = read_shape(info.hCursor)?.for_frame_height(height);
+    let surface = match surface {
+        Some(surface) => surface,
+        None => surface.insert(Surface::new()?),
+    };
+    surface.draw_on_both(shape).map(Some)
+}
 
+impl Surface {
     fn draw_on_both(&mut self, shape: CursorShape) -> io::Result<Drawn<'_>> {
         let (width, height) = (shape.width as usize, shape.height as usize);
         // Both backgrounds fit in one bitmap, one below the other.
@@ -205,19 +209,10 @@ impl Surface {
     }
 }
 
-/// The height of the display at this place of the desktop.
-fn height_at(place: POINT) -> io::Result<usize> {
-    // SAFETY: a MONITORINFO is plain numbers, and the call gets one with its size.
-    let (found, info) = unsafe {
-        let mut info: MONITORINFO = mem::zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as _;
-        let monitor = MonitorFromPoint(place, MONITOR_DEFAULTTONEAREST);
-        (GetMonitorInfoW(monitor, &mut info), info)
-    };
-    if found == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((info.rcMonitor.bottom - info.rcMonitor.top) as usize)
+/// The visible pointer in desktop coordinates.
+pub(super) fn position() -> io::Result<Option<(i32, i32)>> {
+    let info = cursor_info()?;
+    Ok(is_shown(&info).then_some((info.ptScreenPos.x, info.ptScreenPos.y)))
 }
 
 fn cursor_info() -> io::Result<CURSORINFO> {

@@ -30,8 +30,8 @@ pub fn start<'scope>(
 fn tell(session: &Session, waker: &Waker) {
     let mut look = platform::poll();
     let mut last = None;
-    while !session.abandoned() {
-        let now = look();
+    while let Some(height) = session.height() {
+        let now = look(height);
         if last.as_ref() != Some(&now) {
             session.tell(&now);
             let _ = waker.wake();

@@ -8,10 +8,11 @@
 //! never which display, so a picture stays with the geometry it is read by.
 //!
 //! It starts on GDI, which delivers a full first picture even of a desktop that
-//! does not change, and tries DXGI after that one. GDI goes on until DXGI has
-//! given a picture. When Windows invalidates the duplication, for example for the
-//! lock screen, a UAC prompt or Ctrl+Alt+Del, GDI takes its place at once, and
-//! DXGI gets another try once a second.
+//! does not change, and tries DXGI after that one. Both stay open so GDI can
+//! supply a picture when DXGI includes a pointer the viewer draws itself.
+//! When Windows invalidates the duplication, for example for the lock screen,
+//! a UAC prompt or Ctrl+Alt+Del, GDI takes its place at once, and DXGI gets
+//! another try once a second.
 
 use crate::video::nv12::Nv12Layout;
 use std::{
@@ -54,29 +55,44 @@ pub enum Pointer {
     InFrame,
 }
 
-/// One way to read the pixels of a display.
-pub trait Grabber {
-    /// Waits up to `wait` for a new picture and writes it into `nv12` in
-    /// `layout`. DXGI also fails when Windows invalidates the duplication.
-    /// Without a `Grab::Frame`, `nv12` can hold a part of one.
+/// GDI compares the desktop with its last bitmap to detect changes.
+pub trait Bitmap {
+    /// Writes a new picture in `layout` or waits up to `wait` if unchanged.
     fn grab(&mut self, wait: Duration, layout: &Nv12Layout, nv12: &mut Vec<u8>)
         -> io::Result<Grab>;
+
+    /// The next read must give a whole picture, even on a still desktop.
+    fn invalidate(&mut self);
+}
+
+/// The desktop images and mouse updates of a DXGI output.
+pub trait Duplicator {
+    /// Calls `accept` for each new image before converting it. None means
+    /// the caller declined the image and the duplication stays open.
+    fn grab(
+        &mut self,
+        wait: Duration,
+        layout: &Nv12Layout,
+        nv12: &mut Vec<u8>,
+        accept: impl FnMut(Pointer) -> bool,
+    ) -> io::Result<Option<Grab>>;
 
     /// The next picture is not early: the caller waited for its time.
     fn frame_due(&mut self) {}
 
     /// The latest mouse update, which can arrive without a new picture.
-    fn pointer(&self) -> Pointer {
-        Pointer::Separate
-    }
+    fn pointer(&self) -> Pointer;
 }
 
 /// A display as Windows lists it, which a capture of it opens from.
 pub trait Monitor {
-    type Gdi: Grabber;
-    type Dxgi: Grabber;
+    type Gdi: Bitmap;
+    type Dxgi: Duplicator;
 
     fn target(&self) -> Target;
+
+    /// Where the pointer shows on the desktop, or None when hidden.
+    fn cursor() -> io::Result<Option<(i32, i32)>>;
 
     /// Opens GDI on the display of `target`.
     fn gdi(target: &Target) -> io::Result<Self::Gdi>;
@@ -85,33 +101,18 @@ pub trait Monitor {
     fn duplicate(&self) -> io::Result<Self::Dxgi>;
 }
 
-/// How a capture reads its display.
-enum Capture<G, D> {
-    Gdi { gdi: G, retry: Retry<D> },
-    Dxgi(D),
-}
-
-/// When DXGI gets a try while GDI reads.
-enum Retry<D> {
-    /// After the first picture.
+enum Dxgi<D> {
     AfterFirst,
-    At(Instant),
-    /// Now: this duplication has no picture yet.
-    Trying(D),
-}
-
-impl<G, D> Capture<G, D> {
-    fn first(gdi: G) -> Self {
-        let retry = Retry::AfterFirst;
-        Self::Gdi { gdi, retry }
-    }
+    RetryAt(Instant),
+    Open(D),
 }
 
 #[derive(Default)]
 struct Pixels {
     nv12: Vec<u8>,
-    /// A later mouse update cannot remove a pointer from these pixels.
-    pointer: Pointer,
+    /// None for GDI. A later mouse update cannot remove a pointer from
+    /// pixels that DXGI already supplied.
+    dxgi: Option<Pointer>,
 }
 
 /// The last picture of a capture, with what it takes to read it.
@@ -179,7 +180,8 @@ pub enum Pass<'a> {
 pub struct Desktop<M: Monitor> {
     target: Target,
     layout: Nv12Layout,
-    capture: Capture<M::Gdi, M::Dxgi>,
+    gdi: M::Gdi,
+    dxgi: Dxgi<M::Dxgi>,
     /// The last picture, of `target` in `layout`.
     /// The pointer is drawn on it, and an idle desktop sends it again.
     last: Option<Pixels>,
@@ -192,11 +194,12 @@ impl<M: Monitor> Desktop<M> {
     /// Captures the display, starting on GDI.
     pub fn open(display: &M, layout: Nv12Layout) -> io::Result<Self> {
         let target = display.target();
-        let capture = Capture::first(M::gdi(&target)?);
+        let gdi = M::gdi(&target)?;
         Ok(Self {
             target,
             layout,
-            capture,
+            gdi,
+            dxgi: Dxgi::AfterFirst,
             last: None,
             scratch: Vec::new(),
         })
@@ -216,20 +219,18 @@ impl<M: Monitor> Desktop<M> {
     /// Starts again on GDI, whose first picture is a whole one: a new encoder
     /// stream needs a current picture even of a desktop that does not change.
     pub fn restart(&mut self) -> io::Result<()> {
-        self.capture = Capture::first(M::gdi(&self.target)?);
+        self.gdi = M::gdi(&self.target)?;
+        self.dxgi = Dxgi::AfterFirst;
         self.last = None;
         Ok(())
     }
 
     /// Whether DXGI is due for a try.
     pub fn dxgi_due(&self, now: Instant) -> bool {
-        match &self.capture {
-            Capture::Gdi { retry, .. } => match retry {
-                Retry::AfterFirst => self.last.is_some(),
-                Retry::At(at) => now >= *at,
-                Retry::Trying(_) => false,
-            },
-            Capture::Dxgi(_) => false,
+        match self.dxgi {
+            Dxgi::AfterFirst => self.last.is_some(),
+            Dxgi::RetryAt(at) => now >= at,
+            Dxgi::Open(_) => false,
         }
     }
 
@@ -241,32 +242,23 @@ impl<M: Monitor> Desktop<M> {
         }
         let now = Instant::now();
         if self.dxgi_due(now) {
-            if let Capture::Gdi { retry, .. } = &mut self.capture {
-                *retry = match display.duplicate() {
-                    Ok(dxgi) => Retry::Trying(dxgi),
-                    Err(err) => {
-                        // During a lock screen, each further try fails.
-                        if matches!(retry, Retry::AfterFirst) {
-                            eprintln!("{err}; capturing through GDI");
-                        }
-                        Retry::At(now + DXGI_RETRY)
+            self.dxgi = match display.duplicate() {
+                Ok(dxgi) => Dxgi::Open(dxgi),
+                Err(err) => {
+                    if matches!(self.dxgi, Dxgi::AfterFirst) {
+                        eprintln!("{err}; capturing through GDI");
                     }
-                };
-            }
+                    Dxgi::RetryAt(now + DXGI_RETRY)
+                }
+            };
         }
         true
     }
 
-    /// The next image of the display is not early: the caller waited for its
-    /// time.
+    /// The caller already waited for the next image.
     pub fn frame_due(&mut self) {
-        match &mut self.capture {
-            Capture::Dxgi(dxgi)
-            | Capture::Gdi {
-                retry: Retry::Trying(dxgi),
-                ..
-            } => dxgi.frame_due(),
-            Capture::Gdi { .. } => {}
+        if let Dxgi::Open(dxgi) = &mut self.dxgi {
+            dxgi.frame_due();
         }
     }
 
@@ -281,22 +273,18 @@ impl<M: Monitor> Desktop<M> {
                 self.layout.width, self.layout.height
             )));
         }
-        let grab = self.read(deadline, with_pointer)?;
-        let pointer = match &self.capture {
-            Capture::Dxgi(dxgi) => dxgi.pointer(),
-            Capture::Gdi { .. } => Pointer::Separate,
-        };
+        let (grab, source) = self.read(deadline, with_pointer)?;
         let frame = |nv12| Frame {
             target: &self.target,
             layout: self.layout,
             nv12,
-            pointer,
+            pointer: source.unwrap_or(Pointer::Separate),
         };
         match grab {
             Grab::Frame { shown_us, convert } => {
                 let pixels = self.last.get_or_insert_default();
                 mem::swap(&mut pixels.nv12, &mut self.scratch);
-                pixels.pointer = pointer;
+                pixels.dxgi = source;
                 Ok(Pass::Fresh {
                     frame: frame(&mut pixels.nv12),
                     shown_us,
@@ -310,59 +298,72 @@ impl<M: Monitor> Desktop<M> {
         }
     }
 
-    fn read(&mut self, deadline: Instant, with_pointer: bool) -> io::Result<Grab> {
+    fn read(
+        &mut self,
+        deadline: Instant,
+        with_pointer: bool,
+    ) -> io::Result<(Grab, Option<Pointer>)> {
         let left = || deadline.saturating_duration_since(Instant::now());
         let (layout, nv12) = (&self.layout, &mut self.scratch);
-        let mut duplicate = |dxgi: &mut M::Dxgi, wait| {
-            let grab = dxgi.grab(wait, layout, nv12)?;
-            let pointer = match grab {
-                Grab::Frame { .. } => dxgi.pointer(),
-                Grab::Unchanged => self.last.as_ref().map_or(Pointer::Separate, |p| p.pointer),
-                Grab::Resized => return Ok(grab),
+        if let Dxgi::Open(dxgi) = &mut self.dxgi {
+            let cached = self.last.as_ref().and_then(|pixels| pixels.dxgi);
+            // While GDI supplies the pictures it also does the waiting.
+            let wait = if cached.is_some() {
+                left()
+            } else {
+                Duration::ZERO
             };
-            if !with_pointer && pointer != Pointer::Separate {
-                return Err(io::Error::other("DXGI may include the pointer"));
-            }
-            Ok(grab)
-        };
-        let lost = match &mut self.capture {
-            Capture::Dxgi(dxgi) => match duplicate(dxgi, left()) {
-                Ok(grab) => return Ok(grab),
-                Err(err) => err,
-            },
-            Capture::Gdi { gdi, retry } => {
-                if let Retry::Trying(dxgi) = retry {
-                    // GDI has the time to wait.
-                    match duplicate(dxgi, Duration::ZERO) {
-                        Ok(Grab::Unchanged) => {}
-                        Ok(grab @ Grab::Frame { .. }) => {
-                            self.promote();
-                            return Ok(grab);
-                        }
-                        Ok(Grab::Resized) | Err(_) => {
-                            *retry = Retry::At(Instant::now() + DXGI_RETRY)
-                        }
-                    }
+            let wanted = |pointer| with_pointer || pointer == Pointer::Separate;
+            let mut source = None;
+            let grab = dxgi.grab(wait, layout, nv12, |pointer| {
+                let pointer = self.target.pointer::<M>(pointer);
+                source = Some(pointer);
+                wanted(pointer)
+            });
+            match grab {
+                Ok(Some(grab @ Grab::Frame { .. })) => {
+                    // GDI can see the same bitmap next time, even though
+                    // the cached picture has changed in between.
+                    self.gdi.invalidate();
+                    return Ok((grab, source));
                 }
-                return gdi.grab(left(), layout, nv12);
+                Ok(Some(Grab::Unchanged)) if cached.is_some_and(wanted) => {
+                    return Ok((Grab::Unchanged, Some(dxgi.pointer())));
+                }
+                Ok(Some(Grab::Resized)) if cached.is_some() => return Ok((Grab::Resized, None)),
+                Ok(None | Some(Grab::Unchanged)) => {}
+                Ok(Some(Grab::Resized)) | Err(_) => {
+                    if let (Err(err), Some(_)) = (grab, cached) {
+                        eprintln!("DXGI capture ended ({err}); capturing through GDI");
+                    }
+                    self.dxgi = Dxgi::RetryAt(Instant::now() + DXGI_RETRY);
+                }
             }
-        };
-        eprintln!(
-            "DXGI capture ended ({lost}); capturing through GDI and trying DXGI again every second"
-        );
-        let gdi = M::gdi(&self.target)?;
-        let retry = Retry::At(Instant::now() + DXGI_RETRY);
-        self.capture = Capture::Gdi { gdi, retry };
-        self.read(deadline, with_pointer)
+        }
+        Ok((self.gdi.grab(left(), layout, nv12)?, None))
     }
+}
 
-    /// Ends GDI, since the duplication beside it works.
-    fn promote(&mut self) {
-        if let Capture::Gdi { retry, .. } = &mut self.capture {
-            if let Retry::Trying(dxgi) = mem::replace(retry, Retry::AfterFirst) {
-                eprintln!("DXGI capture took over from GDI");
-                self.capture = Capture::Dxgi(dxgi);
-            }
+impl Target {
+    /// A hidden pointer and one on another display both look like a
+    /// pointer in the image to DXGI. Check its position when the image
+    /// arrives, since it can move before the picture is used again.
+    fn pointer<M: Monitor>(&self, reported: Pointer) -> Pointer {
+        if reported == Pointer::Separate {
+            return reported;
+        }
+        let (x, y) = match M::cursor() {
+            Ok(Some(position)) => position,
+            Ok(None) => return Pointer::Separate,
+            // A failed query cannot rule out a pointer in this picture.
+            Err(_) => return reported,
+        };
+        let (left, top) = self.origin;
+        let (width, height) = self.size;
+        if (0..width as i32).contains(&(x - left)) && (0..height as i32).contains(&(y - top)) {
+            reported
+        } else {
+            Pointer::Separate
         }
     }
 }
@@ -402,11 +403,73 @@ mod tests {
         dxgi: VecDeque<Answer>,
         asked: Vec<Asked>,
         pointer: Pointer,
+        cursor: Option<(i32, i32)>,
+        opened: Vec<Way>,
+        converted: Vec<u8>,
     }
 
     thread_local!(static SCRIPT: RefCell<Script> = RefCell::default());
 
-    impl Grabber for Way {
+    impl Way {
+        fn answer(self, wait: Duration) -> Answer {
+            SCRIPT.with_borrow_mut(|script| {
+                script.asked.push(Asked { way: self, wait });
+                let answers = match self {
+                    Way::Gdi => &mut script.gdi,
+                    Way::Dxgi => &mut script.dxgi,
+                };
+                answers.pop_front().expect("an answer for each read")
+            })
+        }
+    }
+
+    impl Answer {
+        fn write(self, layout: &Nv12Layout, nv12: &mut Vec<u8>) -> io::Result<Grab> {
+            // Every read can leave a part of a picture behind.
+            nv12.clear();
+            nv12.resize(layout.buffer_len(), 0xff);
+            match self {
+                Answer::Picture(shade) => {
+                    SCRIPT.with_borrow_mut(|script| script.converted.push(shade));
+                    nv12.fill(shade);
+                    Ok(Grab::Frame {
+                        shown_us: shade.into(),
+                        convert: Duration::ZERO,
+                    })
+                }
+                Answer::Unchanged => Ok(Grab::Unchanged),
+                Answer::Resized => Ok(Grab::Resized),
+                Answer::Failed => Err(io::Error::other("no picture")),
+            }
+        }
+    }
+
+    struct Gdi {
+        last: Option<u8>,
+    }
+
+    impl Bitmap for Gdi {
+        fn grab(
+            &mut self,
+            wait: Duration,
+            layout: &Nv12Layout,
+            nv12: &mut Vec<u8>,
+        ) -> io::Result<Grab> {
+            let answer = Way::Gdi.answer(wait);
+            if let Answer::Picture(shade) = answer {
+                if self.last.replace(shade) == Some(shade) {
+                    return Ok(Grab::Unchanged);
+                }
+            }
+            answer.write(layout, nv12)
+        }
+
+        fn invalidate(&mut self) {
+            self.last = None;
+        }
+    }
+
+    impl Duplicator for Way {
         fn pointer(&self) -> Pointer {
             SCRIPT.with_borrow(|script| script.pointer)
         }
@@ -416,30 +479,13 @@ mod tests {
             wait: Duration,
             layout: &Nv12Layout,
             nv12: &mut Vec<u8>,
-        ) -> io::Result<Grab> {
-            let way = *self;
-            SCRIPT.with_borrow_mut(|script| {
-                script.asked.push(Asked { way, wait });
-                let answers = match way {
-                    Way::Gdi => &mut script.gdi,
-                    Way::Dxgi => &mut script.dxgi,
-                };
-                // Every read can leave a part of a picture behind.
-                nv12.clear();
-                nv12.resize(layout.buffer_len(), 0xff);
-                match answers.pop_front().expect("an answer for each read") {
-                    Answer::Picture(shade) => {
-                        nv12.fill(shade);
-                        Ok(Grab::Frame {
-                            shown_us: shade.into(),
-                            convert: Duration::ZERO,
-                        })
-                    }
-                    Answer::Unchanged => Ok(Grab::Unchanged),
-                    Answer::Resized => Ok(Grab::Resized),
-                    Answer::Failed => Err(io::Error::other("no picture")),
-                }
-            })
+            mut accept: impl FnMut(Pointer) -> bool,
+        ) -> io::Result<Option<Grab>> {
+            let answer = self.answer(wait);
+            if matches!(answer, Answer::Picture(_)) && !accept(self.pointer()) {
+                return Ok(None);
+            }
+            answer.write(layout, nv12).map(Some)
         }
     }
 
@@ -450,19 +496,25 @@ mod tests {
     }
 
     impl Monitor for Display {
-        type Gdi = Way;
+        type Gdi = Gdi;
         type Dxgi = Way;
 
         fn target(&self) -> Target {
             self.target.clone()
         }
 
-        fn gdi(_: &Target) -> io::Result<Way> {
-            Ok(Way::Gdi)
+        fn cursor() -> io::Result<Option<(i32, i32)>> {
+            Ok(SCRIPT.with_borrow(|script| script.cursor))
+        }
+
+        fn gdi(_: &Target) -> io::Result<Gdi> {
+            SCRIPT.with_borrow_mut(|script| script.opened.push(Way::Gdi));
+            Ok(Gdi { last: None })
         }
 
         fn duplicate(&self) -> io::Result<Way> {
             if self.duplicates {
+                SCRIPT.with_borrow_mut(|script| script.opened.push(Way::Dxgi));
                 Ok(Way::Dxgi)
             } else {
                 Err(io::Error::other("DXGI duplication failed"))
@@ -652,9 +704,7 @@ mod tests {
 
     /// Makes DXGI due without the wait for it.
     fn force_retry(desktop: &mut Desktop<Display>) {
-        if let Capture::Gdi { retry, .. } = &mut desktop.capture {
-            *retry = Retry::At(Instant::now());
-        }
+        desktop.dxgi = Dxgi::RetryAt(Instant::now());
     }
 
     #[test]
@@ -691,34 +741,73 @@ mod tests {
     }
 
     #[test]
-    fn a_viewer_that_draws_the_pointer_gets_only_clean_pixels() {
+    fn a_pointer_in_the_picture_never_reopens_capture() {
         let mut desktop = open(&first());
         pass(&mut desktop, [Answer::Picture(1)], []);
-        asked();
-
-        // A trial must leave GDI in place until DXGI supplies a clean picture.
-        for pointer in [Pointer::InFrame, Pointer::Unknown] {
-            force_retry(&mut desktop);
-            assert!(desktop.try_dxgi(&first()));
-            assert_eq!(
-                without_pointer(&mut desktop, pointer, Answer::Picture(2), Some(3)),
-                3
-            );
-            assert_eq!(ways(), [Way::Dxgi, Way::Gdi]);
-            assert!(!desktop.dxgi_due(Instant::now()));
-        }
-        force_retry(&mut desktop);
         assert!(desktop.try_dxgi(&first()));
-        assert_eq!(
-            without_pointer(&mut desktop, Pointer::Separate, Answer::Picture(4), None),
-            4
-        );
-        assert_eq!(ways(), [Way::Dxgi]);
+        asked();
+        SCRIPT.with_borrow_mut(|script| script.cursor = Some((0, 0)));
 
-        // Windows can start drawing the pointer after DXGI has taken over.
+        // GDI sees the same bitmap each time it takes over. The DXGI
+        // picture between the two reads must still be replaced.
+        for pointer in [Pointer::Unknown, Pointer::InFrame] {
+            let from_gdi = without_pointer(&mut desktop, pointer, Answer::Picture(2), Some(3));
+            assert_eq!(from_gdi, 3);
+            assert_eq!(ways(), [Way::Dxgi, Way::Gdi]);
+            assert!(!desktop.dxgi_due(Instant::now() + DXGI_RETRY));
+
+            // The same duplication is polled on the next pass, even
+            // while GDI still has the same picture.
+            SCRIPT.with_borrow_mut(|script| {
+                script.dxgi.push_back(Answer::Picture(2));
+                script.gdi.push_back(Answer::Picture(3));
+            });
+            let Pass::Unchanged(Some(frame)) = desktop.next(Instant::now(), false).unwrap() else {
+                panic!("expected the cached GDI picture");
+            };
+            assert_eq!(frame.nv12()[0], 3);
+            assert_eq!(ways(), [Way::Dxgi, Way::Gdi]);
+
+            let clean = Answer::Picture(4);
+            assert_eq!(
+                without_pointer(&mut desktop, Pointer::Separate, clean, None),
+                4
+            );
+            assert_eq!(ways(), [Way::Dxgi]);
+        }
+        SCRIPT.with_borrow(|script| {
+            assert_eq!(script.opened, [Way::Gdi, Way::Dxgi]);
+            assert_eq!(script.converted, [1, 3, 4, 3, 4]);
+        });
+    }
+
+    #[test]
+    fn a_hidden_pointer_or_one_on_another_display_keeps_dxgi() {
+        let second = display("DISPLAY2", (-32, 16), (32, 16));
+        let mut desktop = open(&second);
+        pass(&mut desktop, [Answer::Picture(1)], []);
+        assert!(desktop.try_dxgi(&second));
+        asked();
+        for cursor in [
+            None,
+            Some((0, 16)),
+            Some((-33, 16)),
+            Some((-1, 15)),
+            Some((-1, 32)),
+        ] {
+            SCRIPT.with_borrow_mut(|script| script.cursor = cursor);
+            for pointer in [Pointer::InFrame, Pointer::Unknown] {
+                assert_eq!(
+                    without_pointer(&mut desktop, pointer, Answer::Picture(2), None),
+                    2
+                );
+                assert_eq!(ways(), [Way::Dxgi]);
+            }
+        }
+        SCRIPT.with_borrow_mut(|script| script.cursor = Some((-1, 31)));
         assert_eq!(
-            without_pointer(&mut desktop, Pointer::InFrame, Answer::Picture(5), Some(6)),
-            6
+            without_pointer(&mut desktop, Pointer::InFrame, Answer::Picture(3), Some(4)),
+            4
         );
         assert_eq!(ways(), [Way::Dxgi, Way::Gdi]);
     }
@@ -728,11 +817,15 @@ mod tests {
         let mut desktop = open(&first());
         pass(&mut desktop, [Answer::Picture(1)], []);
         assert!(desktop.try_dxgi(&first()));
-        SCRIPT.with_borrow_mut(|script| script.pointer = Pointer::InFrame);
+        SCRIPT.with_borrow_mut(|script| {
+            script.cursor = Some((0, 0));
+            script.pointer = Pointer::InFrame;
+        });
         assert_eq!(pass(&mut desktop, [], [Answer::Picture(2)]), Got::Fresh(2));
         asked();
 
-        // The viewer takes over on a still desktop.
+        // The viewer takes over on a still desktop, after the pointer left.
+        SCRIPT.with_borrow_mut(|script| script.cursor = None);
         assert_eq!(
             without_pointer(&mut desktop, Pointer::Separate, Answer::Unchanged, Some(3)),
             3

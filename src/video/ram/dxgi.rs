@@ -9,7 +9,7 @@
 use super::cursor::Surface;
 use crate::video::{
     clock::{now_us, us_of},
-    desktop::{self, Grab, Grabber, Monitor, Pointer, Target},
+    desktop::{self, Bitmap, Duplicator, Grab, Monitor, Pointer, Target},
     display::{Com, Display, Output},
     nv12::{
         pixels::{bgra_to_nv12, Rect, BGRA_BYTES},
@@ -84,6 +84,10 @@ impl Monitor for Display {
             origin: self.origin(),
             size: (self.width(), self.height()),
         }
+    }
+
+    fn cursor() -> io::Result<Option<(i32, i32)>> {
+        super::cursor::position()
     }
 
     fn gdi(target: &Target) -> io::Result<Gdi> {
@@ -198,7 +202,8 @@ impl Duplication {
         timeout: Duration,
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
-    ) -> io::Result<Grab> {
+        mut accept: impl FnMut(Pointer) -> bool,
+    ) -> io::Result<Option<Grab>> {
         let deadline = Instant::now() + timeout;
         loop {
             let until = if self.early_waits {
@@ -219,43 +224,60 @@ impl Duplication {
             match acquired {
                 DXGI_ERROR_WAIT_TIMEOUT if self.early_waits => {
                     let early = self.early.clone().expect("an early image waits");
-                    return self.deliver(&early, self.early_shown_us, layout, nv12);
+                    return self
+                        .deliver(&early, self.early_shown_us, layout, nv12)
+                        .map(Some);
                 }
-                DXGI_ERROR_WAIT_TIMEOUT => return Ok(Grab::Unchanged),
+                DXGI_ERROR_WAIT_TIMEOUT => return Ok(Some(Grab::Unchanged)),
                 result => check(result)?,
             }
             let resource = Com::new(resource);
-            let grab = self.take_image(&info, resource, layout, nv12);
+            let grab = self.take_image(&info, resource, layout, nv12, &mut accept);
+            // SAFETY: Every acquisition ends here, even if the image was
+            // declined or failed to convert.
             unsafe { self.duplication.ReleaseFrame() };
-            if let Some(grab) = grab? {
+            let grab = grab?;
+            if !self.early_waits {
                 return Ok(grab);
             }
         }
     }
 
-    /// The acquired image as a frame, or None when it came too soon.
+    /// An early image waits for a newer one. A declined image ends the
+    /// wait too, since the caller will read the desktop another way.
     fn take_image(
         &mut self,
         info: &DXGI_OUTDUPL_FRAME_INFO,
         resource: Option<Com<IDXGIResource>>,
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
+        accept: &mut impl FnMut(Pointer) -> bool,
     ) -> io::Result<Option<Grab>> {
-        // The pointer position is valid only alongside a mouse update. A
-        // pointer that is not separately visible is drawn into the image.
-        if unsafe { *info.LastMouseUpdateTime.QuadPart() } != 0 {
+        // SAFETY: DXGI initialized both timestamps. Only a mouse update
+        // supplies a new visibility report for this output.
+        let (mouse, presented) = unsafe {
+            (
+                *info.LastMouseUpdateTime.QuadPart(),
+                *info.LastPresentTime.QuadPart(),
+            )
+        };
+        if mouse != 0 {
             self.pointer = if info.PointerPosition.Visible == FALSE {
                 Pointer::InFrame
             } else {
                 Pointer::Separate
             };
         }
-        if unsafe { *info.LastPresentTime.QuadPart() } == 0 {
-            return Ok((!self.early_waits).then_some(Grab::Unchanged));
+        if presented == 0 {
+            return Ok(Some(Grab::Unchanged));
+        }
+        if !accept(self.pointer) {
+            self.early_waits = false;
+            return Ok(None);
         }
         // The first image can be of a screen that has stood still for long, and
         // counts from the start.
-        let shown_us = us_of(unsafe { *info.LastPresentTime.QuadPart() }).max(self.opened_us);
+        let shown_us = us_of(presented).max(self.opened_us);
         let texture: Com<ID3D11Texture2D> = resource
             .and_then(|resource| resource.cast())
             .ok_or_else(|| io::Error::other("the desktop frame is not a texture"))?;
@@ -394,14 +416,15 @@ impl Duplication {
     }
 }
 
-impl Grabber for Duplication {
+impl Duplicator for Duplication {
     fn grab(
         &mut self,
         wait: Duration,
         layout: &Nv12Layout,
         nv12: &mut Vec<u8>,
-    ) -> io::Result<Grab> {
-        self.frame(wait, layout, nv12)
+        accept: impl FnMut(Pointer) -> bool,
+    ) -> io::Result<Option<Grab>> {
+        self.frame(wait, layout, nv12, accept)
     }
 
     fn frame_due(&mut self) {
@@ -780,7 +803,11 @@ impl Gdi {
     }
 }
 
-impl Grabber for Gdi {
+impl Bitmap for Gdi {
+    fn invalidate(&mut self) {
+        self.last = Vec::new();
+    }
+
     /// GDI reports no damage, so an unchanged frame waits out `timeout`
     /// before the next pass compares again.
     fn grab(

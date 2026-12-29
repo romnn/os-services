@@ -20,8 +20,8 @@ extern "C" {
     ) -> bool;
 }
 
-pub fn poll() -> impl FnMut() -> Look {
-    look
+pub fn poll() -> impl FnMut(usize) -> Look {
+    |_| look()
 }
 
 fn look() -> Look {

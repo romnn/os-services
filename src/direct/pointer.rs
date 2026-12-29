@@ -27,7 +27,10 @@ use polled as watch;
 use super::viewer::LARGEST_MESSAGE;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
-use std::sync::{mpsc, Arc, Weak};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc, Arc, Weak,
+};
 
 /// Starts the thread. None on a system whose pictures always have the pointer, and
 /// then no viewer can ask for anything else.
@@ -36,9 +39,8 @@ pub use watch::start;
 /// The network's end for a viewer that draws the pointer. The looks end once it is
 /// dropped.
 pub struct Pointer {
-    /// Tells the thread that the viewer is there, which `looks` does not while the
-    /// pointer stays the same.
-    _viewer: Arc<()>,
+    /// The height of the pictures, also while the pointer stays the same.
+    height: Arc<AtomicUsize>,
     /// Each as the message for the viewer, which replaces the one before.
     looks: mpsc::Receiver<Value>,
     /// The newest one, until the network has room for it.
@@ -47,7 +49,7 @@ pub struct Pointer {
 
 /// The thread's end.
 pub struct Session {
-    viewer: Weak<()>,
+    height: Weak<AtomicUsize>,
     looks: mpsc::Sender<Value>,
 }
 
@@ -75,25 +77,30 @@ pub struct Shape {
 impl Pointer {
     /// The pointer for one viewer. None when the thread is gone, and then it stays in
     /// the pictures.
-    pub fn open(sessions: &mpsc::Sender<Session>) -> Option<Self> {
-        let (pointer, session) = Self::new();
+    pub fn open(sessions: &mpsc::Sender<Session>, height: usize) -> Option<Self> {
+        let (pointer, session) = Self::new(height);
         sessions.send(session).ok()?;
         Some(pointer)
     }
 
-    fn new() -> (Self, Session) {
+    fn new(height: usize) -> (Self, Session) {
         let (sender, looks) = mpsc::channel();
-        let viewer = Arc::new(());
+        let height = Arc::new(AtomicUsize::new(height));
         let session = Session {
-            viewer: Arc::downgrade(&viewer),
+            height: Arc::downgrade(&height),
             looks: sender,
         };
         let pointer = Self {
-            _viewer: viewer,
+            height,
             looks,
             waiting: None,
         };
         (pointer, session)
+    }
+
+    /// A new capture can give the same viewer pictures of another size.
+    pub fn set_height(&self, height: usize) {
+        self.height.store(height, Ordering::Relaxed);
     }
 
     /// The message with the newest look that the viewer does not have, if there is `room` for it.
@@ -106,8 +113,9 @@ impl Pointer {
 }
 
 impl Session {
-    pub fn abandoned(&self) -> bool {
-        self.viewer.strong_count() == 0
+    /// The current frame height, or None once the viewer has left.
+    pub fn height(&self) -> Option<usize> {
+        Some(self.height.upgrade()?.load(Ordering::Relaxed))
     }
 
     /// Has the viewer told of this look. The image is compressed here already, on the
@@ -242,7 +250,7 @@ mod tests {
 
     #[test]
     fn a_slow_network_gets_only_the_newest_look() {
-        let (mut pointer, session) = Pointer::new();
+        let (mut pointer, session) = Pointer::new(1080);
         assert_eq!(pointer.next(true), None);
         for look in [shape(1), shape(2)] {
             session.tell(&look);
@@ -252,9 +260,5 @@ mod tests {
         assert_eq!(pointer.next(false), None);
         assert_eq!(pointer.next(true), Some(shape(2).message()));
         assert_eq!(pointer.next(true), None);
-
-        assert!(!session.abandoned());
-        drop(pointer);
-        assert!(session.abandoned());
     }
 }

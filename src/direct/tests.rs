@@ -1369,6 +1369,17 @@ fn a_viewer_can_draw_the_pointer() {
     with_service(|service| {
         let mut client = Client::connect(service, &service.knows("laptop"));
         let capture = service.threads.streams.try_recv().unwrap();
+        let show = |client: &mut Client, width, height| {
+            let began = video::Output::Began {
+                codec: crate::protocol::VideoCodec::H264,
+                width,
+                height,
+                source: video::Source::numbered(1),
+            };
+            capture.output.send(Ok(began)).unwrap();
+            client.hear(|message| message["params"]["height"] == height);
+        };
+        show(&mut client, 1920, 1080);
         let is_drawn = || {
             let order = capture.orders.recv_timeout(PATIENCE).unwrap();
             let pictures = video::Output::Pictures(Vec::new());
@@ -1383,6 +1394,7 @@ fn a_viewer_can_draw_the_pointer() {
         let answer = client.call(2, "guestPointerSet", &json!({"drawn": true}));
         assert_eq!(answer["result"], json!(null), "{answer}");
         let pointer = service.threads.pointers.try_recv().unwrap();
+        assert_eq!(pointer.height(), Some(1080));
         while is_drawn() {}
         for (look, expected) in [
             (pointer::Look::Unknown, json!({})),
@@ -1393,14 +1405,15 @@ fn a_viewer_can_draw_the_pointer() {
             assert_eq!(told["params"], expected);
         }
 
-        // The same once more changes nothing.
+        // A new capture changes the scale of the same pointer.
+        show(&mut client, 3840, 2160);
         client.call(3, "guestPointerSet", &json!({"drawn": true}));
         assert!(service.threads.pointers.try_recv().is_err());
-        assert!(!pointer.abandoned());
+        assert_eq!(pointer.height(), Some(2160));
 
         client.call(4, "guestPointerSet", &json!({"drawn": false}));
         while !is_drawn() {}
-        assert!(pointer.abandoned());
+        assert_eq!(pointer.height(), None);
     });
 }
 
