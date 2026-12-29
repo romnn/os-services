@@ -122,6 +122,10 @@ pub fn start<'scope>(
     if cfg!(target_os = "macos") && !is_available() {
         return None;
     }
+    #[cfg(target_os = "macos")]
+    if !keep_speakers_on {
+        super::permissions::ask_for_the_sound();
+    }
     let (sessions, heard) = mpsc::channel();
     scope.spawn(move || run(heard, waker, keep_speakers_on));
     Some(Sounds {

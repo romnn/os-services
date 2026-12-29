@@ -11,7 +11,7 @@ use super::{
     load::Load,
     microphone::{self, Microphone, Microphones, News},
     newcomer::{Arrival, Caller, Connection},
-    pairing::watch::Seat,
+    pairing::{watch::Seat, Settings},
     pointer::{self, Pointer},
     shells::Shells,
     signaling::{self, End},
@@ -42,7 +42,7 @@ use str0m::{
     channel::{ChannelData, ChannelId},
     crypto::dtls::SrtpProfile,
     format::{Codec, PayloadParams},
-    media::{Frequency, MediaData, MediaKind, MediaTime, Mid, Pt},
+    media::{Direction, Frequency, MediaData, MediaKind, MediaTime, Mid, Pt},
     net::{Protocol, Receive},
     Candidate, Event, IceConnectionState, Rtc,
 };
@@ -126,13 +126,75 @@ pub struct Desktop {
     pub files: mpsc::Sender<files::Session>,
     pub copies: Option<mpsc::SyncSender<copied::Request>>,
     pub displays: mpsc::Sender<displays::Session>,
-    /// None on a system whose sound the service cannot capture.
-    pub sounds: Option<Sounds>,
-    pub microphones: Microphones,
+    pub audio: Audio,
     /// None on a system whose pictures always have the pointer.
     pub pointers: Option<mpsc::Sender<pointer::Session>>,
     /// Whether a viewer can open a shell.
     pub terminal: bool,
+}
+
+/// Only the workers this desktop allows can serve a viewer.
+pub struct Audio {
+    sounds: Result<Sounds, NoSound>,
+    microphones: Option<Microphones>,
+}
+
+enum NoSound {
+    Denied,
+    Unsupported,
+}
+
+impl Audio {
+    pub fn new(
+        settings: &Settings,
+        sound: impl FnOnce() -> Option<Sounds>,
+        microphone: impl FnOnce() -> Microphones,
+    ) -> Self {
+        Self {
+            sounds: if settings.allow_sound {
+                sound().ok_or(NoSound::Unsupported)
+            } else {
+                Err(NoSound::Denied)
+            },
+            microphones: settings.allow_microphone.then(microphone),
+        }
+    }
+}
+
+impl Threads {
+    /// Sound and voice share one line. Keep only the directions the viewer
+    /// wants and the desktop can serve, from the viewer's point of view.
+    fn audio_direction(&self, wanted: Direction) -> Direction {
+        let Some(Desktop { audio, .. }) = &self.desktop else {
+            return Direction::Inactive;
+        };
+        let voice = wanted.is_sending() && audio.microphones.is_some();
+        let sound = wanted.is_receiving() && audio.sounds.is_ok();
+        match (voice, sound) {
+            (true, true) => Direction::SendRecv,
+            (true, false) => Direction::SendOnly,
+            (false, true) => Direction::RecvOnly,
+            (false, false) => Direction::Inactive,
+        }
+    }
+
+    /// str0m reverses the directions in the offer to make its answer.
+    fn limit_audio(&self, wanted: SdpOffer) -> SdpOffer {
+        if self.audio_direction(Direction::SendRecv) == Direction::SendRecv {
+            return wanted;
+        }
+        let mut offer = (*wanted).clone();
+        for line in &mut offer.media_lines {
+            if !line.typ.is_media() || !MediaKind::from(line.typ.clone()).is_audio() {
+                continue;
+            }
+            let direction = self.audio_direction(line.direction());
+            if direction != line.direction() {
+                line.set_direction(direction);
+            }
+        }
+        offer.into()
+    }
 }
 
 /// Something for the network to do on a channel.
@@ -230,14 +292,25 @@ struct Shared<'a> {
     shells: Shells,
     /// None while the viewer has no track for it that takes Opus.
     sound: Option<(Pt, Sound)>,
-    /// None once the thread that serves it is gone.
+    /// None when the desktop disallows it or its thread is gone.
     microphone: Option<Microphone>,
 }
 
 impl Shared<'_> {
+    /// A muted viewer still plays the sound.
+    fn set_sound(&self, params: &Value) -> Result<Value, (i32, &'static str)> {
+        let (_, sound) = self.sound.as_ref().ok_or(METHOD_NOT_FOUND)?;
+        let played = params["played"].as_bool().ok_or(INVALID_PARAMS)?;
+        sound.set_played(played);
+        Ok(Value::Null)
+    }
+
     fn microphone_state(&self) -> Result<Value, (i32, &'static str)> {
+        let Some(microphones) = &self.workers.audio.microphones else {
+            return Ok(json!({"enabled": false}));
+        };
         self.microphone.as_ref().ok_or(METHOD_NOT_FOUND)?;
-        match (self.workers.microphones.missing)() {
+        match (microphones.missing)() {
             None => Ok(json!({"enabled": true})),
             Some(remedy) => Err((NO_MICROPHONE, remedy)),
         }
@@ -294,6 +367,8 @@ struct VideoInputState<'a> {
     guest_input: Option<Control>,
     guest_clipboard: Option<GuestClipboard>,
     guest_file: GuestFile,
+    guest_sound_allowed: bool,
+    guest_microphone_allowed: bool,
     /// Not the terminal of a KVM, which asks its viewer for no credit.
     guest_credit_terminal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,7 +437,7 @@ impl<'a> Viewer<'a> {
 
     fn new(connection: Connection, seat: Arc<Seat>, door: Arc<Door>, threads: &'a Threads) -> Self {
         let now = Instant::now();
-        let sounds = threads.desktop.as_ref().and_then(|all| all.sounds.as_ref());
+        let audio = threads.audio_direction(Direction::SendRecv);
         Self {
             connection,
             seat,
@@ -371,7 +446,7 @@ impl<'a> Viewer<'a> {
             #[cfg(target_os = "linux")]
             burst: super::burst::Burst::default(),
             threads,
-            rtc: peer(sounds.is_some(), now),
+            rtc: peer(audio != Direction::Inactive, now),
             answer: String::new(),
             phase: Phase::Setup { until: now + SETUP },
             #[cfg(target_os = "macos")]
@@ -396,7 +471,9 @@ impl<'a> Viewer<'a> {
 
     /// Makes the answer to its offer, which says all that the viewer wants.
     fn accept(&mut self, offer: Offer) -> Result<(), Box<dyn Error>> {
-        let wanted = SdpOffer::from_sdp_string(offer.sdp())?;
+        let wanted = self
+            .threads
+            .limit_audio(SdpOffer::from_sdp_string(offer.sdp())?);
         // str0m takes one change at a time, each followed by a drain.
         let candidate = Candidate::host(self.door.address, "udp")?;
         self.rtc.add_local_candidate(candidate);
@@ -629,13 +706,13 @@ impl<'a> Viewer<'a> {
                 self.bandwidth = estimate;
             }
             Event::ChannelOpen(id, label) if label == "rpc" => {
-                self.set_played(false);
+                self.release_speakers();
                 self.calls = Some(id);
                 self.report_state();
             }
             Event::ChannelClose(id) if self.calls == Some(id) => {
                 self.calls = None;
-                self.set_played(false);
+                self.release_speakers();
             }
             Event::ChannelOpen(id, label) if label == "hidrpc" => self.hid = Some(id),
             Event::ChannelClose(id) if self.hid == Some(id) => {
@@ -696,16 +773,18 @@ impl<'a> Viewer<'a> {
         desktop.clipboards.send(session)?;
         let (files, session) = Files::new();
         desktop.files.send(session)?;
+        let audio = &desktop.audio;
         Ok(Shared {
             workers: desktop,
             clipboard,
             files,
             shells: Shells::new(desktop.terminal, self.threads.waker.clone()),
-            sound: desktop
+            sound: audio
                 .sounds
                 .as_ref()
+                .ok()
                 .and_then(|sounds| self.start_sound(sounds)),
-            microphone: desktop.microphones.open(),
+            microphone: audio.microphones.as_ref().and_then(Microphones::open),
             load: Load::default(),
             power: desktop
                 .terminal
@@ -845,7 +924,7 @@ impl<'a> Viewer<'a> {
         if self.silence_due_in().is_zero() {
             self.heard = None;
             self.release_input();
-            self.set_played(false);
+            self.release_speakers();
         }
     }
 
@@ -855,14 +934,13 @@ impl<'a> Viewer<'a> {
     }
 
     /// Only a fresh request on the current channel can silence the speakers.
-    /// A muted viewer still plays the sound.
-    fn set_played(&self, played: bool) {
+    fn release_speakers(&self) {
         if let Some(Shared {
             sound: Some((_, sound)),
             ..
         }) = self.phase.desktop()
         {
-            sound.set_played(played);
+            sound.set_played(false);
         }
     }
 
@@ -902,7 +980,7 @@ impl<'a> Viewer<'a> {
                 None => Err(INVALID_PARAMS),
             },
             ("guestPointerSet", _) => self.set_pointer(params),
-            ("guestSoundSet", Some(_)) => self.set_sound(params),
+            ("guestSoundSet", Some(shared)) => shared.set_sound(params),
             ("guestNumbers", Some(Shared { load, .. })) => {
                 match load.request(id.clone(), &self.threads.waker) {
                     Ok(()) => return None,
@@ -952,19 +1030,13 @@ impl<'a> Viewer<'a> {
         Ok(Value::Null)
     }
 
-    fn set_sound(&self, params: &Value) -> Result<Value, (i32, &'static str)> {
-        let played = params["played"].as_bool().ok_or(INVALID_PARAMS)?;
-        self.set_played(played);
-        Ok(Value::Null)
-    }
-
     fn takes_input(&self) -> bool {
         self.dark.is_none_or(|dark| dark.takes_input)
     }
 
     fn audio_config(&self) -> Value {
         let desktop = self.threads.desktop.as_ref();
-        let sounds = desktop.and_then(|all| all.sounds.as_ref());
+        let sounds = desktop.and_then(|all| all.audio.sounds.as_ref().ok());
         let enabled = sounds.is_some_and(|sounds| (sounds.is_available)());
         json!({"enabled": enabled})
     }
@@ -1004,6 +1076,7 @@ impl<'a> Viewer<'a> {
             let ClipboardCapabilities { read, write, .. } = allowed;
             GuestClipboard { read, write }
         });
+        let audio = desktop.map(|shared| &shared.workers.audio);
         let before_sign_in = self.threads.desktop.is_none();
         let no_clipboard = before_sign_in.then_some(GuestClipboard {
             read: false,
@@ -1026,6 +1099,8 @@ impl<'a> Viewer<'a> {
                 receive: desktop.is_some(),
                 send: desktop.is_some_and(|shared| shared.workers.copies.is_some()),
             },
+            guest_sound_allowed: audio.is_some_and(|a| !matches!(a.sounds, Err(NoSound::Denied))),
+            guest_microphone_allowed: audio.is_some_and(|a| a.microphones.is_some()),
             guest_credit_terminal: desktop.is_some_and(|all| all.shells.are_allowed()),
             before_sign_in,
             guest_power: desktop.and_then(|all| all.power.as_ref().map(|power| power.controls)),
@@ -1362,8 +1437,8 @@ impl<'a> Viewer<'a> {
     }
 }
 
-/// The service's end of the WebRTC connection, with `sound` or without.
-fn peer(sound: bool, now: Instant) -> Rtc {
+/// The service's end of the WebRTC connection, with Opus for either direction.
+fn peer(audio: bool, now: Instant) -> Rtc {
     let mut config = Rtc::builder()
         .set_ice_lite(true)
         // The cheapest to encrypt on a computer first, so a viewer that wants the
@@ -1375,7 +1450,7 @@ fn peer(sound: bool, now: Instant) -> Rtc {
         .set_rtcp_report_interval_video(REPORT_INTERVAL)
         // Each packet of sound repeats the one before, so that a loss is made
         // good 10 ms later instead of heard.
-        .enable_opus(sound, true)
+        .enable_opus(audio, true)
         // The microphone puts the viewer's voice in order itself.
         .set_reordering_size_audio(0)
         .enable_bwe(Some(FIRST_ESTIMATE))
@@ -1426,7 +1501,7 @@ fn encoder_kbps(bandwidth: Bitrate) -> i32 {
 mod tests {
     use super::*;
     use std::net::SocketAddr;
-    use str0m::{change::SdpAnswer, media::Direction};
+    use str0m::change::SdpAnswer;
     #[cfg(target_os = "linux")]
     use {
         crate::{direct::video::FPS, video::openh264::OpenH264},
@@ -1543,6 +1618,20 @@ mod tests {
         }
         assert!(service.is_connected() && viewer.is_connected());
         assert!(longest < Duration::from_secs(1), "{longest:?}");
+    }
+
+    #[test]
+    fn denied_audio_never_starts_a_worker() {
+        let mut settings = Settings::default();
+        let microphone = || panic!("started the microphone");
+        let denied = Audio::new(&settings, || panic!("asked for sound"), microphone);
+        assert!(matches!(denied.sounds, Err(NoSound::Denied)));
+        assert!(denied.microphones.is_none());
+
+        // An older system that cannot capture sound still allows it.
+        settings.allow_sound = true;
+        let older = Audio::new(&settings, || None, microphone);
+        assert!(matches!(older.sounds, Err(NoSound::Unsupported)));
     }
 
     #[test]

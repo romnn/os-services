@@ -11,7 +11,8 @@ use std::{
 };
 use toml::Spanned;
 
-/// Without a file, or without a line for it, nothing here is allowed.
+/// The default denies everything when the file cannot be read. A missing
+/// file counts as an empty one, which allows sound and the microphone.
 #[derive(Debug, Default)]
 pub struct Settings {
     /// Whether a viewer or a KVM can open a shell. A viewer with this
@@ -21,6 +22,10 @@ pub struct Settings {
     pub allow_file_copy: bool,
     /// Whether viewers can connect from the local network, without Tailscale.
     pub reachable_from_local_network: bool,
+    /// Whether a viewer can hear this computer.
+    pub allow_sound: bool,
+    /// Whether programs on this computer can hear the viewer.
+    pub allow_microphone: bool,
     /// Whether the speakers go on playing while a viewer hears the sound.
     pub keep_speakers_on: bool,
     /// The viewers that the user lets in.
@@ -33,6 +38,8 @@ struct Text {
     allow_terminal: bool,
     allow_file_copy: bool,
     reachable_from_local_network: bool,
+    allow_sound: Option<bool>,
+    allow_microphone: Option<bool>,
     keep_speakers_on: bool,
     viewers: BTreeMap<String, Spanned<PublicKey>>,
 }
@@ -43,7 +50,12 @@ impl Settings {
         let Some(path) = Self::path() else {
             return Self::default();
         };
-        Self::read(&path).unwrap_or_else(|unreadable| {
+        Self::load(&path)
+    }
+
+    /// Reports a mistake to the user and denies all permissions in that case.
+    pub fn load(path: &Path) -> Self {
+        Self::read(path).unwrap_or_else(|unreadable| {
             eprintln!("ipkvm-os-services: the settings do not count: {unreadable}");
             Self::default()
         })
@@ -67,7 +79,7 @@ impl Settings {
             reason: format!("{}: {reason}", path.display()),
         };
         let text = match fs::read_to_string(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
             // PowerShell writes UTF-16 with `>`.
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 return Err(unreadable("are not saved as UTF-8", &"save it as UTF-8"));
@@ -89,6 +101,8 @@ impl Settings {
             allow_terminal,
             allow_file_copy,
             reachable_from_local_network,
+            allow_sound,
+            allow_microphone,
             keep_speakers_on,
             viewers,
         } = super::parse(text)?;
@@ -96,6 +110,8 @@ impl Settings {
             allow_terminal,
             allow_file_copy,
             reachable_from_local_network,
+            allow_sound: allow_sound.unwrap_or(true),
+            allow_microphone: allow_microphone.unwrap_or(true),
             keep_speakers_on,
             viewers: super::listed(text, viewers)?,
         })
@@ -109,7 +125,7 @@ mod tests {
     const KEY: &str = "pair_11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
 
     #[test]
-    fn nothing_is_allowed_without_a_line_or_without_a_file() {
+    fn only_sound_and_the_microphone_are_allowed_by_default() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("config.toml");
         for text in [None, Some(""), Some("[viewers]\n")] {
@@ -117,6 +133,7 @@ mod tests {
                 fs::write(&path, text).unwrap();
             }
             let settings = Settings::read(&path).unwrap();
+            assert!(settings.allow_sound && settings.allow_microphone);
             assert!(!settings.allow_terminal);
             assert!(!settings.allow_file_copy);
             assert!(!settings.reachable_from_local_network);
@@ -169,6 +186,8 @@ mod tests {
         for (text, line) in [
             ("allow-terminal = true\nlaptop =\n".to_owned(), 2),
             ("allow-terminal = 1\n".to_owned(), 1),
+            ("allow-sound = 'false'".to_owned(), 1),
+            ("allow-microphone = 0".to_owned(), 1),
             ("\nallow-terminals = true\n".to_owned(), 2),
             ("[viewers]\nlaptop = \"pair_short\"\n".to_owned(), 2),
             (format!("[viewers]\nlaptop = \"{private}\"\n"), 2),

@@ -876,3 +876,25 @@ The connection may end before the reply, so the viewer never repeats the call on
 
 Wake uses no call.
 After a local connection ends the viewer can broadcast a Wake-on-LAN packet on that network.
+
+## Sound and microphone over a direct connection
+
+In both `videoInputState` and the result of `getVideoState`, alongside `guestCreditTerminal` and
+`guestFile`, OS Services reports two booleans even if the viewer offered no audio track.
+
+| Member | What this computer allows when true |
+|---|---|
+| `guestSoundAllowed` | The viewer can hear this computer. |
+| `guestMicrophoneAllowed` | Programs on this computer can hear the viewer. |
+
+For `false`, the viewer can say in its side window that this computer does not allow sound or
+the microphone. Both are false at the sign-in screen, where `beforeSignIn` explains why.
+An older service omits these members. A missing member says nothing about permission.
+A true value leaves availability to `getAudioConfig` and `getMicrophoneState`.
+For example, a missing microphone driver still gives error -32000 with instructions.
+
+Sound and voice share one Opus line. The SDP answer sends only when sound is allowed and the
+viewer offered to receive it, and receives only when the microphone is allowed and the viewer
+offered to send. With neither allowed the answer rejects the audio line.
+On the desktop, a denied direction returns `{"enabled":false}` from its query and error -32601
+from `guestSoundSet` or `guestMicrophoneSet`, respectively.
