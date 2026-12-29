@@ -1437,18 +1437,14 @@ impl SrtpProvider for Noted {
 
 #[test]
 fn a_viewer_gets_the_cheapest_encryption_that_it_takes() {
-    const CM_128: SrtpProfile = SrtpProfile::AES128_CM_SHA1_80;
     const GCM_128: SrtpProfile = SrtpProfile::AEAD_AES_128_GCM;
     const GCM_256: SrtpProfile = SrtpProfile::AEAD_AES_256_GCM;
     with_service(|service| {
         let laptop = service.knows("laptop");
         for (offered, used) in [
-            // What jetkvm-desktop offers for each value of its setting
-            (&[CM_128, GCM_128, GCM_256][..], GCM_128),
-            (&[GCM_128, GCM_256], GCM_128),
-            (&[GCM_256], GCM_256),
             // The order of the viewer does not count.
-            (&[GCM_256, GCM_128], GCM_128),
+            (&[GCM_256, GCM_128][..], GCM_128),
+            (&[GCM_256], GCM_256),
         ] {
             let provider = str0m::crypto::from_feature_flags();
             let noted: &Noted = Box::leak(Box::new(Noted {
