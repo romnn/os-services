@@ -60,6 +60,13 @@ impl Place {
         reach(displays.map(|output| &output.committed), &self.connector)
     }
 
+    /// The size of the display in the units of the desktop, as of the last `reach`.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        let mut displays = self.desktop.outputs.iter().map(|output| &output.committed);
+        let shown = displays.find(|display| is_at(&display.name, &self.connector))?;
+        Some((shown.area.width, shown.area.height))
+    }
+
     /// Whether the compositor has placed every display. One without a reach
     /// is not part of the desktop then, or it is turned.
     pub fn answered(&self) -> bool {

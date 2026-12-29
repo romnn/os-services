@@ -17,7 +17,7 @@ use super::{
     Door, SHUTDOWN_POLL, SIGNALS,
 };
 use crate::protocol::{ClipboardCapabilities, VideoCodec};
-use crate::video::message;
+use crate::video::message::{self, Reach};
 use jetkvm_desktop_pairing::{service::Offer, Name};
 use mio::{Events, Interest, Poll, Waker};
 use serde::Serialize;
@@ -978,8 +978,9 @@ impl<'a> Viewer<'a> {
                     self.report_state();
                 }
                 Some(Output::Pictures(pictures)) => {
+                    let reach = input.reach();
                     for picture in pictures {
-                        self.send_picture(picture)?;
+                        self.send_picture(picture, reach)?;
                     }
                 }
             }
@@ -988,17 +989,14 @@ impl<'a> Viewer<'a> {
         Ok(())
     }
 
-    fn send_picture(&mut self, picture: Picture) -> Result<(), Box<dyn Error>> {
+    fn send_picture(&mut self, picture: Picture, reach: Reach) -> Result<(), Box<dyn Error>> {
         let time = MediaTime::from_micros(picture.captured_us);
         let writer = self.track.and_then(|track| self.rtc.writer(track));
         let (writer, (codec, payload)) = writer
             .zip(self.format)
             .ok_or("the viewer takes no more video")?;
         let Picture { data, shown_us, .. } = picture;
-        let Phase::Showing { input, .. } = &self.phase else {
-            return Ok(());
-        };
-        let marked = message::mark(codec, &data, input.reach(), shown_us);
+        let marked = message::mark(codec, &data, reach, shown_us);
         writer.write(payload, Instant::now(), time, marked.unwrap_or(data))?;
         self.drain()?;
         Ok(())

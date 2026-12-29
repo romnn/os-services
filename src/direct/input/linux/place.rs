@@ -1,22 +1,13 @@
 //! Where the desktop has a display, for the capture, which ends when that changes.
 
-use crate::direct::input::Bounds;
+use crate::direct::input::{Bounds, ANSWER_LOOK, ANSWER_TIMEOUT};
 use crate::services::accessibility::on_x11;
 use crate::video::{
     display::{Area, CaptureTarget},
     wayland, x11,
 };
-use std::{
-    error::Error,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{error::Error, thread, time::Instant};
 use x11rb::{connection::Connection as _, protocol::Event, rust_connection::RustConnection};
-
-/// How long to wait for the compositor's first answer, and how often to look for it.
-/// It comes in a few milliseconds unless the compositor hangs.
-const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
-const ANSWER_LOOK: Duration = Duration::from_millis(2);
 
 /// Follows the place of one display.
 pub enum Place {
@@ -94,8 +85,10 @@ pub fn on_wayland(place: &mut wayland::Place) -> Option<Bounds> {
     // GNOME has a barrier on the edge between two displays, beside its
     // top bar. It holds a pointer that is right there.
     let along = |(first, last): (u16, u16)| (i32::from(first) + i32::from(first > 0), last.into());
-    place.reach().map(|reach| Bounds {
+    let (reach, size) = place.reach().zip(place.size())?;
+    Some(Bounds {
         x: along(reach.x),
         y: along(reach.y),
+        size: (size.0 as i32, size.1 as i32),
     })
 }

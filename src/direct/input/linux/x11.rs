@@ -41,11 +41,8 @@ impl XServer {
         // window. Input goes on all the same, or the move would never end.
         connection.xtest_grab_control(true)?.check()?;
         let screen = &connection.setup().roots[screen];
-        let along = |length: u16| (0, i32::from(length) - 1);
-        let whole = Bounds {
-            x: along(screen.width_in_pixels),
-            y: along(screen.height_in_pixels),
-        };
+        let size = (screen.width_in_pixels, screen.height_in_pixels);
+        let whole = Bounds::new((0, 0), (size.0.into(), size.1.into()));
         Ok(Self {
             root: screen.root,
             whole,

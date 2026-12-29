@@ -110,8 +110,8 @@ impl Device for Uinput {
     }
 
     fn whole(&self) -> Option<Bounds> {
-        let all = (0, POINTER_RANGE);
-        Some(Bounds { x: all, y: all })
+        let positions = POINTER_RANGE + 1;
+        Some(Bounds::new((0, 0), (positions, positions)))
     }
 
     fn answered(&self) -> bool {
