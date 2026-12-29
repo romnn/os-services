@@ -66,7 +66,7 @@ impl CursorShape {
 
 /// A memory DC with a top-down 32-bit BGRA bitmap selected into it: the
 /// surface the pointer is drawn on, and the one GDI capture copies into.
-pub(super) struct Surface {
+pub(crate) struct Surface {
     dc: HDC,
     bitmap: HBITMAP,
     old_bitmap: HGDIOBJ,
@@ -76,7 +76,7 @@ pub(super) struct Surface {
 }
 
 impl Surface {
-    pub(super) fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         let dc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
         if dc.is_null() {
             return Err(io::Error::last_os_error());
@@ -159,45 +159,50 @@ impl Drop for Surface {
 
 /// The pointer as Windows draws it on black and on white, in rows of blue, green, red
 /// and an unused byte.
-pub struct Drawn {
+pub struct Drawn<'a> {
     pub width: usize,
     pub height: usize,
     /// The pixel that points.
     pub hot_spot: (u32, u32),
-    pub on_black: Vec<u8>,
-    pub on_white: Vec<u8>,
+    pub on_black: &'a [u8],
+    pub on_white: &'a [u8],
 }
 
-/// The pointer now, in the size that `CursorCompositor` gives it on the display where
-/// it is. None while it is hidden.
-pub fn on_black_and_white() -> io::Result<Option<Drawn>> {
-    let info = cursor_info()?;
-    if !is_shown(&info) {
-        return Ok(None);
+impl Surface {
+    /// The pointer now, in the size that `CursorCompositor` gives it on the display
+    /// where it is. None while it is hidden.
+    pub fn on_black_and_white(&mut self) -> io::Result<Option<Drawn<'_>>> {
+        let info = cursor_info()?;
+        if !is_shown(&info) {
+            return Ok(None);
+        }
+        let shape = read_shape(info.hCursor)?.for_frame_height(height_at(info.ptScreenPos)?);
+        self.draw_on_both(shape).map(Some)
     }
-    let shape = read_shape(info.hCursor)?.for_frame_height(height_at(info.ptScreenPos)?);
-    draw_on_both(shape).map(Some)
-}
 
-fn draw_on_both(shape: CursorShape) -> io::Result<Drawn> {
-    let (width, height) = (shape.width as usize, shape.height as usize);
-    let mut surface = Surface::new()?;
-    surface.resize(width, height)?;
-    let mut on = |background| {
-        surface.pixels().fill(background);
-        surface.draw_icon(0, 0, shape)?;
-        // GDI can draw later than it is told to.
-        // SAFETY: it only waits for that.
+    fn draw_on_both(&mut self, shape: CursorShape) -> io::Result<Drawn<'_>> {
+        let (width, height) = (shape.width as usize, shape.height as usize);
+        // Both backgrounds fit in one bitmap, one below the other.
+        self.resize(width, 2 * height)?;
+        let bytes = width * height * BGRA_BYTES;
+        let (black, white) = self.pixels().split_at_mut(bytes);
+        black.fill(0);
+        white.fill(255);
+        self.draw_icon(0, 0, shape)?;
+        let second = self.draw_icon(0, shape.height, shape);
+        // SAFETY: Finish this thread's GDI draws before the bitmap is read or
+        // reused, even if the second draw failed.
         unsafe { GdiFlush() };
-        Ok::<_, io::Error>(surface.pixels().to_vec())
-    };
-    Ok(Drawn {
-        width,
-        height,
-        hot_spot: (shape.hotspot_x as u32, shape.hotspot_y as u32),
-        on_black: on(0)?,
-        on_white: on(255)?,
-    })
+        second?;
+        let (on_black, on_white) = self.pixels().split_at(bytes);
+        Ok(Drawn {
+            width,
+            height,
+            hot_spot: (shape.hotspot_x as u32, shape.hotspot_y as u32),
+            on_black,
+            on_white,
+        })
+    }
 }
 
 /// The height of the display at this place of the desktop.
@@ -455,10 +460,11 @@ mod tests {
     #[test]
     fn a_pointer_is_drawn_on_both_backgrounds() {
         use winapi::um::winuser::{LoadCursorW, IDC_ARROW, IDC_IBEAM};
+        let mut surface = Surface::new().unwrap();
         for name in [IDC_ARROW, IDC_IBEAM] {
             // SAFETY: the name is one of Windows itself.
             let handle = unsafe { LoadCursorW(ptr::null_mut(), name) };
-            let drawn = draw_on_both(read_shape(handle).unwrap()).unwrap();
+            let drawn = surface.draw_on_both(read_shape(handle).unwrap()).unwrap();
             let (x, y) = drawn.hot_spot;
             assert!((x as usize) < drawn.width && (y as usize) < drawn.height);
             let mut both = drawn

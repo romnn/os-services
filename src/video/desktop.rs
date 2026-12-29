@@ -44,6 +44,16 @@ pub enum Grab {
     Resized,
 }
 
+/// Where Windows draws the pointer. A new duplication need not have reported
+/// its first mouse update yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pointer {
+    #[default]
+    Unknown,
+    Separate,
+    InFrame,
+}
+
 /// One way to read the pixels of a display.
 pub trait Grabber {
     /// Waits up to `wait` for a new picture and writes it into `nv12` in
@@ -55,10 +65,9 @@ pub trait Grabber {
     /// The next picture is not early: the caller waited for its time.
     fn frame_due(&mut self) {}
 
-    /// Windows drew the pointer into the picture itself, as it does when it
-    /// renders the pointer in software.
-    fn pointer_in_frame(&self) -> bool {
-        false
+    /// The latest mouse update, which can arrive without a new picture.
+    fn pointer(&self) -> Pointer {
+        Pointer::Separate
     }
 }
 
@@ -101,14 +110,17 @@ impl<G, D> Capture<G, D> {
 #[derive(Default)]
 struct Pixels {
     nv12: Vec<u8>,
-    pointer_in_frame: bool,
+    /// A later mouse update cannot remove a pointer from these pixels.
+    pointer: Pointer,
 }
 
 /// The last picture of a capture, with what it takes to read it.
 pub struct Frame<'a> {
     target: &'a Target,
     layout: Nv12Layout,
-    pixels: &'a mut Pixels,
+    nv12: &'a mut [u8],
+    /// The latest mouse update tells the compositor whether to draw.
+    pointer: Pointer,
 }
 
 impl Frame<'_> {
@@ -118,7 +130,7 @@ impl Frame<'_> {
 
     /// The picture without a pointer of ours.
     pub fn nv12(&self) -> &[u8] {
-        &self.pixels.nv12
+        self.nv12
     }
 }
 
@@ -137,14 +149,14 @@ impl Frame<'_> {
         fresh: bool,
         use_pixels: impl FnOnce(&[u8]) -> R,
     ) -> io::Result<Option<R>> {
-        if self.pixels.pointer_in_frame {
+        if self.pointer == Pointer::InFrame {
             if fresh {
                 cursor.invalidate();
             }
-            return Ok(fresh.then(|| use_pixels(&self.pixels.nv12)));
+            return Ok(fresh.then(|| use_pixels(self.nv12)));
         }
         let (layout, origin) = (self.layout(), self.target.origin);
-        cursor.draw(fresh, layout, origin, &mut self.pixels.nv12, use_pixels)
+        cursor.draw(fresh, layout, origin, self.nv12, use_pixels)
     }
 }
 
@@ -258,9 +270,9 @@ impl<M: Monitor> Desktop<M> {
         }
     }
 
-    /// Reads the display once, and waits until `deadline` at most for it to
-    /// change.
-    pub fn next(&mut self, deadline: Instant) -> io::Result<Pass<'_>> {
+    /// Reads the display once, waiting at most until `deadline` for a change.
+    /// When the viewer draws the pointer, only pixels without it may go out.
+    pub fn next(&mut self, deadline: Instant, with_pointer: bool) -> io::Result<Pass<'_>> {
         let (width, height) = self.target.size;
         // Encoders take even sizes, so an odd display loses its last row or column.
         if (self.layout.width, self.layout.height) != (width & !1, height & !1) {
@@ -269,55 +281,59 @@ impl<M: Monitor> Desktop<M> {
                 self.layout.width, self.layout.height
             )));
         }
-        let grab = self.read(deadline)?;
-        // Only DXGI draws it into a picture.
-        let pointer_in_frame =
-            matches!(&self.capture, Capture::Dxgi(dxgi) if dxgi.pointer_in_frame());
+        let grab = self.read(deadline, with_pointer)?;
+        let pointer = match &self.capture {
+            Capture::Dxgi(dxgi) => dxgi.pointer(),
+            Capture::Gdi { .. } => Pointer::Separate,
+        };
+        let frame = |nv12| Frame {
+            target: &self.target,
+            layout: self.layout,
+            nv12,
+            pointer,
+        };
         match grab {
             Grab::Frame { shown_us, convert } => {
                 let pixels = self.last.get_or_insert_default();
                 mem::swap(&mut pixels.nv12, &mut self.scratch);
-                pixels.pointer_in_frame = pointer_in_frame;
-                let frame = Frame {
-                    target: &self.target,
-                    layout: self.layout,
-                    pixels,
-                };
+                pixels.pointer = pointer;
                 Ok(Pass::Fresh {
-                    frame,
+                    frame: frame(&mut pixels.nv12),
                     shown_us,
                     convert,
                 })
             }
-            Grab::Unchanged => {
-                let (target, layout) = (&self.target, self.layout);
-                let frame = self.last.as_mut().map(|pixels| {
-                    // DXGI reports the pointer also without a new image.
-                    pixels.pointer_in_frame = pointer_in_frame;
-                    Frame {
-                        target,
-                        layout,
-                        pixels,
-                    }
-                });
-                Ok(Pass::Unchanged(frame))
-            }
+            Grab::Unchanged => Ok(Pass::Unchanged(
+                self.last.as_mut().map(|pixels| frame(&mut pixels.nv12)),
+            )),
             Grab::Resized => Ok(Pass::Changed),
         }
     }
 
-    fn read(&mut self, deadline: Instant) -> io::Result<Grab> {
+    fn read(&mut self, deadline: Instant, with_pointer: bool) -> io::Result<Grab> {
         let left = || deadline.saturating_duration_since(Instant::now());
         let (layout, nv12) = (&self.layout, &mut self.scratch);
+        let mut duplicate = |dxgi: &mut M::Dxgi, wait| {
+            let grab = dxgi.grab(wait, layout, nv12)?;
+            let pointer = match grab {
+                Grab::Frame { .. } => dxgi.pointer(),
+                Grab::Unchanged => self.last.as_ref().map_or(Pointer::Separate, |p| p.pointer),
+                Grab::Resized => return Ok(grab),
+            };
+            if !with_pointer && pointer != Pointer::Separate {
+                return Err(io::Error::other("DXGI may include the pointer"));
+            }
+            Ok(grab)
+        };
         let lost = match &mut self.capture {
-            Capture::Dxgi(dxgi) => match dxgi.grab(left(), layout, nv12) {
+            Capture::Dxgi(dxgi) => match duplicate(dxgi, left()) {
                 Ok(grab) => return Ok(grab),
                 Err(err) => err,
             },
             Capture::Gdi { gdi, retry } => {
                 if let Retry::Trying(dxgi) = retry {
                     // GDI has the time to wait.
-                    match dxgi.grab(Duration::ZERO, layout, nv12) {
+                    match duplicate(dxgi, Duration::ZERO) {
                         Ok(Grab::Unchanged) => {}
                         Ok(grab @ Grab::Frame { .. }) => {
                             self.promote();
@@ -337,7 +353,7 @@ impl<M: Monitor> Desktop<M> {
         let gdi = M::gdi(&self.target)?;
         let retry = Retry::At(Instant::now() + DXGI_RETRY);
         self.capture = Capture::Gdi { gdi, retry };
-        self.read(deadline)
+        self.read(deadline, with_pointer)
     }
 
     /// Ends GDI, since the duplication beside it works.
@@ -385,11 +401,16 @@ mod tests {
         gdi: VecDeque<Answer>,
         dxgi: VecDeque<Answer>,
         asked: Vec<Asked>,
+        pointer: Pointer,
     }
 
     thread_local!(static SCRIPT: RefCell<Script> = RefCell::default());
 
     impl Grabber for Way {
+        fn pointer(&self) -> Pointer {
+            SCRIPT.with_borrow(|script| script.pointer)
+        }
+
         fn grab(
             &mut self,
             wait: Duration,
@@ -510,7 +531,7 @@ mod tests {
             script.dxgi.extend(dxgi);
         });
         let target = desktop.target.clone();
-        let got = match desktop.next(deadline)? {
+        let got = match desktop.next(deadline, true)? {
             Pass::Fresh {
                 frame,
                 shown_us,
@@ -648,6 +669,75 @@ mod tests {
         assert_eq!(ways(), [Way::Dxgi, Way::Gdi]);
         assert!(!desktop.dxgi_due(Instant::now()));
         assert!(desktop.dxgi_due(Instant::now() + DXGI_RETRY));
+    }
+
+    /// One pass for a viewer that draws its own pointer.
+    fn without_pointer(
+        desktop: &mut Desktop<Display>,
+        pointer: Pointer,
+        dxgi: Answer,
+        gdi: Option<u8>,
+    ) -> u8 {
+        SCRIPT.with_borrow_mut(|script| {
+            script.pointer = pointer;
+            script.dxgi.push_back(dxgi);
+            script.gdi.extend(gdi.map(Answer::Picture));
+        });
+        let Pass::Fresh { frame, .. } = desktop.next(Instant::now(), false).unwrap() else {
+            panic!("expected a fresh picture");
+        };
+        assert_eq!(frame.pointer, Pointer::Separate);
+        frame.nv12()[0]
+    }
+
+    #[test]
+    fn a_viewer_that_draws_the_pointer_gets_only_clean_pixels() {
+        let mut desktop = open(&first());
+        pass(&mut desktop, [Answer::Picture(1)], []);
+        asked();
+
+        // A trial must leave GDI in place until DXGI supplies a clean picture.
+        for pointer in [Pointer::InFrame, Pointer::Unknown] {
+            force_retry(&mut desktop);
+            assert!(desktop.try_dxgi(&first()));
+            assert_eq!(
+                without_pointer(&mut desktop, pointer, Answer::Picture(2), Some(3)),
+                3
+            );
+            assert_eq!(ways(), [Way::Dxgi, Way::Gdi]);
+            assert!(!desktop.dxgi_due(Instant::now()));
+        }
+        force_retry(&mut desktop);
+        assert!(desktop.try_dxgi(&first()));
+        assert_eq!(
+            without_pointer(&mut desktop, Pointer::Separate, Answer::Picture(4), None),
+            4
+        );
+        assert_eq!(ways(), [Way::Dxgi]);
+
+        // Windows can start drawing the pointer after DXGI has taken over.
+        assert_eq!(
+            without_pointer(&mut desktop, Pointer::InFrame, Answer::Picture(5), Some(6)),
+            6
+        );
+        assert_eq!(ways(), [Way::Dxgi, Way::Gdi]);
+    }
+
+    #[test]
+    fn a_mouse_update_cannot_clear_the_pointer_from_cached_pixels() {
+        let mut desktop = open(&first());
+        pass(&mut desktop, [Answer::Picture(1)], []);
+        assert!(desktop.try_dxgi(&first()));
+        SCRIPT.with_borrow_mut(|script| script.pointer = Pointer::InFrame);
+        assert_eq!(pass(&mut desktop, [], [Answer::Picture(2)]), Got::Fresh(2));
+        asked();
+
+        // The viewer takes over on a still desktop.
+        assert_eq!(
+            without_pointer(&mut desktop, Pointer::Separate, Answer::Unchanged, Some(3)),
+            3
+        );
+        assert_eq!(ways(), [Way::Dxgi, Way::Gdi]);
     }
 
     #[test]

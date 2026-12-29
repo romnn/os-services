@@ -1,7 +1,7 @@
 //! The thread that looks at the pointer, for the systems that tell nobody when it
 //! changes.
 
-use super::{platform::look, Session};
+use super::{platform, Session};
 use mio::Waker;
 use std::{
     sync::mpsc,
@@ -28,6 +28,7 @@ pub fn start<'scope>(
 
 /// Tells of each change until the viewer is gone.
 fn tell(session: &Session, waker: &Waker) {
+    let mut look = platform::poll();
     let mut last = None;
     while !session.abandoned() {
         let now = look();

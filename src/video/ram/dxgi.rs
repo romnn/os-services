@@ -9,7 +9,7 @@
 use super::cursor::Surface;
 use crate::video::{
     clock::{now_us, us_of},
-    desktop::{self, Grab, Grabber, Monitor, Target},
+    desktop::{self, Grab, Grabber, Monitor, Pointer, Target},
     display::{Com, Display, Output},
     nv12::{
         pixels::{bgra_to_nv12, Rect, BGRA_BYTES},
@@ -133,7 +133,7 @@ pub struct Duplication {
     early_shown_us: u64,
     early_waits: bool,
     opened_us: u64,
-    pointer_in_frame: bool,
+    pointer: Pointer,
 }
 
 impl Duplication {
@@ -186,7 +186,7 @@ impl Duplication {
             early_shown_us: 0,
             early_waits: false,
             opened_us: now_us(),
-            pointer_in_frame: false,
+            pointer: Pointer::Unknown,
         })
     }
 
@@ -244,7 +244,11 @@ impl Duplication {
         // The pointer position is valid only alongside a mouse update. A
         // pointer that is not separately visible is drawn into the image.
         if unsafe { *info.LastMouseUpdateTime.QuadPart() } != 0 {
-            self.pointer_in_frame = info.PointerPosition.Visible == FALSE;
+            self.pointer = if info.PointerPosition.Visible == FALSE {
+                Pointer::InFrame
+            } else {
+                Pointer::Separate
+            };
         }
         if unsafe { *info.LastPresentTime.QuadPart() } == 0 {
             return Ok((!self.early_waits).then_some(Grab::Unchanged));
@@ -404,8 +408,8 @@ impl Grabber for Duplication {
         self.due = Instant::now();
     }
 
-    fn pointer_in_frame(&self) -> bool {
-        self.pointer_in_frame
+    fn pointer(&self) -> Pointer {
+        self.pointer
     }
 }
 

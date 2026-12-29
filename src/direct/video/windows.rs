@@ -1,5 +1,5 @@
 //! The picture of a Windows computer, through the capture and the encoders for a
-//! KVM: the newest picture of the desktop with the pointer drawn into it.
+//! KVM. The picture includes the pointer unless the viewer draws it.
 
 use super::{
     encoder::{failed, Encoder, FRAME},
@@ -195,7 +195,7 @@ impl Capture for Screen {
         self.desktop.frame_due();
         // Longer, and the order for a keyframe would wait too.
         let deadline = deadline.min(Instant::now() + self.encoder.due_in(keyframe));
-        let (fresh, shown_us, frame) = match self.desktop.next(deadline) {
+        let (fresh, shown_us, frame) = match self.desktop.next(deadline, self.draws_pointer) {
             Ok(Pass::Fresh {
                 frame, shown_us, ..
             }) => (true, shown_us, Some(frame)),
@@ -215,19 +215,19 @@ impl Capture for Screen {
         let taken = Instant::now();
         let still_due = self.encoder.due_in(keyframe).is_zero();
         let from_pixels = fresh || self.redraw || (still_due && !self.encoder.keeps_picture());
-        // With the pointer in it: when that is asked for, and when the pointer
-        // moved.
+        // A move alone needs a picture only when we draw the pointer.
         let encoder = &mut self.encoder;
         let mut encode =
             |picture: &[u8]| encoder.encode(Some(picture), Some(shown_us), keyframe, pictures);
         let drawn = if self.draws_pointer {
-            let drawn = frame.draw(&mut self.cursor, from_pixels, encode);
-            drawn.map_err(failed)?
+            frame
+                .draw(&mut self.cursor, from_pixels, encode)
+                .map_err(failed)?
         } else {
             from_pixels.then(|| encode(frame.nv12()))
         };
         let mut encoded = drawn.transpose()?.is_some();
-        self.redraw &= !encoded;
+        self.redraw = false;
         if !encoded && still_due {
             self.encoder
                 .encode(None, Some(shown_us), keyframe, pictures)?;

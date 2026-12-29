@@ -20,7 +20,11 @@ extern "C" {
     ) -> bool;
 }
 
-pub fn look() -> Look {
+pub fn poll() -> impl FnMut() -> Look {
+    look
+}
+
+fn look() -> Look {
     // SAFETY: it only asks the system.
     if !unsafe { guest_pointer_shows() } {
         return Look::Hidden;
