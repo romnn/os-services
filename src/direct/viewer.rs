@@ -965,21 +965,22 @@ impl<'a> Viewer<'a> {
                     height,
                     source,
                 }) => {
-                    input.show(Some(source));
+                    input.show(source);
                     self.format = self.video_payload(codec).map(|payload| (codec, payload));
                     self.dark = None;
                     self.size = Some((width, height));
                     self.report_state();
                 }
                 Some(Output::Dark(dark)) => {
-                    input.show(None);
+                    input.show_nothing();
                     self.dark = Some(dark);
                     self.size = None;
                     self.report_state();
                 }
                 Some(Output::Pictures(pictures)) => {
+                    let reach = input.reach();
                     for picture in pictures {
-                        self.send_picture(picture)?;
+                        self.send_picture(picture, reach)?;
                     }
                 }
             }
@@ -988,15 +989,14 @@ impl<'a> Viewer<'a> {
         Ok(())
     }
 
-    fn send_picture(&mut self, picture: Picture) -> Result<(), Box<dyn Error>> {
+    fn send_picture(&mut self, picture: Picture, reach: Reach) -> Result<(), Box<dyn Error>> {
         let time = MediaTime::from_micros(picture.captured_us);
         let writer = self.track.and_then(|track| self.rtc.writer(track));
         let (writer, (codec, payload)) = writer
             .zip(self.format)
             .ok_or("the viewer takes no more video")?;
         let Picture { data, shown_us, .. } = picture;
-        // The input of this viewer needs no reach: it names a place on the display.
-        let marked = message::mark(codec, &data, Reach::ALL, shown_us);
+        let marked = message::mark(codec, &data, reach, shown_us);
         writer.write(payload, Instant::now(), time, marked.unwrap_or(data))?;
         self.drain()?;
         Ok(())

@@ -6,7 +6,10 @@ use super::{
     encoder::{failed, Encoder, REPEAT},
     Capture, Failure, Order, Picture, FPS,
 };
-use crate::direct::permissions;
+use crate::direct::{
+    input::{self, Bounds},
+    permissions,
+};
 use crate::macos::screen_capture::{Frame, Next, ScreenCapture};
 use crate::protocol::VideoCodec;
 use crate::video::{clock::now_us, display::Display};
@@ -44,13 +47,25 @@ extern "C" {
 #[derive(Clone, PartialEq)]
 pub struct Source {
     pub id: CGDirectDisplayID,
+    bounds: Option<Bounds>,
 }
 
 impl Source {
-    /// The tests only tell one display from another.
+    /// The display as it is now.
+    fn new(id: CGDirectDisplayID) -> Self {
+        let bounds = input::bounds(CGDisplay::new(id));
+        Self { id, bounds }
+    }
+
+    /// Where the mouse has to go for it.
+    pub fn bounds(&self) -> Option<Bounds> {
+        self.bounds
+    }
+
     #[cfg(test)]
-    pub fn numbered(id: u32) -> Self {
-        Self { id }
+    pub fn placed(id: u32, bounds: Bounds) -> Self {
+        let bounds = Some(bounds);
+        Self { id, bounds }
     }
 }
 
@@ -59,12 +74,13 @@ pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), 
     permissions::screen().map_err(Failure::Fatal)?;
     let mut power = Power::default();
     let (display, size) = power.turn_on().map_err(Failure::Fatal)?;
+    let source = Source::new(display.id());
     let encoder = Encoder::open(codec, size, FPS as u64, order.kbps)?;
     let (width, height) = size;
     let screen = ScreenCapture::start(display.id(), width, height, FPS as u64, order.pointer)
         .map_err(failed)?;
     let capture = Screen {
-        display_id: display.id(),
+        source,
         size,
         screen,
         power,
@@ -83,7 +99,7 @@ fn display() -> Result<Display, String> {
 
 /// An open capture of a display, and its encoder.
 struct Screen {
-    display_id: CGDirectDisplayID,
+    source: Source,
     size: (usize, usize),
     screen: ScreenCapture,
     power: Power,
@@ -98,9 +114,7 @@ impl Capture for Screen {
     }
 
     fn source(&self) -> Source {
-        Source {
-            id: self.display_id,
-        }
+        self.source.clone()
     }
 
     fn encoder_name(&self) -> String {
@@ -136,6 +150,9 @@ impl Capture for Screen {
             Next::Resized => return Err(Failure::Changed("the display has another size".into())),
             Next::Stopped(reason) => return Err(Failure::Fatal(reason)),
         };
+        if Source::new(self.source.id) != self.source {
+            return Err(Failure::Changed("the display has another place".into()));
+        }
         let last = self.last.as_ref();
         let picture = last.filter(|_| !(still && self.encoder.keeps_picture()));
         // VideoToolbox may drop the picture.
@@ -154,10 +171,10 @@ impl Screen {
         self.next_look = now + LOOK;
         self.power.keep_on();
         let display = display()?;
-        if display.id() != self.display_id {
+        if display.id() != self.source.id {
             return Err("another display is the main one".into());
         }
-        if size(self.display_id) != Some(self.size) {
+        if size(self.source.id) != Some(self.size) {
             return Err("the display has another size, or is off".into());
         }
         Ok(())

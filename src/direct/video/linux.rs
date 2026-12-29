@@ -2,7 +2,10 @@
 //! (`video::kms`).
 
 use super::{Capture, Dark, Failure, Order, Picture, FPS};
-use crate::direct::logind;
+use crate::direct::{
+    input::{Bounds, Place},
+    logind,
+};
 use crate::protocol::VideoCodec;
 use crate::video::display::{CaptureTarget, Display};
 use crate::video::kms::{self, KmsFailure, Pull, GOP_FRAMES};
@@ -31,29 +34,30 @@ const ANOTHERS: Dark = Dark {
 pub struct Source {
     pub name: String,
     pub target: CaptureTarget,
+    pub bounds: Option<Bounds>,
 }
 
 impl Source {
-    pub fn new(display: &Display) -> Self {
-        Self {
-            name: display.name(),
-            target: display.target().clone(),
-        }
+    /// Where the mouse has to go for it. None while that is not known.
+    pub fn bounds(&self) -> Option<Bounds> {
+        self.bounds
     }
 
-    /// The tests only tell one display from another.
     #[cfg(test)]
-    pub fn numbered(number: u32) -> Self {
+    pub fn placed(number: u32, bounds: Bounds) -> Self {
         let output = format!("DP-{number}");
         Self {
             name: format!("x11-{output}"),
             target: CaptureTarget::X11 { output },
+            bounds: Some(bounds),
         }
     }
 }
 
 /// An open capture of a display, and its encoder.
 struct Screen {
+    /// Tells when the desktop moves the display.
+    place: Option<Place>,
     source: Source,
     capture: Box<dyn kms::Capture>,
     fps: i32,
@@ -84,8 +88,17 @@ pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), 
     let fps = display.shown_fps(FPS as u64) as i32;
     match display.target().open(codec, fps, order.kbps, GOP_FRAMES) {
         Ok(capture) => {
+            let (name, target) = (display.name(), display.target().clone());
+            let mut place = Place::follow(&name, &target);
+            let bounds = place.as_mut().and_then(Place::wait);
+            let source = Source {
+                name,
+                target,
+                bounds,
+            };
             let screen = Screen {
-                source: Source::new(&display),
+                place,
+                source,
                 capture,
                 fps,
                 shared,
@@ -131,6 +144,15 @@ impl Capture for Screen {
         // encoder can have one of the other desktop, which it would hand out later.
         if self.shared && logind::can_show_anothers() {
             return Err(Failure::Changed(logind::ANOTHERS.into()));
+        }
+        // Even where the capture itself goes on, as when another display is connected.
+        let bounds = self.source.bounds;
+        if self
+            .place
+            .as_mut()
+            .is_some_and(|place| place.is_no_longer(bounds))
+        {
+            return Err(Failure::Changed("the display has another place".into()));
         }
         match pull {
             Pull::Encoded | Pull::Idle => Ok(()),

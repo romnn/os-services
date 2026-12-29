@@ -13,7 +13,7 @@ use core_graphics::{
         EventField, KeyCode, ScrollEventUnit,
     },
     event_source::{CGEventSource, CGEventSourceStateID},
-    geometry::CGPoint,
+    geometry::{CGPoint, CGRect},
 };
 use dispatch2::run_on_main;
 use objc2_app_kit::NSEvent;
@@ -227,6 +227,17 @@ impl Quartz {
     }
 }
 
+/// Where a display is now, in points, which events count in, and not in the
+/// pixels of the picture. One that is gone has no place.
+pub fn bounds(display: CGDisplay) -> Option<Bounds> {
+    let CGRect { origin, size } = display.bounds();
+    let is_there = size.width >= 1.0 && size.height >= 1.0;
+    is_there.then(|| {
+        let start = (origin.x as i32, origin.y as i32);
+        Bounds::new(start, (size.width as i32, size.height as i32))
+    })
+}
+
 impl Device for Quartz {
     fn show(&mut self, source: &Source) -> Result<(), Box<dyn Error>> {
         self.display = Some(CGDisplay::new(source.id));
@@ -234,15 +245,7 @@ impl Device for Quartz {
     }
 
     fn bounds(&mut self) -> Result<Option<Bounds>, Box<dyn Error>> {
-        // In points, which events count in, and not in the pixels of the
-        // picture. A display that is gone has none.
-        let along = |start: f64, length: f64| (start as i32, (start + length) as i32 - 1);
-        let place = self.display.map(|display| display.bounds());
-        let place = place.filter(|place| place.size.width >= 1.0 && place.size.height >= 1.0);
-        Ok(place.map(|place| Bounds {
-            x: along(place.origin.x, place.size.width),
-            y: along(place.origin.y, place.size.height),
-        }))
+        Ok(self.display.and_then(bounds))
     }
 
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
@@ -279,13 +282,13 @@ impl Device for Quartz {
         Ok(due.map(|due| due.saturating_duration_since(Instant::now())))
     }
 
-    fn point(&mut self, x: i32, y: i32) -> Result<(), Box<dyn Error>> {
+    fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
         let from = std::mem::replace(&mut self.at, CGPoint::new(x.into(), y.into()));
         let moved = CGPoint::new(self.at.x - from.x, self.at.y - from.y);
         // A report that only presses a button is no move. An application
         // would take it for the start of a drag.
         if (moved.x, moved.y) == (0.0, 0.0) {
-            return Ok(());
+            return Ok(true);
         }
         let (kind, button) = match self.buttons.trailing_zeros() {
             0 => (CGEventType::LeftMouseDragged, 0),
@@ -293,7 +296,8 @@ impl Device for Quartz {
             held @ 2..=7 => (CGEventType::OtherMouseDragged, held as usize),
             _ => (CGEventType::MouseMoved, 0),
         };
-        self.post_mouse(kind, button, moved)
+        self.post_mouse(kind, button, moved)?;
+        Ok(true)
     }
 
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {

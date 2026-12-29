@@ -13,7 +13,7 @@ const UUID: [u8; 16] = [
 /// The largest value of a field.
 const MOST: u16 = 0x7fff;
 
-/// The first and the last position of the KVM's mouse that reach the display,
+/// The first and the last position of the viewer's mouse that reach the display,
 /// from left to right and from top to bottom.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reach {
@@ -27,6 +27,12 @@ impl Reach {
         x: (0, MOST),
         y: (0, MOST),
     };
+
+    /// Whether this position is one of them.
+    pub fn has(&self, x: u32, y: u32) -> bool {
+        let is_in = |at, (first, last): (u16, u16)| (first.into()..=last.into()).contains(&at);
+        is_in(x, self.x) && is_in(y, self.y)
+    }
 }
 
 /// `unit` with the message in front of its picture, which the screen showed at

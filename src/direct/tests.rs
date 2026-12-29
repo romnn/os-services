@@ -1323,7 +1323,8 @@ fn a_viewer_learns_how_long_a_picture_took() {
     use crate::protocol::VideoCodec::{H264, H265};
     const HEADS: [&str; 2] = ["0000000106051a", "000000014e01051a"];
     const UUID: &str = "6b1e0f5d52a74c399d842fc671e83a95";
-    const EVERY_POSITION: &str = "8000ffff8000ffff";
+    // Those of the first display
+    const POSITIONS: &str = "8000bfff8000bfff";
 
     with_service(|service| {
         let mut client = Client::connect(service, &service.knows("laptop"));
@@ -1354,7 +1355,7 @@ fn a_viewer_learns_how_long_a_picture_took() {
                 panic!("{message:?}");
             };
             let known: String = known.iter().map(|byte| format!("{byte:02x}")).collect();
-            assert_eq!(known, format!("{head}{UUID}{EVERY_POSITION}"));
+            assert_eq!(known, format!("{head}{UUID}{POSITIONS}"));
             let took_us = u64::from(u16::from_be_bytes([*high, *low]) & 0x7fff) * 100;
             assert!((40_000..=now_us() - shown_us + 100).contains(&took_us));
         }

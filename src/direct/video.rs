@@ -89,7 +89,8 @@ pub struct Picture {
 /// An open capture of one display, and its encoder.
 trait Capture {
     fn size(&self) -> (usize, usize);
-    /// The display that the pictures show.
+    /// The display that the pictures show, and where it is. The capture ends when
+    /// that changes.
     fn source(&self) -> Source;
     fn encoder_name(&self) -> String;
     /// Changes the bitrate of the running encoder. False when it cannot.
