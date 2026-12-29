@@ -21,6 +21,7 @@ use std::{
     ffi::{CStr, CString},
     fs,
     io::{self, BufReader, Read as _},
+    net::Shutdown,
     os::{
         fd::AsFd as _,
         unix::{fs::MetadataExt as _, net::UnixStream},
@@ -187,6 +188,15 @@ fn has_message(server: &BufReader<UnixStream>) -> io::Result<bool> {
 pub struct Module {
     server: BufReader<UnixStream>,
     version: u16,
+}
+
+/// What the module added is gone at once, even while a child of this process still
+/// has a copy of the socket.
+impl Drop for Module {
+    fn drop(&mut self) {
+        // It fails only if the sound server has left already.
+        self.server.get_ref().shutdown(Shutdown::Both).ok();
+    }
 }
 
 /// What a module asks for.
