@@ -14,7 +14,7 @@ The documentation for users is one site for both programs, in `docs/content/docs
 - **Minor:** a change that breaks something for users: the command line, a configuration file, or a behaviour or default that they rely on. Its commit has a `!`, such as `feat(direct)!: listen at another port`.
 - **Patch:** every other change, new features included.
 
-A change that users notice adds a bullet under `## Unreleased` in `CHANGELOG.md`; a breaking one starts with `**Breaking:**`. Each bullet ends with the number of its pull request in this fork, such as `(#218)`: open the pull request first and add the number with your next push. A change that rewrites a bullet adds its own number to those that are there, as in `(#201, #211)`. The owner bumps the version and pushes the tag. Fetch upstream without its tags, `git fetch --no-tags upstream`, so that they are not pushed along.
+A change that users notice adds a bullet under `## Unreleased` in `CHANGELOG.md`; a breaking one starts with `**Breaking:**`. Each bullet ends with a link to its pull request in this fork, such as `([#218](https://github.com/romnn/os-services/pull/218))`: open the pull request first and add the link with your next push. A change that rewrites a bullet adds its own link after those that are there. The owner bumps the version and pushes the tag. Fetch upstream without its tags, `git fetch --no-tags upstream`, so that they are not pushed along.
 
 # Pull request reviews
 
