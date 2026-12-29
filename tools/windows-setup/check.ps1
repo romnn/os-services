@@ -83,6 +83,14 @@ try {
     Start-Program $Setup '/S'
     Wait-ForServices 'updated without pages' $both
 
+    # Whoever has no KVM can do without its service. The hardest update for that is
+    # the one that uninstalls first.
+    Start-Program "$installed\ipkvm-os-services.exe" '--uninstall-service'
+    $direct = '--run --serve'
+    Wait-ForServices 'the user removed the service for a KVM' $direct
+    Start-Program $Setup '/P'
+    Wait-ForServices 'updated without the service for a KVM' $direct
+
     Start-Program "$installed\uninstall.exe" '/S'
     Wait-ForServices 'removed'
     'PASSED'

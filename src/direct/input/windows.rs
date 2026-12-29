@@ -3,21 +3,30 @@
 //! so the layout of the desktop applies.
 //!
 //! While the window in front is one of a program that runs as an administrator,
-//! Windows ignores all of it, wherever the pointer is. What is released meanwhile
-//! is released once another window is in front. Before the lock screen and a
-//! question for permission, Windows lets go of every key and button by itself.
+//! Windows ignores all of it, wherever the pointer is. The viewer hears that. What
+//! is released meanwhile is released once another window is in front. Before the lock
+//! screen and a question for permission, Windows lets go of every key and button by
+//! itself.
+//!
+//! Windows keeps down what a program holds that crashes. So the keeper of the service
+//! (`supervisor::windows`) has the memory where the service writes down what it holds,
+//! and the next one releases that.
 
 use super::{key_map, Bounds, Device, Repeat, Session, Source, BUTTONS, FIRST_MODIFIER, LOOK};
+use crate::supervisor::windows::{kept_memory, KEPT_BYTES};
 use std::{
     error::Error,
     io, mem,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use windows::{
     core::Owned,
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{HANDLE, HWND},
         Security::{
             GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
             TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
@@ -49,6 +58,11 @@ use windows::{
 const NON_US_HASH: u8 = 0x32;
 const PAUSE: u8 = 0x48;
 const NUM_LOCK: u8 = 0x53;
+const HANGUL: u8 = 0x90;
+const HANJA: u8 = 0x91;
+const ZENKAKU_HANKAKU: u8 = 0x94;
+/// How many USB usages there are.
+const USAGES: usize = 256;
 /// The two bytes of a scan code in the table: this one stands before the code of
 /// a key that came after the first keyboards.
 const EXTENDED: u16 = 0xE000;
@@ -72,8 +86,16 @@ pub fn run(sessions: mpsc::Receiver<Session>) {
         // It could not tell what Windows ignores.
         Err(error) => return sessions.iter().for_each(|session| session.refuse(&error)),
     };
-    let send = move |event| !is_outranked(own) && send(event);
-    serve(&mut Windows::new(Box::new(send)), &sessions);
+    let desk = Desk {
+        own,
+        front: HWND::default(),
+        front_outranks: false,
+    };
+    let record = kept_memory().unwrap_or_else(|error| {
+        eprintln!("direct: a key that is held when the service crashes stays held: {error}");
+        Box::leak(Box::new([const { AtomicU8::new(0) }; KEPT_BYTES]))
+    });
+    serve(&mut Windows::new(Box::new(desk), record), &sessions);
 }
 
 fn serve(windows: &mut Windows, sessions: &mpsc::Receiver<Session>) {
@@ -91,21 +113,70 @@ fn serve(windows: &mut Windows, sessions: &mpsc::Receiver<Session>) {
     windows.clear();
 }
 
+/// What takes the input, which a test stands in for.
+trait System {
+    fn check_input(&mut self);
+    fn takes_input(&self) -> bool;
+    /// Hands this over. False when it refuses that.
+    fn send(&mut self, event: INPUT) -> bool;
+}
+
+/// Windows with the programs of the user.
+struct Desk {
+    /// The rank of this program.
+    own: u32,
+    /// The window that was in front at the last look, and whether it is one of a
+    /// program that ranks above this one. That stays, so each window is looked up
+    /// once, and not for each event.
+    front: HWND,
+    front_outranks: bool,
+}
+
+impl System for Desk {
+    /// Windows ignores what this program enters while such a window is in front, also
+    /// for the other windows, but says that it took it. A window that comes to the
+    /// front between this look and the event is missed.
+    fn check_input(&mut self) {
+        // SAFETY: this only looks up what is in front.
+        let front = unsafe { GetForegroundWindow() };
+        if front != self.front {
+            self.front = front;
+            self.front_outranks = outranks(front, self.own);
+        }
+    }
+
+    fn takes_input(&self) -> bool {
+        !self.front_outranks
+    }
+
+    fn send(&mut self, event: INPUT) -> bool {
+        self.check_input();
+        self.takes_input() && send(event)
+    }
+}
+
 /// What the service holds down in Windows although its viewer released it. Every
 /// event goes through here, so that none passes a release that Windows still owes.
 struct Windows {
-    send: Box<dyn FnMut(INPUT) -> bool>,
-    /// What Windows refused the release of.
+    system: Box<dyn System>,
+    /// What Windows refused the release of, or the service before this one did not
+    /// come to.
     owed: Vec<Held>,
+    /// What is down, for the service after this one: a byte that is not zero for each.
+    record: &'static Record,
     /// Whether Windows refused the last event.
     refused: bool,
 }
 
+type Record = [AtomicU8; KEPT_BYTES];
+
 impl Windows {
-    fn new(send: Box<dyn FnMut(INPUT) -> bool>) -> Self {
+    fn new(system: Box<dyn System>, record: &'static Record) -> Self {
+        let is_down = |held: &Held| record[held.place()].load(Ordering::Relaxed) != 0;
         Self {
-            send,
-            owed: Vec::new(),
+            system,
+            owed: Held::all().filter(is_down).collect(),
+            record,
             refused: false,
         }
     }
@@ -116,10 +187,31 @@ impl Windows {
         self.clear() && self.takes(event)
     }
 
+    /// Presses this once nothing is owed, and says whether Windows took it. Only then
+    /// there is something to release.
+    fn press(&mut self, held: Held) -> bool {
+        if !self.clear() {
+            return false;
+        }
+        // Comes first, or a crash right after the press would leave it down.
+        self.write_down(held, true);
+        let taken = self.takes(held.event(true));
+        if !taken {
+            self.write_down(held, false);
+        }
+        taken
+    }
+
     fn release(&mut self, held: Held) {
-        if !self.takes(held.event(false)) {
+        if self.takes(held.event(false)) {
+            self.write_down(held, false);
+        } else {
             self.owed.push(held);
         }
+    }
+
+    fn write_down(&self, held: Held, down: bool) {
+        self.record[held.place()].store(down.into(), Ordering::Relaxed);
     }
 
     /// Releases what is owed, as far as Windows takes that. True once nothing is.
@@ -132,7 +224,7 @@ impl Windows {
 
     /// Whether Windows takes this event.
     fn takes(&mut self, event: INPUT) -> bool {
-        let taken = (self.send)(event);
+        let taken = self.system.send(event);
         if !taken && !self.refused {
             eprintln!(
                 "direct: Windows takes no input now, as while it asks for permission or a \
@@ -150,23 +242,21 @@ fn send(event: INPUT) -> bool {
     unsafe { SendInput(&[event], size_of::<INPUT>() as i32) == 1 }
 }
 
-/// Whether the window in front is one of a program that ranks above this one, as
-/// that of an administrator does. Windows then ignores what this program enters,
-/// also for the other windows, but says that it took it. A window that comes to the
-/// front between this look and the event is missed.
-fn is_outranked(own: u32) -> bool {
+/// Whether this window is one of a program that ranks above `own`, as that of an
+/// administrator does.
+fn outranks(window: HWND, own: u32) -> bool {
     let mut process = 0;
-    // SAFETY: both only look up what is in front, if anything is.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process)) };
-    // Without a window in front, nothing stands in the way.
+    // SAFETY: this only looks up whose window it is, if it is one.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+    // Without a window, nothing stands in the way.
     if process == 0 {
         return false;
     }
     // SAFETY: the handle is closed once it was asked.
-    let front = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) }
+    let rank = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) }
         .and_then(|process| rank(*unsafe { Owned::new(process) }));
     // Windows lets this look into the programs of its own user, whatever they rank.
-    front.map_or(true, |front| front > own)
+    rank.map_or(true, |rank| rank > own)
 }
 
 /// The integrity level of a program, which Windows compares.
@@ -256,10 +346,9 @@ impl<'a> Injector<'a> {
         }
     }
 
-    /// Presses this, and says whether Windows took it. Only then there is
-    /// something to release.
+    /// Presses this, and says whether Windows took it.
     fn press(&mut self, held: Held) -> bool {
-        let taken = self.windows.enter(held.event(true));
+        let taken = self.windows.press(held);
         if taken {
             self.down.push(held);
         }
@@ -283,6 +372,19 @@ enum Held {
 }
 
 impl Held {
+    fn all() -> impl Iterator<Item = Self> {
+        let keys = (0..=u8::MAX).filter_map(ScanCode::new).map(Self::Key);
+        keys.chain((0..BUTTONS).map(Self::Button))
+    }
+
+    /// Its place in the record.
+    fn place(self) -> usize {
+        match self {
+            Self::Key(ScanCode { usage, .. }) => usage.into(),
+            Self::Button(bit) => USAGES + bit,
+        }
+    }
+
     fn event(self, down: bool) -> INPUT {
         match self {
             Self::Key(code) => code.event(down),
@@ -309,6 +411,14 @@ impl Device for Injector<'_> {
         Ok(source.and_then(Source::bounds))
     }
 
+    fn check_input(&mut self) {
+        self.windows.system.check_input();
+    }
+
+    fn takes_input(&self) -> bool {
+        self.windows.system.takes_input()
+    }
+
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
         let Some(code) = ScanCode::new(usage) else {
             return Ok(());
@@ -316,7 +426,7 @@ impl Device for Injector<'_> {
         if !down {
             self.repeat = self.repeat.filter(|repeat| repeat.key != code);
             self.release(Held::Key(code));
-        } else if self.press(Held::Key(code)) && usage < FIRST_MODIFIER {
+        } else if self.press(Held::Key(code)) && code.repeats() {
             self.repeat = Repeat::after(self.repeats.delay, code);
         }
         Ok(())
@@ -399,6 +509,8 @@ fn across(at: i32, pixels: i32) -> i32 {
 /// What a keyboard sends for a key.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ScanCode {
+    /// The USB usage that it is for.
+    usage: u8,
     code: u16,
     /// The key itself, for the one whose scan code Windows takes from no program.
     key: VIRTUAL_KEY,
@@ -418,9 +530,18 @@ impl ScanCode {
             // The table has what an application sees, with these two the other way
             // round.
             NUM_LOCK => 0x45,
+            // Windows has only that of F24 for it, which switches nothing. The key left
+            // of 1 is the same one on most Japanese keyboards.
+            ZENKAKU_HANKAKU => 0x29,
             _ => key_map(usage)?.win,
         };
-        (code != 0).then_some(Self { code, key })
+        (code != 0).then_some(Self { usage, code, key })
+    }
+
+    fn repeats(self) -> bool {
+        // Each press of a language key switches the input method. Backquote shares
+        // a scan code with Zenkaku/Hankaku, so the USB usage decides which repeats.
+        self.usage < FIRST_MODIFIER && !matches!(self.usage, HANGUL | HANJA | ZENKAKU_HANKAKU)
     }
 
     fn event(self, down: bool) -> INPUT {
@@ -464,9 +585,22 @@ mod tests {
     const A: u8 = 0x04;
     const SHIFT: u8 = 0xE1;
 
-    /// Stands in for Windows, and tells what was tried from what it took.
-    #[derive(Clone, Default)]
-    struct Fake(Arc<Mutex<State>>);
+    /// Stands in for Windows and for the keeper of the service, and tells what was
+    /// tried from what it took.
+    #[derive(Clone)]
+    struct Fake {
+        state: Arc<Mutex<State>>,
+        record: &'static Record,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Self {
+                state: Arc::default(),
+                record: Box::leak(Box::new([const { AtomicU8::new(0) }; KEPT_BYTES])),
+            }
+        }
+    }
 
     #[derive(Default)]
     struct State {
@@ -486,45 +620,54 @@ mod tests {
         Once,
     }
 
+    impl System for Fake {
+        fn check_input(&mut self) {}
+
+        fn takes_input(&self) -> bool {
+            self.state.lock().unwrap().refuses != Refuses::Everything
+        }
+
+        fn send(&mut self, event: INPUT) -> bool {
+            let mut state = self.state.lock().unwrap();
+            let event = name(event);
+            let refused = match state.refuses {
+                Refuses::Nothing => false,
+                Refuses::Releases => event.starts_with('-'),
+                Refuses::Everything => true,
+                Refuses::Once => {
+                    state.refuses = Refuses::Nothing;
+                    true
+                }
+            };
+            state.tried.push(event);
+            if !refused {
+                state.took.push(event);
+            }
+            !refused
+        }
+    }
+
     impl Fake {
         fn windows(&self) -> Windows {
-            let state = self.0.clone();
-            Windows::new(Box::new(move |event| {
-                let mut state = state.lock().unwrap();
-                let event = name(event);
-                let refused = match state.refuses {
-                    Refuses::Nothing => false,
-                    Refuses::Releases => event.starts_with('-'),
-                    Refuses::Everything => true,
-                    Refuses::Once => {
-                        state.refuses = Refuses::Nothing;
-                        true
-                    }
-                };
-                state.tried.push(event);
-                if !refused {
-                    state.took.push(event);
-                }
-                !refused
-            }))
+            Windows::new(Box::new(self.clone()), self.record)
         }
 
         fn refuses(&self, what: Refuses) {
-            self.0.lock().unwrap().refuses = what;
+            self.state.lock().unwrap().refuses = what;
         }
 
         /// What was tried since the last time.
         fn tried(&self) -> String {
-            mem::take(&mut self.0.lock().unwrap().tried).join(" ")
+            mem::take(&mut self.state.lock().unwrap().tried).join(" ")
         }
 
         fn took(&self) -> String {
-            self.0.lock().unwrap().took.join(" ")
+            self.state.lock().unwrap().took.join(" ")
         }
 
         fn wait(&self, right: impl Fn(&State) -> bool) {
             let deadline = Instant::now() + Duration::from_secs(20);
-            while !right(&self.0.lock().unwrap()) {
+            while !right(&self.state.lock().unwrap()) {
                 assert!(Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(5));
             }
@@ -566,7 +709,8 @@ mod tests {
         let own = rank(unsafe { GetCurrentProcess() }).unwrap();
         // That of a user is 0x2000, and that of an administrator 0x3000.
         assert!([0x2000, 0x3000].contains(&own), "{own:#x}");
-        assert!(!is_outranked(u32::MAX));
+        // SAFETY: this only looks up what is in front.
+        assert!(!outranks(unsafe { GetForegroundWindow() }, u32::MAX));
     }
 
     #[test]
@@ -588,6 +732,29 @@ mod tests {
             fake.wait(|state| state.took == ["+shift", "-shift"]);
             drop(sessions);
         });
+    }
+
+    #[test]
+    fn the_next_service_releases_what_a_crash_left_down_and_nothing_else() {
+        let fake = Fake::default();
+        let [shift, a] = [SHIFT, A].map(|usage| Held::Key(ScanCode::new(usage).unwrap()));
+        let mut windows = fake.windows();
+        windows.press(shift);
+        windows.press(a);
+        windows.press(Held::Button(0));
+        windows.release(shift);
+        fake.refuses(Refuses::Everything);
+        windows.press(shift);
+        drop(windows);
+
+        // The next one crashes too, before Windows takes anything again.
+        assert!(!fake.windows().clear());
+        fake.refuses(Refuses::Nothing);
+        fake.tried();
+        assert!(fake.windows().clear());
+        assert_eq!(fake.tried(), "-a -left");
+        assert!(fake.windows().clear());
+        assert_eq!(fake.tried(), "");
     }
 
     #[test]
@@ -691,6 +858,21 @@ mod tests {
     }
 
     #[test]
+    fn the_language_keys_switch_once_but_backquote_repeats() {
+        let fake = Fake::default();
+        let mut windows = fake.windows();
+        let mut viewer = viewer(&mut windows);
+        for key in [HANGUL, HANJA, ZENKAKU_HANKAKU] {
+            viewer.key(key, true).unwrap();
+            assert_eq!(viewer.repeat_key().unwrap(), None);
+            viewer.key(key, false).unwrap();
+        }
+        let backquote = 0x35;
+        viewer.key(backquote, true).unwrap();
+        assert!(viewer.repeat_key().unwrap().is_some());
+    }
+
+    #[test]
     fn a_held_key_repeats_and_a_modifier_does_not() {
         let fake = Fake::default();
         let mut windows = fake.windows();
@@ -751,5 +933,10 @@ mod tests {
         // What these two type depends on the layout.
         assert_eq!(ScanCode::new(NON_US_HASH).unwrap().code, 0x2B);
         assert_eq!(ScanCode::new(0x64).unwrap().code, 0x56);
+        // A Korean layout makes one press of Hangul and Hanja of these two, and a
+        // Japanese one turns the input method on and off.
+        assert_eq!(ScanCode::new(HANGUL).unwrap().code, 0x72);
+        assert_eq!(ScanCode::new(HANJA).unwrap().code, 0x71);
+        assert_eq!(ScanCode::new(ZENKAKU_HANKAKU).unwrap().code, 0x29);
     }
 }
