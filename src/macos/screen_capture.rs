@@ -21,6 +21,7 @@ extern "C" {
         error: *mut c_char,
         error_length: usize,
     ) -> *mut c_void;
+    fn guest_capture_set_fps(handle: *mut c_void, fps: i32) -> bool;
     fn guest_sound_start(
         refusal: *mut c_void,
         error: *mut c_char,
@@ -204,6 +205,11 @@ impl ScreenCapture {
             size: (width, height),
             started_us,
         })
+    }
+
+    pub fn set_fps(&mut self, fps: i32) -> bool {
+        // SAFETY: the capture handle lives until the call returns.
+        unsafe { guest_capture_set_fps(self.stream.handle, fps) }
     }
 
     /// Consume the handle once. The stop may complete in a later USB session.

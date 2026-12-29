@@ -1503,6 +1503,7 @@ fn a_viewer_learns_how_long_a_picture_took() {
                     data: slice.to_vec(),
                     keyframe: true,
                     captured_us: now_us(),
+                    work: None,
                     shown_us: Some(shown_us),
                 };
                 let pictures = pictures(first.take(), 60, vec![picture]);
@@ -1649,6 +1650,7 @@ fn a_viewer_gets_the_cheapest_encryption_that_it_takes() {
                 data: vec![0, 0, 0, 1, 0x65, 0x88],
                 keyframe: true,
                 captured_us: now_us(),
+                work: None,
                 shown_us: None,
             };
             let first = pictures(
@@ -1866,6 +1868,8 @@ fn pictures(
     video::Output::Pictures {
         began,
         refresh_hz,
+        fps: video::FPS,
+        fps_limit: video::FPS,
         pictures,
     }
 }
@@ -2019,6 +2023,7 @@ fn the_first_picture_and_those_after_it_answer_the_choice() {
                     data: slice.to_vec(),
                     keyframe: true,
                     captured_us: now_us(),
+                    work: None,
                     shown_us: None,
                 };
                 capture

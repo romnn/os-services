@@ -284,6 +284,7 @@ impl KmsPipeline {
                 keyframe,
                 captured_us,
                 reach,
+                ..
             } = unit;
             let reach = reach.or_else(|| place.as_mut()?.reach());
             let marked = message::mark(

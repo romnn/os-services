@@ -350,7 +350,11 @@ impl Capture for X11Encoder {
         let cursor = self.screen.cursor((area.width, area.height));
         let cursor = cursor.as_ref().map(RawCursor::from);
         let reach = self.screen.reach();
-        let mut state = CallbackState { callback, reach };
+        let mut state = CallbackState {
+            callback,
+            reach,
+            moving: Some(changed),
+        };
         self.encoder
             .encode(cursor.as_ref(), captured_us, force_idr, &mut state)
     }

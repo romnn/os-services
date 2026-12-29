@@ -13,7 +13,9 @@ use std::{collections::VecDeque, time::Duration};
 pub const REPEAT: Duration = Duration::from_millis(250);
 /// How long the encoder has for a picture before it gets the same one again, for
 /// a viewer that needs a keyframe.
-pub const FRAME: Duration = Duration::from_micros(1_000_000 / FPS as u64);
+pub fn period(fps: u64) -> Duration {
+    Duration::from_micros(1_000_000 / fps)
+}
 
 /// An open encoder for pictures of one size.
 pub struct Encoder {
@@ -33,7 +35,7 @@ impl Encoder {
         kbps: i32,
     ) -> Result<Self, Failure> {
         let quality = QualityTarget {
-            max_fps: Some(fps),
+            native_fps: fps,
             ..QualityTarget::default()
         };
         let mut encoder = VideoEncoder::open(codec, size, quality).map_err(Failure::NoEncoder)?;
@@ -61,15 +63,35 @@ impl Encoder {
         self.encoder.nv12_layout()
     }
 
-    pub fn set_rate(&mut self, kbps: i32) {
+    pub fn set_rate(&mut self, kbps: i32, fps: u64) -> bool {
+        if fps != self.encoder.quality.effective_fps() && !self.encoder.set_fps(fps) {
+            return false;
+        }
         self.encoder.set_bitrate(kbps as u32);
+        true
+    }
+
+    pub fn fps_limit(&self) -> i32 {
+        if self.encoder.name.ends_with("_videotoolbox") || self.encoder.name.ends_with("_nvenc") {
+            super::super::frame_rate::MAX_FPS
+        } else {
+            FPS
+        }
+    }
+
+    pub fn fps(&self) -> u64 {
+        self.encoder.quality.effective_fps()
     }
 
     /// How long until a screen that stays still is encoded again. A viewer that
     /// needs a keyframe sees nothing until it comes.
     pub fn due_in(&self, keyframe: bool) -> Duration {
         let often = keyframe || self.keeps_picture();
-        let pause = if often { FRAME } else { REPEAT };
+        let pause = if often {
+            period(self.fps().max(FPS as u64))
+        } else {
+            REPEAT
+        };
         pause.saturating_sub(Duration::from_micros(now_us().saturating_sub(self.last_us)))
     }
 
@@ -85,6 +107,7 @@ impl Encoder {
         picture: Option<(&Image, bool)>,
         shown_us: Option<u64>,
         keyframe: bool,
+        work: Option<(std::time::Instant, Duration)>,
         pictures: &mut Vec<Picture>,
     ) -> Result<(), Failure> {
         if keyframe {
@@ -112,11 +135,15 @@ impl Encoder {
             } else {
                 (packet.pts_ms as u64 * 1_000, None)
             };
+            let current = packet.pts_ms == pts_ms;
             let unit = self.encoder.unit(packet).map_err(failed)?;
             pictures.push(Picture {
                 data: unit.data,
                 keyframe: unit.idr,
                 captured_us,
+                work: work
+                    .filter(|_| current)
+                    .map(|(start, capture)| capture + start.elapsed()),
                 shown_us,
                 pointer,
             });

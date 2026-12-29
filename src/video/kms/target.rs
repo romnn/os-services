@@ -19,6 +19,7 @@ pub struct AccessUnit<'a> {
     pub keyframe: bool,
     /// When it was captured, on CLOCK_MONOTONIC.
     pub captured_us: u64,
+    pub moving: bool,
     /// The positions of the KVM's mouse that reach the display it shows.
     /// None when they all do, and when the capture does not know them, as a
     /// scanout does not.

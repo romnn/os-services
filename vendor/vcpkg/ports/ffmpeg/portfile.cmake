@@ -23,6 +23,7 @@ vcpkg_from_github(
         ffmpeg-videotoolbox-bitrate.patch
         ffmpeg-videotoolbox-submitted-frames.patch
         ffmpeg-nvenc-bitrate.patch
+        ffmpeg-live-frame-rate.patch
         ffmpeg-windows-dll-search.patch
         ffmpeg-vaapi-x2bgr10.patch
 )

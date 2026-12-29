@@ -293,6 +293,7 @@ impl<P: Pixels> Capture for SoftwareEncoder<P> {
             data: picture.data,
             keyframe: picture.keyframe,
             captured_us,
+            moving: changed,
             reach: self.picture.reach(),
         });
         Pull::Encoded

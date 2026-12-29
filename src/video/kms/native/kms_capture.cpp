@@ -472,6 +472,7 @@ bool KmsCapture::wait_for_slot(KmsCursor *cursor) {
 bool KmsCapture::wait_for_frame(KmsCursor *cursor,
                                 std::chrono::microseconds longest) {
   using namespace std::chrono;
+  moving = false;
   if (slot)
     return wait_for_slot(cursor);
   // The shortest time between grabs is a little under the frame period. With
@@ -500,6 +501,7 @@ bool KmsCapture::wait_for_frame(KmsCursor *cursor,
       cursor->watch(last_fb);
       return false;
     }
+    moving = changed;
     // A move of only the cursor is not a flip.
     if (flipped || (changed && !cursor->same_desktop(last_fb)))
       last_flip = now;

@@ -3,7 +3,7 @@
 //! unless the viewer draws that, and VideoToolbox encodes the newest.
 
 use super::{
-    encoder::Encoder,
+    encoder::{period, Encoder},
     feed::{self, Next, Selection, System},
     Capture, Dark, Failure, Order, Picture, Target, FPS,
 };
@@ -95,6 +95,7 @@ pub struct Screen<'feed> {
     feed: &'feed mut Feed,
     shown: Shown,
     encoder: Encoder,
+    due: Instant,
 }
 
 impl<'feed> Screen<'feed> {
@@ -103,6 +104,7 @@ impl<'feed> Screen<'feed> {
             feed,
             shown,
             encoder,
+            due: Instant::now(),
         }
     }
 }
@@ -130,9 +132,22 @@ impl Capture for Screen<'_> {
         self.encoder.name()
     }
 
-    fn set_rate(&mut self, kbps: i32) -> bool {
-        self.encoder.set_rate(kbps);
-        true
+    fn fps_limit(&self) -> i32 {
+        self.encoder.fps_limit()
+    }
+
+    fn set_rate(&mut self, kbps: i32, fps: i32) -> bool {
+        let old = self.feed.system.fps;
+        if !self.feed.set_capture_fps(fps) {
+            return false;
+        }
+        if self.encoder.set_rate(kbps, fps as u64) {
+            return true;
+        }
+        if !self.feed.set_capture_fps(old) {
+            self.feed.retire();
+        }
+        false
     }
 
     fn draw_pointer(&mut self, drawn: bool) {
@@ -140,8 +155,13 @@ impl Capture for Screen<'_> {
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
+        let fps = self.encoder.fps();
+        if fps > FPS as u64 {
+            thread::sleep(self.due.saturating_duration_since(Instant::now()));
+        }
         let wait = self.encoder.due_in(keyframe);
         let is_new = self.feed.next(wait, Instant::now())?;
+        let taken = Instant::now();
         if input::bounds(CGDisplay::new(self.shown.id)) != self.shown.bounds {
             return Err(Failure::Changed("the display has another place".into()));
         }
@@ -152,7 +172,14 @@ impl Capture for Screen<'_> {
             Some(now_us())
         };
         let picture = frame.filter(|_| is_new || !self.encoder.keeps_picture());
-        let encoded = self.encoder.encode(picture, shown_us, keyframe, pictures);
+        let work = is_new.then_some((taken, Duration::ZERO));
+        let encoded = self
+            .encoder
+            .encode(picture, shown_us, keyframe, work, pictures);
+        if fps > FPS as u64 {
+            let period = period(fps);
+            self.due = (self.due + period).clamp(taken, taken + period * 19 / 20);
+        }
         encoded.map_err(|err| {
             eprintln!("direct: {err:?}");
             self.feed.not_encoded(err, Instant::now())
@@ -180,11 +207,43 @@ pub enum Stream {
     Runs(Running),
 }
 
-pub struct Running(Option<ScreenCapture>);
+pub struct Running {
+    screen: Option<ScreenCapture>,
+    fps: i32,
+}
+
+impl Running {
+    fn set_fps(&mut self, fps: i32) -> bool {
+        if fps == self.fps {
+            return true;
+        }
+        if !self
+            .screen
+            .as_mut()
+            .is_some_and(|screen| screen.set_fps(fps))
+        {
+            return false;
+        }
+        self.fps = fps;
+        true
+    }
+}
+
+impl Feed {
+    pub fn set_capture_fps(&mut self, fps: i32) -> bool {
+        if let Some(Stream::Runs(running)) = self.active_stream_mut() {
+            if !running.set_fps(fps) {
+                return false;
+            }
+        }
+        self.system.fps = fps;
+        true
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(screen) = self.0.take() {
+        if let Some(screen) = self.screen.take() {
             // Nobody waits for the answer.
             drop(screen.stop());
         }
@@ -193,6 +252,7 @@ impl Drop for Running {
 
 pub struct Mac {
     power: Power,
+    fps: i32,
     refusal: Arc<Refusal>,
     /// A change of rate alone leaves the stream and its last picture valid.
     refresh: Option<Refresh>,
@@ -250,13 +310,16 @@ impl System for Mac {
     fn start(&mut self, shown: Shown, pointer: bool) -> Stream {
         let (sender, started) = mpsc::channel();
         let refusal = self.refusal.clone();
+        let fps = self.fps;
         thread::spawn(move || {
             let (width, height) = shown.size;
-            let fps = FPS as u64;
             let started =
-                ScreenCapture::start(shown.id, width, height, fps, pointer, Some(&refusal));
+                ScreenCapture::start(shown.id, width, height, fps as u64, pointer, Some(&refusal));
             // Dropping a queued result must not make the video thread wait for a stop.
-            let _ = sender.send(started.map(|screen| Running(Some(screen))));
+            let _ = sender.send(started.map(|screen| Running {
+                screen: Some(screen),
+                fps,
+            }));
         });
         Stream::Starts(started)
     }
@@ -271,9 +334,13 @@ impl System for Mac {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Next::Ended,
             }
         }
-        let Stream::Runs(Running(Some(screen))) = stream else {
+        let Stream::Runs(running) = stream else {
             return Next::Nothing;
         };
+        if !running.set_fps(self.fps) {
+            return self.ended("ScreenCaptureKit refused a new frame rate".into());
+        }
+        let screen = running.screen.as_mut().unwrap();
         match screen.next(until.saturating_duration_since(Instant::now())) {
             Ok(screen_capture::Next::Frame(frame)) => Next::Frame(frame),
             Ok(screen_capture::Next::Idle) => Next::Nothing,
@@ -289,6 +356,7 @@ impl Mac {
     pub fn new(refusal: Arc<Refusal>) -> Self {
         Self {
             power: Power::default(),
+            fps: FPS,
             refusal,
             refresh: None,
             told: String::new(),

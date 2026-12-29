@@ -30,6 +30,7 @@ mod com;
 mod copied;
 mod displays;
 mod files;
+mod frame_rate;
 mod input;
 mod load;
 #[cfg(target_os = "linux")]

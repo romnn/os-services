@@ -15,6 +15,7 @@
 #include <libavutil/opt.h>
 #include <libavutil/time.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -98,6 +99,28 @@ void ipkvm_encoder_set_bitrate(ipkvm_encoder *e, int kbps) {
     c->rc_max_rate = c->bit_rate;
     c->bit_rate--;
   }
+}
+
+#if defined(__APPLE__)
+int avpriv_ipkvm_vt_set_fps(AVCodecContext *codec, int fps);
+#elif defined(_M_X64) || defined(__x86_64__)
+int avpriv_ipkvm_nvenc_set_fps(AVCodecContext *codec, int fps);
+#endif
+
+bool ipkvm_encoder_set_fps(ipkvm_encoder *e, int fps) {
+  AVCodecContext *c = e->codec;
+  int result = -1;
+#if defined(__APPLE__)
+  if (named(c->codec->name, "videotoolbox"))
+    result = avpriv_ipkvm_vt_set_fps(c, fps);
+#elif defined(_M_X64) || defined(__x86_64__)
+  if (named(c->codec->name, "nvenc"))
+    result = avpriv_ipkvm_nvenc_set_fps(c, fps);
+#endif
+  if (result < 0)
+    return false;
+  c->framerate = av_make_q(fps, 1);
+  return true;
 }
 
 #ifdef _WIN32

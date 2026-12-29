@@ -9,6 +9,7 @@ use crate::direct::{
     logind, Stage,
 };
 use crate::protocol::VideoCodec;
+use crate::video::clock::now_us;
 use crate::video::display::{CaptureTarget, Display};
 use crate::video::kms::{self, KmsFailure, Pull, GOP_FRAMES};
 use layout::Layout;
@@ -105,6 +106,7 @@ struct Screen {
     watch: kms::DisplayWatch,
     sign_in: Option<Arc<Layout>>,
     capture: Box<dyn kms::Capture>,
+    baseline: i32,
     fps: i32,
     stage: Stage,
 }
@@ -154,6 +156,20 @@ fn probe(stage: &Stage, target: &Target) -> Result<(Display, bool), Failure> {
     Ok((display, alone))
 }
 
+fn sign_in_layout(stage: &Stage) -> Result<Option<Arc<Layout>>, Failure> {
+    if !matches!(stage, Stage::SignIn(Some(_))) {
+        return Ok(None);
+    }
+    match Layout::watch() {
+        Ok(Some(layout)) => Ok(Some(Arc::new(layout))),
+        Ok(None) => Err(Failure::Changed("a connector went away".into())),
+        Err(error) => {
+            eprintln!("direct: cannot follow the sign-in displays: {error}");
+            Ok(None)
+        }
+    }
+}
+
 /// Opens the capture of the display to show, and its encoder.
 pub fn open(
     codec: VideoCodec,
@@ -161,18 +177,7 @@ pub fn open(
     target: &Target,
     stage: Stage,
 ) -> Result<(Display, impl Capture), Failure> {
-    let sign_in = if matches!(stage, Stage::SignIn(Some(_))) {
-        match Layout::watch() {
-            Ok(Some(layout)) => Some(Arc::new(layout)),
-            Ok(None) => return Err(Failure::Changed("a connector went away".into())),
-            Err(error) => {
-                eprintln!("direct: cannot follow the sign-in displays: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let sign_in = sign_in_layout(&stage)?;
     let (display, alone) = probe(&stage, target)?;
     // The look at the displays took a while.
     if let CaptureTarget::Drm { device, .. } = display.target() {
@@ -205,16 +210,19 @@ pub fn open(
                 plane,
                 sign_in: sign_in.as_ref().map(Arc::downgrade).unwrap_or_default(),
             };
-            let screen = Screen {
-                place,
-                source,
-                watch,
-                capture,
-                fps,
-                stage,
-                sign_in,
-            };
-            Ok((display, screen))
+            Ok((
+                display,
+                Screen {
+                    place,
+                    source,
+                    watch,
+                    capture,
+                    baseline: fps,
+                    fps,
+                    stage,
+                    sign_in,
+                },
+            ))
         }
         Err(KmsFailure::NoScanout) => Err(Failure::Dark(ASLEEP)),
         Err(failure @ KmsFailure::EncoderUnavailable) => {
@@ -245,18 +253,39 @@ impl Capture for Screen {
         self.capture.encoder_name()
     }
 
-    fn set_rate(&mut self, kbps: i32) -> bool {
-        self.capture.set_rate(self.fps, kbps)
+    fn fps_limit(&self) -> i32 {
+        if self.capture.encoder_name().ends_with("_vaapi") {
+            super::super::frame_rate::MAX_FPS
+        } else {
+            FPS
+        }
+    }
+
+    fn set_rate(&mut self, kbps: i32, fps: i32) -> bool {
+        let fps = if fps <= FPS { self.baseline } else { fps };
+        if !self.capture.set_rate(fps, kbps) {
+            return false;
+        }
+        self.fps = fps;
+        true
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
-        let pull = self.capture.next(keyframe, PULL_WAIT, &mut |unit| {
+        let wait = if self.fps > FPS {
+            Duration::from_micros(1_000_000 / self.fps as u64)
+        } else {
+            PULL_WAIT
+        };
+        let pull = self.capture.next(keyframe, wait, &mut |unit| {
             pictures.push(Picture {
                 data: unit.data.to_vec(),
                 keyframe: unit.keyframe,
                 captured_us: unit.captured_us,
                 pointer: true,
                 shown_us: Some(unit.captured_us),
+                work: unit
+                    .moving
+                    .then(|| Duration::from_micros(now_us().saturating_sub(unit.captured_us))),
             });
         });
         // Asked after the capture, since the screen can change hands at any time,
@@ -280,6 +309,7 @@ impl Capture for Screen {
         }
         match pull {
             Pull::Encoded | Pull::Idle => Ok(()),
+            Pull::RateRejected => Err(Failure::RateRejected),
             Pull::ScanoutChanged => Err(Failure::Changed("the display changed".into())),
             ended => Err(Failure::Fatal(format!(
                 "the capture failed ({ended:?}); the log has why"

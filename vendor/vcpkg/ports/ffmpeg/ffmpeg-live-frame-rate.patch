@@ -1,0 +1,50 @@
+--- a/libavcodec/nvenc.c
++++ b/libavcodec/nvenc.c
+@@ -2790,4 +2790,27 @@
+ }
+ 
++int avpriv_ipkvm_nvenc_set_fps(AVCodecContext *avctx, int fps);
++int avpriv_ipkvm_nvenc_set_fps(AVCodecContext *avctx, int fps)
++{
++    NvencContext *ctx = avctx->priv_data;
++    NV_ENC_RECONFIGURE_PARAMS change = { 0 };
++    NVENCSTATUS status;
++    int err = nvenc_push_context(avctx);
++    if (err < 0)
++        return err;
++
++    change.version = NV_ENC_RECONFIGURE_PARAMS_VER;
++    change.reInitEncodeParams = ctx->init_encode_params;
++    change.reInitEncodeParams.frameRateNum = fps;
++    change.reInitEncodeParams.frameRateDen = 1;
++    status = ctx->nvenc_dload_funcs.nvenc_funcs.nvEncReconfigureEncoder(ctx->nvencoder, &change);
++    err = nvenc_pop_context(avctx);
++    if (status != NV_ENC_SUCCESS)
++        return nvenc_print_error(avctx, status, "cannot change frame rate");
++    ctx->init_encode_params.frameRateNum = fps;
++    ctx->init_encode_params.frameRateDen = 1;
++    return err;
++}
++
+ static void reconfig_encoder(AVCodecContext *avctx, const AVFrame *frame)
+ {
+--- a/libavcodec/videotoolboxenc.c
++++ b/libavcodec/videotoolboxenc.c
+@@ -2470,4 +2470,17 @@
+     *dict_out = dict;
+     return 0;
++}
++
++int avpriv_ipkvm_vt_set_fps(AVCodecContext *avctx, int fps);
++int avpriv_ipkvm_vt_set_fps(AVCodecContext *avctx, int fps)
++{
++    VTEncContext *ctx = avctx->priv_data;
++    CFNumberRef rate = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fps);
++    OSStatus status;
++    if (!rate)
++        return AVERROR(ENOMEM);
++    status = VTSessionSetProperty(ctx->session, kVTCompressionPropertyKey_ExpectedFrameRate, rate);
++    CFRelease(rate);
++    return status == noErr ? 0 : AVERROR_EXTERNAL;
+ }
+ 

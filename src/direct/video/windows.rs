@@ -2,7 +2,7 @@
 //! KVM. The picture includes the pointer unless the viewer draws it.
 
 use super::{
-    encoder::{failed, Encoder, FRAME},
+    encoder::{failed, period, Encoder},
     Capture, Dark, Failure, Order, Picture, FPS,
 };
 use crate::direct::{
@@ -33,10 +33,6 @@ const NONE: Dark = Dark {
     reason: "no display is connected",
     takes_input: true,
 };
-
-/// The time to the next picture after one that came on time: a little less than
-/// `FRAME`, so that a display at this rate shows each of them.
-const SPACING: Duration = Duration::from_micros(FRAME.as_micros() as u64 * 19 / 20);
 
 /// The part of a display that the pictures show, and its place in the desktop.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +94,7 @@ pub fn open(
     let screen = Screen {
         desktop,
         refresh_hz: display.fixed_refresh_hz(),
+        baseline: fps,
         cursor: CursorCompositor::new().map_err(failed)?,
         draws_pointer: order.pointer,
         redraw: false,
@@ -153,6 +150,7 @@ fn unreadable(err: io::Error, target: &Target) -> Failure {
 struct Screen {
     desktop: Desktop,
     refresh_hz: u32,
+    baseline: u64,
     cursor: CursorCompositor,
     draws_pointer: bool,
     /// The last picture has the pointer and should not, or the other way around.
@@ -180,9 +178,17 @@ impl Capture for Screen {
         self.encoder.name()
     }
 
-    fn set_rate(&mut self, kbps: i32) -> bool {
-        self.encoder.set_rate(kbps);
-        true
+    fn fps_limit(&self) -> i32 {
+        self.encoder.fps_limit()
+    }
+
+    fn set_rate(&mut self, kbps: i32, fps: i32) -> bool {
+        let fps = if fps <= FPS {
+            self.baseline
+        } else {
+            fps as u64
+        };
+        self.encoder.set_rate(kbps, fps)
     }
 
     fn draw_pointer(&mut self, drawn: bool) {
@@ -192,7 +198,8 @@ impl Capture for Screen {
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
         // All waits of this order end here.
-        let deadline = Instant::now() + FRAME;
+        let period = period(self.encoder.fps().max(FPS as u64));
+        let deadline = Instant::now() + period;
         // The picture is taken after the wait, so it is the newest.
         let due = self.due.min(deadline);
         thread::sleep(due.saturating_duration_since(Instant::now()));
@@ -200,12 +207,14 @@ impl Capture for Screen {
         self.desktop.frame_due();
         // Longer, and the order for a keyframe would wait too.
         let deadline = deadline.min(Instant::now() + self.encoder.due_in(keyframe));
-        let (fresh, shown_us, frame) = match self.desktop.next(deadline, self.draws_pointer) {
+        let (work, shown_us, frame) = match self.desktop.next(deadline, self.draws_pointer) {
             Ok(Pass::Fresh {
-                frame, shown_us, ..
-            }) => (true, shown_us, Some(frame)),
+                frame,
+                shown_us,
+                convert,
+            }) => (Some(convert), shown_us, Some(frame)),
             // The screen shows the last one still.
-            Ok(Pass::Unchanged(frame)) => (false, now_us(), frame),
+            Ok(Pass::Unchanged(frame)) => (None, now_us(), frame),
             Ok(Pass::Changed) => return Err(changed()),
             Err(err) => return Err(unreadable(err, self.desktop.target())),
         };
@@ -219,21 +228,29 @@ impl Capture for Screen {
         }
         let taken = Instant::now();
         let still_due = self.encoder.due_in(keyframe).is_zero();
-        let from_pixels = fresh || self.redraw || (still_due && !self.encoder.keeps_picture());
+        let from_pixels =
+            work.is_some() || self.redraw || (still_due && !self.encoder.keeps_picture());
         // A move alone needs a picture only when we draw the pointer.
         let encoder = &mut self.encoder;
         let drawn = frame.draw(&mut self.cursor, from_pixels, |picture, pointer| {
-            encoder.encode(Some((picture, pointer)), Some(shown_us), keyframe, pictures)
+            encoder.encode(
+                Some((picture, pointer)),
+                Some(shown_us),
+                keyframe,
+                work.map(|convert| (taken, convert)),
+                pictures,
+            )
         });
         let mut encoded = drawn.transpose()?.is_some();
         self.redraw = false;
         if !encoded && still_due {
             self.encoder
-                .encode(None, Some(shown_us), keyframe, pictures)?;
+                .encode(None, Some(shown_us), keyframe, None, pictures)?;
             encoded = true;
         }
         if encoded {
-            self.due = (self.due + FRAME).clamp(taken, taken + SPACING);
+            let spacing = Duration::from_micros(period.as_micros() as u64 * 19 / 20);
+            self.due = (self.due + period).clamp(taken, taken + spacing);
         }
         Ok(())
     }

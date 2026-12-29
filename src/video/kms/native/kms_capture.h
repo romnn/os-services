@@ -65,7 +65,7 @@ enum KmsPull : int32_t {
 };
 
 typedef void (*KmsPacketCallback)(const uint8_t *data, int32_t len,
-                                  int32_t key, uint64_t pts_us,
+                                  int32_t key, uint64_t pts_us, int32_t moving,
                                   const void *obj);
 
 void log_av_error(const char *operation, int error);
@@ -171,6 +171,7 @@ struct KmsCapture {
   uint64_t opened_modifier = 0;
   // Desktop framebuffer from the last successful grab, or 0 before it.
   uint32_t last_fb = 0;
+  bool moving = false;
   std::chrono::steady_clock::time_point next_frame;
   // When the last framebuffer change ended a wait.
   std::chrono::steady_clock::time_point last_flip;

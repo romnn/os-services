@@ -132,6 +132,7 @@ enum { kStillRuns, kBlank, kStopped };
 
 @interface GuestCapture : NSObject
 @property(strong) SCStream *stream;
+@property(strong) SCStreamConfiguration *configuration;
 @property(strong) GuestCaptureOutput *output;
 @property(strong) dispatch_queue_t queue;
 // Under @synchronized(self): the start finished, or the caller stopped
@@ -183,6 +184,7 @@ static void *start_stream(SCDisplay *display, SCStreamConfiguration *config,
     GuestCapture *capture = [GuestCapture new];
     capture.output = [[GuestCaptureOutput alloc] initWithRefusal:refusal];
     capture.queue = dispatch_queue_create("ipkvm-os-services.capture", DISPATCH_QUEUE_SERIAL);
+    capture.configuration = config;
     capture.stream = [[SCStream alloc] initWithFilter:filter
                                         configuration:config
                                              delegate:capture.output];
@@ -268,6 +270,21 @@ void *guest_capture_start(uint32_t display_id, size_t width, size_t height, int3
         config.queueDepth = 8;
         return start_stream(display, config, SCStreamOutputTypeScreen, shared, error,
                             error_length);
+    }
+}
+
+bool guest_capture_set_fps(void *handle, int32_t fps) {
+    @autoreleasepool {
+        GuestCapture *capture = (__bridge GuestCapture *)handle;
+        capture.configuration.minimumFrameInterval = CMTimeMake(6, fps * 7);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block BOOL accepted = NO;
+        [capture.stream updateConfiguration:capture.configuration completionHandler:^(NSError *error) {
+            accepted = error == nil;
+            dispatch_semaphore_signal(done);
+        }];
+        return !dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, kWaitSeconds * NSEC_PER_SEC))
+            && accepted;
     }
 }
 

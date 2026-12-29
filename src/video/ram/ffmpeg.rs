@@ -32,6 +32,7 @@ extern "C" {
         packet: PacketFn,
         context: *mut c_void,
     ) -> c_int;
+    fn ipkvm_encoder_set_fps(encoder: *mut RawEncoder, fps: c_int) -> bool;
     fn ipkvm_encoder_set_bitrate(encoder: *mut RawEncoder, kbps: c_int);
     fn ipkvm_encoder_request_keyframe(encoder: *mut RawEncoder);
     fn ipkvm_encoder_close(encoder: *mut RawEncoder);
@@ -146,6 +147,11 @@ impl Codec {
             return Err(result);
         }
         Ok(packets)
+    }
+
+    pub fn set_fps(&mut self, fps: u64) -> bool {
+        // SAFETY: the encoder is live and is only used on this thread.
+        unsafe { ipkvm_encoder_set_fps(self.raw, fps as c_int) }
     }
 
     pub fn set_bitrate(&mut self, kbps: u32) {

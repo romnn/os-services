@@ -528,7 +528,7 @@ int32_t encode_in_software(KmsEncoder *self, int32_t force_idr, uint64_t pts_us,
   }
   ret = self->software->encode(self->download, force_idr != 0, pts_us,
                                [&](const uint8_t *data, int size, bool key) {
-                                 callback(data, size, key ? 1 : 0, pts_us, obj);
+                                 callback(data, size, key ? 1 : 0, pts_us, self->capture.moving, obj);
                                });
   av_frame_unref(self->download);
   if (ret != 0) {
@@ -600,7 +600,7 @@ int32_t encode(KmsEncoder *self, int32_t force_idr, uint64_t pts_us,
   while ((ret = avcodec_receive_packet(self->encoder, self->packet)) >= 0) {
     self->stages.mark("encode");
     callback(self->packet->data, self->packet->size,
-             (self->packet->flags & AV_PKT_FLAG_KEY) ? 1 : 0, pts_us, obj);
+             (self->packet->flags & AV_PKT_FLAG_KEY) ? 1 : 0, pts_us, self->capture.moving, obj);
     av_packet_unref(self->packet);
   }
   self->stages.mark("write");

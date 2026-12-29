@@ -177,6 +177,11 @@ impl<S: System> Feed<S> {
         Ok(std::mem::take(&mut self.fresh))
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn active_stream_mut(&mut self) -> Option<&mut S::Stream> {
+        self.active.as_mut().map(|active| &mut active.stream)
+    }
+
     pub fn last(&self) -> Option<(&S::Frame, bool)> {
         Some((self.last.as_ref()?, self.active.as_ref()?.pointer))
     }
@@ -196,6 +201,8 @@ impl<S: System> Feed<S> {
                 reason
             }
             Failure::Dark(_) => return failure,
+            #[cfg(target_os = "linux")]
+            Failure::RateRejected => return failure,
         };
         let Some(active) = &mut self.active else {
             return changed();
@@ -218,7 +225,7 @@ impl<S: System> Feed<S> {
     }
 
     /// ScreenCaptureKit does not say which frame first uses an updated
-    /// configuration. Give each stream one setting for its whole life.
+    /// configuration. Keep each stream's pointer setting for its whole life.
     pub fn start(&mut self, shown: S::Shown, pointer: bool) {
         let active = self.active.get_or_insert_with(|| Active {
             shown,
@@ -300,7 +307,7 @@ impl<S: System> Feed<S> {
         }
     }
 
-    fn retire(&mut self) {
+    pub(super) fn retire(&mut self) {
         self.active = None;
         self.last = None;
     }

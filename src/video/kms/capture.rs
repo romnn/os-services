@@ -19,7 +19,7 @@ use std::os::raw::c_char;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub(super) type PacketCallback = extern "C" fn(*const u8, i32, i32, u64, *const c_void);
+pub(super) type PacketCallback = extern "C" fn(*const u8, i32, i32, u64, i32, *const c_void);
 
 extern "C" {
     fn kms_vaapi_new_encoder(
@@ -304,6 +304,7 @@ unsafe impl Send for KmsEncoder {}
 pub(super) struct CallbackState<'a> {
     pub(super) callback: &'a mut dyn FnMut(AccessUnit<'_>),
     pub(super) reach: Option<Reach>,
+    pub(super) moving: Option<bool>,
 }
 
 pub(super) extern "C" fn trampoline(
@@ -311,6 +312,7 @@ pub(super) extern "C" fn trampoline(
     len: i32,
     key: i32,
     pts_us: u64,
+    moving: i32,
     obj: *const c_void,
 ) {
     let state = unsafe { &mut *(obj as *mut CallbackState) };
@@ -319,6 +321,7 @@ pub(super) extern "C" fn trampoline(
         data,
         keyframe: key != 0,
         captured_us: pts_us,
+        moving: state.moving.unwrap_or(moving != 0),
         reach: state.reach,
     });
 }
@@ -407,6 +410,7 @@ impl Capture for KmsEncoder {
         let mut state = CallbackState {
             callback,
             reach: None,
+            moving: None,
         };
         let code = unsafe {
             (self.functions.next)(

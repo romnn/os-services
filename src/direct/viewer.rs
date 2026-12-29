@@ -2,6 +2,7 @@
 //! it up, the WebRTC peer and its packets. The thread never waits for the
 //! encoder, so packets leave when they are due and answers are read at once.
 
+use super::frame_rate::{self, Rate};
 use super::{
     clipboard::{self, Clipboard},
     copied,
@@ -16,7 +17,7 @@ use super::{
     shells::Shells,
     signaling::{self, End},
     sound::{Sound, Sounds},
-    video::{Dark, Order, Output, Picture, Stream, Video},
+    video::{Began, Dark, Order, Output, Picture, Stream, Video},
     Door, SHUTDOWN_POLL, SIGNALS,
 };
 use crate::protocol::{ClipboardCapabilities, VideoCodec};
@@ -44,6 +45,7 @@ use str0m::{
     format::{Codec, PayloadParams},
     media::{Direction, Frequency, MediaData, MediaKind, MediaTime, Mid, Pt},
     net::{Protocol, Receive},
+    rtp::{rtcp::Rtcp, RawPacket},
     Candidate, Event, IceConnectionState, Rtc,
 };
 use tungstenite::Message;
@@ -245,6 +247,7 @@ pub struct Viewer<'a> {
     refusal: Arc<crate::macos::screen_capture::Refusal>,
     /// The track for the video, if the viewer wants any.
     track: Option<Mid>,
+    video_offer: Vec<PayloadParams>,
     /// The track for the sound, if the viewer wants any.
     sound_track: Option<Mid>,
     audio: AudioRoute,
@@ -253,6 +256,7 @@ pub struct Viewer<'a> {
     /// What brings the viewer's voice.
     voice_track: Option<VoiceTrack>,
     bandwidth: Bitrate,
+    rate: Rate,
     /// Whether the viewer needs a keyframe to go on.
     keyframe: bool,
     /// The channel for the viewer's calls, once it is open.
@@ -395,6 +399,7 @@ struct PictureFormat {
     size: (usize, usize),
     reach: Reach,
     refresh_hz: u32,
+    codec_limit: i32,
     display: Option<String>,
     choice: Option<u32>,
 }
@@ -472,6 +477,8 @@ struct VideoInputState<'a> {
     /// The refresh rate of the display, 0 for none, by the name that a KVM gives to
     /// the rate of its input.
     fps: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    guest_frame_stats: bool,
     source: &'static str,
     /// Why there is no picture now.
     error: Option<&'static str>,
@@ -567,12 +574,14 @@ impl<'a> Viewer<'a> {
             #[cfg(target_os = "macos")]
             refusal: Arc::default(),
             track: None,
+            video_offer: Vec::new(),
             sound_track: None,
             audio: AudioRoute::Legacy(AudioSession::default()),
             #[cfg(target_os = "linux")]
             pipewire: None,
             voice_track: None,
             bandwidth: FIRST_ESTIMATE,
+            rate: Rate::new(now),
             keyframe: false,
             calls: None,
             hid: None,
@@ -597,6 +606,12 @@ impl<'a> Viewer<'a> {
         let wanted = self
             .threads
             .limit_audio(SdpOffer::from_sdp_string(offer.sdp())?);
+        let video_offers: Vec<_> = wanted
+            .media_lines
+            .iter()
+            .filter(|line| line.typ.is_media() && MediaKind::from(line.typ.clone()).is_video())
+            .map(|line| (line.mid(), line.rtp_params()))
+            .collect();
         // str0m takes one change at a time, each followed by a drain.
         let candidate = Candidate::host(self.door.address, "udp")?;
         self.rtc.add_local_candidate(candidate);
@@ -621,6 +636,10 @@ impl<'a> Viewer<'a> {
                 self.voice_track = Some(VoiceTrack::new(line.mid()));
             }
         }
+        self.video_offer = video_offers
+            .into_iter()
+            .find_map(|(mid, formats)| (Some(mid) == self.track).then_some(formats))
+            .unwrap_or_default();
         // There is a track also for a viewer that takes none of the codecs.
         if self.track.is_some() && self.video_codecs().is_empty() {
             return Err("the viewer takes neither H.265 nor H.264".into());
@@ -808,9 +827,14 @@ impl<'a> Viewer<'a> {
                 }
                 str0m::Output::Transmit(packet) => super::send_one(&packet, &self.door.udp),
                 str0m::Output::Event(event) => {
-                    // What it starts can take a while.
+                    // Observing packets must leave a pending UDP burst intact.
                     #[cfg(target_os = "linux")]
-                    self.burst.send(&self.door.udp);
+                    if !matches!(
+                        event,
+                        Event::RawPacket(_) | Event::PeerStats(_) | Event::MediaEgressStats(_)
+                    ) {
+                        self.burst.send(&self.door.udp);
+                    }
                     self.on_event(event)?;
                 }
             }
@@ -824,26 +848,51 @@ impl<'a> Viewer<'a> {
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 return Err("the connection was lost".into())
             }
-            Event::KeyframeRequest(_) => self.keyframe = true,
+            Event::KeyframeRequest(request) => {
+                self.keyframe = true;
+                if Some(request.mid) == self.track {
+                    self.rate.network_pressure(Instant::now());
+                }
+            }
             Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
                 self.bandwidth = estimate;
             }
-            Event::ChannelOpen(id, label) if label == "rpc" => {
+            Event::PeerStats(stats) => {
+                if let Some(estimate) = stats.bwe_tx {
+                    self.rate
+                        .estimate(estimate.as_f64(), FIRST_ESTIMATE.as_f64());
+                }
+            }
+            Event::RawPacket(packet) if matches!(*packet, RawPacket::RtcpRx(Rtcp::Twcc(_))) => {
+                if let Some(arrived) = self.heard {
+                    self.rate.feedback(arrived);
+                }
+            }
+            Event::MediaEgressStats(stats) if Some(stats.mid) == self.track => {
+                self.rate.egress(
+                    stats.nacks,
+                    stats.loss.is_some_and(|loss| loss > 0.0),
+                    stats.timestamp,
+                );
+            }
+            Event::ChannelOpen(id, label) => self.open_channel(id, &label),
+            Event::ChannelClose(id) => self.close_channel(id),
+            Event::ChannelData(data) => self.on_message(data)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn open_channel(&mut self, id: ChannelId, label: &str) {
+        match label {
+            "rpc" => {
                 self.audio.release();
+                self.rate.withdraw(Instant::now());
                 self.calls = Some(id);
                 self.report_state();
             }
-            Event::ChannelClose(id) if self.calls == Some(id) => {
-                self.calls = None;
-                self.audio.release();
-            }
-            Event::ChannelOpen(id, label) if label == "hidrpc" => self.hid = Some(id),
-            Event::ChannelClose(id) if self.hid == Some(id) => {
-                self.hid = None;
-                self.release_input();
-            }
-            Event::ChannelData(data) => self.on_message(data)?,
-            Event::ChannelOpen(id, label) if label == copied::LABEL => {
+            "hidrpc" => self.hid = Some(id),
+            copied::LABEL => {
                 if !self
                     .phase
                     .desktop_mut()
@@ -852,21 +901,27 @@ impl<'a> Viewer<'a> {
                     self.outgoing.push_back(Outgoing::Close(id));
                 }
             }
-            Event::ChannelOpen(id, label) => {
+            _ => {
                 if let Some(Shared { files, shells, .. }) = self.phase.desktop_mut() {
-                    files.channel_opened(id, &label);
-                    shells.channel_opened(id, &label);
+                    files.channel_opened(id, label);
+                    shells.channel_opened(id, label);
                 }
             }
-            Event::ChannelClose(id) => {
-                if let Some(Shared { files, shells, .. }) = self.phase.desktop_mut() {
-                    files.channel_closed(id);
-                    shells.channel_closed(id);
-                }
-            }
-            _ => {}
         }
-        Ok(())
+    }
+
+    fn close_channel(&mut self, id: ChannelId) {
+        if self.calls == Some(id) {
+            self.calls = None;
+            self.rate.withdraw(Instant::now());
+            self.audio.release();
+        } else if self.hid == Some(id) {
+            self.hid = None;
+            self.release_input();
+        } else if let Some(Shared { files, shells, .. }) = self.phase.desktop_mut() {
+            files.channel_closed(id);
+            shells.channel_closed(id);
+        }
     }
 
     /// Starts to serve the viewer, which is connected.
@@ -998,7 +1053,7 @@ impl<'a> Viewer<'a> {
 
     fn on_message(&mut self, message: ChannelData) -> Result<(), Box<dyn Error>> {
         if self.calls == Some(message.id) {
-            if let Some(data) = self.answer(&message.data) {
+            if let Some(data) = self.rpc(&message.data) {
                 let answer = ChannelData { data, ..message };
                 self.outgoing.push_back(Outgoing::Message(answer));
             }
@@ -1162,11 +1217,21 @@ impl<'a> Viewer<'a> {
 
     /// Answers a JSON-RPC call, as a KVM does. None for a message that is no
     /// call, and for one that another thread answers later.
-    fn answer(&mut self, call: &[u8]) -> Option<Vec<u8>> {
+    fn rpc(&mut self, call: &[u8]) -> Option<Vec<u8>> {
         let call: Value = serde_json::from_slice(call).ok()?;
-        let id = call.get("id")?;
+        let method = call["method"].as_str()?;
         let params = &call["params"];
-        let result = match (call["method"].as_str()?, self.phase.desktop_mut()) {
+        if method == "guestFrameStats" && call.get("id").is_none() {
+            if let Ok(report) = frame_rate::Report::deserialize(params) {
+                self.rate.report(report, Instant::now());
+            }
+            return None;
+        }
+        self.answer(method, call.get("id")?, params)
+    }
+
+    fn answer(&mut self, method: &str, id: &Value, params: &Value) -> Option<Vec<u8>> {
+        let result = match (method, self.phase.desktop_mut()) {
             ("getVideoState", _) => Ok(json!(self.video_state())),
             // A KVM is also a sound card of the computer it is plugged into,
             // which the viewer must not play on. This service is not.
@@ -1277,6 +1342,7 @@ impl<'a> Viewer<'a> {
         let displays = self.displays.as_mut().ok_or(METHOD_NOT_FOUND)?;
         if displays.want(number, id) {
             displays.apply(video);
+            self.rate.capture(Instant::now());
             self.report_state();
         }
         Ok(json!(true))
@@ -1302,6 +1368,7 @@ impl<'a> Viewer<'a> {
             width,
             height,
             fps: picture.map_or(0, |picture| picture.refresh_hz),
+            guest_frame_stats: picture.is_some() && self.rate.supported(),
             source: "guest",
             error: self.dark.map(|dark| dark.reason),
             guest_input: if self.takes_input() {
@@ -1578,38 +1645,31 @@ impl<'a> Viewer<'a> {
                     }
                     self.dark = Some(dark);
                     self.picture = None;
+                    self.rate.capture(Instant::now());
                     self.report_state();
                 }
                 Some(Output::Pictures {
                     began,
                     refresh_hz,
+                    fps,
+                    fps_limit,
                     pictures,
                 }) => {
                     if let Some(shown) = began {
                         self.displays.iter().for_each(Displays::look);
-                        input.show(shown.source);
-                        self.picture = Some(PictureFormat {
-                            reach: input.reach(),
-                            codec: shown.codec,
-                            payload: self.video_payload(shown.codec).ok_or(NO_VIDEO)?,
-                            size: (shown.width, shown.height),
-                            refresh_hz,
-                            display: shown.display,
-                            choice: shown.choice,
-                        });
-                        self.dark = None;
-                        if let Some(pointer) = &self.pointer {
-                            pointer.set_height(shown.height);
-                        }
-                        self.report_state();
+                        input.show(shown.source.clone());
+                        let reach = input.reach();
+                        self.begin_capture(shown, reach, refresh_hz, fps_limit)?;
                     } else if let Some(format) = &mut self.picture {
-                        if format.refresh_hz != refresh_hz {
+                        let supported = self.rate.supported();
+                        self.rate.limit(refresh_hz, fps_limit, format.codec_limit);
+                        if format.refresh_hz != refresh_hz || supported != self.rate.supported() {
                             format.refresh_hz = refresh_hz;
                             self.report_state();
                         }
                     }
                     for picture in pictures {
-                        self.send_picture(picture)?;
+                        self.send_picture(picture, fps)?;
                     }
                 }
             }
@@ -1618,7 +1678,48 @@ impl<'a> Viewer<'a> {
         Ok(())
     }
 
-    fn send_picture(&mut self, picture: Picture) -> Result<(), Box<dyn Error>> {
+    fn begin_capture(
+        &mut self,
+        shown: Began,
+        reach: Reach,
+        refresh_hz: u32,
+        fps_limit: i32,
+    ) -> Result<(), Box<dyn Error>> {
+        self.rate.capture(Instant::now());
+        let size = (shown.width, shown.height);
+        let codec = match shown.codec {
+            VideoCodec::H264 => Codec::H264,
+            VideoCodec::H265 => Codec::H265,
+        };
+        let writer = self
+            .track
+            .and_then(|track| self.rtc.writer(track))
+            .ok_or(NO_VIDEO)?;
+        let params = writer
+            .payload_params()
+            .find(|params| params.spec().codec == codec)
+            .ok_or(NO_VIDEO)?;
+        let codec_limit = frame_rate::codec_limit(params, &self.video_offer, size);
+        self.rate.limit(refresh_hz, fps_limit, codec_limit);
+        self.picture = Some(PictureFormat {
+            reach,
+            codec: shown.codec,
+            payload: params.pt(),
+            size,
+            codec_limit,
+            refresh_hz,
+            display: shown.display,
+            choice: shown.choice,
+        });
+        self.dark = None;
+        if let Some(pointer) = &self.pointer {
+            pointer.set_height(shown.height);
+        }
+        self.report_state();
+        Ok(())
+    }
+
+    fn send_picture(&mut self, picture: Picture, fps: i32) -> Result<(), Box<dyn Error>> {
         let time = MediaTime::from_micros(picture.captured_us);
         let writer = self.track.and_then(|track| self.rtc.writer(track));
         let (writer, format) = writer.zip(self.picture.as_ref()).ok_or(NO_VIDEO)?;
@@ -1630,12 +1731,18 @@ impl<'a> Viewer<'a> {
             format.choice,
             picture.pointer,
         );
-        writer.write(
-            format.payload,
-            Instant::now(),
-            time,
-            marked.unwrap_or(picture.data),
-        )?;
+        let bytes = picture.data.len();
+        let now = Instant::now();
+        writer.write(format.payload, now, time, marked.unwrap_or(picture.data))?;
+        if self.rate.supported() {
+            let age = Duration::from_micros(
+                crate::video::clock::now_us().saturating_sub(picture.captured_us),
+            );
+            if let Some(captured) = now.checked_sub(age) {
+                let rtp = time.rebase(Frequency::NINETY_KHZ).numer() as u32;
+                self.rate.sent(now, captured, rtp, fps, picture.work, bytes);
+            }
+        }
         self.drain()?;
         Ok(())
     }
@@ -1663,8 +1770,10 @@ impl<'a> Viewer<'a> {
             .and_then(|stream| stream.queue_info().map(|queue| queue.byte_size()));
         let bytes_a_second = self.bandwidth.as_f64() / 8.0;
         let leaves_in = queued.unwrap_or(0) as f64 / bytes_a_second.max(1.0);
-        if leaves_in <= MOST_QUEUED.as_secs_f64() {
+        let fps = self.rate.order(Instant::now(), leaves_in);
+        if let Some(fps) = fps.filter(|_| leaves_in <= MOST_QUEUED.as_secs_f64()) {
             video.order(Order {
+                fps,
                 kbps: encoder_kbps(self.bandwidth),
                 keyframe: std::mem::take(&mut self.keyframe),
                 pointer: self.pointer.is_none(),
@@ -1684,6 +1793,8 @@ fn peer(audio: bool, now: Instant) -> Rtc {
         .clear_codecs()
         .enable_h265(true)
         .set_rtcp_report_interval_video(REPORT_INTERVAL)
+        .set_stats_interval(Some(frame_rate::TICK))
+        .enable_raw_packets(true)
         // Each packet of sound repeats the one before, so that a loss is made
         // good 10 ms later instead of heard.
         .enable_opus(audio, true)
@@ -1736,13 +1847,140 @@ fn encoder_kbps(bandwidth: Bitrate) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr};
     use str0m::change::SdpAnswer;
     #[cfg(target_os = "linux")]
     use {
         crate::{direct::video::FPS, video::openh264::OpenH264},
         yuv::{YuvChromaSubsampling, YuvPlanarImageMut},
     };
+
+    fn exchange(sender: &mut Rtc, receiver: &mut Rtc, now: Instant) -> Vec<Event> {
+        sender.handle_input(str0m::Input::Timeout(now)).unwrap();
+        let mut events = Vec::new();
+        loop {
+            match sender.poll_output().unwrap() {
+                str0m::Output::Timeout(_) => return events,
+                str0m::Output::Event(event) => events.push(event),
+                str0m::Output::Transmit(packet) => {
+                    let received = Receive::new(
+                        packet.proto,
+                        packet.source,
+                        packet.destination,
+                        &packet.contents,
+                    )
+                    .unwrap();
+                    receiver
+                        .handle_input(str0m::Input::Receive(now, received))
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    fn video_peers(now: Instant) -> (Rtc, Rtc, Mid, ChannelId, Pt) {
+        let mut viewer = Rtc::builder().clear_codecs().enable_h265(false);
+        viewer
+            .codec_config()
+            .add_h264(Pt::from(114), Some(Pt::from(115)), true, H264_HIGH);
+        let mut viewer = viewer.build(now);
+        let mut service = peer(false, now);
+        for (peer, port) in [(&mut viewer, 1000), (&mut service, 1001)] {
+            let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            peer.add_local_candidate(Candidate::host(at, Protocol::Udp).unwrap());
+        }
+        let mut want = viewer.sdp_api();
+        let track = want.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let rpc = want.add_channel("rpc".into());
+        let (offer, pending) = want.apply().unwrap();
+        let video_offer = offer.media_lines[0].rtp_params();
+        let answer = service.sdp_api().accept_offer(offer).unwrap();
+        viewer.sdp_api().accept_answer(pending, answer).unwrap();
+        let writer = service.writer(track).unwrap();
+        let codec = writer.payload_params().next().unwrap();
+        assert_eq!(
+            frame_rate::codec_limit(codec, &video_offer, (3840, 2160)),
+            64
+        );
+        let payload = codec.pt();
+        (service, viewer, track, rpc, payload)
+    }
+
+    fn send_report(viewer: &mut Rtc, rpc: ChannelId, submitted: &[u32]) {
+        let report = json!({"jsonrpc": "2.0", "method": "guestFrameStats", "params": {
+            "hz": 120, "firstRtp": submitted[0], "lastRtp": submitted.last().unwrap(),
+            "frames": submitted.len(), "workUs": 2_000 * submitted.len(), "misses": 0
+        }});
+        viewer
+            .channel(rpc)
+            .unwrap()
+            .write(false, &serde_json::to_vec(&report).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn submitted_rtp_times_and_twcc_drive_orders_over_a_virtual_connection() {
+        let start = Instant::now();
+        let (mut service, mut viewer, track, rpc, payload) = video_peers(start);
+        let mut rate = Rate::new(start);
+        rate.limit(144, 144, 144);
+        rate.estimate(20_000_000.0, FIRST_ESTIMATE.as_f64());
+        let mut submitted = Vec::new();
+        let mut next = None;
+        let mut fastest = 0;
+        for ms in 0_u64..4_000 {
+            let now = start + Duration::from_millis(ms);
+            for event in exchange(&mut viewer, &mut service, now) {
+                if let Event::MediaData(media) = event {
+                    submitted.push(media.time.rebase(Frequency::NINETY_KHZ).numer() as u32);
+                }
+            }
+            for event in exchange(&mut service, &mut viewer, now) {
+                match event {
+                    Event::ChannelOpen(_, label) if label == "rpc" => next = Some(now),
+                    Event::ChannelData(message) => {
+                        let rpc: Value = serde_json::from_slice(&message.data).unwrap();
+                        assert_eq!(rpc["method"], "guestFrameStats");
+                        rate.report(
+                            frame_rate::Report::deserialize(&rpc["params"]).unwrap(),
+                            now,
+                        );
+                    }
+                    Event::RawPacket(packet)
+                        if matches!(*packet, RawPacket::RtcpRx(Rtcp::Twcc(_))) =>
+                    {
+                        rate.feedback(now);
+                    }
+                    _ => {}
+                }
+            }
+            if ms.is_multiple_of(100) && !submitted.is_empty() {
+                send_report(&mut viewer, rpc, &submitted);
+                submitted.clear();
+            }
+            if let Some(at) = next.filter(|&at| now >= at) {
+                let fps = rate.order(now, 0.0).unwrap();
+                fastest = fastest.max(fps);
+                let time = MediaTime::from_micros(47_721_700_000 + ms * 1_000);
+                let unit = vec![0, 0, 0, 1, 0x65, 0x88];
+                service
+                    .writer(track)
+                    .unwrap()
+                    .write(payload, now, time, unit.clone())
+                    .unwrap();
+                rate.sent(
+                    now,
+                    now,
+                    time.rebase(Frequency::NINETY_KHZ).numer() as u32,
+                    fps,
+                    Some(Duration::from_millis(2)),
+                    unit.len(),
+                );
+                next = Some(at + Duration::from_secs(1) / fps as u32);
+            }
+        }
+        assert!(fastest > 60, "{fastest}");
+    }
 
     #[test]
     fn restarting_the_microphone_leaves_the_previous_recording_behind() {
@@ -1798,20 +2036,24 @@ mod tests {
             let mut wanted = viewer.sdp_api();
             let track = wanted.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
             let (offer, _) = wanted.apply().unwrap();
+            let video_offer = offer.media_lines[0].rtp_params();
             let mut service = peer(false, now);
             service.sdp_api().accept_offer(offer).unwrap();
             let writer = service.writer(track).unwrap();
             let formats = writer.payload_params();
             formats
-                .map(|format| (*format.pt(), format.spec().format.profile_level_id))
+                .map(|format| {
+                    let cap = frame_rate::codec_limit(format, &video_offer, (1920, 1080));
+                    (*format.pt(), format.spec().format.profile_level_id, cap)
+                })
                 .collect()
         };
         let (baseline, high_at_a_lower_level) = (0x42_e01f, 0x64_001f);
         assert_eq!(agreed(&[(true, baseline), (false, H264_HIGH)]), []);
         let mut offered = vec![(true, baseline), (true, high_at_a_lower_level)];
-        assert_eq!(agreed(&offered), [(101, Some(H264_HIGH))]);
+        assert_eq!(agreed(&offered), [(101, Some(H264_HIGH), 60)]);
         offered.push((true, H264_HIGH));
-        assert_eq!(agreed(&offered), [(102, Some(H264_HIGH))]);
+        assert_eq!(agreed(&offered), [(102, Some(H264_HIGH), 144)]);
     }
 
     /// The largest pictures are those that ask for the highest level.

@@ -174,6 +174,17 @@ impl VideoEncoder {
         self.bitrate = kbps;
     }
 
+    pub fn set_fps(&mut self, fps: u64) -> bool {
+        let Inner::Hardware(codec) = &mut self.inner else {
+            return false;
+        };
+        if !codec.set_fps(fps) {
+            return false;
+        }
+        self.quality.native_fps = fps;
+        true
+    }
+
     /// The NV12 layout the encoder reads, where a picture does not bring its own.
     pub fn nv12_layout(&self) -> Nv12Layout {
         match &self.inner {

@@ -43,6 +43,7 @@ const REOPEN_DELAY: Duration = Duration::from_millis(100);
 /// The network's order for the next picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Order {
+    pub fps: i32,
     pub kbps: i32,
     pub keyframe: bool,
     /// Whether the picture has the pointer in it, where the capture can leave that
@@ -72,6 +73,8 @@ pub enum Output {
         began: Option<Began>,
         /// The latest rate of that display, as in `Capture::refresh_hz`.
         refresh_hz: u32,
+        fps: i32,
+        fps_limit: i32,
         pictures: Vec<Picture>,
     },
     /// The display requested by this choice could not be captured.
@@ -94,6 +97,8 @@ pub struct Picture {
     pub data: Vec<u8>,
     pub keyframe: bool,
     pub captured_us: u64,
+    /// Capture and encode work for a new picture, excluding waits for refresh.
+    pub work: Option<Duration>,
     /// Whether this capture included the pointer, even if it was hidden.
     pub pointer: bool,
     /// When the screen showed it, on the clock of `video::clock`: as the system
@@ -116,8 +121,9 @@ trait Capture {
         false
     }
     fn encoder_name(&self) -> String;
-    /// Changes the bitrate of the running encoder. False when it cannot.
-    fn set_rate(&mut self, kbps: i32) -> bool;
+    fn fps_limit(&self) -> i32;
+    /// Changes the rate of the running encoder. False when it cannot.
+    fn set_rate(&mut self, kbps: i32, fps: i32) -> bool;
     /// Asks the capture to include or omit the pointer. Each picture says
     /// which setting the capture used.
     fn draw_pointer(&mut self, _drawn: bool) {}
@@ -137,6 +143,8 @@ enum Failure {
     Changed(String),
     /// The computer has no encoder for the codec, but can have one for another.
     NoEncoder(String),
+    #[cfg(target_os = "linux")]
+    RateRejected,
     /// Another try would end the same way.
     Fatal(String),
 }
@@ -324,46 +332,76 @@ impl Stream {
         // When the first picture has to be there, however often the display
         // changes before it.
         let mut deadline = None;
+        let mut fps_disabled = false;
         #[cfg(target_os = "macos")]
         let mut feed = platform::Feed::new(platform::Mac::new(self.refusal.clone()));
         loop {
             if self.follow() {
                 deadline = None;
+                fps_disabled = false;
             }
+            order.fps = FPS;
             #[cfg(target_os = "macos")]
-            let opened = {
-                super::permissions::screen()?;
-                self.open(order, &mut feed)
-            };
+            super::permissions::screen()?;
+            #[cfg(target_os = "macos")]
+            let opened = self.open(order, &mut feed);
             #[cfg(not(target_os = "macos"))]
             let opened = self.open(order, _stage);
             let captured = match opened {
                 Ok(Some((mut capture, began))) => {
                     deadline = deadline.or_else(due);
-                    self.fill(&mut order, &mut capture, began, deadline, waker)
+                    let fps_limit = if fps_disabled {
+                        FPS
+                    } else {
+                        capture.fps_limit()
+                    };
+                    self.fill(
+                        &mut order,
+                        &mut capture,
+                        (began, fps_limit),
+                        deadline,
+                        waker,
+                    )
                 }
                 Ok(None) => return Ok(()),
                 Err(failure) => Err(failure),
             };
             match captured {
-                Ok(Filled::ViewerLeft) => return Ok(()),
-                // A display that gave pictures can give the next one at once.
-                Ok(Filled::UntilCaptureEnded) => {
+                Ok(end) => {
+                    if end == Filled::ViewerLeft {
+                        return Ok(());
+                    }
                     deadline = None;
+                    fps_disabled = end == Filled::RateRejected;
                     continue;
                 }
                 Err(Failure::Changed(reason)) => eprintln!("direct: the capture ended: {reason}"),
-                Err(Failure::Dark(dark)) => {
+                Err(failure) => {
                     deadline = None;
-                    self.tell(dark, waker);
-                }
-                Err(Failure::NoEncoder(reason) | Failure::Fatal(reason)) => {
-                    self.fallback(reason, waker)?;
-                    deadline = None;
-                    continue;
+                    fps_disabled = false;
+                    if !self.recover(failure, waker)? {
+                        continue;
+                    }
                 }
             }
             thread::sleep(REOPEN_DELAY);
+        }
+    }
+
+    /// Returns whether to wait for the display before opening it again.
+    fn recover(&mut self, failure: Failure, waker: &Waker) -> Result<bool, String> {
+        match failure {
+            Failure::Dark(dark) => {
+                self.tell(dark, waker);
+                Ok(true)
+            }
+            Failure::NoEncoder(reason) | Failure::Fatal(reason) => {
+                self.fallback(reason, waker)?;
+                Ok(false)
+            }
+            Failure::Changed(_) => unreachable!("a changed display is tried again"),
+            #[cfg(target_os = "linux")]
+            Failure::RateRejected => unreachable!("only a running encoder can refuse a rate"),
         }
     }
 
@@ -422,6 +460,10 @@ impl Stream {
         if self.abandoned() {
             return Ok(None);
         }
+        if !feed.set_capture_fps(FPS) {
+            feed.retire();
+            feed.set_capture_fps(FPS);
+        }
         feed.target.clone_from(&self.choice.target);
         let shown = feed.first(order.pointer)?;
         let opened = self.first_codec(|codec| platform::encoder(codec, shown, order));
@@ -467,26 +509,29 @@ impl Stream {
         &mut self,
         order: &mut Order,
         capture: &mut impl Capture,
-        began: Began,
+        (began, fps_limit): (Began, i32),
         mut deadline: Option<Instant>,
         waker: &Waker,
     ) -> Result<Filled, Failure> {
-        let mut kbps = order.kbps;
-        let mut pointer = order.pointer;
+        let mut applied = AppliedOrder {
+            order: *order,
+            fps_limit,
+            retimed: false,
+        };
         let mut began = Some(began);
         loop {
             // A choice can overtake even the first picture of this capture.
-            if self.follow() || (order.kbps != kbps && !capture.set_rate(order.kbps)) {
+            if self.follow() {
                 return Ok(Filled::UntilCaptureEnded);
             }
-            kbps = order.kbps;
-            if order.pointer != pointer {
-                capture.draw_pointer(order.pointer);
-                pointer = order.pointer;
+            if let Err(end) = applied.change(capture, *order) {
+                return Ok(end);
             }
             let pictures = match self.take(capture, order.keyframe, deadline) {
                 // A Mac knows why the picture is gone. Other systems reopen a
                 // working capture to find out, also after a rejected bitrate.
+                #[cfg(target_os = "linux")]
+                Err(Failure::RateRejected) => return Ok(applied.rejected()),
                 Err(failure @ Failure::Dark(_)) => return Err(failure),
                 Err(failure @ Failure::Fatal(_)) if deadline.is_none() => {
                     return Err(failure);
@@ -501,23 +546,19 @@ impl Stream {
                 return Ok(Filled::ViewerLeft);
             }
             let empty = pictures.is_empty();
-            if let Some(_first) = &began {
+            if let Some(first) = &began {
                 if empty {
                     continue;
                 }
-                self.told = None;
-                #[cfg(target_os = "linux")]
-                if let (None, crate::video::display::CaptureTarget::X11 { .. }) =
-                    (self.choice.number, &_first.source.target)
-                {
-                    self.choice.target = Target::LastX11(_first.source.name.clone());
-                }
+                self.started(first);
             }
             // The encoder can still hold a picture from before the keyframe.
             let keyframe = order.keyframe && !pictures.iter().any(|picture| picture.keyframe);
             let answer = Output::Pictures {
                 began: began.take(),
                 refresh_hz: capture.refresh_hz(),
+                fps: applied.order.fps,
+                fps_limit: applied.fps_limit,
                 pictures,
             };
             if self.output.send(Ok(answer)).is_err() {
@@ -532,6 +573,16 @@ impl Stream {
             if !empty && deadline.is_some() {
                 deadline = due();
             }
+        }
+    }
+
+    fn started(&mut self, _first: &Began) {
+        self.told = None;
+        #[cfg(target_os = "linux")]
+        if let (None, crate::video::display::CaptureTarget::X11 { .. }) =
+            (self.choice.number, &_first.source.target)
+        {
+            self.choice.target = Target::LastX11(_first.source.name.clone());
         }
     }
 
@@ -556,6 +607,50 @@ impl Stream {
             }
         }
         Ok(pictures)
+    }
+}
+
+struct AppliedOrder {
+    order: Order,
+    fps_limit: i32,
+    retimed: bool,
+}
+
+impl AppliedOrder {
+    fn change(&mut self, capture: &mut impl Capture, mut wanted: Order) -> Result<(), Filled> {
+        wanted.fps = wanted.fps.min(self.fps_limit);
+        if wanted.fps > FPS {
+            wanted.fps = wanted
+                .fps
+                .min(capture.refresh_hz().min(wanted.fps as u32) as i32)
+                .max(FPS);
+        }
+        let same_rate =
+            |wanted: Order| (wanted.kbps, wanted.fps) == (self.order.kbps, self.order.fps);
+        if !same_rate(wanted) && !capture.set_rate(wanted.kbps, wanted.fps) {
+            if wanted.fps == self.order.fps {
+                return Err(self.rejected());
+            }
+            self.fps_limit = FPS;
+            wanted.fps = FPS;
+            if !same_rate(wanted) && !capture.set_rate(wanted.kbps, FPS) {
+                return Err(Filled::RateRejected);
+            }
+        }
+        self.retimed |= wanted.fps != self.order.fps;
+        if wanted.pointer != self.order.pointer {
+            capture.draw_pointer(wanted.pointer);
+        }
+        self.order = wanted;
+        Ok(())
+    }
+
+    fn rejected(&self) -> Filled {
+        if self.retimed {
+            Filled::RateRejected
+        } else {
+            Filled::UntilCaptureEnded
+        }
     }
 }
 
@@ -591,6 +686,7 @@ fn due() -> Option<Instant> {
 enum Filled {
     /// The capture ended or a newer choice replaced it.
     UntilCaptureEnded,
+    RateRejected,
     ViewerLeft,
 }
 
@@ -661,6 +757,7 @@ mod tests {
             data: vec![0],
             keyframe,
             captured_us: 0,
+            work: None,
             pointer: true,
             shown_us: None,
         }
@@ -687,7 +784,15 @@ mod tests {
             "fake".into()
         }
 
-        fn set_rate(&mut self, kbps: i32) -> bool {
+        fn fps_limit(&self) -> i32 {
+            FPS
+        }
+
+        fn set_rate(&mut self, kbps: i32, fps: i32) -> bool {
+            if fps != FPS {
+                self.asked.push(format!("fps {fps}"));
+                return false;
+            }
             self.asked.push(format!("rate {kbps}"));
             true
         }
@@ -739,6 +844,7 @@ mod tests {
                     began,
                     refresh_hz,
                     pictures,
+                    ..
                 }) => {
                     return Answered {
                         began: began.map(|shown| shown.source),
@@ -762,6 +868,7 @@ mod tests {
         keyframe: bool,
     ) -> Option<Source> {
         let mut next = Order {
+            fps: FPS,
             kbps,
             keyframe,
             pointer: true,
@@ -798,17 +905,18 @@ mod tests {
             scope.spawn(move || {
                 let mut order = stream.orders.recv().unwrap();
                 let deadline = Some(Instant::now() + FIRST_FRAME_TIMEOUT);
-                let filled = stream.fill(&mut order, first, first_began(), deadline, &waker);
+                let filled = stream.fill(&mut order, first, (first_began(), FPS), deadline, &waker);
                 assert_eq!(filled, Ok(Filled::UntilCaptureEnded));
                 assert_eq!(stream.choice.target, Target::Wanted("studio".into()));
                 let (kbps, keyframe) = (20_000, false);
                 let expected = Order {
+                    fps: FPS,
                     kbps,
                     keyframe,
                     pointer: true,
                 };
                 assert_eq!(order, expected);
-                let filled = stream.fill(&mut order, second, first_began(), due(), &waker);
+                let filled = stream.fill(&mut order, second, (first_began(), FPS), due(), &waker);
                 assert_eq!(filled, Ok(Filled::ViewerLeft));
             });
             assert!(get_picture(&mut video, &mut poll, 7_000, false).is_some());
@@ -839,6 +947,58 @@ mod tests {
     }
 
     #[test]
+    fn refusing_a_live_rate_leaves_the_capture_at_baseline() {
+        let poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let (mut video, mut stream) = video();
+        let mut capture = Fake::new(vec![Answer::Picture, Answer::OldPicture, Answer::Picture]);
+        capture.refresh_hz = 144;
+        let baseline = Order {
+            fps: FPS,
+            kbps: 7_000,
+            keyframe: false,
+            pointer: true,
+        };
+        let raised = Order {
+            fps: 66,
+            ..baseline
+        };
+        let next = |video: &mut Video, order| {
+            video.order(order);
+            video
+                .output
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut first = stream.orders.recv().unwrap();
+                assert_eq!(
+                    stream.fill(&mut first, &mut capture, (first_began(), 144), None, &waker),
+                    Ok(Filled::ViewerLeft)
+                );
+            });
+            assert!(matches!(
+                next(&mut video, baseline),
+                Output::Pictures { fps_limit: 144, .. }
+            ));
+            for _ in 0..2 {
+                assert!(matches!(
+                    next(&mut video, raised),
+                    Output::Pictures {
+                        fps: FPS,
+                        fps_limit: FPS,
+                        ..
+                    }
+                ));
+            }
+            drop(video);
+        });
+        assert_eq!(capture.asked, ["picture", "fps 66", "picture", "picture"]);
+    }
+
+    #[test]
     fn a_keyframe_can_be_ordered_while_the_screen_is_still() {
         let mut poll = mio::Poll::new().unwrap();
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
@@ -853,6 +1013,7 @@ mod tests {
 
         let kbps = 7_000;
         let picture = Order {
+            fps: FPS,
             kbps,
             keyframe: false,
             pointer: true,
@@ -869,7 +1030,7 @@ mod tests {
             let capture = &mut capture;
             scope.spawn(move || {
                 let mut order = stream.orders.recv().unwrap();
-                let filled = stream.fill(&mut order, capture, first_began(), due(), &waker);
+                let filled = stream.fill(&mut order, capture, (first_began(), FPS), due(), &waker);
                 assert_eq!(filled, Ok(Filled::ViewerLeft));
             });
             // The first answer waits for a picture.
@@ -914,7 +1075,7 @@ mod tests {
                 for capture in [first, second] {
                     let began = began(VideoCodec::H265, "fake", None, capture, None);
                     stream
-                        .fill(&mut order, capture, began, due(), &waker)
+                        .fill(&mut order, capture, (began, FPS), due(), &waker)
                         .unwrap();
                     #[cfg(target_os = "linux")]
                     assert_eq!(stream.choice.target, Target::LastX11(capture.source().name));
@@ -938,10 +1099,12 @@ mod tests {
         thread::scope(|scope| {
             scope.spawn(move || {
                 let mut next = stream.orders.recv().unwrap();
-                let filled = stream.fill(&mut next, &mut capture, first_began(), due(), &waker);
+                let filled =
+                    stream.fill(&mut next, &mut capture, (first_began(), FPS), due(), &waker);
                 assert_eq!(filled, Ok(Filled::ViewerLeft));
             });
             let next = Order {
+                fps: FPS,
                 kbps: 7_000,
                 keyframe: false,
                 pointer: true,
@@ -995,6 +1158,7 @@ mod tests {
         let poll = mio::Poll::new().unwrap();
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
         let mut order = Order {
+            fps: FPS,
             kbps: 7_000,
             keyframe: true,
             pointer: true,
@@ -1002,7 +1166,13 @@ mod tests {
         video.choose(1, Some("office"));
         video.choose(2, Some("studio"));
         let mut capture = Fake::new(Vec::new());
-        let filled = stream.fill(&mut order, &mut capture, first_began(), due(), &waker);
+        let filled = stream.fill(
+            &mut order,
+            &mut capture,
+            (first_began(), FPS),
+            due(),
+            &waker,
+        );
         assert_eq!(filled, Ok(Filled::UntilCaptureEnded));
         assert!(capture.asked.is_empty() && order.keyframe);
         assert_eq!(stream.choice.number, Some(2));
@@ -1071,6 +1241,7 @@ mod tests {
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
         let (mut video, mut stream) = video();
         let mut order = Order {
+            fps: FPS,
             kbps: 7_000,
             keyframe: true,
             pointer: true,
@@ -1080,7 +1251,13 @@ mod tests {
             (Answer::Failed, Failure::Fatal("no encoder left".into())),
         ] {
             let mut capture = Fake::new(vec![Answer::Idle, answer]);
-            let filled = stream.fill(&mut order, &mut capture, first_began(), due(), &waker);
+            let filled = stream.fill(
+                &mut order,
+                &mut capture,
+                (first_began(), FPS),
+                due(),
+                &waker,
+            );
             assert_eq!(filled, Err(failure));
             assert_eq!(stream.choice.target, Target::Automatic);
             assert!(video.next().unwrap().is_none());
@@ -1091,7 +1268,7 @@ mod tests {
         let filled = stream.fill(
             &mut order,
             &mut capture,
-            first_began(),
+            (first_began(), FPS),
             Some(Instant::now()),
             &waker,
         );
@@ -1110,19 +1287,22 @@ mod tests {
                 let mut order = stream.orders.recv().unwrap();
                 for _ in 0..2 {
                     let mut capture = Fake::new(vec![Answer::Picture, Answer::Dark]);
-                    let filled = stream.fill(&mut order, &mut capture, first_began(), None, &waker);
+                    let filled =
+                        stream.fill(&mut order, &mut capture, (first_began(), FPS), None, &waker);
                     let Err(Failure::Dark(dark)) = filled else {
                         panic!("expected darkness, got {filled:?}");
                     };
                     stream.tell(dark, &waker);
                 }
                 let mut capture = Fake::new(vec![Answer::Picture]);
-                let filled = stream.fill(&mut order, &mut capture, first_began(), None, &waker);
+                let filled =
+                    stream.fill(&mut order, &mut capture, (first_began(), FPS), None, &waker);
                 assert_eq!(filled, Ok(Filled::ViewerLeft));
             });
             assert!(get_picture(&mut video, &mut poll, 7_000, false).is_some());
             for _ in 0..2 {
                 video.order(Order {
+                    fps: FPS,
                     kbps: 9_000,
                     keyframe: true,
                     pointer: true,
@@ -1138,7 +1318,7 @@ mod tests {
                 assert!(matches!(next(), Output::Dark(ASLEEP)));
                 assert!(matches!(
                     next(),
-                    Output::Pictures { began: Some(_), refresh_hz: 60, pictures }
+                    Output::Pictures { began: Some(_), refresh_hz: 60, pictures, .. }
                         if pictures[0].keyframe
                 ));
             }
@@ -1153,6 +1333,7 @@ mod tests {
         let (mut video, mut stream) = video();
         let mut capture = Fake::new(Vec::new());
         video.order(Order {
+            fps: FPS,
             kbps: 7_000,
             keyframe: true,
             pointer: true,
@@ -1160,7 +1341,13 @@ mod tests {
         drop(video);
 
         let mut order = stream.orders.recv().unwrap();
-        let filled = stream.fill(&mut order, &mut capture, first_began(), due(), &waker);
+        let filled = stream.fill(
+            &mut order,
+            &mut capture,
+            (first_began(), FPS),
+            due(),
+            &waker,
+        );
 
         assert_eq!(filled, Ok(Filled::ViewerLeft));
         assert!(capture.asked.is_empty());

@@ -403,6 +403,22 @@ From then on, `videoInputState.guestDisplays` lists each display's `id`, `name`,
 
 A new choice gives a fresh picture even on a still display. Pictures already in flight keep their original number. If the requested display is missing or failed, the pictures of the fallback display carry the new number too. Only presenting a picture with that number confirms the choice to the viewer.
 
+#### Frame rate on a direct connection
+
+`videoInputState` and `getVideoState` report the source display's fixed refresh rate in `fps`, or zero when it is unknown. The optional `guestFrameStats: true` advertises support for adapting the direct video rate above 60 pictures per second. The service alone chooses the rate. A connection without this capability or without reports uses the ordinary ceiling of 60 pictures per second.
+
+While the direct connection is active and both displays have fixed rates above 60 Hz, the viewer sends a `guestFrameStats` JSON-RPC 2.0 notification on `rpc` every 100 ms. The fields below are unsigned integers in `params`. The notification has no `id`, receives no answer and is never retried. The viewer keeps only the newest pending report and reports changes of monitor rate and withdrawals immediately.
+
+| Field | Observation |
+|---|---|
+| `hz` | Rounded refresh rate of the viewer's monitor. Zero when hidden or unknown. |
+| `firstRtp`, `lastRtp` | 32-bit RTP timestamps of the first and last pictures submitted in the interval, in wrapping 90 kHz time. Omit both when `frames` is zero. |
+| `frames` | Number of newly submitted pictures with known timing in the interval. Zero withdraws the report. |
+| `workUs` | Total microseconds from complete access unit to submission for those pictures, including decoder wait and drawing. |
+| `misses` | Cumulative session count of queue drops, skips and slot replacements. |
+
+The service accepts advancing, nonoverlapping intervals from recent pictures of the current capture. Evidence expires 300 ms after the capture time of the last reported picture. A withdrawal, a rate at or below 60 Hz, or a closed `rpc` channel returns to the ordinary ceiling.
+
 ### `video.snapshot` and `video.image`
 
 A snapshot is a still image of the stream. The KVM asks for one when it needs a picture of the target while the sender sends the video: the KVM has the encoded stream and no picture then.
