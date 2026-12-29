@@ -21,7 +21,6 @@ extern "C" {
         error: *mut c_char,
         error_length: usize,
     ) -> *mut c_void;
-    fn guest_capture_draw_pointer(handle: *mut c_void, drawn: bool);
     fn guest_sound_start(
         refusal: *mut c_void,
         error: *mut c_char,
@@ -205,13 +204,6 @@ impl ScreenCapture {
             size: (width, height),
             started_us,
         })
-    }
-
-    /// Draws the pointer into the frames from now on, or leaves it out.
-    /// The stream goes on meanwhile.
-    pub fn draw_pointer(&self, drawn: bool) {
-        // SAFETY: the handle is live until `self` is stopped or dropped.
-        unsafe { guest_capture_draw_pointer(self.stream.handle, drawn) };
     }
 
     /// Consume the handle once. The stop may complete in a later USB session.

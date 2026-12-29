@@ -1444,9 +1444,20 @@ impl<'a> Viewer<'a> {
         let time = MediaTime::from_micros(picture.captured_us);
         let writer = self.track.and_then(|track| self.rtc.writer(track));
         let (writer, format) = writer.zip(self.picture.as_ref()).ok_or(NO_VIDEO)?;
-        let Picture { data, shown_us, .. } = picture;
-        let marked = message::mark(format.codec, &data, format.reach, shown_us, format.choice);
-        writer.write(format.payload, Instant::now(), time, marked.unwrap_or(data))?;
+        let marked = message::mark(
+            format.codec,
+            &picture.data,
+            format.reach,
+            picture.shown_us,
+            format.choice,
+            picture.pointer,
+        );
+        writer.write(
+            format.payload,
+            Instant::now(),
+            time,
+            marked.unwrap_or(picture.data),
+        )?;
         self.drain()?;
         Ok(())
     }

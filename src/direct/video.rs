@@ -94,6 +94,8 @@ pub struct Picture {
     pub data: Vec<u8>,
     pub keyframe: bool,
     pub captured_us: u64,
+    /// Whether this capture included the pointer, even if it was hidden.
+    pub pointer: bool,
     /// When the screen showed it, on the clock of `video::clock`: as the system
     /// tells where it hands pictures over, and otherwise when the capture began to
     /// read the screen. None for a picture that the system leaves out.
@@ -116,8 +118,8 @@ trait Capture {
     fn encoder_name(&self) -> String;
     /// Changes the bitrate of the running encoder. False when it cannot.
     fn set_rate(&mut self, kbps: i32) -> bool;
-    /// Draws the pointer into the pictures from now on, or leaves it out. One that
-    /// cannot leave it out goes on as before.
+    /// Asks the capture to include or omit the pointer. Each picture says
+    /// which setting the capture used.
     fn draw_pointer(&mut self, _drawn: bool) {}
     /// Waits a moment for the next picture and appends it to `pictures`: none
     /// when nothing came, and one from before it when the encoder held that
@@ -659,6 +661,7 @@ mod tests {
             data: vec![0],
             keyframe,
             captured_us: 0,
+            pointer: true,
             shown_us: None,
         }
     }

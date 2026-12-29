@@ -292,6 +292,7 @@ impl KmsPipeline {
                 reach.unwrap_or(Reach::ALL),
                 Some(captured_us),
                 None,
+                true,
             );
             let data = marked.as_deref().unwrap_or(data);
             let parameter_sets = unit_has_parameter_sets(codec, data);

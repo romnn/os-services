@@ -230,7 +230,7 @@ impl VideoEncoder {
                     None => None,
                 };
                 codec
-                    .encode(picture)
+                    .encode(picture, pts_ms)
                     .map_err(|code| format!("OpenH264 could not encode: {code}"))?
             }
         };
@@ -272,7 +272,7 @@ impl VideoEncoder {
         let (mut bytes, mut keyframe) = (0, false);
         for packet in packets {
             let unit = self.unit(packet).map_err(|reason| wire.fail(reason))?;
-            let marked = message::mark(self.codec, &unit.data, reach, shown_us, None);
+            let marked = message::mark(self.codec, &unit.data, reach, shown_us, None, true);
             let data = marked.unwrap_or(unit.data);
             wire.write_access_unit(&data, capture_us, unit.idr, unit.has_parameter_sets)?;
             bytes += data.len();
@@ -337,10 +337,12 @@ mod tests {
             VideoEncoder::with(openh264::NAME, codec, (320, 240), QualityTarget::default())
                 .unwrap();
         let packet = |kind| Packet {
+            pts_ms: 0,
             data: vec![0, 0, 1, kind, 1],
         };
         // Only the discarded blank picture carried the parameter sets.
         let blank = Packet {
+            pts_ms: 0,
             data: vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3],
         };
         encoder.unit(blank).unwrap();

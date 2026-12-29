@@ -251,6 +251,7 @@ impl Capture for Screen {
                 data: unit.data.to_vec(),
                 keyframe: unit.keyframe,
                 captured_us: unit.captured_us,
+                pointer: true,
                 shown_us: Some(unit.captured_us),
             });
         });

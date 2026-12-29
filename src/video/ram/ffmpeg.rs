@@ -11,7 +11,7 @@ pub(super) struct RawEncoder {
     _private: [u8; 0],
 }
 
-type PacketFn = extern "C" fn(*mut c_void, *const u8, c_int, c_int);
+type PacketFn = extern "C" fn(*mut c_void, *const u8, c_int, i64);
 
 extern "C" {
     fn ipkvm_encoder_open(
@@ -39,6 +39,7 @@ extern "C" {
 
 /// One encoded packet: an access unit in Annex B.
 pub struct Packet {
+    pub pts_ms: i64,
     pub data: Vec<u8>,
 }
 
@@ -112,9 +113,10 @@ impl Codec {
 
     /// Encodes one picture and returns the packets the encoder has ready.
     pub fn encode(&mut self, picture: &Image, pts_ms: i64) -> Result<Vec<Packet>, i32> {
-        extern "C" fn collect(context: *mut c_void, data: *const u8, size: c_int, _key: c_int) {
+        extern "C" fn collect(context: *mut c_void, data: *const u8, size: c_int, pts_ms: i64) {
             let packets = unsafe { &mut *(context as *mut Vec<Packet>) };
             packets.push(Packet {
+                pts_ms,
                 data: unsafe { slice::from_raw_parts(data, size as usize) }.to_vec(),
             });
         }
