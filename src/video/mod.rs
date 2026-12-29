@@ -154,6 +154,7 @@ pub struct Configured {
     pub bitrate: u32,
     pub native_fps: u64,
     /// The NV12 layout the encoder reads, which the capture writes.
+    /// On macOS, where a frame brings its own, only the size counts.
     #[cfg(not(target_os = "linux"))]
     pub layout: nv12::Nv12Layout,
     /// Whether the encoder also takes the passes of the capture without a

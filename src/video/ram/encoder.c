@@ -1,8 +1,12 @@
 // The hardware encoders of Windows and macOS through FFmpeg, for encoder.rs:
-// NV12 frames in, H.264 or H.265 packets out. Each vendor's encoder gets the
+// NV12 frames in, H.264 or H.265 packets out. On Windows a frame is in memory,
+// and on macOS it is a CMSampleBuffer. Each vendor's encoder gets the
 // options that keep it low-latency. The bitrate changes in place, and the
 // next frame can be forced to an IDR. The encoders schedule no IDR.
 
+#ifdef __APPLE__
+#include <CoreMedia/CoreMedia.h>
+#endif
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
@@ -18,7 +22,7 @@ typedef void (*ipkvm_packet_fn)(void *context, const uint8_t *data, int size, in
 
 typedef struct ipkvm_encoder {
   AVCodecContext *codec;
-  // The caller's NV12 buffer, described by the layout that open returns.
+  // The caller's frame. One in memory has the layout that open returns.
   AVFrame *frame;
   // NVENC on Windows encodes from a D3D11 frame that frame is uploaded to.
   AVFrame *upload;
@@ -127,6 +131,33 @@ static int open_upload(ipkvm_encoder *e) {
 }
 #endif
 
+#ifdef __APPLE__
+static void release_sample(void *sample, uint8_t *pixels) {
+  (void)pixels;
+  CFRelease(sample);
+}
+
+// VideoToolbox reads the pixels of the CMSampleBuffer `picture` where they are.
+// The capture writes there again once nobody holds the sample buffer, so FFmpeg
+// does until the encoder is done.
+static int set_picture(AVFrame *frame, const void *picture) {
+  CMSampleBufferRef sample = (CMSampleBufferRef)CFRetain(picture);
+  frame->data[3] = (uint8_t *)CMSampleBufferGetImageBuffer(sample);
+  frame->buf[0] = av_buffer_create(frame->data[3], 1, release_sample, sample, 0);
+  if (frame->buf[0])
+    return 0;
+  CFRelease(sample);
+  return AVERROR(ENOMEM);
+}
+#else
+// The NV12 at `picture` has the layout of the frame.
+static int set_picture(AVFrame *frame, const void *picture) {
+  frame->data[0] = (uint8_t *)picture;
+  frame->data[1] = frame->data[0] + frame->linesize[0] * frame->height;
+  return 0;
+}
+#endif
+
 void ipkvm_encoder_close(ipkvm_encoder *e) {
   if (!e)
     return;
@@ -172,6 +203,9 @@ static ipkvm_encoder *open_encoder(const char *name, int width, int height, int 
   c->colorspace = AVCOL_SPC_SMPTE170M;
   c->color_primaries = AVCOL_PRI_SMPTE170M;
   c->color_trc = AVCOL_TRC_SMPTE170M;
+#ifdef __APPLE__
+  c->pix_fmt = AV_PIX_FMT_VIDEOTOOLBOX;
+#endif
   c->profile = named(name, "h264") ? AV_PROFILE_H264_HIGH : AV_PROFILE_HEVC_MAIN;
   if (set_vendor_options(c, name, low_power) < 0)
     goto fail;
@@ -182,11 +216,15 @@ static ipkvm_encoder *open_encoder(const char *name, int width, int height, int 
   }
   if (!(e->frame = av_frame_alloc()) || !(e->packet = av_packet_alloc()))
     goto fail;
-  e->frame->format = AV_PIX_FMT_NV12;
   e->frame->width = width;
   e->frame->height = height;
+#ifdef __APPLE__
+  e->frame->format = AV_PIX_FMT_VIDEOTOOLBOX;
+#else
+  e->frame->format = AV_PIX_FMT_NV12;
   if (av_frame_get_buffer(e->frame, 0) < 0)
     goto fail;
+#endif
   return e;
 fail:
   ipkvm_encoder_close(e);
@@ -194,7 +232,7 @@ fail:
 }
 
 // Opens the encoder `name` for width x height NV12 frames and writes the NV12
-// layout that encode reads. Returns NULL when the encoder does not open.
+// layout of a frame in memory. Returns NULL when the encoder does not open.
 //
 // Quick Sync has two encoders. The one it calls low power is all fixed
 // function; the other one also runs on the shader units and waits there for a
@@ -215,17 +253,15 @@ ipkvm_encoder *ipkvm_encoder_open(const char *name, int width, int height, int f
   return e;
 }
 
-// Encodes one NV12 frame and hands each packet the encoder has ready to
+// Encodes one frame and hands each packet the encoder has ready to
 // `packet`; on AMF, up to and including the packet of this frame. Returns 0
 // or a negative AVERROR.
-int ipkvm_encoder_encode(ipkvm_encoder *e, const uint8_t *nv12, int length, int64_t pts,
+int ipkvm_encoder_encode(ipkvm_encoder *e, const void *picture, int64_t pts,
                          ipkvm_packet_fn packet, void *context) {
   AVFrame *frame = e->frame;
-  int ret;
-  if (length < frame->linesize[0] * frame->height + frame->linesize[1] * frame->height / 2)
-    return AVERROR(EINVAL);
-  frame->data[0] = (uint8_t *)nv12;
-  frame->data[1] = (uint8_t *)nv12 + frame->linesize[0] * frame->height;
+  int ret = set_picture(frame, picture);
+  if (ret < 0)
+    return ret;
   if (e->upload) {
     if ((ret = av_hwframe_transfer_data(e->upload, frame, 0)) < 0)
       return ret;
@@ -234,7 +270,11 @@ int ipkvm_encoder_encode(ipkvm_encoder *e, const uint8_t *nv12, int length, int6
   frame->pict_type = e->force_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
   frame->pts = pts;
   e->force_idr = 0;
-  if ((ret = avcodec_send_frame(e->codec, frame)) < 0)
+  ret = avcodec_send_frame(e->codec, frame);
+  // The codec has its own reference to a sample buffer.
+  if (frame->format == AV_PIX_FMT_VIDEOTOOLBOX)
+    av_buffer_unref(&frame->buf[0]);
+  if (ret < 0)
     return ret;
   // On AMF, the frame's packet is waited for, for up to a second. AMF has
   // the packet only some time after the frame, and FFmpeg asks it again only

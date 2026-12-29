@@ -611,7 +611,7 @@ impl Worker {
         )
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     pub fn take_buffer(&self) -> Vec<u8> {
         self.replier.frames.take_buffer()
     }

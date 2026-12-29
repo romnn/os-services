@@ -39,8 +39,13 @@ set -eux
 export DEBIAN_FRONTEND=noninteractive
 echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/retries
 apt-get -qq update
-apt-get -qq install --no-install-recommends dbus-user-session ffmpeg grim \
-  libegl1 libgles2 libva-drm2 libva2 sway usbip wl-clipboard x11-xserver-utils xdotool xterm xwayland
+install() {
+  apt-get -qq install --no-install-recommends dbus-user-session ffmpeg grim libegl1 libgles2 \
+    libva-drm2 libva2 sway usbip wl-clipboard x11-xserver-utils xdotool xterm xwayland
+}
+# The retries of apt did not get over a connection that the server had closed. A new
+# call downloads only what is still missing.
+install || { sleep 10; install; } || { sleep 30; install; }
 useradd --create-home --shell /bin/bash test
 echo 'test ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/test
 cd /opt

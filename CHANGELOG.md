@@ -10,6 +10,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 - **On a Mac, the direct connection survives Quit & Reopen:** its service comes back by itself after macOS quits it for a permission. Opening the app no longer starts the service for a KVM on a Mac that has only the one for a direct connection. After the update, run `ipkvm-os-services --install-service --serve` once.
 - **The viewer shows how long this computer takes** to capture and encode a picture, as a part of the latency, directly and through a KVM. It takes a jetkvm-desktop that is newer than 1.0.0; an older one works as before.
 - **On a Mac, the pointer no longer lags behind the mouse** in a directly connected viewer: the viewer's own desktop draws it, in the shape that it has on the Mac. It takes a jetkvm-desktop that is newer than 1.0.0; an older one works as before.
+- **On a Mac, a picture goes to the encoder without a copy,** so it is sent a little sooner and leaves more of the processor to your programs.
 
 ## 1.0.0
 

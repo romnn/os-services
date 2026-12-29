@@ -21,13 +21,7 @@ pub struct SoftwareCodec {
 impl SoftwareCodec {
     pub fn open((width, height): (usize, usize), fps: u64, kbps: u32) -> Option<Self> {
         let encoder = OpenH264::new((width, height), fps as i32, kbps as i32)?;
-        let layout = Nv12Layout {
-            width,
-            height,
-            y_stride: width,
-            uv_offset: width * height,
-            uv_stride: width,
-        };
+        let layout = Nv12Layout::packed((width, height));
         let samples = (layout.buffer_len() - layout.uv_offset) / 2;
         Some(Self {
             encoder,

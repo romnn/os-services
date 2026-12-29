@@ -1,6 +1,7 @@
 //! FFmpeg's hardware encoders on Windows and macOS (`encoder.c`), and the
 //! probe that finds the ones this computer has.
 
+use super::Image;
 use crate::video::nv12::Nv12Layout;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::{slice, time::Duration, time::Instant};
@@ -25,8 +26,7 @@ extern "C" {
     ) -> *mut RawEncoder;
     fn ipkvm_encoder_encode(
         encoder: *mut RawEncoder,
-        nv12: *const u8,
-        length: c_int,
+        picture: *const c_void,
         pts: i64,
         packet: PacketFn,
         context: *mut c_void,
@@ -45,8 +45,10 @@ pub struct Packet {
 /// An open hardware encoder for NV12 frames of one size.
 pub struct Codec {
     raw: *mut RawEncoder,
-    /// The NV12 layout that `encode` reads.
+    /// The NV12 layout that `encode` reads, where a picture does not bring its own.
     pub layout: Nv12Layout,
+    /// The time of the last picture; the encoders take no two with the same.
+    last_pts_ms: i64,
 }
 
 impl Codec {
@@ -66,20 +68,26 @@ impl Codec {
                 &mut uv_stride,
             )
         };
-        (!raw.is_null()).then(|| Self {
-            raw,
-            layout: Nv12Layout {
+        let layout = if cfg!(target_os = "macos") {
+            Nv12Layout::packed((width, height))
+        } else {
+            Nv12Layout {
                 width,
                 height,
                 y_stride: y_stride as usize,
                 uv_offset: uv_offset as usize,
                 uv_stride: uv_stride as usize,
-            },
+            }
+        };
+        (!raw.is_null()).then(|| Self {
+            raw,
+            layout,
+            last_pts_ms: -1,
         })
     }
 
-    /// Encodes one NV12 frame and returns the packets the encoder has ready.
-    pub fn encode(&mut self, nv12: &[u8], pts_ms: i64) -> Result<Vec<Packet>, i32> {
+    /// Encodes one picture and returns the packets the encoder has ready.
+    pub fn encode(&mut self, picture: &Image, pts_ms: i64) -> Result<Vec<Packet>, i32> {
         extern "C" fn collect(context: *mut c_void, data: *const u8, size: c_int, key: c_int) {
             let packets = unsafe { &mut *(context as *mut Vec<Packet>) };
             packets.push(Packet {
@@ -87,13 +95,18 @@ impl Codec {
                 key: key != 0,
             });
         }
+        #[cfg(windows)]
+        if picture.len() < self.layout.buffer_len() {
+            // AVERROR(EINVAL)
+            return Err(-22);
+        }
+        self.last_pts_ms = pts_ms.max(self.last_pts_ms + 1);
         let mut packets = Vec::new();
         let result = unsafe {
             ipkvm_encoder_encode(
                 self.raw,
-                nv12.as_ptr(),
-                nv12.len() as c_int,
-                pts_ms,
+                picture.as_ptr().cast(),
+                self.last_pts_ms,
                 collect,
                 &mut packets as *mut Vec<Packet> as *mut c_void,
             )
@@ -193,7 +206,12 @@ fn encodes_a_keyframe(name: &str) -> bool {
     let Some(mut codec) = Codec::open(name, (1280, 720), 30, 1000) else {
         return false;
     };
+    #[cfg(windows)]
     let frame = vec![0; codec.layout.buffer_len()];
+    #[cfg(target_os = "macos")]
+    let Some(frame) = crate::macos::screen_capture::Frame::new((1280, 720), None) else {
+        return false;
+    };
     let started = Instant::now();
     let packets = codec.encode(&frame, 0);
     started.elapsed() < Duration::from_secs(1)

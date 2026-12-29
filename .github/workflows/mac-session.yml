@@ -59,12 +59,16 @@ jobs:
       - name: Build the service
         run: cargo build --release --locked --package ipkvm-os-services --bins
 
+      # They are ignored elsewhere, as they need a hardware encoder.
+      - name: Test the encoder
+        run: cargo test --release --locked --package ipkvm-os-services encoders_ -- --ignored --nocapture
+
       # Only now, because the key of the cache above counts every manifest.
       - name: Check out the viewer
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: romnn/jetkvm-desktop-rs
-          ref: b1a794db34704b22c35c382bbaad5e391e783158 # romnn/jetkvm-desktop-rs#191
+          ref: 71d7702a596ea977c5c420e8fb43683c9634aee0 # romnn/jetkvm-desktop-rs#193
           path: viewer
       - name: Build the examples of the viewer's client
         working-directory: viewer

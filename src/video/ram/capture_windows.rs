@@ -23,6 +23,11 @@ use std::{
 /// request, and the worker keys it.
 const IDLE_DESKTOP: Duration = Duration::from_secs(1);
 
+/// A picture as the encoders take it: NV12 in their layout.
+pub type Image = [u8];
+/// A picture on its way to an encoder.
+pub type OwnedImage = Vec<u8>;
+
 /// A frame an idle desktop sends.
 struct IdleFrame {
     nv12: Vec<u8>,
