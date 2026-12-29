@@ -127,11 +127,9 @@ object = { version = "0.41", default-features = false, features = ["read_core", 
 # The waits for the clipboard and the sound server, who that one is, and the call
 # that sends a viewer many packets at once.
 nix = { version = "0.31", default-features = false, features = ["net", "poll", "uio"] }
-# The accessibility service reads AT-SPI over D-Bus. `default-rt` runs the
-# connection on zbus's own small runtime, without tokio; `zbus::block_on`
-# waits for each call.
+# AT-SPI and logind use D-Bus. The deadlines for idle and power requests
+# include the time to connect to the bus.
 zbus = { version = "6", default-features = false, features = ["default-rt"] }
-# Run the idle requests on the same runtime, with a deadline for the handshake too.
 zruntime = { version = "0.2.4", default-features = false, features = ["helper", "mpmc"] }
 # A surface for the idle inhibitor on sway.
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

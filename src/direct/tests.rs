@@ -168,6 +168,7 @@ fn serve_arrivals<'scope>(
     mut poll: Poll,
     arrivals: mpsc::Receiver<Arrival>,
     shutdown: &'scope AtomicBool,
+    terminal: bool,
 ) -> Unheard {
     let (streams, wanted) = mpsc::channel();
     let (inputs, entered) = mpsc::channel();
@@ -196,7 +197,7 @@ fn serve_arrivals<'scope>(
             is_available: || true,
         }),
         pointers: Some(pointers),
-        terminal: false,
+        terminal,
         waker: waker.clone(),
     };
     scope.spawn(move || watch::run(taken, store, waker));
@@ -214,6 +215,10 @@ fn serve_arrivals<'scope>(
 }
 
 fn with_service(test: impl FnOnce(&Service)) {
+    with_terminal(false, test);
+}
+
+fn with_terminal(terminal: bool, test: impl FnOnce(&Service)) {
     with_entrance(|entrance, end| {
         let Entrance {
             house,
@@ -229,7 +234,15 @@ fn with_service(test: impl FnOnce(&Service)) {
             test(&Service {
                 address: door.listener.local_addr().unwrap(),
                 packets: door.address,
-                threads: serve_arrivals(scope, &house.store, waker, poll, arrivals, shutdown),
+                threads: serve_arrivals(
+                    scope,
+                    &house.store,
+                    waker,
+                    poll,
+                    arrivals,
+                    shutdown,
+                    terminal,
+                ),
                 key: house.key.public(),
                 store: house.store.clone(),
             });
@@ -706,7 +719,7 @@ fn a_viewer_that_was_removed_after_its_offer_is_soon_out() {
         thread::scope(|scope| {
             let _end = end_of_service;
             let Entrance { poll, waker, .. } = entrance;
-            let _threads = serve_arrivals(scope, store, waker, poll, arrivals, shutdown);
+            let _threads = serve_arrivals(scope, store, waker, poll, arrivals, shutdown, false);
             assert_eq!(end(&mut socket).0, NOT_KNOWN);
         });
     });
@@ -1087,7 +1100,7 @@ fn with_networks(
         let service = Service {
             address,
             packets,
-            threads: serve_arrivals(scope, &house.store, &waker, poll, arrivals, shutdown),
+            threads: serve_arrivals(scope, &house.store, &waker, poll, arrivals, shutdown, false),
             key: house.key.public(),
             store: house.store.clone(),
         };
@@ -1232,7 +1245,7 @@ fn an_offer_at_a_closed_door_gets_no_place() {
         thread::scope(|scope| {
             let _end = end_of_service;
             let Entrance { poll, waker, .. } = entrance;
-            let _threads = serve_arrivals(scope, store, waker, poll, arrivals, shutdown);
+            let _threads = serve_arrivals(scope, store, waker, poll, arrivals, shutdown, false);
             // It gets no answer either.
             let Message::Close(Some(frame)) = socket.read().unwrap() else {
                 panic!("an answer");
@@ -1313,6 +1326,31 @@ fn a_viewer_of_another_version_is_understood() {
         let itself = |message: &Value| message["method"] == "videoInputState";
         assert!(client.told.iter().all(itself), "{:?}", client.told);
     });
+}
+
+/// An invalid action reaches the parser only when the viewer may open a
+/// shell. A loopback connection gives out no hardware address.
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_power_follows_the_terminal_permission() {
+    for allowed in [false, true] {
+        with_terminal(allowed, |service| {
+            let mut client = Client::connect(service, &service.knows("laptop"));
+            let reply = client.call(1, "getVideoState", &json!({}));
+            let state = &reply["result"];
+            assert_eq!(state["guestCreditTerminal"], allowed);
+            assert_eq!(state["guestFile"]["receive"], true);
+            assert_eq!(
+                state.get("guestPower").cloned(),
+                allowed.then(|| json!({"mac": null}))
+            );
+            let refused = client.call(2, "guestPower", &json!({"action": "invalid"}));
+            assert_eq!(
+                refused["error"]["code"],
+                if allowed { -32602 } else { -32601 }
+            );
+        });
+    }
 }
 
 /// A key wakes a display that sleeps, but does nothing for a locked computer. A

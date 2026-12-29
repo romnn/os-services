@@ -97,7 +97,7 @@ const CLOSED: &str = "the service no longer listens here";
 
 /// The JSON-RPC errors that a KVM gives too.
 const METHOD_NOT_FOUND: (i32, &str) = (-32601, "Method not found");
-const INVALID_PARAMS: (i32, &str) = (-32602, "Invalid params");
+pub(super) const INVALID_PARAMS: (i32, &str) = (-32602, "Invalid params");
 const NO_MICROPHONE: (i32, &str) = (-32000, "The sound server adds no microphone");
 const NO_LOAD: (i32, &str) = (-32000, "The load of the processor cannot be watched");
 
@@ -198,6 +198,8 @@ enum Phase {
         files: Files,
         shells: Shells,
         load: Load,
+        #[cfg(target_os = "linux")]
+        power: Option<super::power::Power>,
         /// None while the viewer has no track for it that takes Opus.
         sound: Option<(Pt, Sound)>,
         /// None where the service cannot add a microphone.
@@ -229,6 +231,9 @@ struct VideoInputState {
     guest_file: GuestFile,
     /// Not the terminal of a KVM, which asks its viewer for no credit.
     guest_credit_terminal: bool,
+    #[cfg(target_os = "linux")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guest_power: Option<super::power::Controls>,
 }
 
 #[derive(Serialize)]
@@ -482,6 +487,18 @@ impl<'a> Viewer<'a> {
         self.send_pictures()?;
         self.serve_input()?;
         self.serve_clipboard();
+        #[cfg(target_os = "linux")]
+        if let Phase::Showing {
+            power: Some(power), ..
+        } = &mut self.phase
+        {
+            if let Some((id, accepted)) = power.reply() {
+                let result = accepted
+                    .then_some(Value::Null)
+                    .ok_or((-32000, "The computer could not confirm the power request"));
+                self.tell(&answer(&id, result));
+            }
+        }
         self.serve_files();
         self.serve_shells();
         self.serve_microphone();
@@ -598,6 +615,11 @@ impl<'a> Viewer<'a> {
             files,
             shells: Shells::new(self.threads.terminal, self.threads.waker.clone()),
             load: Load::default(),
+            #[cfg(target_os = "linux")]
+            power: self
+                .threads
+                .terminal
+                .then(|| super::power::Power::new(self.door.place.ip)),
             sound: self.start_sound(),
             microphone: microphones.and_then(Microphones::open),
             #[cfg(target_os = "linux")]
@@ -757,29 +779,21 @@ impl<'a> Viewer<'a> {
     fn answer(&mut self, call: &[u8]) -> Option<Vec<u8>> {
         let call: Value = serde_json::from_slice(call).ok()?;
         let id = call.get("id")?;
-        let microphones = self.threads.microphones.as_ref();
+        let params = &call["params"];
         let result = match (call["method"].as_str()?, &mut self.phase) {
             ("getVideoState", _) => Ok(json!(self.video_state())),
             // A KVM is also a sound card of the computer it is plugged into,
             // which the viewer must not play on. This service is not.
             ("getUsbConfig", _) => Ok(Value::Null),
             ("getAudioConfig", _) => Ok(self.audio_config()),
-            (
-                "getMicrophoneState",
-                Phase::Showing {
-                    microphone: Some(_),
-                    ..
-                },
-            ) if microphones.is_some_and(|all| (all.is_available)()) => {
-                Ok(json!({"enabled": true}))
-            }
+            ("getMicrophoneState", _) => self.microphone_state(),
             (
                 "guestMicrophoneSet",
                 Phase::Showing {
                     microphone: Some(microphone),
                     ..
                 },
-            ) => match call["params"]["enabled"].as_bool() {
+            ) => match params["enabled"].as_bool() {
                 Some(true) if self.voice_track.is_none() => Err(NO_MICROPHONE),
                 Some(on) => {
                     microphone.turn(on, id.clone());
@@ -787,8 +801,8 @@ impl<'a> Viewer<'a> {
                 }
                 None => Err(INVALID_PARAMS),
             },
-            ("guestPointerSet", _) => self.set_pointer(&call["params"]),
-            ("guestSoundSet", _) => self.set_sound(&call["params"]),
+            ("guestPointerSet", _) => self.set_pointer(params),
+            ("guestSoundSet", _) => self.set_sound(params),
             ("guestNumbers", Phase::Showing { load, .. }) => {
                 match load.request(id.clone(), &self.threads.waker) {
                     Ok(()) => return None,
@@ -800,20 +814,44 @@ impl<'a> Viewer<'a> {
                 return None;
             }
             ("guestClipboardSet", Phase::Showing { clipboard, .. }) => {
-                match call["params"]["text"].as_str() {
-                    Some(text) => {
-                        clipboard.set(id.clone(), text.to_owned());
-                        return None;
-                    }
-                    None => Err(INVALID_PARAMS),
+                if let Some(text) = params["text"].as_str() {
+                    clipboard.set(id.clone(), text.to_owned());
+                    return None;
                 }
+                Err(INVALID_PARAMS)
             }
+            #[cfg(target_os = "linux")]
+            (
+                "guestPower",
+                Phase::Showing {
+                    power: Some(power), ..
+                },
+            ) => match power.request(id, params, &self.threads.waker) {
+                Ok(()) => return None,
+                Err(error) => Err(error),
+            },
             ("guestFileDrop", Phase::Showing { files, .. }) => {
-                files.announce(&call["params"]).ok_or(INVALID_PARAMS)
+                files.announce(params).ok_or(INVALID_PARAMS)
             }
             _ => Err(METHOD_NOT_FOUND),
         };
         Some(answer(id, result).to_string().into_bytes())
+    }
+
+    fn microphone_state(&self) -> Result<Value, (i32, &'static str)> {
+        let showing = matches!(
+            self.phase,
+            Phase::Showing {
+                microphone: Some(_),
+                ..
+            }
+        );
+        let microphones = self.threads.microphones.as_ref();
+        if showing && microphones.is_some_and(|all| (all.is_available)()) {
+            Ok(json!({"enabled": true}))
+        } else {
+            Err(METHOD_NOT_FOUND)
+        }
     }
 
     /// Leaves the pointer to the viewer, which hears what it looks like from then
@@ -871,6 +909,11 @@ impl<'a> Viewer<'a> {
                 receive: matches!(self.phase, Phase::Showing { .. }),
             },
             guest_credit_terminal: shell,
+            #[cfg(target_os = "linux")]
+            guest_power: match &self.phase {
+                Phase::Showing { power, .. } => power.as_ref().map(|power| power.controls),
+                _ => None,
+            },
         }
     }
 
