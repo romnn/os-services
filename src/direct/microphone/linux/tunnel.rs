@@ -3,13 +3,11 @@
 //! sound server there and records from it. Here it connects to this service,
 //! which speaks just enough of the protocol to be recorded (`pulse::Module`).
 //!
-//! PipeWire's module keeps a buffer, and plays a little faster or slower to
-//! keep it as full as it is asked to. PulseAudio's hands on what comes when it
-//! comes. Neither says how much of the voice it still has, so it gets exactly
-//! as much of it as time has passed.
+//! PulseAudio does not report how much voice it has left, so it gets
+//! exactly as much as time has passed.
 
-use super::{Voice, BLOCK, RATE};
-use crate::direct::pulse::{Call, Connection, Module, PATIENCE};
+use super::{microphone_server, Voice, RATE};
+use crate::direct::pulse::{Call, Module, PATIENCE};
 use pulseaudio::protocol::{
     ChannelMap, ChannelVolume, Command, CreateRecordStreamReply, LookupReply, ProtocolError,
     RecordLatency, RecordStreamParams, SampleFormat, SampleSpec, ServerInfo, SetClientNameReply,
@@ -28,9 +26,6 @@ const NAME: &str = "jetkvm-desktop";
 const RECORDING: u32 = 0;
 /// How many requests are answered before the voice goes on.
 const REQUESTS_AT_ONCE: usize = 16;
-/// How much of the voice PipeWire keeps, in milliseconds. It takes a block at a
-/// time, and one has to be there whenever it does.
-const PIPEWIRE_BUFFER: u32 = 30;
 /// How many bytes wait at most for a sound server that is stuck: a few blocks
 /// of the voice, as it would be late by them afterwards. The system doubles it.
 const MOST_UNREAD: usize = 8 * 1024;
@@ -63,12 +58,13 @@ enum State {
 impl Tunnel {
     /// Adds the microphone to the sound server while the viewer still wants it.
     pub fn open(voice: &Voice) -> Result<Self, Box<dyn Error>> {
-        let mut control = Connection::open()?;
-        let is_pipewire = control.is_pipewire()?;
-
+        let mut control = microphone_server()?;
         voice.still_wanted()?;
         let socket = control.load_module(c"module-tunnel-source", |address| {
-            arguments(address, is_pipewire)
+            format!(
+                "server={address} source={NAME} source_name={NAME} format=s16le rate={RATE} \
+                     channels=1 source_properties='device.description={NAME}'"
+            )
         })?;
         let deadline = Instant::now() + 2 * PATIENCE;
         voice.still_wanted()?;
@@ -235,9 +231,7 @@ impl Tunnel {
     }
 
     /// Makes the microphone as loud as the user of this computer wants it, and
-    /// tells the sound server when that changed something. PipeWire shows the
-    /// new volume only then. Until it shows that the microphone is muted, it
-    /// does nothing when the user turns that off again.
+    /// tells the sound server when that changed something.
     fn set_volume(&mut self, volume: Volume, muted: bool) -> Result<(), ProtocolError> {
         if (volume, muted) == (self.volume, self.muted) {
             return Ok(());
@@ -250,22 +244,6 @@ impl Tunnel {
         });
         self.module.say(&change)
     }
-}
-
-/// What the module needs to make the microphone, which it records from the sound
-/// server at `address`. `node.latency` is for PipeWire: it then works in steps of a
-/// block, or a program that asks for longer ones would empty the buffer at once.
-fn arguments(address: &str, is_pipewire: bool) -> String {
-    let mut arguments = format!(
-        "server={address} source={NAME} source_name={NAME} format=s16le rate={RATE} \
-         channels=1 \
-         source_properties='device.description={NAME} node.latency={BLOCK}/{RATE}'"
-    );
-    // An old PulseAudio does not know it.
-    if is_pipewire {
-        arguments += &format!(" latency_msec={PIPEWIRE_BUFFER}");
-    }
-    arguments
 }
 
 /// This service, as a sound server.
@@ -291,6 +269,7 @@ fn source() -> SourceInfo {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::direct::microphone::BLOCK;
     use crate::direct::pulse::{COMMANDS, MOST_REQUEST};
     use pulseaudio::protocol::{
         self, stream::StreamFlags, AuthParams, AuthReply, CommandReply, CorkStreamParams, Props,
@@ -453,8 +432,6 @@ pub mod tests {
         assert!((1..10 * BLOCK).contains(&recorder.hear().len()));
     }
 
-    /// PipeWire asks for the volume when it hears of a change, and then shows
-    /// what it is told.
     #[test]
     fn the_computer_sets_the_volume() {
         let (mut tunnel, mut recorder) = record();

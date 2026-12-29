@@ -12,7 +12,8 @@
 //! known (`pairing::watch`). On a system where
 //! the service can, one more captures the sound (`sound`), one gives programs
 //! the viewer's microphone (`microphone`), and one tracks the pointer
-//! (`pointer`). On Linux one asks the desktop to stay awake (`awake`). When
+//! (`pointer`). PipeWire has one thread for both directions (`pipewire`).
+//! On Linux one asks the desktop to stay awake (`awake`). When
 //! the viewer asks, a thread measures CPU usage (`load`). Each shell of the
 //! viewer (`shells`) has threads of its own, and each connection has one
 //! until it is a viewer's (`newcomer`). At the sign-in screen only the network,
@@ -38,6 +39,8 @@ mod newcomer;
 pub mod pairing;
 #[cfg(target_os = "macos")]
 pub mod permissions;
+#[cfg(target_os = "linux")]
+pub(crate) mod pipewire;
 #[cfg_attr(
     not(any(target_os = "macos", windows, test)),
     expect(dead_code, reason = "no thread looks at the pointer here")
@@ -353,11 +356,7 @@ impl Desktop {
             copies,
             displays: displays::start(scope, waker),
             files,
-            audio: Audio::new(
-                settings,
-                || sound::start(scope, waker, settings.keep_speakers_on),
-                || microphone::start(scope, waker),
-            ),
+            audio: Audio::start(scope, waker, settings),
             pointers: pointer::start(scope, waker),
             terminal: settings.allow_terminal,
         }

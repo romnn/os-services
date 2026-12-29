@@ -67,7 +67,7 @@ const SETUP: Duration = Duration::from_secs(9);
 /// What the viewer holds is released when nothing came from it for this long.
 /// It sends more often even while nothing happens, and the connection counts
 /// as lost much later.
-const SILENCE: Duration = Duration::from_secs(4);
+pub(super) const SILENCE: Duration = Duration::from_secs(4);
 /// How often the viewer hears of its video at least, even while there is no
 /// picture. A viewer that also has a KVM goes over to it when nothing arrives
 /// for two seconds, so a few of these can get lost.
@@ -137,20 +137,42 @@ pub struct Desktop {
 pub struct Audio {
     sounds: Result<Sounds, NoSound>,
     microphones: Option<Microphones>,
+    #[cfg(target_os = "linux")]
+    devices: Option<super::pipewire::Devices>,
 }
 
-enum NoSound {
+pub enum NoSound {
     Denied,
     Unsupported,
 }
 
 impl Audio {
+    pub fn start<'scope>(
+        scope: &'scope thread::Scope<'scope, '_>,
+        waker: &'scope Waker,
+        settings: &Settings,
+    ) -> Self {
+        let audio = Self::new(
+            settings,
+            || super::sound::start(scope, waker, settings.keep_speakers_on),
+            || microphone::start(scope, waker),
+        );
+        #[cfg(target_os = "linux")]
+        let audio = Self {
+            devices: super::pipewire::Devices::start(scope, waker, settings),
+            ..audio
+        };
+        audio
+    }
+
     pub fn new(
         settings: &Settings,
         sound: impl FnOnce() -> Option<Sounds>,
         microphone: impl FnOnce() -> Microphones,
     ) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            devices: None,
             sounds: if settings.allow_sound {
                 sound().ok_or(NoSound::Unsupported)
             } else {
@@ -338,6 +360,8 @@ struct Shared<'a> {
     sound: Option<(Pt, Sound)>,
     /// None when the desktop disallows it or its thread is gone.
     microphone: Option<Microphone>,
+    #[cfg(target_os = "linux")]
+    claim: Option<super::pipewire::Claim>,
 }
 
 impl Shared<'_> {
@@ -350,11 +374,15 @@ impl Shared<'_> {
     }
 
     fn microphone_state(&self) -> Result<Value, (i32, &'static str)> {
-        let Some(microphones) = &self.workers.audio.microphones else {
+        let Some(worker) = &self.workers.audio.microphones else {
             return Ok(json!({"enabled": false}));
         };
         self.microphone.as_ref().ok_or(METHOD_NOT_FOUND)?;
-        match (microphones.missing)() {
+        #[cfg(target_os = "linux")]
+        if self.claim.is_some() {
+            return Ok(json!({"enabled": true}));
+        }
+        match (worker.missing)() {
             None => Ok(json!({"enabled": true})),
             Some(remedy) => Err((NO_MICROPHONE, remedy)),
         }
@@ -818,17 +846,35 @@ impl<'a> Viewer<'a> {
         let (files, session) = Files::new();
         desktop.files.send(session)?;
         let audio = &desktop.audio;
+        let payload = self.payload(self.sound_track, Codec::Opus);
+        #[cfg(target_os = "linux")]
+        let (claim, sound, microphone) = {
+            let hear = audio.sounds.is_ok() && payload.is_some();
+            // A listener still owns the microphone while muted.
+            let speak = audio.microphones.is_some() && (hear || self.voice_track.is_some());
+            let devices = audio
+                .devices
+                .as_ref()
+                .filter(|_| (hear || speak) && super::pipewire::loaded());
+            if let Some(devices) = devices {
+                let (claim, sound, microphone) = devices.open(hear, speak);
+                (claim, payload.zip(sound), microphone)
+            } else {
+                let (sound, microphone) = self.start_audio(audio, payload);
+                (None, sound, microphone)
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (sound, microphone) = self.start_audio(audio, payload);
         Ok(Shared {
             workers: desktop,
             clipboard,
             files,
             shells: Shells::new(desktop.terminal, self.threads.waker.clone()),
-            sound: audio
-                .sounds
-                .as_ref()
-                .ok()
-                .and_then(|sounds| self.start_sound(sounds)),
-            microphone: audio.microphones.as_ref().and_then(Microphones::open),
+            sound,
+            microphone,
+            #[cfg(target_os = "linux")]
+            claim,
             load: Load::default(),
             power: desktop
                 .terminal
@@ -861,15 +907,23 @@ impl<'a> Viewer<'a> {
         Ok(Some(pictures))
     }
 
-    /// None for a viewer without a track for it that takes Opus.
-    fn start_sound(&mut self, sounds: &Sounds) -> Option<(Pt, Sound)> {
-        let payload = self.payload(self.sound_track, Codec::Opus)?;
-        let (packets, session) = Sound::new(
-            #[cfg(target_os = "macos")]
-            self.refusal.clone(),
-        );
-        sounds.sessions.send(session).ok()?;
-        Some((payload, packets))
+    fn start_audio(
+        &self,
+        audio: &Audio,
+        payload: Option<Pt>,
+    ) -> (Option<(Pt, Sound)>, Option<Microphone>) {
+        let sound = payload
+            .zip(audio.sounds.as_ref().ok())
+            .and_then(|(payload, sounds)| {
+                let (packets, session) = Sound::new(
+                    #[cfg(target_os = "macos")]
+                    self.refusal.clone(),
+                );
+                sounds.sessions.send(session).ok()?;
+                Some((payload, packets))
+            });
+        let microphone = audio.microphones.as_ref().and_then(Microphones::open);
+        (sound, microphone)
     }
 
     /// How the viewer wants pictures of this codec marked, if it takes them.
@@ -1080,9 +1134,16 @@ impl<'a> Viewer<'a> {
     }
 
     fn audio_config(&self) -> Value {
-        let desktop = self.threads.desktop.as_ref();
-        let sounds = desktop.and_then(|all| all.audio.sounds.as_ref().ok());
-        let enabled = sounds.is_some_and(|sounds| (sounds.is_available)());
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = self.phase.desktop().filter(|shared| shared.claim.is_some()) {
+            return json!({"enabled": shared.workers.audio.sounds.is_ok()});
+        }
+        let enabled = self
+            .threads
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.audio.sounds.as_ref().ok())
+            .is_some_and(|worker| (worker.is_available)());
         json!({"enabled": enabled})
     }
 
@@ -1315,6 +1376,14 @@ impl<'a> Viewer<'a> {
                 continue;
             }
             self.heard = Some(now);
+            #[cfg(target_os = "linux")]
+            if let Some(claim) = self
+                .phase
+                .desktop()
+                .and_then(|shared| shared.claim.as_ref())
+            {
+                claim.renew(now);
+            }
             self.rtc.handle_input(input)?;
             self.drain()?;
         }

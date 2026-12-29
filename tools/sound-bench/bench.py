@@ -32,12 +32,6 @@ config.write_text(f"""
 context.properties = {{ default.clock.rate = 48000 default.clock.min-quantum = 128 default.clock.max-quantum = 128 default.clock.quantum = 128 }}
 context.objects = [ {{ factory = adapter args = {speakers} }} ]
 """)
-config.with_name("90-ipkvm.conf").write_text(json.dumps({"context.modules": [{
-    "name": "libpipewire-module-ipkvm",
-    "args": {"speakers": "speakers", "microphone": "mic",
-             "defaults": {"speakers": "speakers", "microphone": "mic"}},
-    "flags": ["ifexists", "nofail"],
-}]}, indent=2, sort_keys=True))
 
 
 def graph():
@@ -134,14 +128,50 @@ def summary(values):
     return "/".join(str(v) for v in (median(values), values[(len(values)*95-1)//100], values[-1]))
 
 
+def start_sound():
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    server = sp.Popen(["pipewire"])
+    wait_for(lambda: (runtime / "pipewire-0").is_socket())
+    pulse = sp.Popen(["pipewire-pulse"])
+    policy = sp.Popen(["wireplumber"])
+    wait_for(lambda: (runtime / "pulse/native").is_socket()
+             and any(o.get("props", {}).get("metadata.name") == "default"
+                     and o.get("metadata") for o in graph()))
+    return server, pulse, policy
+
+
+def microphone_loaded():
+    ports = sp.check_output(["timeout", "0.5", "pw-link", "-o"], text=True)
+    return any(port.startswith("ipkvm.input:") for port in ports.splitlines())
+
+
+def stop_sound():
+    for process in (policy, pulse, server):
+        process.terminate()
+        assert process.wait() == 0
+
+
 sp.run(["dpkg-query", "-W", "pipewire-bin", "wireplumber"], check=True)
-server = sp.Popen(["pipewire"])
-wait_for(lambda: (Path(os.environ["XDG_RUNTIME_DIR"]) / "pipewire-0").is_socket())
-policy = sp.Popen(["wireplumber"])
-time.sleep(.6)
+server, pulse, policy = start_sound()
+assert "speakers" in nodes()
+
+# Install the user's entry while the desktop and sound server are running.
+entry = Path.home() / ".config/pipewire/pipewire.conf.d/90-ipkvm.conf"
+entry.parent.mkdir(parents=True)
+entry.write_text(json.dumps({"context.modules": [{
+    "name": "libpipewire-module-ipkvm",
+    "args": {"speakers": "speakers", "microphone": "mic",
+             "defaults": {"speakers": "speakers", "microphone": "mic"}},
+    "flags": ["ifexists", "nofail"],
+}]}, indent=2, sort_keys=True))
+assert not microphone_loaded()
+stop_sound()
+server, pulse, policy = start_sound()
+wait_for(lambda: {"ipkvm.input", "ipkvm.quiet", "ipkvm.output"} <= nodes().keys())
+assert microphone_loaded()
+print("Restarting only PipeWire, pipewire-pulse and WirePlumber loaded the devices")
 
 # The first viewer can speak even before the computer has a microphone.
-wait_for(lambda: {"ipkvm.input", "ipkvm.quiet", "ipkvm.output"} <= nodes().keys())
 viewer = probe("viewer")
 wait_for(lambda: "ipkvm.viewer:voice" in sp.check_output(["pw-link", "-l"], text=True))
 test = recorder("headless")
@@ -311,10 +341,7 @@ print("output", len(play_delay), "samples", summary(play_delay),
 print("mic", len(mic_delay), "samples", summary(mic_delay), "worst gap entering", max(mic_gaps))
 
 # The startup entry is harmless after an uninstall or a failed module load.
-policy.terminate()
-policy.wait()
-server.terminate()
-assert server.wait() == 0
+stop_sound()
 config.with_name("mic.conf").write_text(f"context.objects = [ {{ factory = adapter args = {mic} }} ]")
 # A module built for another library must fail before publishing anything.
 lib = sp.check_output(["pkg-config", "--variable=moduledir", "libpipewire-0.3"], text=True).strip()

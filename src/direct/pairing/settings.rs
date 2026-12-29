@@ -26,7 +26,7 @@ pub struct Settings {
     pub allow_sound: bool,
     /// Whether programs on this computer can hear the viewer.
     pub allow_microphone: bool,
-    /// Whether the speakers go on playing while a viewer hears the sound.
+    /// Whether a Mac keeps playing while a viewer hears the sound.
     pub keep_speakers_on: bool,
     /// The devices behind the PipeWire output and microphone.
     #[cfg(target_os = "linux")]

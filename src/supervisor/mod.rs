@@ -34,7 +34,7 @@ mod publisher;
 #[cfg(target_os = "linux")]
 mod sign_in;
 #[cfg(target_os = "linux")]
-mod sound;
+pub(crate) mod sound;
 mod unit_files;
 pub mod update;
 #[cfg(windows)]
@@ -121,7 +121,7 @@ pub enum Action {
     UninstallDirectService,
     /// Build or remove the PipeWire module for this computer.
     #[cfg(target_os = "linux")]
-    SoundModule(&'static str),
+    SoundModule(sound::ModuleAction),
     /// Install the driver through which programs hear a viewer. Needs root.
     #[cfg(target_os = "macos")]
     InstallMicrophone,
@@ -228,8 +228,8 @@ impl Action {
     #[cfg(target_os = "linux")]
     fn linux(args: &[&str]) -> Result<Self, String> {
         match *args {
-            ["--install-sound"] => Ok(Self::SoundModule("install")),
-            ["--uninstall-sound"] => Ok(Self::SoundModule("remove")),
+            ["--install-sound"] => Ok(Self::SoundModule(sound::ModuleAction::Install)),
+            ["--uninstall-sound"] => Ok(Self::SoundModule(sound::ModuleAction::Remove)),
             [unit_files::START_FLAG, unit] => Ok(Self::StartService(unit.into())),
             [linux::USB_ACCESS_FLAG] => Ok(Self::InstallUsbAccess),
             [linux::CAPTURE_ACCESS_FLAG] => Ok(Self::InstallCaptureAccess),
@@ -1513,11 +1513,11 @@ mod tests {
     fn linux_access_flags_select_their_installers() {
         assert_eq!(
             action(&["--install-sound"]),
-            Ok(Action::SoundModule("install"))
+            Ok(Action::SoundModule(sound::ModuleAction::Install))
         );
         assert_eq!(
             action(&["--uninstall-sound"]),
-            Ok(Action::SoundModule("remove"))
+            Ok(Action::SoundModule(sound::ModuleAction::Remove))
         );
         assert_eq!(
             action(&[linux::USB_ACCESS_FLAG]),

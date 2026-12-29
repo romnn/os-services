@@ -32,18 +32,25 @@ This document tells you how to build and test the service.
 
 ## PipeWire devices for a direct connection
 
+With PipeWire's PulseAudio server (`pipewire-pulse`), a viewer can already
+hear the default output and the speakers stay on. This works just as on
+PulseAudio. To let programs hear the viewer's microphone on PipeWire and
+move playback to the viewer, install the two devices below.
+
 Install a C compiler, pkg-config, the PipeWire utilities and development
 headers (on Debian, `gcc libc6-dev pkg-config pipewire-bin libpipewire-0.3-dev`).
 Run `sudo ipkvm-os-services --install-sound` once for the computer. It builds
 the server module and its client against the installed version, outside
 the AppImage.
-Run it again after a PipeWire version change. An incompatible or missing
-module leaves the sound server free to start with just the ordinary devices.
+Run it again after a PipeWire version change or when replacing devices from
+an earlier development build. An incompatible or missing module leaves the
+sound server free to start with just the ordinary devices.
 
-Run `ipkvm-os-services --install-service --serve` as the desktop user with
-PipeWire running. It saves the names of the current defaults in that user's
-PipeWire configuration. To override either name, use the device's `node.name`
-from `pw-dump` in the service's `config.toml`, then repeat the user step.
+As the desktop user with PipeWire running, repeat your service installation
+command, `ipkvm-os-services --install-service --serve` with `--before-sign-in`
+if you already use it. It saves the names of the current defaults in that
+user's PipeWire configuration. To override either name, use the device's
+`node.name` from `pw-dump` in the service's `config.toml`, then repeat this step.
 
 ```toml
 [audio]
@@ -51,13 +58,32 @@ speakers = "desk-output"
 microphone = "desk-input"
 ```
 
-Restart the user session and select **jetkvm-desktop** once as both output
-and microphone. If the desktop switches away, select them again by hand.
+You can stay signed in. Restart sound as the desktop user. Sound stops for
+a moment and you may need to restart some programs.
+
+```sh
+systemctl --user restart pipewire pipewire-pulse wireplumber
+```
+
+If the devices are still missing, run `sudo ipkvm-os-services --install-sound`
+and restart sound again.
+
+Select **jetkvm-desktop** once as both output and microphone, then reconnect
+the viewer. If the desktop switches away, select them again by hand.
 The service never changes the selection. If neither the configured speakers
 nor a viewer can play sound, the output disappears so the desktop can use
 another device. It returns when either is available again. The virtual
 microphone works even on a computer without a physical microphone.
 Ordinary updates leave the module and saved names in place.
+
+With these devices the viewer takes over the output for the whole direct
+connection, even when muted and regardless of `keep-speakers-on`. Programs
+hear the viewer's voice when the microphone is on and silence when it is
+off. After a disconnect, existing recordings stay silent until reopened.
+New recordings hear the local microphone if present. With `allow-sound = false` or
+`allow-microphone = false`, that direction stays local. A connection without
+audio claims neither device. The client leaves after four seconds without
+contact. The server restores local links even when the service is killed.
 
 Run `ipkvm-os-services --uninstall-service --serve` to remove that user's
 startup entry and `sudo ipkvm-os-services --uninstall-sound` to remove the

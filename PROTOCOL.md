@@ -895,6 +895,13 @@ An older service omits these members. A missing member says nothing about permis
 A true value leaves availability to `getAudioConfig` and `getMicrophoneState`.
 For example, a missing microphone driver still gives error -32000 with instructions.
 
+On Linux, until PipeWire loads the [two devices](docs/development.md#pipewire-devices-for-a-direct-connection),
+`getAudioConfig` can still report `{"enabled":true}`. As on native PulseAudio, the viewer
+hears the monitor of the default output through the PulseAudio protocol and the speakers
+stay on. On PipeWire, `getMicrophoneState` returns -32000 with instructions to install the
+devices or, if already installed, to restart sound. Once PipeWire has loaded them, the next
+connection can take over both devices, even while the viewer is muted.
+
 Sound and voice share one Opus line. The SDP answer sends only when sound is allowed and the
 viewer offered to receive it, and receives only when the microphone is allowed and the viewer
 offered to send. With neither allowed the answer rejects the audio line.
