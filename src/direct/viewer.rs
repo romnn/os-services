@@ -4,6 +4,7 @@
 
 use super::{
     clipboard::{self, Clipboard},
+    copied,
     files::{self, Files},
     input::{self, Control, Input},
     load::Load,
@@ -110,6 +111,7 @@ pub struct Threads {
     pub inputs: mpsc::Sender<input::Session>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
+    pub copies: Option<mpsc::SyncSender<copied::Request>>,
     pub seats: mpsc::Sender<Weak<Seat>>,
     /// None on a system whose sound the service cannot capture.
     pub sounds: Option<Sounds>,
@@ -245,6 +247,7 @@ struct GuestClipboard {
 #[derive(Serialize)]
 struct GuestFile {
     receive: bool,
+    send: bool,
 }
 
 impl<'a> Viewer<'a> {
@@ -573,6 +576,19 @@ impl<'a> Viewer<'a> {
                 self.release_input();
             }
             Event::ChannelData(data) => self.on_message(data)?,
+            Event::ChannelOpen(id, label) if label == copied::LABEL => {
+                if let (Phase::Showing { files, .. }, Some(worker)) =
+                    (&mut self.phase, &self.threads.copies)
+                {
+                    if files.copy.is_none() {
+                        files.copy = copied::Copy::start(id, worker);
+                        if files.copy.is_some() {
+                            return Ok(());
+                        }
+                    }
+                }
+                self.outgoing.push_back(Outgoing::Close(id));
+            }
             Event::ChannelOpen(id, label) => {
                 if let Phase::Showing { files, shells, .. } = &mut self.phase {
                     files.channel_opened(id, &label);
@@ -690,6 +706,17 @@ impl<'a> Viewer<'a> {
             }
         } else if self.hid != Some(message.id) {
             if let Phase::Showing { files, shells, .. } = &mut self.phase {
+                if let Some(copy) = files
+                    .copy
+                    .as_ref()
+                    .filter(|copy| copy.channel == message.id)
+                {
+                    if !copy.receive(&message) {
+                        files.copy = None;
+                        self.outgoing.push_back(Outgoing::Close(message.id));
+                    }
+                    return Ok(());
+                }
                 files.receive(&message);
                 shells.receive(&message);
             }
@@ -907,6 +934,7 @@ impl<'a> Viewer<'a> {
             guest_clipboard: clipboard,
             guest_file: GuestFile {
                 receive: matches!(self.phase, Phase::Showing { .. }),
+                send: self.threads.copies.is_some() && matches!(self.phase, Phase::Showing { .. }),
             },
             guest_credit_terminal: shell,
             #[cfg(target_os = "linux")]
@@ -964,6 +992,12 @@ impl<'a> Viewer<'a> {
         if let Phase::Showing { files, .. } = &self.phase {
             while let Some((channel, message)) = files.next() {
                 self.outgoing.push_back(text(channel, &message));
+            }
+            if let Some(copy) = &files.copy {
+                if self.outgoing.is_empty() && queued(&mut self.rtc, copy.channel) < 64 * 1024 {
+                    self.outgoing
+                        .extend(std::iter::from_fn(|| copy.next()).take(2));
+                }
             }
         }
     }

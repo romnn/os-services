@@ -1,16 +1,18 @@
 //! The shared clipboard. The KVM reads the clipboard for its copy action
 //! and writes it for its paste action, while clipboard sharing is on in
-//! its settings. Only text crosses, and content a password manager marks
-//! as concealed is never read.
+//! its settings. Only text crosses to a KVM, and content a password manager
+//! marks as concealed is never read. A direct viewer can also request the
+//! file list when the computer allows it.
 
 use crate::protocol::{
     ClipboardCapabilities, ClipboardReply, ClipboardStatus, ControlRecord, GuestOs,
     CLIPBOARD_MAX_TEXT,
 };
 use std::{
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Mutex, MutexGuard, OnceLock,
+        mpsc, Mutex, OnceLock,
     },
     thread,
     time::Duration,
@@ -32,6 +34,7 @@ enum Request {
     /// A probe that logs nothing when the clipboard does not open.
     Recheck(mpsc::Sender<Option<bool>>),
     Get(mpsc::Sender<GetResult>),
+    Files(mpsc::Sender<Option<Vec<PathBuf>>>),
     Set(String, mpsc::Sender<ClipboardStatus>),
 }
 
@@ -162,6 +165,17 @@ pub fn get(enabled: bool) -> GetResult {
     result
 }
 
+/// The entire selection for a direct copy, or None if the desktop could
+/// not supply it in time.
+pub fn files() -> Option<Vec<PathBuf>> {
+    call(Request::Files, None)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn file_list(clipboard: &mut arboard::Clipboard) -> Option<Vec<PathBuf>> {
+    clipboard.get().file_list().ok()
+}
+
 /// Writes the clipboard if sharing is `enabled`.
 pub fn set(text: String, enabled: bool) -> ClipboardStatus {
     let bytes = text.len();
@@ -223,21 +237,28 @@ fn call<T>(request: impl FnOnce(mpsc::Sender<T>) -> Request, fallback: T) -> T {
 /// `call` without the log line: None when no answer arrives in time.
 fn try_call<T>(request: impl FnOnce(mpsc::Sender<T>) -> Request) -> Option<T> {
     let worker = WORKER.get_or_init(|| Mutex::new(spawn()));
+    dispatch(worker, request, spawn)
+}
+
+fn dispatch<T>(
+    worker: &Mutex<mpsc::Sender<Request>>,
+    request: impl FnOnce(mpsc::Sender<T>) -> Request,
+    replace: impl FnOnce() -> mpsc::Sender<Request>,
+) -> Option<T> {
+    // Keep the lock until the worker answers or is replaced. A write queued
+    // behind a stalled file read could otherwise run long after its timeout.
+    let mut worker = worker
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (reply, result) = mpsc::channel();
-    let _ = lock(worker).send(request(reply));
+    let _ = worker.send(request(reply));
     match result.recv_timeout(CALL_TIMEOUT) {
         Ok(value) => Some(value),
         Err(_) => {
-            *lock(worker) = spawn();
+            *worker = replace();
             None
         }
     }
-}
-
-fn lock(worker: &Mutex<mpsc::Sender<Request>>) -> MutexGuard<'_, mpsc::Sender<Request>> {
-    worker
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn spawn() -> mpsc::Sender<Request> {
@@ -280,6 +301,9 @@ fn serve(requests: mpsc::Receiver<Request>) {
                     None => without_text(ClipboardStatus::Unsupported),
                 };
                 let _ = reply.send(result);
+            }
+            Request::Files(reply) => {
+                let _ = reply.send(clipboard.as_mut().and_then(file_list));
             }
             Request::Set(text, reply) => {
                 let status = match clipboard.as_mut() {
@@ -401,11 +425,46 @@ use windows::checked;
 #[cfg(not(any(target_os = "macos", windows)))]
 mod linux;
 #[cfg(not(any(target_os = "macos", windows)))]
-use linux::checked;
+use linux::{checked, file_list};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_during_a_stalled_file_read_goes_to_the_replacement() {
+        let (first, stalled) = mpsc::channel();
+        let (replacement, ready) = mpsc::channel();
+        let worker = Mutex::new(first);
+        thread::scope(|scope| {
+            let read = scope.spawn(|| dispatch(&worker, Request::Files, || replacement));
+            let Request::Files(late) = stalled.recv_timeout(CALL_TIMEOUT).unwrap() else {
+                panic!("expected a file read");
+            };
+            let write = scope.spawn(|| {
+                dispatch(
+                    &worker,
+                    |reply| Request::Set("new".into(), reply),
+                    || panic!("the replacement should answer"),
+                )
+            });
+
+            let Request::Set(text, reply) = ready.recv_timeout(2 * CALL_TIMEOUT).unwrap() else {
+                panic!("expected a text write");
+            };
+            assert_eq!(text, "new");
+            reply.send(ClipboardStatus::Ok).unwrap();
+            assert_eq!(write.join().unwrap(), Some(ClipboardStatus::Ok));
+            assert!(read.join().unwrap().is_none());
+
+            // When the old worker resumes, there is no write left to replay.
+            assert!(late.send(None).is_err());
+            assert!(matches!(
+                stalled.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+        });
+    }
 
     #[test]
     fn truncates_on_character_boundary() {

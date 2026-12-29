@@ -16,6 +16,8 @@ use toml::Spanned;
 pub struct Settings {
     /// Whether a viewer or a KVM can open a shell.
     pub allow_terminal: bool,
+    /// Whether a viewer can get files and folders from the clipboard.
+    pub allow_file_copy: bool,
     /// Whether viewers can connect from the local network, without Tailscale.
     pub reachable_from_local_network: bool,
     /// Whether the speakers go on playing while a viewer hears the sound.
@@ -28,6 +30,7 @@ pub struct Settings {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct Text {
     allow_terminal: bool,
+    allow_file_copy: bool,
     reachable_from_local_network: bool,
     keep_speakers_on: bool,
     viewers: BTreeMap<String, Spanned<PublicKey>>,
@@ -83,12 +86,14 @@ impl Settings {
     fn parse(text: &str) -> Result<Self, Mistake> {
         let Text {
             allow_terminal,
+            allow_file_copy,
             reachable_from_local_network,
             keep_speakers_on,
             viewers,
         } = super::parse(text)?;
         Ok(Self {
             allow_terminal,
+            allow_file_copy,
             reachable_from_local_network,
             keep_speakers_on,
             viewers: super::listed(text, viewers)?,
@@ -112,6 +117,7 @@ mod tests {
             }
             let settings = Settings::read(&path).unwrap();
             assert!(!settings.allow_terminal);
+            assert!(!settings.allow_file_copy);
             assert!(!settings.reachable_from_local_network);
             assert!(!settings.keep_speakers_on);
             assert!(settings.viewers.is_empty());
@@ -130,10 +136,16 @@ mod tests {
 
     #[test]
     fn reads_what_the_user_wrote() {
-        let text =
-            "allow-terminal = true\nreachable-from-local-network = true\nkeep-speakers-on = true\n";
-        let text = text.to_owned() + &format!("\n[viewers]\n\"my laptop\" = \"{KEY}\"\n");
+        let text = format!(
+            "allow-terminal = true\n\
+             allow-file-copy = true\n\
+             reachable-from-local-network = true\n\
+             keep-speakers-on = true\n\n\
+             [viewers]\n\
+             \"my laptop\" = \"{KEY}\"\n"
+        );
         let settings = Settings::parse(&text).unwrap();
+        assert!(settings.allow_file_copy);
         assert!(settings.allow_terminal && settings.reachable_from_local_network);
         assert!(settings.keep_speakers_on);
         let [viewer] = &settings.viewers[..] else {
@@ -141,7 +153,7 @@ mod tests {
         };
         assert_eq!(viewer.name.as_str(), "my laptop");
         assert_eq!(viewer.key.to_string(), KEY);
-        assert_eq!(viewer.line, 6);
+        assert_eq!(viewer.line, 7);
     }
 
     /// One mistake, and the whole file declares nobody. The viewer learns the line.
