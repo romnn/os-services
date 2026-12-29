@@ -77,6 +77,8 @@ impl Source {
             configured.layout.height,
             FPS,
             true,
+            // The KVM asks for the picture again and again.
+            None,
         )?);
         Ok(())
     }
@@ -120,7 +122,7 @@ impl Source {
                 self.submit(worker, Sent::Fresh, capture_us, capture_wait);
                 Ok(Captured::Frame)
             }
-            Next::Idle => {
+            Next::Idle | Next::Blank => {
                 if self.last.is_some() && (self.owed || self.clock.repeat_due()) {
                     let again = Sent::Again { keyed: self.owed };
                     self.submit(worker, again, capture_us, capture_wait);

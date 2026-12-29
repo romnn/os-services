@@ -72,7 +72,9 @@ jobs:
           path: viewer
       - name: Build the examples of the viewer's client
         working-directory: viewer
-        run: cargo +stable build --locked --package jetkvm-desktop-client --examples
+        run: |
+          cp ../tools/mac-session/watch.rs crates/jetkvm-desktop-client/examples/
+          cargo +stable build --locked --package jetkvm-desktop-client --examples
 
       - name: Run the sessions
         env:

@@ -3,33 +3,51 @@
 //! unless the viewer draws that, and VideoToolbox encodes the newest.
 
 use super::{
-    encoder::{failed, Encoder, REPEAT},
-    Capture, Failure, Order, Picture, FPS,
+    encoder::Encoder,
+    feed::{self, Next, System},
+    Capture, Dark, Failure, Order, Picture, FPS,
 };
 use crate::direct::{
     input::{self, Bounds},
     permissions,
 };
-use crate::macos::screen_capture::{Frame, Next, ScreenCapture};
+use crate::macos::screen_capture::{self, Frame, Refusal, ScreenCapture};
 use crate::protocol::VideoCodec;
 use crate::video::{clock::now_us, display::Display};
 use core_foundation::{
-    base::TCFType as _,
+    base::{CFType, TCFType as _},
+    boolean::CFBoolean,
+    dictionary::{CFDictionary, CFDictionaryRef},
     string::{CFString, CFStringRef},
 };
 use core_graphics::display::{CGDirectDisplayID, CGDisplay};
 use std::{
+    io,
+    sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
 
-/// How often to keep the display on, and to look whether it is still the one to
-/// show, in the same size.
-const LOOK: Duration = Duration::from_secs(1);
-/// How long a display has to turn on, or to take another size.
-const TURN_ON: Duration = Duration::from_secs(5);
-const TURN_ON_LOOK: Duration = Duration::from_millis(50);
+/// What the viewer reads while the display takes its time to turn on.
+const ASLEEP: Dark = Dark {
+    reason: "the screen is off",
+    takes_input: true,
+};
+const NONE: Dark = Dark {
+    reason: "no display is connected",
+    takes_input: true,
+};
+const ANOTHERS: Dark = Dark {
+    reason: "another user has the screen, or nobody; the picture comes back with your own desktop",
+    takes_input: false,
+};
+const NOT_ENCODED: Dark = Dark {
+    reason: "the Mac could not encode the picture",
+    takes_input: true,
+};
 
+/// How often to tell macOS that the user is active, for the display to stay on.
+const KEEP_ON: Duration = Duration::from_secs(1);
 /// kIOPMUserActiveRemote
 const USER_ACTIVE_REMOTE: u32 = 1;
 
@@ -43,6 +61,11 @@ extern "C" {
     fn IOPMAssertionRelease(assertion_id: u32) -> i32;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+}
+
 /// The display that the pictures show.
 #[derive(Clone, PartialEq)]
 pub struct Source {
@@ -51,12 +74,6 @@ pub struct Source {
 }
 
 impl Source {
-    /// The display as it is now.
-    fn new(id: CGDirectDisplayID) -> Self {
-        let bounds = input::bounds(CGDisplay::new(id));
-        Self { id, bounds }
-    }
-
     /// Where the mouse has to go for it.
     pub fn bounds(&self) -> Option<Bounds> {
         self.bounds
@@ -69,52 +86,54 @@ impl Source {
     }
 }
 
-/// Opens the capture of the display to show, and its encoder.
-pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), Failure> {
+pub type Feed = feed::Feed<Mac>;
+
+/// The display to show now, whose picture `feed` has then.
+pub fn first(feed: &mut Feed, order: Order) -> Result<Shown, Failure> {
     permissions::screen().map_err(Failure::Fatal)?;
-    let mut power = Power::default();
-    let (display, size) = power.turn_on().map_err(Failure::Fatal)?;
-    let source = Source::new(display.id());
-    let encoder = Encoder::open(codec, size, FPS as u64, order.kbps)?;
-    let (width, height) = size;
-    let screen = ScreenCapture::start(display.id(), width, height, FPS as u64, order.pointer)
-        .map_err(failed)?;
-    let capture = Screen {
-        source,
-        size,
-        screen,
-        power,
-        encoder,
-        last: None,
-        next_look: Instant::now() + LOOK,
-    };
-    Ok((display, capture))
+    feed.first(order.pointer)
 }
 
-/// The display to show now.
-fn display() -> Result<Display, String> {
-    let displays = Display::all().map_err(|error| error.to_string())?;
-    super::choose(displays).ok_or_else(|| "no display shows a picture".into())
+pub fn encoder(codec: VideoCodec, shown: Shown, order: Order) -> Result<Encoder, Failure> {
+    Encoder::open(codec, shown.size, FPS as u64, order.kbps)
 }
 
-/// An open capture of a display, and its encoder.
-struct Screen {
-    source: Source,
-    size: (usize, usize),
-    screen: ScreenCapture,
-    power: Power,
+/// A change of resolution can leave every codec without an encoder for a moment.
+pub fn not_encoded(failure: Failure) -> Failure {
+    match failure {
+        Failure::NoEncoder(_) => Failure::Dark(NOT_ENCODED),
+        other => other,
+    }
+}
+
+/// An open capture of a display, and its encoder. It ends with the picture that it
+/// has, so that its encoder gives none from before.
+pub struct Screen<'feed> {
+    feed: &'feed mut Feed,
+    shown: Shown,
     encoder: Encoder,
-    last: Option<Frame>,
-    next_look: Instant,
 }
 
-impl Capture for Screen {
+impl<'feed> Screen<'feed> {
+    pub fn new(feed: &'feed mut Feed, shown: Shown, encoder: Encoder) -> Self {
+        Self {
+            feed,
+            shown,
+            encoder,
+        }
+    }
+}
+
+impl Capture for Screen<'_> {
     fn size(&self) -> (usize, usize) {
-        self.size
+        self.shown.size
     }
 
     fn source(&self) -> Source {
-        self.source.clone()
+        Source {
+            id: self.shown.id,
+            bounds: self.shown.bounds,
+        }
     }
 
     fn encoder_name(&self) -> String {
@@ -127,89 +146,191 @@ impl Capture for Screen {
     }
 
     fn draw_pointer(&mut self, drawn: bool) {
-        self.screen.draw_pointer(drawn);
+        if let Some(Stream::Runs(Running(Some(screen)))) = self.feed.stream() {
+            screen.draw_pointer(drawn);
+        }
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
-        self.look().map_err(Failure::Changed)?;
-        let began = self.last.is_some();
-        let wait = if began {
-            self.encoder.due_in(keyframe)
-        } else {
-            REPEAT
-        };
-        let (shown_us, still) = match self.screen.next(wait).map_err(failed)? {
-            Next::Frame(frame) => {
-                let shown_us = frame.shown_us;
-                self.last = Some(frame);
-                (shown_us, false)
-            }
-            // The display shows the last one still.
-            Next::Idle if began => (Some(now_us()), true),
-            Next::Idle => return Ok(()),
-            Next::Resized => return Err(Failure::Changed("the display has another size".into())),
-            Next::Stopped(reason) => return Err(Failure::Fatal(reason)),
-        };
-        if Source::new(self.source.id) != self.source {
+        let wait = self.encoder.due_in(keyframe);
+        // The feed may already have the first frame. Only a repeat takes the
+        // current time in place of the time the display showed it.
+        let is_new = self.feed.next(wait, Instant::now())? || !self.encoder.has_picture();
+        if input::bounds(CGDisplay::new(self.shown.id)) != self.shown.bounds {
             return Err(Failure::Changed("the display has another place".into()));
         }
-        let last = self.last.as_ref();
-        let picture = last.filter(|_| !(still && self.encoder.keeps_picture()));
+        let frame = self.feed.last();
+        let shown_us = if is_new {
+            frame.and_then(|frame| frame.shown_us)
+        } else {
+            Some(now_us())
+        };
+        let picture = frame.filter(|_| is_new || !self.encoder.keeps_picture());
         // VideoToolbox may drop the picture.
-        self.encoder.encode(picture, shown_us, keyframe, pictures)
+        let encoded = self.encoder.encode(picture, shown_us, keyframe, pictures);
+        encoded.map_err(|failure| {
+            eprintln!("direct: {failure:?}");
+            Failure::Dark(NOT_ENCODED)
+        })
     }
 }
 
-impl Screen {
-    /// Keeps the display on. An error when it is no longer the one to show, or
-    /// no longer as it was opened.
-    fn look(&mut self) -> Result<(), String> {
-        let now = Instant::now();
-        if now < self.next_look {
-            return Ok(());
+/// A display, its place in the desktop and the size of its pictures.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Shown {
+    pub id: CGDirectDisplayID,
+    bounds: Option<Bounds>,
+    size: (usize, usize),
+}
+
+/// ScreenCaptureKit can take seconds to start and to stop a stream. Neither keeps
+/// the viewer from reading why it waits.
+pub enum Stream {
+    Starts(mpsc::Receiver<io::Result<Running>>),
+    Runs(Running),
+}
+
+pub struct Running(Option<ScreenCapture>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(screen) = self.0.take() {
+            // Nobody waits for the answer.
+            drop(screen.stop());
         }
-        self.next_look = now + LOOK;
+    }
+}
+
+pub struct Mac {
+    power: Power,
+    refusal: Arc<Refusal>,
+    /// Why ScreenCaptureKit gave no stream the last time, as the log knows it.
+    told: String,
+}
+
+impl System for Mac {
+    type Shown = Shown;
+    type Stream = Stream;
+    type Frame = Frame;
+
+    fn refusal(&self) -> Option<String> {
+        self.refusal.reason()
+    }
+
+    /// A display that sleeps does not stand in the way of another that is on.
+    fn shown(&mut self) -> Result<Shown, Dark> {
+        if !has_the_screen() {
+            return Err(ANOTHERS);
+        }
+        // Without a display too: a monitor that sleeps can count as one that is not
+        // connected.
         self.power.keep_on();
-        let display = display()?;
-        if display.id() != self.source.id {
-            return Err("another display is the main one".into());
+        let displays = Display::all().unwrap_or_default();
+        let none = if displays.is_empty() { NONE } else { ASLEEP };
+        let on = displays.into_iter().filter_map(|display| {
+            let id = display.id();
+            let size = size(id)?;
+            let bounds = input::bounds(CGDisplay::new(id));
+            Some((!display.is_primary(), Shown { id, bounds, size }))
+        });
+        let first = on.min_by_key(|(is_secondary, _)| *is_secondary);
+        first.map(|(_, shown)| shown).ok_or(none)
+    }
+
+    fn start(&mut self, shown: Shown, pointer: bool) -> Stream {
+        let (sender, started) = mpsc::channel();
+        let refusal = self.refusal.clone();
+        thread::spawn(move || {
+            let (width, height) = shown.size;
+            let fps = FPS as u64;
+            let started =
+                ScreenCapture::start(shown.id, width, height, fps, pointer, Some(&refusal));
+            // Dropping a queued result must not make the video thread wait for a stop.
+            let _ = sender.send(started.map(|screen| Running(Some(screen))));
+        });
+        Stream::Starts(started)
+    }
+
+    fn next(&mut self, stream: &mut Stream, wait: Duration) -> Next<Frame> {
+        let until = Instant::now() + wait;
+        if let Stream::Starts(started) = stream {
+            match started.recv_timeout(wait) {
+                Ok(Ok(running)) => *stream = Stream::Runs(running),
+                Ok(Err(error)) => return self.ended(error.to_string()),
+                Err(mpsc::RecvTimeoutError::Timeout) => return Next::Nothing,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Next::Ended,
+            }
         }
-        if size(self.source.id) != Some(self.size) {
-            return Err("the display has another size, or is off".into());
+        let Stream::Runs(Running(Some(screen))) = stream else {
+            return Next::Nothing;
+        };
+        match screen.next(until.saturating_duration_since(Instant::now())) {
+            Ok(screen_capture::Next::Frame(frame)) => Next::Frame(frame),
+            Ok(screen_capture::Next::Idle) => Next::Nothing,
+            Ok(screen_capture::Next::Blank) => Next::Blank,
+            Ok(screen_capture::Next::Resized) => Next::Ended,
+            Ok(screen_capture::Next::Stopped(reason)) => self.ended(reason),
+            Err(error) => self.ended(error.to_string()),
         }
-        Ok(())
     }
 }
 
-/// Keeps the display on while a viewer sees it, as the mouse does for a user at
-/// the Mac: a display that sleeps has no picture.
+impl Mac {
+    pub fn new(refusal: Arc<Refusal>) -> Self {
+        Self {
+            power: Power::default(),
+            refusal,
+            told: String::new(),
+        }
+    }
+
+    fn ended(&mut self, reason: String) -> Next<Frame> {
+        if reason != self.told {
+            eprintln!("direct: macOS does not capture the display: {reason}");
+            self.told = reason;
+        }
+        Next::Ended
+    }
+}
+
+/// Whether the desktop of this user is on the displays, and not that of another one
+/// or the login window.
+fn has_the_screen() -> bool {
+    // SAFETY: this takes nothing, and returns a dictionary to release, or null for a
+    // program without a desktop.
+    let session = unsafe {
+        let session = CGSessionCopyCurrentDictionary();
+        if session.is_null() {
+            return false;
+        }
+        CFDictionary::<CFString, CFType>::wrap_under_create_rule(session)
+    };
+    // kCGSessionOnConsoleKey
+    let key = CFString::from_static_string("kCGSSessionOnConsoleKey");
+    let on = session.find(&key).and_then(|on| on.downcast::<CFBoolean>());
+    on.is_some_and(bool::from)
+}
+
+/// Turns the display on and keeps it on while a viewer is there, as the mouse does
+/// for a user at the Mac: a display that sleeps has no picture. It is one activity
+/// for as long, since macOS writes each new one into its log.
 #[derive(Default)]
 struct Power {
     /// What macOS calls this activity; 0 before there is one.
     assertion_id: u32,
+    /// When to tell macOS again.
+    next: Option<Instant>,
 }
 
 impl Power {
-    /// Turns the display to show on, waits for that, and returns it with its
-    /// size. It can become another one meanwhile, as after a laptop left its
-    /// dock.
-    fn turn_on(&mut self) -> Result<(Display, (usize, usize)), String> {
-        self.keep_on();
-        let deadline = Instant::now() + TURN_ON;
-        loop {
-            let shown = display().and_then(|display| match size(display.id()) {
-                Some(size) => Ok((display, size)),
-                None => Err("the display does not turn on".into()),
-            });
-            if shown.is_ok() || Instant::now() >= deadline {
-                return shown;
-            }
-            thread::sleep(TURN_ON_LOOK);
-        }
-    }
-
     /// Turns the display on, and puts its sleep off by as long as the user set.
+    /// Any number of calls costs one a second.
     fn keep_on(&mut self) {
+        let now = Instant::now();
+        if self.next.is_some_and(|next| now < next) {
+            return;
+        }
+        self.next = Some(now + KEEP_ON);
         let name = CFString::from_static_string("IP-KVM OS Services shows the screen");
         // When it fails, the display sleeps as it does without a viewer.
         //
@@ -232,12 +353,12 @@ impl Drop for Power {
     }
 }
 
-/// The size to capture a display in, or None while it shows nothing: that of
-/// its place in the desktop, at the scale of its mode. The pointer moves in the
-/// same shape, also while the display is rotated.
+/// The size to capture a display in, or None while it sleeps or only mirrors
+/// another: that of its place in the desktop, at the scale of its mode. The pointer
+/// moves in the same shape, also while the display is rotated.
 fn size(id: CGDirectDisplayID) -> Option<(usize, usize)> {
     let display = CGDisplay::new(id);
-    let mode = display.display_mode().filter(|_| !display.is_asleep())?;
+    let mode = display.display_mode().filter(|_| display.is_active())?;
     let scale = mode.pixel_width() as f64 / mode.width() as f64;
     let place = display.bounds().size;
     pixels((place.width, place.height), scale)

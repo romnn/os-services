@@ -2,7 +2,10 @@
 //! needs the same permission as the picture. The stream is one of its own, so
 //! the sound goes on while the capture of the picture is opened again.
 
-use crate::{direct::permissions, macos::screen_capture::SoundCapture};
+use crate::{
+    direct::permissions,
+    macos::screen_capture::{Refusal, SoundCapture},
+};
 use std::{error::Error, time::Duration};
 
 /// The longest that a read waits for sound.
@@ -17,9 +20,9 @@ pub fn is_available() -> bool {
 pub struct Capture(SoundCapture);
 
 impl Capture {
-    pub fn open() -> Result<Self, Box<dyn Error>> {
+    pub fn open(refusal: &Refusal) -> Result<Self, Box<dyn Error>> {
         permissions::screen()?;
-        Ok(Self(SoundCapture::start()?))
+        Ok(Self(SoundCapture::start(refusal)?))
     }
 
     /// What plays the sound.
@@ -73,7 +76,7 @@ mod tests {
     #[test]
     #[ignore = "plays a sound on this Mac, and needs the permission to record its screen"]
     fn hears_what_another_program_plays() {
-        let mut capture = Capture::open().unwrap();
+        let mut capture = Capture::open(&Refusal::default()).unwrap();
         listen(&mut capture, "silence", Duration::from_secs(2));
         let mut player = Command::new("afplay")
             .arg("/System/Library/Sounds/Submarine.aiff")

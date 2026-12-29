@@ -77,7 +77,12 @@ impl Encoder {
 
     /// Whether `encode` works without a picture of a screen that stayed still.
     pub fn keeps_picture(&self) -> bool {
-        self.last_us > 0 && self.encoder.takes_idle()
+        self.has_picture() && self.encoder.takes_idle()
+    }
+
+    /// Whether this encoder has received its first picture.
+    pub fn has_picture(&self) -> bool {
+        self.last_us > 0
     }
 
     /// Encodes one picture of the screen as it is now, or the last one again, and

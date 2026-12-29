@@ -53,12 +53,12 @@ class NotTested(Exception):
     pass
 
 
-def until(what, look, right):
+def until(what, look, right, limit=LIMIT):
     """Looks until it is right, and returns what it saw then."""
-    deadline = time.monotonic() + LIMIT
+    deadline = time.monotonic() + limit
     while not right(seen := look()):
         if time.monotonic() > deadline:
-            raise Failed(f"{what}, but after {LIMIT} s it is {str(seen)[-300:]}")
+            raise Failed(f"{what}, but after {limit:.0f} s it is {str(seen)[-300:]}")
         time.sleep(0.1)
     return seen
 
@@ -303,6 +303,74 @@ def let_the_display_sleep():
     until("the display should be free to sleep after ten viewers", reasons, lambda left: not left)
 
 
+@contextmanager
+def without_a_display():
+    unplugged = Program("unplug", MAC, "unplug")
+    try:
+        said = until(
+            "the displays should be gone, or the Mac say that it cannot do that",
+            lambda: [line for line in unplugged.lines if re.match("unplugged$|unable: |mac: ", line)],
+            bool,
+        )
+        if said[0].startswith("unable: "):
+            raise NotTested(said[0])
+        if said[0] != "unplugged":
+            raise Failed(said[0])
+        yield
+    finally:
+        unplugged.end()
+
+
+def stay_without_a_display():
+    """A viewer stays connected while the Mac has no display, for longer than a display has for its first
+    picture. It reads why there is no picture, and then sees the next display."""
+    recording = FOLDER / "watch.h265"
+    viewer = Program("watch", EXAMPLES / "watch", ADDRESS, recording)
+    try:
+        viewer.says("^picture$")
+        until("the viewer should get pictures", lambda: recording.stat().st_size, bool)
+        with without_a_display():
+            viewer.says("^no picture: no display is connected$")
+            gone = time.monotonic()
+            until("the display should be gone for long", lambda: time.monotonic() - gone, lambda past: past > 12)
+            before, since = len(pictures("watch", 0.4)), len(viewer.lines)
+            if viewer.process.poll() is not None:
+                raise Failed(f"the viewer lost its connection: {viewer.lines[-3:]}")
+        back = time.monotonic()
+        until(
+            "the viewer should get a new picture",
+            lambda: "picture" in viewer.lines[since:] and pictures("watch", 0.4)[before:],
+            lambda new: new and any(picture.startswith(here["size"]) for picture in new),
+            limit=10,
+        )
+        print(f"the picture was back {time.monotonic() - back:.1f} s after the display", flush=True)
+    finally:
+        viewer.process.stdin.close()
+        viewer.process.wait(LIMIT)
+
+
+def is_asleep():
+    return run(MAC, "asleep").strip() == "true"
+
+
+def wake_the_display():
+    """A viewer that comes while the display sleeps turns it on, and keeps it on."""
+    run("pmset", "displaysleepnow")
+    try:
+        slept = time.monotonic() + LIMIT
+        while not is_asleep():
+            if time.monotonic() > slept:
+                raise NotTested(f"the display of this Mac does not sleep within {LIMIT} s")
+            time.sleep(0.1)
+        with controls() as viewer:
+            until("the display should be awake", is_asleep, lambda asleep: not asleep)
+            until("the service should keep it on", lambda: run("pmset", "-g", "assertions"), lambda all: ACTIVITY in all)
+            point(viewer, 0.7, 0.3)
+    finally:
+        run("caffeinate", "-u", "-t", "1")
+        until("the display should be awake for the next check", is_asleep, lambda asleep: not asleep)
+
+
 def see_the_lock_screen():
     try:
         run(MAC, "lock")
@@ -454,6 +522,8 @@ CHECKS = {
     "it opens a shell and drops a file": open_a_shell_and_drop_a_file,
     "it hears the Mac": hear_the_mac,
     "the display stays on for it and only for it": let_the_display_sleep,
+    "it stays while the Mac has no display": stay_without_a_display,
+    "it wakes the display": wake_the_display,
     "it sees the lock screen": see_the_lock_screen,
 }
 # These need no right of a program on this Mac.

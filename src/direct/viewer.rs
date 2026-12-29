@@ -137,6 +137,9 @@ pub struct Viewer<'a> {
     /// The answer to its offer, which it gets as soon as it is served.
     answer: String,
     phase: Phase,
+    /// Stopping either stream in the menu bar ends sharing for this viewer.
+    #[cfg(target_os = "macos")]
+    refusal: Arc<crate::macos::screen_capture::Refusal>,
     /// The track for the video, if the viewer wants any.
     track: Option<Mid>,
     /// The track for the sound, if the viewer wants any.
@@ -278,6 +281,8 @@ impl<'a> Viewer<'a> {
             rtc: peer(threads.sounds.is_some(), now),
             answer: String::new(),
             phase: Phase::Setup { until: now + SETUP },
+            #[cfg(target_os = "macos")]
+            refusal: Arc::default(),
             track: None,
             sound_track: None,
             voice_track: None,
@@ -436,6 +441,10 @@ impl<'a> Viewer<'a> {
 
     /// Passes on what the threads have for the viewer.
     fn pass_on(&mut self) -> Result<(), Box<dyn Error>> {
+        #[cfg(target_os = "macos")]
+        if let Some(reason) = self.refusal.reason() {
+            return Err(reason.into());
+        }
         self.send_sound()?;
         self.send_pictures()?;
         self.serve_input()?;
@@ -555,7 +564,11 @@ impl<'a> Viewer<'a> {
         if codecs.is_empty() {
             return Ok(None);
         }
-        let (pictures, stream) = Video::new(codecs);
+        let (pictures, stream) = Video::new(
+            codecs,
+            #[cfg(target_os = "macos")]
+            self.refusal.clone(),
+        );
         self.threads.streams.send(stream)?;
         Ok(Some(pictures))
     }
@@ -565,7 +578,10 @@ impl<'a> Viewer<'a> {
         let (Some(payload), Some(sounds)) = (payload, &self.threads.sounds) else {
             return Ok(None);
         };
-        let (packets, session) = Sound::new();
+        let (packets, session) = Sound::new(
+            #[cfg(target_os = "macos")]
+            self.refusal.clone(),
+        );
         sounds.sessions.send(session)?;
         Ok(Some((payload, packets)))
     }
@@ -606,6 +622,11 @@ impl<'a> Viewer<'a> {
             let answer = ChannelData { data, ..message };
             self.outgoing.push_back(Outgoing::Message(answer));
         } else if let Phase::Showing { input, .. } = &self.phase {
+            // On a Mac the event would go to another user's desktop.
+            #[cfg(target_os = "macos")]
+            if !self.takes_input() {
+                return Ok(());
+            }
             input.enter(message.data);
         }
         Ok(())
@@ -737,6 +758,10 @@ impl<'a> Viewer<'a> {
         Ok(Value::Null)
     }
 
+    fn takes_input(&self) -> bool {
+        self.dark.is_none_or(|dark| dark.takes_input)
+    }
+
     fn video_state(&self) -> VideoInputState {
         let (width, height) = self.size.unwrap_or_default();
         let shell = match &self.phase {
@@ -747,14 +772,13 @@ impl<'a> Viewer<'a> {
             let ClipboardCapabilities { read, write, .. } = allowed;
             GuestClipboard { read, write }
         });
-        let takes_input = self.dark.is_none_or(|dark| dark.takes_input);
         VideoInputState {
             ready: self.size.is_some() && self.control.is_some(),
             width,
             height,
             source: "guest",
             error: self.dark.map(|dark| dark.reason),
-            guest_input: if takes_input {
+            guest_input: if self.takes_input() {
                 self.control
             } else {
                 Some(Control::NONE)
@@ -973,6 +997,10 @@ impl<'a> Viewer<'a> {
                 }
                 Some(Output::Dark(dark)) => {
                     input.show_nothing();
+                    #[cfg(target_os = "macos")]
+                    if !dark.takes_input {
+                        input.release_all();
+                    }
                     self.dark = Some(dark);
                     self.size = None;
                     self.report_state();
