@@ -27,7 +27,33 @@ fn main() {
     }
     require_nasm();
     if target_os == "macos" {
-        build_macos_helpers();
+        let sources = [
+            "src/macos/event_loop.m",
+            "src/macos/media_key.m",
+            "src/macos/message.m",
+            "src/macos/pointer.m",
+        ];
+        cc::Build::new().files(sources).compile("macos_helpers");
+        let captures = ["src/macos/screen_capture.m", "src/macos/sound_tap.m"];
+        cc::Build::new()
+            .files(captures)
+            .flag("-fobjc-arc")
+            .compile("macos_captures");
+        let frameworks = [
+            "AppKit",
+            "CoreAudio",
+            "CoreFoundation",
+            "CoreMedia",
+            "CoreVideo",
+            "ScreenCaptureKit",
+            "VideoToolbox",
+        ];
+        for framework in frameworks {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        for source in sources.iter().chain(&captures) {
+            println!("cargo:rerun-if-changed={source}");
+        }
         build_microphone_driver(&out, &archive);
     }
     if target_os == "windows" {
@@ -86,42 +112,6 @@ fn build_ffmpeg_users(target_os: &str) {
     }
     for library in system {
         println!("cargo:rustc-link-lib={library}");
-    }
-}
-
-fn build_macos_helpers() {
-    let sources = [
-        "src/macos/event_loop.m",
-        "src/macos/media_key.m",
-        "src/macos/message.m",
-        "src/macos/pointer.m",
-    ];
-    cc::Build::new().files(sources).compile("macos_helpers");
-    let captures = [
-        "src/macos/screen_capture.m",
-        "src/macos/sound_tap.m",
-        "src/direct/microphone/macos/input.m",
-    ];
-    cc::Build::new()
-        .files(captures)
-        .flag("-fobjc-arc")
-        .compile("macos_captures");
-    let frameworks = [
-        "AppKit",
-        "AudioToolbox",
-        "AVFoundation",
-        "CoreAudio",
-        "CoreFoundation",
-        "CoreMedia",
-        "CoreVideo",
-        "ScreenCaptureKit",
-        "VideoToolbox",
-    ];
-    for framework in frameworks {
-        println!("cargo:rustc-link-lib=framework={framework}");
-    }
-    for source in sources.iter().chain(&captures) {
-        println!("cargo:rerun-if-changed={source}");
     }
 }
 

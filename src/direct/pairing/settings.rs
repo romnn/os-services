@@ -28,18 +28,17 @@ pub struct Settings {
     pub allow_microphone: bool,
     /// Whether a Mac keeps playing while a viewer hears the sound.
     pub keep_speakers_on: bool,
-    /// The local devices behind the virtual ones.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// The devices behind the PipeWire output and microphone.
+    #[cfg(target_os = "linux")]
     pub audio: Audio,
     /// The viewers that the user lets in.
     pub viewers: Vec<Listed>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Audio {
-    #[cfg(target_os = "linux")]
     pub speakers: Option<String>,
     pub microphone: Option<String>,
 }
@@ -53,7 +52,7 @@ struct Text {
     allow_sound: Option<bool>,
     allow_microphone: Option<bool>,
     keep_speakers_on: bool,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     audio: Audio,
     viewers: BTreeMap<String, Spanned<PublicKey>>,
 }
@@ -118,7 +117,7 @@ impl Settings {
             allow_sound,
             allow_microphone,
             keep_speakers_on,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             audio,
             viewers,
         } = super::parse(text)?;
@@ -129,7 +128,7 @@ impl Settings {
             allow_sound: allow_sound.unwrap_or(true),
             allow_microphone: allow_microphone.unwrap_or(true),
             keep_speakers_on,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             audio,
             viewers: super::listed(text, viewers)?,
         })
@@ -158,17 +157,6 @@ mod tests {
             assert!(!settings.keep_speakers_on);
             assert!(settings.viewers.is_empty());
         }
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn the_local_microphone_is_independent_of_the_viewers_permission() {
-        let settings =
-            Settings::parse("allow-microphone = false\n[audio]\nmicrophone = 'desk-input'")
-                .unwrap();
-        assert!(!settings.allow_microphone);
-        assert_eq!(settings.audio.microphone.as_deref(), Some("desk-input"));
-        assert!(Settings::parse("[audio]\nmicrophone = 1").is_err());
     }
 
     #[test]

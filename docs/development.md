@@ -95,49 +95,6 @@ startup entry and `sudo ipkvm-os-services --uninstall-sound` to remove the
 module for all users. The running server keeps its local links until it
 restarts. The [isolated bench](../tools/sound-bench) tests these devices.
 
-## Microphone for a direct connection on a Mac
-
-Select the real input in Sound, then run
-`sudo ipkvm-os-services --install-microphone` and select **jetkvm-desktop**
-as the input. Update every copy of OS Services on the Mac and repeat the
-command if you have an older driver.
-The installer saves the original default input’s Core Audio UID, even across
-reinstalls. To use another input, put its UID in
-`~/.config/ipkvm-os-services/config.toml` and restart the direct service.
-`SwitchAudioSource -a -t input -f json` lists the UIDs if you have
-`switchaudio-osx` installed.
-
-```toml
-[audio]
-microphone = "desk-input-uid"
-```
-
-With no viewer connected, the direct service opens that input only while
-a program records from **jetkvm-desktop**. Core Audio tells the service when
-recording begins. Audio before the hardware starts cannot be captured.
-The startup time depends on the device and its driver. Once capture starts,
-the service forwards 480 samples at a time (10 ms at 48 kHz), keeping
-one 10 ms block in reserve because the two audio callbacks run independently.
-Each recording app needs its own
-microphone permission. The first time the installed **IP-KVM OS Services**
-app needs the real input, macOS [asks separately for that app](https://developer.apple.com/documentation/avfoundation/requesting-authorization-to-capture-and-save-media).
-Installing the driver and connecting a viewer do not request that permission.
-A manual run from a terminal can use an existing grant but never prompts.
-If you decline, the input is missing, or the direct service is stopped,
-local recordings get silence. You can change the grant under **System
-Settings → Privacy & Security → Microphone**.
-If the service stops during a local recording, the same recording hears
-the room again when the service restarts.
-
-While connected, programs hear only the viewer. They hear silence when the
-viewer’s microphone is off or `allow-microphone = false`. The viewer’s voice
-does not require permission for OS Services to record the room. When the
-viewer leaves, close the microphone in every app
-using it. The next recording can then hear the room.
-
-`sudo ipkvm-os-services --uninstall-microphone` removes the driver and the
-saved UID.
-
 ## Lint all three systems on Linux
 
 After setup, run `mise install --locked` and then `task lint:fc`.
