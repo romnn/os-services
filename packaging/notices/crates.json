@@ -44,6 +44,9 @@
   "objc2-io-surface": [
     "objc2-MIT.txt"
   ],
+  "objc2-security": [
+    "objc2-MIT.txt"
+  ],
   "openh264-sys2": [
     "openh264-sys2-BSD-2-Clause.txt"
   ],
