@@ -1,5 +1,5 @@
 //! The picture of a Windows computer, through the capture and the encoders for a
-//! KVM: the newest picture of the desktop with the pointer drawn into it.
+//! KVM. The picture includes the pointer unless the viewer draws it.
 
 use super::{
     encoder::{failed, Encoder, FRAME},
@@ -93,6 +93,8 @@ pub fn open(codec: VideoCodec, order: Order) -> Result<(Display, impl Capture), 
     let screen = Screen {
         desktop,
         cursor: CursorCompositor::new().map_err(failed)?,
+        draws_pointer: order.pointer,
+        redraw: false,
         encoder,
         due: Instant::now(),
         _awake: awake,
@@ -151,6 +153,9 @@ fn unreadable(err: io::Error, target: &Target) -> Failure {
 struct Screen {
     desktop: Desktop,
     cursor: CursorCompositor,
+    draws_pointer: bool,
+    /// The last picture has the pointer and should not, or the other way around.
+    redraw: bool,
     encoder: Encoder,
     /// When the next picture is taken at the earliest.
     due: Instant,
@@ -175,6 +180,11 @@ impl Capture for Screen {
         true
     }
 
+    fn draw_pointer(&mut self, drawn: bool) {
+        self.draws_pointer = drawn;
+        self.redraw = true;
+    }
+
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
         // All waits of this order end here.
         let deadline = Instant::now() + FRAME;
@@ -185,7 +195,7 @@ impl Capture for Screen {
         self.desktop.frame_due();
         // Longer, and the order for a keyframe would wait too.
         let deadline = deadline.min(Instant::now() + self.encoder.due_in(keyframe));
-        let (fresh, shown_us, frame) = match self.desktop.next(deadline) {
+        let (fresh, shown_us, frame) = match self.desktop.next(deadline, self.draws_pointer) {
             Ok(Pass::Fresh {
                 frame, shown_us, ..
             }) => (true, shown_us, Some(frame)),
@@ -204,14 +214,20 @@ impl Capture for Screen {
         }
         let taken = Instant::now();
         let still_due = self.encoder.due_in(keyframe).is_zero();
-        let from_pixels = fresh || (still_due && !self.encoder.keeps_picture());
-        // With the pointer in it: when that is asked for, and when the pointer
-        // moved.
+        let from_pixels = fresh || self.redraw || (still_due && !self.encoder.keeps_picture());
+        // A move alone needs a picture only when we draw the pointer.
         let encoder = &mut self.encoder;
-        let drawn = frame.draw(&mut self.cursor, from_pixels, |picture| {
-            encoder.encode(Some(picture), Some(shown_us), keyframe, pictures)
-        });
-        let mut encoded = drawn.map_err(failed)?.transpose()?.is_some();
+        let mut encode =
+            |picture: &[u8]| encoder.encode(Some(picture), Some(shown_us), keyframe, pictures);
+        let drawn = if self.draws_pointer {
+            frame
+                .draw(&mut self.cursor, from_pixels, encode)
+                .map_err(failed)?
+        } else {
+            from_pixels.then(|| encode(frame.nv12()))
+        };
+        let mut encoded = drawn.transpose()?.is_some();
+        self.redraw = false;
         if !encoded && still_due {
             self.encoder
                 .encode(None, Some(shown_us), keyframe, pictures)?;

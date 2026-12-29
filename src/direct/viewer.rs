@@ -771,7 +771,8 @@ impl<'a> Viewer<'a> {
         let pointers = self.threads.pointers.as_ref().ok_or(METHOD_NOT_FOUND)?;
         let drawn = params["drawn"].as_bool().ok_or(INVALID_PARAMS)?;
         if drawn != self.pointer.is_some() {
-            self.pointer = drawn.then(|| Pointer::open(pointers)).flatten();
+            let (_, height) = self.size.unwrap_or_default();
+            self.pointer = drawn.then(|| Pointer::open(pointers, height)).flatten();
         }
         Ok(Value::Null)
     }
@@ -1011,6 +1012,9 @@ impl<'a> Viewer<'a> {
                     self.format = self.video_payload(codec).map(|payload| (codec, payload));
                     self.dark = None;
                     self.size = Some((width, height));
+                    if let Some(pointer) = &self.pointer {
+                        pointer.set_height(height);
+                    }
                     self.report_state();
                 }
                 Some(Output::Dark(dark)) => {

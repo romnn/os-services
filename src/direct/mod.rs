@@ -28,7 +28,7 @@ pub mod pairing;
 #[cfg(target_os = "macos")]
 pub mod permissions;
 #[cfg_attr(
-    not(any(target_os = "macos", test)),
+    not(any(target_os = "macos", windows, test)),
     expect(dead_code, reason = "no thread looks at the pointer here")
 )]
 mod pointer;

@@ -145,7 +145,7 @@ impl Source {
         }
         let started = Instant::now();
         let pass = desktop
-            .next(started + window.unwrap_or(FRAME_INTERVAL))
+            .next(started + window.unwrap_or(FRAME_INTERVAL), true)
             .map_err(|err| format!("capture failed: {err}"))?;
         let frames = &mut self.frames;
         let (capture_us, capture_wait) = frames.clock.pass(started);
