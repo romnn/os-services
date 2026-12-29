@@ -89,13 +89,6 @@ def local():
             and "|-> speakers:playback_FR" in links and "|-> ipkvm.input:input_MONO" in links)
 
 
-def reopen_call():
-    outputs = sp.check_output(["pw-link", "-o"], text=True).splitlines()
-    quiet = next(port for port in outputs if port.startswith("ipkvm.quiet:"))
-    sp.run(["pw-link", "-d", quiet, "sink:call"], check=True)
-    sp.run(["pw-link", "ipkvm.input:capture_MONO", "sink:call"], check=True)
-
-
 def samples(start):
     with open("sink", "rb") as f:
         f.seek(start)
@@ -167,7 +160,7 @@ entry.write_text(json.dumps({"context.modules": [{
 assert not microphone_loaded()
 stop_sound()
 server, pulse, policy = start_sound()
-wait_for(lambda: {"ipkvm.input", "ipkvm.quiet", "ipkvm.output"} <= nodes().keys())
+wait_for(lambda: {"ipkvm.input", "ipkvm.output"} <= nodes().keys())
 assert microphone_loaded()
 print("Restarting only PipeWire, pipewire-pulse and WirePlumber loaded the devices")
 
@@ -257,34 +250,31 @@ for i in range(6):
     start = position()
     already_open = i % 2 == 1
     if already_open:
-        old = recorder("old")
+        open_recording = recorder("call")
     time.sleep(.1)
     viewer = probe("viewer")
     wait_for(lambda: "ipkvm.viewer:voice" in sp.check_output(["pw-link", "-l"], text=True))
     time.sleep(.1)
     if not already_open:
-        old = recorder("old")
+        open_recording = recorder("call")
     direct, speaker, real, call = observe()
     assert not any(speaker) and call.count(VOICE) > 4800 and set(call) <= {VOICE, 0}
     finish(viewer)
     wait_for(local)
-    new = recorder("new")
     time.sleep(.25)
-    old_audio = recording(old, "old")
-    new_audio = recording(new, "new")
-    assert old_audio.count(-16384) > 4800 and not any(old_audio[-4800:])
-    voice_start = old_audio.index(-16384)
-    assert set(old_audio[voice_start:]) == {-16384, 0}
-    assert already_open == any(old_audio[:voice_start])
-    assert sum(-16384 < x < 0 for x in new_audio) > 4800
-    assert min(new_audio) > -16384 and max(new_audio) <= 0
+    # The room comes back into the recording that is still open.
+    audio = recording(open_recording, "call")
+    voice_start = audio.index(-16384)
+    voice_end = len(audio) - audio[::-1].index(-16384)
+    assert set(audio[voice_start:voice_end]) <= {-16384, 0} and audio.count(-16384) > 4800
+    assert sum(-16384 < x < 0 for x in audio[voice_end:]) > 4800
+    assert already_open == any(audio[:voice_start])
 
     ear = array("i", Path("viewer").read_bytes())
     heard = [x for x in ear if x]
     data = samples(start)
     assert len(set(heard).intersection(data[::4])) > 4800
-    # Compare the last and first playback frame numbers across each
-    # handoff. The raw recording stays silent even as the real mic runs.
+    # Compare the last and first frame numbers across each handoff.
     speaker, real, call = data[1::4], data[2::4], data[3::4]
     first = call.index(VOICE)
     last = len(call) - 1 - call[::-1].index(VOICE)
@@ -292,10 +282,10 @@ for i in range(6):
     before = next(x for x in reversed(speaker[:middle]) if x)
     after = next(x for x in speaker[middle:] if x)
     play_gaps.extend([heard[0]-before-1, after-heard[-1]-1])
-    mic_gaps.append(next(j for j, x in enumerate(reversed(call[:first])) if x))
-    assert any(real[-4800:]) and not any(call[-4800:])
-    assert set(call[first:]) == {VOICE, 0}
-    reopen_call()
+    mic_gaps.extend([next(j for j, x in enumerate(reversed(call[:first])) if x),
+                     next(j for j, x in enumerate(call[last+1:]) if x)])
+    assert any(real[-4800:]) and any(call[-4800:])
+    assert set(call[first:last+1]) <= {VOICE, 0}
 
 # The installed client uses a single socket for both directions. Silence
 # must persist with the viewer's microphone off and when playback is muted.
@@ -325,20 +315,19 @@ for claim in ("both", "sound", "microphone"):
     service.close()
     viewer.wait(timeout=2)
     wait_for(local)
-    if claim != "sound":
-        reopen_call()
 
 finish(sink)
 finish(source)
 wait_for(lambda: nodes()["mic"] == "suspended")
 assert policy.poll() is None and server.poll() is None
 assert median(play_delay) <= 192 and median(mic_delay) <= 192
-print("Passed 5 startup kills, 1 partial client, 6 active kills and 6 pairs of recordings")
+print("Passed 5 startup kills, 1 partial client, 6 active kills and 6 open recordings")
 print("Local silent frames (direct out, virtual out, direct mic, virtual mic)", *holes)
 print("Added frames at 48 kHz (median/p95/max)")
 print("output", len(play_delay), "samples", summary(play_delay),
       "worst gap entering/leaving", max(play_gaps[::2]), max(play_gaps[1::2]))
-print("mic", len(mic_delay), "samples", summary(mic_delay), "worst gap entering", max(mic_gaps))
+print("mic", len(mic_delay), "samples", summary(mic_delay),
+      "worst gap entering/leaving", max(mic_gaps[::2]), max(mic_gaps[1::2]))
 
 # The startup entry is harmless after an uninstall or a failed module load.
 stop_sound()

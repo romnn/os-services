@@ -3,7 +3,7 @@
 #include <pipewire/impl.h>
 
 enum { LEFT, RIGHT, VOICE, CHANNELS };
-enum { OUTPUT, INPUT, QUIET, DEVICES };
+enum { OUTPUT, INPUT, DEVICES };
 
 struct route {
     struct pw_impl_module *module;
@@ -13,13 +13,11 @@ struct route {
     struct spa_source *event;
     struct pw_impl_node *devices[DEVICES];
     struct pw_impl_link *links[CHANNELS];
-    uint64_t viewer;
 };
 
 struct ports {
     struct route *route;
     struct pw_impl_port *local[CHANNELS], *remote[CHANNELS], *ours[CHANNELS];
-    struct pw_impl_port *capture, *silence;
     struct pw_impl_node *viewer;
 };
 
@@ -51,21 +49,6 @@ static struct pw_impl_link *connect_ports(struct route *r, struct pw_impl_port *
     return link;
 }
 
-static int silence(void *data, struct pw_global *global)
-{
-    struct ports *p = data;
-    if (!pw_global_is_type(global, PW_TYPE_INTERFACE_Link))
-        return 0;
-    struct pw_impl_link *link = pw_global_get_object(global);
-    if (pw_impl_link_get_output(link) != p->capture)
-        return 0;
-    struct pw_impl_port *in = pw_impl_link_get_input(link);
-    if (!p->silence || !connect_ports(p->route, p->silence, in, false))
-        return -EIO;
-    pw_impl_link_destroy(link);
-    return 1;
-}
-
 static int find_ports(void *data, struct pw_global *global)
 {
     struct ports *p = data;
@@ -90,11 +73,6 @@ static int find_ports(void *data, struct pw_global *global)
     } else if (node == r->devices[INPUT]) {
         if (input)
             p->ours[VOICE] = port;
-        else
-            p->capture = port;
-    } else if (node == r->devices[QUIET]) {
-        if (!input)
-            p->silence = port;
     } else if (spa_streq(name, "ipkvm.viewer")) {
         // Do not combine a departing viewer's ports with its successor's.
         if (p->viewer && p->viewer != node)
@@ -159,11 +137,6 @@ static void route(void *data, uint64_t count)
     struct ports p = { .route = r };
     pw_context_for_each_global(r->context, find_ports, &p);
 
-    if (!r->devices[QUIET]) {
-        r->devices[QUIET] = device(r, "ipkvm.quiet", "Audio/Filter", "[ MONO ]");
-        if (!r->devices[QUIET])
-            goto failed;
-    }
     if (!r->devices[INPUT]) {
         r->devices[INPUT] = device(r, "ipkvm.input", "Audio/Source/Virtual", "[ MONO ]");
         if (!r->devices[INPUT])
@@ -179,22 +152,8 @@ static void route(void *data, uint64_t count)
         if ((sound && (!p.remote[LEFT] || !p.remote[RIGHT])) || (voice && !p.remote[VOICE]))
             sound = voice = false;
     }
-    if (!playback(&p, sound))
-        goto failed;
-
-    uint64_t viewer = voice ? pw_global_get_serial(pw_impl_node_get_global(p.viewer)) : 0;
-    if (r->viewer && r->viewer != viewer) {
-        // Only a new recording may hear the room. Moving a recording changes
-        // the list of links, so start over after each move.
-        int moved;
-        do {
-            moved = pw_context_for_each_global(r->context, silence, &p);
-        } while (moved == 1);
-        if (moved < 0)
-            return;
-    }
-    r->viewer = viewer;
-    if (!relink(r, VOICE, voice ? p.remote[VOICE] : p.local[VOICE], p.ours[VOICE], !voice))
+    if (!playback(&p, sound) ||
+        !relink(r, VOICE, voice ? p.remote[VOICE] : p.local[VOICE], p.ours[VOICE], !voice))
         goto failed;
     return;
 
