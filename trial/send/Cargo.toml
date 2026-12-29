@@ -1,0 +1,25 @@
+# Compares ways of giving the packets of a picture to the system. For a trial
+# branch only.
+[package]
+name = "send-trial"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not a part of the service's workspace.
+[workspace]
+
+[dependencies]
+quinn-udp = { version = "0.5.16", default-features = false }
+socket2 = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+# As the service.
+[profile.release]
+lto = true
+codegen-units = 1

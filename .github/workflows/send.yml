@@ -1,0 +1,78 @@
+# Compares ways of giving the packets of a picture to the system on GitHub's
+# computers. For a trial branch only.
+name: Send trial
+
+on:
+  push:
+    branches:
+      - trial/send-at-once
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: trial/send
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Build
+        run: |
+          cargo build --release --locked
+          (cd wireguard && go build -mod=mod -o ../target/ . github.com/tailscale/wireguard-go)
+      # The networks are only on this computer.
+      - name: Measure on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends wireguard-tools ethtool
+          {
+            echo "## ${{ matrix.runner }}"
+            echo '```'
+            lscpu | grep 'Model name'; uname -r
+            sudo WIREGUARD_GO="$PWD/target/wireguard-go" bash linux/all.sh "$PWD/target/release/send-trial" 45 2>&1
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # Wintun is the driver that Tailscale uses too.
+      - name: Measure on Windows
+        if: runner.os == 'Windows'
+        run: |
+          curl -fsSL -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+          echo '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 *wintun.zip' | sha256sum -c
+          unzip -q wintun.zip -d target
+          cp "target/wintun/bin/${{ endsWith(matrix.runner, 'arm') && 'arm64' || 'amd64' }}/wintun.dll" target/
+          target/wireguard.exe trial > target/wireguard.log 2>&1 &
+          tunnel=$!
+          sleep 15
+          cat target/wireguard.log
+          {
+            echo "## ${{ matrix.runner }}"
+            echo '```'
+            powershell -NoProfile -Command '(Get-CimInstance Win32_Processor).Name; [Environment]::OSVersion.VersionString'
+            for run in 1 2; do
+              echo; echo "=== through a tunnel of Tailscale's WireGuard, run $run"
+              target/release/send-trial.exe 198.51.100.1:0 198.51.100.2:7000 60 answers
+            done
+            # Nobody has this address, so the packets leave through the card and end there.
+            echo; echo "=== through the network card, to nobody"
+            target/release/send-trial.exe 0.0.0.0:0 192.0.2.1:9 12 nobody
+            echo '```'
+          } 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          kill $tunnel
