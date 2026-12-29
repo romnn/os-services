@@ -1,6 +1,6 @@
 //! Input for an X server, through its XTEST extension.
 
-use crate::direct::input::{self, key_map, Bounds, Device, Source};
+use crate::direct::input::{self, key_map, Bounds, Device, MediaKey, Source};
 use crate::video::{display::CaptureTarget, x11};
 use std::{
     collections::BTreeSet,
@@ -113,10 +113,10 @@ impl XServer {
 
     /// The X keycode of a key. The table has the keycodes of the evdev
     /// driver, which X servers on Linux use, and 0 for a key without one.
-    fn keycode(&self, usage: u8) -> Option<u8> {
+    fn keycode(&self, xkb: u16) -> Option<u8> {
         let setup = self.connection.setup();
         let known = setup.min_keycode..=setup.max_keycode;
-        let keycode = u8::try_from(key_map(usage)?.xkb).ok()?;
+        let keycode = u8::try_from(xkb).ok()?;
         known.contains(&keycode).then_some(keycode)
     }
 }
@@ -293,10 +293,18 @@ impl Device for XServer {
 
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
         let event = [KEY_RELEASE_EVENT, KEY_PRESS_EVENT][usize::from(down)];
-        match self.keycode(usage) {
+        match key_map(usage).and_then(|key| self.keycode(key.xkb)) {
             Some(keycode) => self.fake(event, keycode, 0, 0),
             None => Ok(()),
         }
+    }
+
+    fn tap_media_key(&mut self, key: MediaKey) -> Result<(), Box<dyn Error>> {
+        if let Some(code) = key.key_map().and_then(|key| self.keycode(key.xkb)) {
+            self.fake(KEY_PRESS_EVENT, code, 0, 0)?;
+            self.fake(KEY_RELEASE_EVENT, code, 0, 0)?;
+        }
+        Ok(())
     }
 
     fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
@@ -334,7 +342,7 @@ mod tests {
     use super::*;
     use crate::direct::input::{
         tests::{first, pointer_report, waker, LAST},
-        Desktop, Input, KEYPRESS_REPORT,
+        Desktop, Input, KEYPRESS_REPORT, MEDIA_KEY,
     };
     use std::{
         thread,
@@ -442,6 +450,7 @@ mod tests {
         };
         sends(&[KEYPRESS_REPORT, A, 1], "+38");
         sends(&[KEYPRESS_REPORT, A, 0], "-38");
+        sends(&[MEDIA_KEY, 0, 0xCD], "+172 -172");
 
         // Input goes on while another program holds the server.
         observer.connection.grab_server().unwrap().check().unwrap();

@@ -389,6 +389,12 @@ The fields form an SEI message of the type `user_data_unregistered` (5), directl
 - Windows and macOS spread the KVM's mouse over the main display only. So all positions reach the main display and its mirrors, and none reach another display. For another display, a viewer sends no pointer reports, and tells its user why. Viewers up to version 1.0.0 take the positions for all of them then.
 - When a viewer is connected directly to the computer, the positions tell the computer which picture a report of the mouse was made on. The pictures of one display name a quarter of all positions. When another display takes over, or a move, resize or turn changes where the pointer lands, the pictures from then on name the next quarter. A report with a position that the current pictures do not name moves and presses nothing. A button that it no longer holds is released. The viewer keeps its positions while it holds a button.
 
+#### Media keys on a direct connection
+
+When `videoInputState` or `getVideoState` reports `guestInput.keyboard: true` and `guestSystem` is `linux`, `macos` or `windows`, the viewer can send `[0x81, usage_hi, usage_lo]` on `hidrpc` to press and release a USB consumer key. The big-endian usage is brightness up or down (`0x006f`, `0x0070`, Linux and macOS), next or previous track (`0x00b5`, `0x00b6`), stop (`0x00b7`, Linux and Windows), or play/pause (`0x00cd`). Unsupported usages are ignored.
+
+The viewer should check the reported system before capturing a key so unsupported keys stay with the local desktop.
+
 #### Display choice on a direct connection
 
 A viewer sends `guestDisplaySet` with `{"id":null,"choice":0}` to list the displays or `{"id":"…","choice":1}` to select one. The ID is opaque. Each new choice in the connection has a higher number, up to 2³⁰ − 1. Retrying a call with the same number has no further effect. A service that supports the call returns `true` on acceptance. Otherwise it returns `METHOD_NOT_FOUND`.

@@ -12,7 +12,9 @@
 //! (`supervisor::windows`) has the memory where the service writes down what it holds,
 //! and the next one releases that.
 
-use super::{key_map, Bounds, Device, Repeat, Session, Source, BUTTONS, FIRST_MODIFIER, LOOK};
+use super::{
+    key_map, Bounds, Device, MediaKey, Repeat, Session, Source, BUTTONS, FIRST_MODIFIER, LOOK,
+};
 use crate::supervisor::windows::{kept_memory, KEPT_BYTES};
 use std::{
     error::Error,
@@ -374,13 +376,15 @@ enum Held {
 impl Held {
     fn all() -> impl Iterator<Item = Self> {
         let keys = (0..=u8::MAX).filter_map(ScanCode::new).map(Self::Key);
+        let media = MediaKey::ALL.into_iter().filter_map(ScanCode::media);
         keys.chain((0..BUTTONS).map(Self::Button))
+            .chain(media.map(Self::Key))
     }
 
     /// Its place in the record.
     fn place(self) -> usize {
         match self {
-            Self::Key(ScanCode { usage, .. }) => usage.into(),
+            Self::Key(code) => code.place,
             Self::Button(bit) => USAGES + bit,
         }
     }
@@ -423,11 +427,24 @@ impl Device for Injector<'_> {
         let Some(code) = ScanCode::new(usage) else {
             return Ok(());
         };
+        // Backquote shares a scan code with Zenkaku/Hankaku, so the USB usage
+        // decides which repeats.
+        let repeats = usage < FIRST_MODIFIER && !matches!(usage, HANGUL | HANJA | ZENKAKU_HANKAKU);
         if !down {
             self.repeat = self.repeat.filter(|repeat| repeat.key != code);
             self.release(Held::Key(code));
-        } else if self.press(Held::Key(code)) && code.repeats() {
+        } else if self.press(Held::Key(code)) && repeats {
             self.repeat = Repeat::after(self.repeats.delay, code);
+        }
+        Ok(())
+    }
+
+    fn tap_media_key(&mut self, key: MediaKey) -> Result<(), Box<dyn Error>> {
+        if let Some(code) = ScanCode::media(key) {
+            let held = Held::Key(code);
+            if self.windows.press(held) {
+                self.windows.release(held);
+            }
         }
         Ok(())
     }
@@ -508,8 +525,8 @@ fn across(at: i32, pixels: i32) -> i32 {
 /// What a keyboard sends for a key.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ScanCode {
-    /// The USB usage that it is for.
-    usage: u8,
+    /// Its place in the record of held inputs.
+    place: usize,
     code: u16,
     /// The key itself, for the one whose scan code Windows takes from no program.
     key: VIRTUAL_KEY,
@@ -534,13 +551,21 @@ impl ScanCode {
             ZENKAKU_HANKAKU => 0x29,
             _ => key_map(usage)?.win,
         };
-        (code != 0).then_some(Self { usage, code, key })
+        (code != 0).then_some(Self {
+            place: usage.into(),
+            code,
+            key,
+        })
     }
 
-    fn repeats(self) -> bool {
-        // Each press of a language key switches the input method. Backquote shares
-        // a scan code with Zenkaku/Hankaku, so the USB usage decides which repeats.
-        self.usage < FIRST_MODIFIER && !matches!(self.usage, HANGUL | HANJA | ZENKAKU_HANKAKU)
+    fn media(media: MediaKey) -> Option<Self> {
+        let code = media.key_map()?.win;
+        // Windows assigns scan codes to playback keys, but none to display brightness.
+        (code != 0).then_some(Self {
+            place: USAGES + BUTTONS + usize::from(media as u16),
+            code,
+            key: VIRTUAL_KEY::default(),
+        })
     }
 
     fn event(self, down: bool) -> INPUT {
@@ -682,6 +707,8 @@ mod tests {
                 (0x1E, true) => "-a",
                 (0x2A, false) => "+shift",
                 (0x2A, true) => "-shift",
+                (0x22, false) => "+play",
+                (0x22, true) => "-play",
                 _ => "another key",
             };
         }
@@ -741,6 +768,7 @@ mod tests {
         windows.press(shift);
         windows.press(a);
         windows.press(Held::Button(0));
+        windows.press(Held::Key(ScanCode::media(MediaKey::PlayPause).unwrap()));
         windows.release(shift);
         fake.refuses(Refuses::Everything);
         windows.press(shift);
@@ -751,9 +779,24 @@ mod tests {
         fake.refuses(Refuses::Nothing);
         fake.tried();
         assert!(fake.windows().clear());
-        assert_eq!(fake.tried(), "-a -left");
+        assert_eq!(fake.tried(), "-a -left -play");
         assert!(fake.windows().clear());
         assert_eq!(fake.tried(), "");
+    }
+
+    #[test]
+    fn a_media_tap_leaves_a_refused_release_to_retry() {
+        let fake = Fake::default();
+        let mut windows = fake.windows();
+        fake.refuses(Refuses::Releases);
+        viewer(&mut windows)
+            .tap_media_key(MediaKey::PlayPause)
+            .unwrap();
+        assert_eq!(fake.tried(), "+play -play");
+        assert_eq!(fake.took(), "+play");
+        fake.refuses(Refuses::Nothing);
+        assert!(windows.clear());
+        assert_eq!(fake.took(), "+play -play");
     }
 
     #[test]

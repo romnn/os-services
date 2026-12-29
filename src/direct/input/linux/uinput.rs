@@ -7,7 +7,7 @@
 //! displays, as it does those of a KVM's mouse.
 
 use crate::direct::{
-    input::{self, key_map, whole_steps, Bounds, Device, Source, NOTCH},
+    input::{self, key_map, whole_steps, Bounds, Device, MediaKey, Source, NOTCH},
     logind, Stage,
 };
 use crate::supervisor::linux::INPUT_ACCESS_FLAG;
@@ -99,7 +99,11 @@ impl Uinput {
     }
 
     fn create(stage: Stage) -> io::Result<Self> {
-        let keys: AttributeSet<KeyCode> = (0..=u8::MAX).filter_map(key).chain(BUTTONS).collect();
+        let keys: AttributeSet<KeyCode> = (0..=u8::MAX)
+            .filter_map(key)
+            .chain(MediaKey::ALL.into_iter().filter_map(media_key))
+            .chain(BUTTONS)
+            .collect();
         let axis = |axis| {
             let range = AbsInfo::new(0, 0, POINTER_RANGE, 0, 0, 0);
             UinputAbsSetup::new(axis, range)
@@ -178,6 +182,13 @@ impl Device for Uinput {
         Ok(())
     }
 
+    fn tap_media_key(&mut self, key: MediaKey) -> Result<(), Box<dyn Error>> {
+        if let Some(key) = media_key(key) {
+            self.emit(&[KeyEvent::new(key, 1).into(), KeyEvent::new(key, 0).into()])?;
+        }
+        Ok(())
+    }
+
     fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
         let moved = |axis, to| -> InputEvent { AbsoluteAxisEvent::new(axis, to).into() };
         Ok(self.emit(&[
@@ -235,6 +246,11 @@ fn wheel_step(left: &mut i32, distance: i32) -> (i32, i32) {
 /// The kernel's code of a key. The table has 0 for a key without one.
 fn key(usage: u8) -> Option<KeyCode> {
     let code = key_map(usage)?.evdev;
+    (code != 0).then_some(KeyCode(code))
+}
+
+fn media_key(key: MediaKey) -> Option<KeyCode> {
+    let code = key.key_map()?.evdev;
     (code != 0).then_some(KeyCode(code))
 }
 
@@ -298,6 +314,12 @@ mod tests {
             arrived(&mut node),
             [(up, 50), (up, 60), (up, 30), (up_whole, 1)]
         );
+
+        for key in MediaKey::ALL {
+            input.tap_media_key(key).unwrap();
+            let code = media_key(key).unwrap().0;
+            assert_eq!(arrived(&mut node), [(code, 1), (code, 0)]);
+        }
 
         // The button is still down. Pressed again at once, it waits until that
         // cannot be a bounce.

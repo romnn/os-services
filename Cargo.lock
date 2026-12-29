@@ -1353,6 +1353,7 @@ dependencies = [
  "dispatch2",
  "ed25519-dalek",
  "evdev",
+ "foreign-types 0.5.0",
  "gethostname",
  "getrandom 0.3.4",
  "if-addrs",
