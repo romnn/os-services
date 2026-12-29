@@ -1373,6 +1373,7 @@ fn a_viewer_of_another_version_is_understood() {
         let whole = json!({
             "ready": false, "width": 0, "height": 0, "fps": 0, "source": "guest", "error": null,
             "guestInput": null, "guestClipboard": null, "guestFile": {"receive": true, "send": false},
+            "guestSystem": std::env::consts::OS,
             "guestCreditTerminal": false, "guestDisplays": [],
             "guestSoundAllowed": true, "guestMicrophoneAllowed": true,
         });

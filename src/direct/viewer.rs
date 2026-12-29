@@ -478,6 +478,8 @@ struct VideoInputState<'a> {
     /// None until that is known. While there is no picture, false means that
     /// nothing that the viewer enters brings it back.
     guest_input: Option<Control>,
+    /// Also signals support for consumer-key reports when the keyboard is available.
+    guest_system: &'static str,
     guest_clipboard: Option<GuestClipboard>,
     guest_file: GuestFile,
     guest_sound_allowed: bool,
@@ -1307,6 +1309,7 @@ impl<'a> Viewer<'a> {
             } else {
                 Some(Control::NONE)
             },
+            guest_system: std::env::consts::OS,
             guest_clipboard: clipboard.or(no_clipboard),
             guest_file: GuestFile {
                 receive: desktop.is_some(),

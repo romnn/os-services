@@ -1,8 +1,8 @@
 //! Enters the keyboard and mouse input of a viewer into the desktop, on a
 //! thread that waits for the desktop in place of the network.
 //!
-//! The messages are the HID messages that a viewer sends to a JetKVM. Keys
-//! go by their position, as over USB, so the layout of the desktop applies.
+//! The messages are HID reports. Ordinary keys go by their position, as
+//! over USB, so the layout of the desktop applies.
 //! The thread knows what a viewer holds, and releases it when the viewer is
 //! gone. What Windows refuses to release then, it releases later.
 //!
@@ -60,9 +60,40 @@ const KEYPRESS_KEEP_ALIVE: u8 = 0x09;
 /// a notch. It has the distance up and to the right, each a signed number of two bytes
 /// in parts of a notch.
 const SCROLL_REPORT: u8 = 0x80;
+/// A direct-only tap with a two-byte, big-endian USB consumer usage.
+const MEDIA_KEY: u8 = 0x81;
 
 /// The USB usage page of the keys.
 const KEYBOARD_PAGE: u16 = 0x07;
+
+#[derive(Clone, Copy)]
+#[repr(u16)]
+enum MediaKey {
+    BrightnessUp = 0x6F,
+    BrightnessDown = 0x70,
+    NextTrack = 0xB5,
+    PreviousTrack = 0xB6,
+    Stop = 0xB7,
+    PlayPause = 0xCD,
+}
+
+impl MediaKey {
+    const ALL: [Self; 6] = [
+        Self::BrightnessUp,
+        Self::BrightnessDown,
+        Self::NextTrack,
+        Self::PreviousTrack,
+        Self::Stop,
+        Self::PlayPause,
+    ];
+
+    #[cfg(not(target_os = "macos"))]
+    fn key_map(self) -> Option<KeyMap> {
+        const CONSUMER_PAGE: u16 = 0x0C;
+        KeyMap::from_usb_code(CONSUMER_PAGE, self as u16).ok()
+    }
+}
+
 /// The USB usage of the first modifier. The eight have a bit each in a
 /// keyboard report, in the order of their usages.
 const FIRST_MODIFIER: u8 = 0xE0;
@@ -485,6 +516,8 @@ trait Device {
     }
     /// Presses or releases the key with this USB usage, if there is one.
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>>;
+    /// Presses and releases a consumer key if the desktop has it.
+    fn tap_media_key(&mut self, key: MediaKey) -> Result<(), Box<dyn Error>>;
     /// Repeats the key that is held, when it is time to. Returns how long that
     /// can wait the next time; None while there is nothing to repeat, and
     /// always on a desktop that repeats keys itself.
@@ -650,6 +683,13 @@ impl<'a> Desktop<'a> {
                 } else {
                     self.release(usage)
                 }
+            }
+            [MEDIA_KEY, high, low] => {
+                let usage = u16::from_be_bytes([high, low]);
+                if let Some(key) = MediaKey::ALL.into_iter().find(|key| *key as u16 == usage) {
+                    self.device.tap_media_key(key)?;
+                }
+                Ok(())
             }
             [POINTER_REPORT, x0, x1, x2, x3, y0, y1, y2, y3, buttons] => {
                 let (x, y) = (
@@ -913,6 +953,10 @@ mod tests {
             self.write(format!("{}{usage}", if down { '+' } else { '-' }))
         }
 
+        fn tap_media_key(&mut self, key: MediaKey) -> Result<(), Box<dyn Error>> {
+            self.write(format!("media {}", key as u16))
+        }
+
         fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
             self.check_input();
             if !self.takes_input || self.screen.lock().unwrap().refuses_moves {
@@ -1050,6 +1094,23 @@ mod tests {
         sends(&[KEYBOARD_REPORT, 0b10, A], "+225 +4");
         sends(&[KEYBOARD_REPORT, 0b10, B], "-4 +5");
         sends(&[KEYBOARD_REPORT, 0], "-5 -225");
+    }
+
+    #[test]
+    fn a_media_key_is_a_tap_between_ordinary_keys() {
+        let (mut desktop, lines) = desktop();
+        desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
+        for report in [
+            &[0x81, 0, 0xCD][..],
+            &[0x81, 0, 0xCD],
+            &[0x81, 0, 0x30],
+            &[0x81, 0xCD, 0],
+            &[0x81, 0, 0xCD, 1],
+        ] {
+            desktop.enter(report).unwrap();
+        }
+        drop(desktop);
+        assert_eq!(read(&lines), "+4 media 205 media 205 -4");
     }
 
     #[test]

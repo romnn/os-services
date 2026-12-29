@@ -4,7 +4,7 @@
 //! and a mouse: the modifiers that are down, how many clicks came in a row, and
 //! that a key repeats.
 
-use super::{key_map, whole_steps, Bounds, Device, Repeat, Source, FIRST_MODIFIER};
+use super::{key_map, whole_steps, Bounds, Device, MediaKey, Repeat, Source, FIRST_MODIFIER};
 use crate::direct::permissions;
 use core_graphics::{
     display::CGDisplay,
@@ -14,8 +14,10 @@ use core_graphics::{
     },
     event_source::{CGEventSource, CGEventSourceStateID},
     geometry::{CGPoint, CGRect},
+    sys::CGEventSourceRef,
 };
 use dispatch2::run_on_main;
+use foreign_types::ForeignType;
 use objc2_app_kit::NSEvent;
 use std::{
     error::Error,
@@ -76,6 +78,10 @@ extern "C" {
 extern "C" {
     /// The modifiers that are down, and Caps Lock while it is on.
     fn CGEventSourceFlagsState(state: CGEventSourceStateID) -> CGEventFlags;
+}
+
+extern "C" {
+    fn guest_tap_media_key(source: CGEventSourceRef, usage: u16) -> bool;
 }
 
 pub fn open() -> Result<Box<dyn Device>, Box<dyn Error>> {
@@ -289,6 +295,16 @@ impl Device for Quartz {
             self.repeat = None;
         }
         self.post_key(key, down, false)
+    }
+
+    fn tap_media_key(&mut self, key: MediaKey) -> Result<(), Box<dyn Error>> {
+        // SAFETY: the source stays live while the helper creates and posts both
+        // events on this thread.
+        if unsafe { guest_tap_media_key(self.source.as_ptr(), key as u16) } {
+            Ok(())
+        } else {
+            Err(NO_EVENT.into())
+        }
     }
 
     fn repeat_key(&mut self) -> Result<Option<Duration>, Box<dyn Error>> {
