@@ -149,6 +149,7 @@ fn forget_all(store: &Store) {
 
 /// Where the messages to the threads go, which do not run.
 struct Unheard {
+    waker: Arc<Waker>,
     #[cfg(target_os = "linux")]
     awake: mpsc::Receiver<awake::Request>,
     streams: mpsc::Receiver<Stream>,
@@ -216,6 +217,7 @@ fn serve_arrivals<'scope>(
     scope.spawn(move || watch::run(taken, &house.store, waker));
     scope.spawn(move || serve_viewers(&mut poll, &arrivals, &threads, shutdown));
     Unheard {
+        waker: waker.clone(),
         #[cfg(target_os = "linux")]
         awake: requests,
         streams: wanted,
@@ -322,6 +324,13 @@ impl Peer {
 
     fn with(takes: RtcConfig, media: Option<MediaKind>) -> Self {
         Self::at(HERE, takes, media)
+    }
+
+    fn with_audio_claim() -> Self {
+        let mut peer = Self::with(RtcConfig::new(), Some(MediaKind::Audio));
+        let media = peer.sdp.find("m=").unwrap();
+        peer.sdp.insert_str(media, "a=x-guest-audio\r\n");
+        peer
     }
 
     /// One that is in the network of this address.
@@ -1721,6 +1730,8 @@ fn the_viewer_says_when_it_plays_the_sound() {
         client.take_seat();
         let session = sounds.try_recv().unwrap();
         assert_eq!(session.played(), Some(false));
+        let claim = client.call(1, "guestAudioSet", &json!({"active": true}));
+        assert_eq!(claim["error"]["code"], -32601);
         for played in [true, false, true] {
             let reply = client.call(2, "guestSoundSet", &json!({"played": played}));
             assert_eq!(reply.get("result"), Some(&Value::Null));
@@ -1742,6 +1753,55 @@ fn the_viewer_says_when_it_plays_the_sound() {
             .close_data_channel(client.channels["rpc"]);
         client.wait_until(|_| session.played() == Some(false));
         assert!(sounds.try_recv().is_err());
+    });
+}
+
+#[test]
+fn the_viewer_claims_the_speakers_before_the_first_sound() {
+    with_service(|service| {
+        let mut client = Peer::with_audio_claim().arrive(service, &service.knows("viewer"), None);
+        client.take_seat();
+        let sounds = &service.threads.sounds;
+        assert!(sounds.try_recv().is_err());
+        let claim = json!({"active": true});
+        let reply = client.call(1, "guestAudioSet", &claim);
+        assert_eq!(reply["result"]["sound"], true);
+        let session = sounds.try_recv().unwrap();
+        assert_eq!(session.played(), Some(true));
+
+        // A refresh leaves the capture in place. The old player's reports
+        // cannot give the sound back.
+        client.call(2, "guestAudioSet", &claim);
+        let old = client.call(3, "guestSoundSet", &json!({"played": false}));
+        assert_eq!(old["error"]["code"], -32601);
+        let bad = client.call(4, "guestAudioSet", &json!({"active": "false"}));
+        assert_eq!(bad["error"]["code"], -32602);
+        assert!(sounds.try_recv().is_err());
+        assert_eq!(session.played(), Some(true));
+
+        // A tap can fail even after it starts. Neither report needs a packet.
+        for playing in [false, true] {
+            session.report_speakers(playing, &service.threads.waker);
+            let report = client.hear(|message| message["method"] == "guestSpeakers");
+            assert_eq!(report["params"], json!({"playing": playing}));
+        }
+
+        // Calls keep arriving, but none renew the claim.
+        let end = Instant::now() + PATIENCE;
+        while session.played().is_some() {
+            assert!(Instant::now() < end);
+            assert!(client.is_served());
+            thread::sleep(Duration::from_millis(100));
+        }
+        client.hear(|message| message["method"] == "guestAudioExpired");
+        client.call(5, "guestAudioSet", &claim);
+        let next = sounds.try_recv().unwrap();
+        assert_eq!(next.played(), Some(true));
+        client
+            .rtc
+            .direct_api()
+            .close_data_channel(client.channels["rpc"]);
+        client.wait_until(|_| next.played().is_none());
     });
 }
 

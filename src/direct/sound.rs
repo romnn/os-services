@@ -4,8 +4,9 @@
 //! The sound is captured in full quality (`linux`, `macos`, `windows`) and sent in
 //! Opus (`encoder`).
 //!
-//! A Mac can silence its speakers while the viewer plays the sound. PipeWire
-//! switches both devices with the connection instead (`pipewire`).
+//! A Mac can silence its speakers while the viewer holds the sound. The viewer
+//! learns if the speakers play too. PipeWire switches both devices with the
+//! audio session instead (`pipewire`).
 
 mod encoder;
 #[cfg(target_os = "linux")]
@@ -62,6 +63,7 @@ pub struct Sound(Arc<Mutex<Playback>>);
 #[derive(Default)]
 struct Playback {
     played: bool,
+    speakers: Option<bool>,
     packets: VecDeque<Packet>,
 }
 
@@ -96,6 +98,11 @@ impl Sound {
     /// Whether the viewer plays it, so that the speakers here can be silent.
     pub fn set_played(&self, played: bool) {
         self.0.lock().unwrap().played = played;
+    }
+
+    /// The result of taking the speakers, also if the capture later fails.
+    pub fn speakers(&self) -> Option<bool> {
+        self.0.lock().unwrap().speakers.take()
     }
 
     /// The next packet, if there is one.
@@ -139,6 +146,7 @@ fn run(sessions: mpsc::Receiver<Session>, waker: &Waker, keep_speakers_on: bool)
         let open = Capture::open;
         if let Err(error) = session.serve(waker, keep_speakers_on, open) {
             eprintln!("direct: the sound ended: {error}");
+            session.report_speakers(true, waker);
         }
     }
 }
@@ -154,6 +162,9 @@ impl Session {
     ) -> Result<(), &'static str> {
         let mut encoder = Encoder::new()?;
         let mut can_silence = cfg!(target_os = "macos") && !keep_speakers_on;
+        if !can_silence {
+            self.report_speakers(true, waker);
+        }
         let mut last = String::new();
         // Keep the ordinary recording until the other one actually starts.
         // A missing permission or an unsuitable sound server costs no restart.
@@ -167,6 +178,9 @@ impl Session {
                 None => open(silent, &wanted).map(|capture| {
                     drop(ordinary.take());
                     eprintln!("direct: capturing the sound of {}", capture.output());
+                    if silent {
+                        self.report_speakers(false, waker);
+                    }
                     encoder.restart();
                     (capture, Vec::new())
                 }),
@@ -184,9 +198,10 @@ impl Session {
                 continue;
             }
             if silent {
-                // A failed switch can interrupt playback. Only another
-                // viewer gets another try.
+                // A failed switch can interrupt playback.
+                // Try again only when a new capture session starts.
                 eprintln!("direct: the speakers play too: {error}");
+                self.report_speakers(true, waker);
                 can_silence = false;
                 continue;
             }
@@ -244,6 +259,13 @@ impl Session {
             let _ = waker.wake();
         }
         Ok(())
+    }
+
+    pub fn report_speakers(&self, playing: bool, waker: &Waker) {
+        if let Some(playback) = self.playback.upgrade() {
+            playback.lock().unwrap().speakers = Some(playing);
+            let _ = waker.wake();
+        }
     }
 
     fn queue(&self, packets: Vec<Packet>) {

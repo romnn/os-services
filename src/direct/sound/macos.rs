@@ -49,7 +49,7 @@ impl Capture {
             return Err("macOS does not let this program record the sound".into());
         }
         if !wanted() {
-            return Err("the viewer stopped playing".into());
+            return Err("the viewer released the sound".into());
         }
         let tap = SoundTap::start()?;
         for_the_user()?;
