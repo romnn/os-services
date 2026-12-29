@@ -3,7 +3,7 @@
 
 use super::viewer::LARGEST_MESSAGE;
 use crate::protocol::{ClipboardCapabilities, ClipboardStatus};
-use crate::services::clipboard::{self, GetResult};
+use crate::services::clipboard::{self, Access, GetResult};
 use mio::Waker;
 use serde_json::{json, Value};
 use std::sync::mpsc;
@@ -76,13 +76,17 @@ impl Clipboard {
 /// caller at a time. `waker` tells the network of each output.
 pub fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
     for session in sessions {
-        // The primary selection is for a KVM, which types the shortcut that
-        // pastes it.
-        session.put(Output::Opened(clipboard::capabilities(false)), waker);
+        // A viewer can send Shift+Insert itself. A Linux terminal pastes
+        // the primary selection on that shortcut.
+        let allowed = clipboard::capabilities(true);
+        session.put(Output::Opened(allowed), waker);
         for Call { id, request } in &session.calls {
+            let access = Access::default();
             let result = match request {
-                Request::Get => content(clipboard::get(true)),
-                Request::Set(text) => json!({"status": name(clipboard::set(text, true))}),
+                Request::Get => content(access.get()),
+                Request::Set(text) => {
+                    json!({"status": name(access.set(text, allowed.primary))})
+                }
             };
             session.put(Output::Result { id, result }, waker);
         }

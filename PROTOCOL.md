@@ -588,6 +588,21 @@ The clipboard service copies plain text between the browser and the target. The 
 - Text is at most 65,528 bytes. The sender cuts longer text at a character boundary and sets `truncated`.
 - The sender answers Denied for content that a password manager marks as secret: `org.nspasteboard.ConcealedType` or `com.agilebits.onepassword` on macOS, `x-kde-passwordManagerHint` on Linux (X11 and Wayland), and on Windows `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or `CanIncludeInClipboardHistory` or `CanUploadToCloudClipboard` with any value but 1.
 
+### One clipboard for both computers
+
+The viewer uses the same requests through a KVM and on a direct connection.
+`guestClipboardGet` asks for the text. Its result has `status`, `text` and `truncated`. A direct connection also sets `nothing` when the clipboard is empty, so the viewer can tell an empty clipboard from a picture or files.
+`guestClipboardSet` takes `text` and returns `status`. It types no keys. The status names are the ones above, in lower case.
+In `videoInputState`, `guestClipboard` reports `read` and `write`. It can include `os` (`linux`, `windows` or `macos`) and `primary` (false if absent). A direct connection leaves `guestClipboard` null until the clipboard has opened or failed to open.
+
+On GNOME without Xwayland, the service has no focused window to receive Wayland clipboard offers. GNOME does not remember portal consent for a clipboard-only session, and the portal has no way to request the contents of the exact offer whose secret marks were checked. [GNOME portal backend](https://gitlab.gnome.org/GNOME/xdg-desktop-portal-gnome/-/blob/main/src/remotedesktop.c#L487), [Clipboard portal API](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Clipboard.html).
+
+- The last copy counts. The viewer silently sends new text when it gains focus and as soon as it sees a copy while focused. When it loses focus it takes changed text from the target unless a newer local copy supersedes it. It ignores truncated replies. Neither side automatically sends marked secrets.
+- Regaining focus with the same clipboard leaves the target alone. On a new connection, `nothing: true` lets the viewer replace text lost in a restart.
+- The viewer captures the copy when the mapped shortcut is Cmd+V for a Mac target or Ctrl+V or Shift+Insert for other targets, without extra modifiers. It waits for clipboard permissions and, for new text, an OK for that copy before sending the key. On Linux and unknown targets, a shared Shift+Insert requires `primary: true`. If either clipboard is unavailable, the viewer forwards the keys without sharing. Sending a marked password requires password sharing and a paste shortcut for a known `os`.
+- If the viewer cannot establish which copy the shortcut belongs to, on failure or after two seconds, it drops the paste and subsequent key presses queued behind it. Key releases still go through. Other keys need no clipboard round trip.
+- OK means the requested plain text is on the clipboard and, when advertised, the primary selection. The sender leaves a selection alone when it can confirm that the text is already there. On Windows the read must release the clipboard before the write. Elsewhere a slow owner gives way to the new text. Putting an earlier text back counts as a new copy, even immediately after a paste.
+
 ## Terminal service
 
 The terminal service runs shells on the target for the terminal in the browser. The KVM opens and closes each terminal session and sends the keystrokes. The sender sends the shell's output. A shell runs as the user of the desktop session in which the sender runs.

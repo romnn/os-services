@@ -2130,7 +2130,9 @@ fn a_viewer_gets_the_screen_alone_before_the_sign_in() {
         assert_eq!(state["guestMicrophoneAllowed"], false);
         assert_eq!(
             state["guestClipboard"],
-            json!({"read": false, "write": false})
+            json!({
+                "read": false, "write": false, "primary": false, "os": std::env::consts::OS,
+            })
         );
         assert_eq!(state["guestFile"], json!({"receive": false, "send": false}));
         assert_eq!(state["guestDisplays"], json!([]));

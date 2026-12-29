@@ -1346,7 +1346,6 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "cc",
- "clipboard-win",
  "core-foundation",
  "core-graphics",
  "ctrlc",
@@ -1358,6 +1357,7 @@ dependencies = [
  "gethostname",
  "getrandom 0.3.4",
  "if-addrs",
+ "jetkvm-desktop-clipboard",
  "jetkvm-desktop-pairing",
  "jpeg-encoder",
  "keycode",
@@ -1447,6 +1447,23 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "jetkvm-desktop-clipboard"
+version = "1.0.0"
+source = "git+https://github.com/romnn/jetkvm-desktop-rs?rev=2184a86061eab971ed9da5e1522e4123dae01678#2184a86061eab971ed9da5e1522e4123dae01678"
+dependencies = [
+ "arboard",
+ "clipboard-win",
+ "objc2",
+ "objc2-app-kit",
+ "parking_lot",
+ "rustix",
+ "thiserror 2.0.27",
+ "wayland-client",
+ "wl-clipboard-rs",
+ "x11rb",
+]
 
 [[package]]
 name = "jetkvm-desktop-pairing"
@@ -3650,9 +3667,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wl-clipboard-rs"
-version = "0.9.3"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9651471a32e87d96ef3a127715382b2d11cc7c8bb9822ded8a7cc94072eb0a3"
+checksum = "959c7ac3b8afde864f7a7448ac16f29b2b83350b7eccbf77fb781c3999aa6848"
 dependencies = [
  "libc",
  "log",

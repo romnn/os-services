@@ -7,6 +7,7 @@
 //! (`worker`), and the control reader drains the IN endpoint (`control`).
 //! The thread that runs the session streams video and serves the records.
 
+mod clipboard;
 pub mod control;
 pub mod worker;
 
@@ -73,7 +74,7 @@ impl<'a> Session<'a> {
         if settings.terminal_enabled && !allows_terminal {
             eprintln!("ipkvm-os-services: the KVM gets no shell, as the settings allow none");
         }
-        let link = ControlLink::new(
+        let mut link = ControlLink::new(
             reader,
             &settings,
             allows_terminal,
@@ -82,6 +83,8 @@ impl<'a> Session<'a> {
             approval,
             capture_stop,
         );
+        link.clipboard
+            .register(settings.clipboard_primary, worker.replier());
         Ok((Self { worker, link }, negotiated.device))
     }
 }
@@ -138,7 +141,9 @@ fn serve(
     worker: &mut Worker,
     link: &mut ControlLink,
 ) -> Result<(), Box<dyn Error>> {
-    match serve_video(startup, device, worker, link) {
+    let result = serve_video(startup, device, worker, link);
+    link.clipboard.enable(false);
+    match result {
         Err(err) if !err.is::<protocol::NotApproved>() => return Err(err),
         _ => {}
     }
@@ -188,12 +193,10 @@ fn serve_video(
     Ok(())
 }
 
-/// Clipboard, terminal, file transfer and updates need no capture and
-/// register at once with the policy the session opened with; a later
-/// session.config re-registers what it changes. An installation that cannot
-/// replace itself offers no updates.
-fn register_services(worker: &Worker, link: &mut ControlLink, installation: Option<&Installation>) {
-    link.register_clipboard(worker);
+/// Terminal, file transfer and updates register at once with the policy
+/// the session opened with. A later session.config re-registers what
+/// it changes. An installation that cannot replace itself offers no updates.
+fn register_services(worker: &Worker, link: &ControlLink, installation: Option<&Installation>) {
     worker.register(Registration::Terminal {
         shell: link.terminal_enabled(),
     });
