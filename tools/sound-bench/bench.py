@@ -1,6 +1,8 @@
 import json
 import os
-import socket
+import ctypes as c
+import signal
+import sys
 import subprocess as sp
 import time
 import wave
@@ -9,12 +11,13 @@ from pathlib import Path
 from statistics import median
 
 
-def device(name, kind, position="MONO"):
+def device(name, kind, position, priority):
     return f""" {{
         factory.name = support.null-audio-sink
         node.name = {name}
         object.linger = true
         node.suspend-on-idle = true
+        priority.session = {priority}
         media.class = Audio/{kind}
         audio.position = [ {position} ]
         adapter.auto-port-config = {{ mode = dsp monitor = true position = preserve }}
@@ -24,13 +27,49 @@ def device(name, kind, position="MONO"):
 if not Path("/.dockerenv").exists() or Path("/dev/snd").exists():
     raise SystemExit("Run through run.sh inside an isolated container")
 
+if len(sys.argv) > 1:
+    lib = c.CDLL("./pipewire.so")
+    pointer = c.c_void_p
+    callback = c.CFUNCTYPE(None, pointer, c.POINTER(c.c_float), c.c_bool, c.POINTER(c.c_int16))
+    lib.ipkvm_audio_open.argtypes = [pointer, pointer, c.c_bool]
+    lib.ipkvm_audio_open.restype = pointer
+    lib.ipkvm_audio_route.argtypes = [pointer, c.c_bool, c.c_bool]
+    lib.ipkvm_audio_step.argtypes = [pointer, callback, pointer]
+    lib.ipkvm_audio_close.argtypes = [pointer]
+    graph = lib.ipkvm_audio_open(None, c.c_char_p(b"defaults"), False)
+    assert graph
+    viewer = sys.argv[1] == "viewer"
+    running = True
+
+    def stop(*_):
+        global running
+        running = False
+
+    signal.signal(signal.SIGTERM, stop)
+    with open("viewer" if viewer else os.devnull, "wb", buffering=0) as ear:
+        @callback
+        def transfer(_, playback, ready, voice):
+            if not playback:
+                return
+            ear.write(array("i", (int(playback[2*i] * 4194304) for i in range(480))).tobytes())
+            c.memmove(voice, (c.c_int16 * 480)(*([-16384] * 480)), 960)
+
+        if viewer:
+            lib.ipkvm_audio_route(graph, True, True)
+        while running:
+            assert lib.ipkvm_audio_step(graph, transfer, None) >= 0
+        lib.ipkvm_audio_close(graph)
+    sys.exit()
+
 config = Path("/etc/pipewire/pipewire.conf.d/bench.conf")
 config.parent.mkdir(parents=True, exist_ok=True)
-speakers = device("speakers", "Sink", "FL FR")
-mic = device("mic", "Source/Virtual")
+# Give the stand-ins hardware priorities so the microphone wins over the
+# speaker monitor when WirePlumber chooses a default input.
+speakers = device("speakers", "Sink", "FL FR", 1000)
+mic = device("mic", "Source/Virtual", "MONO", 2000)
 config.write_text(f"""
-context.properties = {{ default.clock.rate = 48000 default.clock.min-quantum = 128 default.clock.max-quantum = 128 default.clock.quantum = 128 }}
-context.objects = [ {{ factory = adapter args = {speakers} }} ]
+context.properties = {{ default.clock.rate = 48000 default.clock.min-quantum = 128 default.clock.max-quantum = 1024 default.clock.quantum = 128 }}
+context.objects = [ {{ factory = adapter args = {speakers} }} {{ factory = adapter args = {mic} }} ]
 """)
 
 
@@ -51,6 +90,17 @@ def unplug(name):
     sp.run(["pw-cli", "destroy", str(node["id"])], check=True)
 
 
+def defaults():
+    return {entry["key"]: entry["value"]["name"]
+            for o in graph() if o.get("props", {}).get("metadata.name") == "default"
+            for entry in o.get("metadata", []) if entry["subject"] == 0
+            and entry["key"] in ("default.audio.sink", "default.audio.source")}
+
+
+def selected(speakers, mic):
+    return defaults() == {"default.audio.sink": speakers, "default.audio.source": mic}
+
+
 def wait_for(predicate):
     for _ in range(80):
         if predicate():
@@ -60,13 +110,13 @@ def wait_for(predicate):
     raise RuntimeError(nodes())
 
 
-def probe(name, *args):
+def probe(name):
     with open(name, "wb") as file:
-        return sp.Popen(["./probe", name, *args], stdout=file)
+        return sp.Popen(["./probe", name], stdout=file)
 
 
 def recorder(name):
-    return sp.Popen(["pw-record", "--target=ipkvm.input", "--channels=1", "--rate=48000",
+    return sp.Popen(["pw-record", "--channels=1", "--rate=48000",
                      "--format=s16", name + ".wav"])
 
 
@@ -128,98 +178,33 @@ def start_sound():
     pulse = sp.Popen(["pipewire-pulse"])
     policy = sp.Popen(["wireplumber"])
     wait_for(lambda: (runtime / "pulse/native").is_socket()
-             and any(o.get("props", {}).get("metadata.name") == "default"
-                     and o.get("metadata") for o in graph()))
+             and selected("speakers", "mic"))
     return server, pulse, policy
 
 
-def microphone_loaded():
-    ports = sp.check_output(["timeout", "0.5", "pw-link", "-o"], text=True)
-    return any(port.startswith("ipkvm.input:") for port in ports.splitlines())
-
-
-def stop_sound():
-    for process in (policy, pulse, server):
-        process.terminate()
-        assert process.wait() == 0
+def service(route="local"):
+    return sp.Popen([sys.executable, __file__, route])
 
 
 sp.run(["dpkg-query", "-W", "pipewire-bin", "wireplumber"], check=True)
 server, pulse, policy = start_sound()
-assert "speakers" in nodes()
-
-# Install the user's entry while the desktop and sound server are running.
-entry = Path.home() / ".config/pipewire/pipewire.conf.d/90-ipkvm.conf"
-entry.parent.mkdir(parents=True)
-entry.write_text(json.dumps({"context.modules": [{
-    "name": "libpipewire-module-ipkvm",
-    "args": {"speakers": "speakers", "microphone": "mic",
-             "defaults": {"speakers": "speakers", "microphone": "mic"}},
-    "flags": ["ifexists", "nofail"],
-}]}, indent=2, sort_keys=True))
-assert not microphone_loaded()
-stop_sound()
-server, pulse, policy = start_sound()
-wait_for(lambda: {"ipkvm.input", "ipkvm.output"} <= nodes().keys())
-assert microphone_loaded()
-print("Restarting only PipeWire, pipewire-pulse and WirePlumber loaded the devices")
-
-# The first viewer can speak even before the computer has a microphone.
-viewer = probe("viewer")
-wait_for(lambda: "ipkvm.viewer:voice" in sp.check_output(["pw-link", "-l"], text=True))
-test = recorder("headless")
-time.sleep(.3)
-assert recording(test, "headless").count(-16384) > 4800
-unplug("speakers")
-wait_for(lambda: "speakers" not in nodes())
-finish(viewer)
-assert "ipkvm.output" in nodes()
-sp.run(["pw-cli", "create-node", "adapter", speakers], check=True)
-sp.run(["pw-cli", "create-node", "adapter", mic], check=True)
+daemon = service()
 wait_for(local)
-# The output stays chosen while its speakers are away.
+assert {"ipkvm.input", "ipkvm.output"} <= nodes().keys()
+assert selected("speakers", "mic")
+wait_for(lambda: nodes()["mic"] == nodes()["speakers"] == "suspended")
+
+for kind, name in (("sink", "ipkvm.output"), ("source", "ipkvm.input")):
+    sp.run(["pw-metadata", "0", f"default.configured.audio.{kind}",
+            json.dumps({"name": name}), "Spa:String:JSON"], check=True, stdout=sp.DEVNULL)
+wait_for(lambda: selected("ipkvm.output", "ipkvm.input"))
+
+# A picked device keeps its identity while a real speaker goes away.
 unplug("speakers")
 wait_for(lambda: "speakers" not in nodes())
 assert "ipkvm.output" in nodes()
 sp.run(["pw-cli", "create-node", "adapter", speakers], check=True)
 wait_for(local)
-assert nodes()["mic"] == "suspended"
-wait_for(lambda: any(o.get("props", {}).get("metadata.name") == "default"
-                     and len(o.get("metadata", [])) >= 2 for o in graph()))
-metadata = next(o for o in graph() if o.get("props", {}).get("metadata.name") == "default")
-for key in ("default.audio.sink", "default.audio.source"):
-    entry = next(m for m in metadata["metadata"] if m["subject"] == 0 and m["key"] == key)
-    assert entry["value"]["name"] in nodes()
-test = recorder("open")
-wait_for(lambda: nodes()["mic"] == "running")
-finish(test)
-closed = time.monotonic()
-wait_for(lambda: nodes()["mic"] == "suspended")
-print(f"Local links present. Mic suspended, running, suspended again after {time.monotonic()-closed:.2f} s")
-
-# Even an idle desktop can have a viewer. A service that stops answering
-# must lose its node without help from the network thread.
-service, client = socket.socketpair(type=socket.SOCK_SEQPACKET)
-viewer = sp.Popen(["/usr/local/libexec/ipkvm-pipewire", "both"], stdin=client)
-client.close()
-service.settimeout(3)
-assert len(service.recv(4096)) == 480 * 8 + 1
-assert nodes()["mic"] == "suspended"
-assert viewer.wait(timeout=6) != 0
-service.close()
-wait_for(local)
-
-# Catch the client between launch and a complete pair of ports.
-for delay in (0, .002, .005, .01, .02):
-    viewer = probe("viewer")
-    time.sleep(delay)
-    finish(viewer)
-    wait_for(local)
-half = probe("viewer", "ear")
-wait_for(lambda: "ipkvm.viewer" in nodes())
-assert local()
-finish(half)
-wait_for(lambda: "ipkvm.viewer" not in nodes())
 
 # Neither side of the timing comparison may hold the microphone open
 # during the idle check above. The direct reference alone would do so.
@@ -236,116 +221,65 @@ for a, b in [
 ]:
     sp.run(["pw-link", a, b], check=True)
 
-play_delay, mic_delay, play_gaps, mic_gaps = [], [], [], []
-holes = [0] * 4
+time.sleep(.25)
+play_delay, mic_delay = [], []
 VOICE = -2097152
-for i in range(6):
-    time.sleep(.1)
+for hard in (False, True):
     direct, speaker, real, call = observe()
-    for channel, values in enumerate((direct, speaker, real, call)):
-        holes[channel] += values.count(0)
-    assert min(speaker) >= 0 and max(call) <= 0 and min(call) > VOICE
     play_delay.extend(displacement(direct, speaker))
     mic_delay.extend(displacement(real, call))
 
     start = position()
-    already_open = i % 2 == 1
-    if already_open:
-        open_recording = recorder("call")
-    time.sleep(.1)
-    viewer = probe("viewer")
+    if hard:
+        finish(daemon)
+    else:
+        daemon.terminate()
+        assert daemon.wait() == 0
+    daemon = service()
+    wait_for(local)
+    _, speaker, _, call = observe()
+    data = samples(start)
+    for channel in (1, 3):
+        frames = data[channel::4]
+        assert frames.count(0) < len(frames) // 20, (hard, channel, frames.count(0))
+print("Continuous local audio across a clean restart and SIGKILL")
+
+daemon.terminate()
+assert daemon.wait() == 0
+for quantum in (128, 1024):
+    sp.run(["pw-metadata", "-n", "settings", "0", "clock.force-quantum", str(quantum)], check=True)
+    test = recorder("call")
+    viewer = service("viewer")
     wait_for(lambda: "ipkvm.viewer:voice" in sp.check_output(["pw-link", "-l"], text=True))
+    time.sleep(.2)
+    direct, speaker, _, call = observe()
+    assert not any(speaker) and set(call) <= {VOICE, 0}
+    assert call.count(VOICE) > .85 * len(call)
+    # Let the viewer finish the last block of the observation.
     time.sleep(.1)
-    if not already_open:
-        open_recording = recorder("call")
-    direct, speaker, real, call = observe()
-    assert not any(speaker) and call.count(VOICE) > 4800 and set(call) <= {VOICE, 0}
-    finish(viewer)
+    if quantum == 128:
+        viewer.terminate()
+        assert viewer.wait() == 0
+    else:
+        finish(viewer)
+        daemon = service()
     wait_for(local)
     time.sleep(.25)
-    # The room comes back into the recording that is still open.
-    audio = recording(open_recording, "call")
-    voice_start = audio.index(-16384)
-    voice_end = len(audio) - audio[::-1].index(-16384)
-    assert set(audio[voice_start:voice_end]) <= {-16384, 0} and audio.count(-16384) > 4800
-    assert sum(-16384 < x < 0 for x in audio[voice_end:]) > 4800
-    assert already_open == any(audio[:voice_start])
-
+    audio = recording(test, "call")
+    last = len(audio) - audio[::-1].index(-16384)
+    assert sum(-16384 < x < 0 for x in audio[last:]) > 4800
     ear = array("i", Path("viewer").read_bytes())
-    heard = [x for x in ear if x]
-    data = samples(start)
-    assert len(set(heard).intersection(data[::4])) > 4800
-    # Compare the last and first frame numbers across each handoff.
-    speaker, real, call = data[1::4], data[2::4], data[3::4]
-    first = call.index(VOICE)
-    last = len(call) - 1 - call[::-1].index(VOICE)
-    middle = (first+last)//2
-    before = next(x for x in reversed(speaker[:middle]) if x)
-    after = next(x for x in speaker[middle:] if x)
-    play_gaps.extend([heard[0]-before-1, after-heard[-1]-1])
-    mic_gaps.extend([next(j for j, x in enumerate(reversed(call[:first])) if x),
-                     next(j for j, x in enumerate(call[last+1:]) if x)])
-    assert any(real[-4800:]) and any(call[-4800:])
-    assert set(call[first:last+1]) <= {VOICE, 0}
-
-# The installed client uses a single socket for both directions. Silence
-# must persist with the viewer's microphone off and when playback is muted.
-for route in ("both", "sound", "microphone"):
-    service, client = socket.socketpair(type=socket.SOCK_SEQPACKET)
-    viewer = sp.Popen(["/usr/local/libexec/ipkvm-pipewire", route], stdin=client)
-    client.close()
-    service.settimeout(3)
-    heard = []
-    start = position()
-    for _ in range(50):
-        block = service.recv(4096)
-        assert len(block) == 480 * 8 + 1
-        heard.extend(array("f", block[:-1])[::2])
-        service.send(bytes(960))
-    data = samples(start)
-    assert block[-1] == (route != "sound")
-    assert any(heard) == (route != "microphone")
-    assert any(data[1::4][-4800:]) == (route == "microphone")
-    assert any(data[3::4][-4800:]) == (route == "sound")
-    if route != "sound":
-        start = position()
-        for _ in range(25):
-            service.send(array("h", [-16384] * 480))
-            service.recv(4096)
-        assert samples(start)[3::4].count(VOICE) > 4800
-    service.close()
-    viewer.wait(timeout=2)
-    wait_for(local)
+    assert len(set(ear).intersection(direct)) > .85 * len(direct)
+    print(f"Viewer gets both directions at {quantum} frames. Open call gets the real mic back.")
 
 finish(sink)
 finish(source)
-wait_for(lambda: nodes()["mic"] == "suspended")
+wait_for(lambda: nodes()["mic"] == nodes()["speakers"] == "suspended")
+print("Speakers and microphone suspend when idle")
 assert policy.poll() is None and server.poll() is None
 assert median(play_delay) <= 192 and median(mic_delay) <= 192
-print("Passed 5 startup kills, 1 partial client, 6 active kills and 6 open recordings")
-print("Local silent frames (direct out, virtual out, direct mic, virtual mic)", *holes)
 print("Added frames at 48 kHz (median/p95/max)")
-print("output", len(play_delay), "samples", summary(play_delay),
-      "worst gap entering/leaving", max(play_gaps[::2]), max(play_gaps[1::2]))
-print("mic", len(mic_delay), "samples", summary(mic_delay),
-      "worst gap entering/leaving", max(mic_gaps[::2]), max(mic_gaps[1::2]))
-
-# The startup entry is harmless after an uninstall or a failed module load.
-stop_sound()
-config.with_name("mic.conf").write_text(f"context.objects = [ {{ factory = adapter args = {mic} }} ]")
-# A module built for another library must fail before publishing anything.
-lib = sp.check_output(["pkg-config", "--variable=moduledir", "libpipewire-0.3"], text=True).strip()
-flags = sp.check_output(["pkg-config", "--cflags", "--libs", "libpipewire-0.3"], text=True).split()
-sp.run(["cc", "-shared", "-fPIC", "-Wl,--wrap=pw_get_library_version", "switch.c",
-        "-x", "c", "-", *flags, "-o", f"{lib}/libpipewire-module-ipkvm.so"],
-       input=b'const char *__wrap_pw_get_library_version(void) { return "other"; }', check=True)
-for state in ("incompatible", "removed"):
-    if state == "removed":
-        sp.run(["sh", "install.sh", "remove"], check=True)
-    server = sp.Popen(["pipewire"])
-    wait_for(lambda: (Path(os.environ["XDG_RUNTIME_DIR"]) / "pipewire-0").is_socket())
-    assert {"speakers", "mic"} <= nodes().keys()
-    assert not any(name.startswith("ipkvm.") for name in nodes())
-    server.terminate()
-    assert server.wait() == 0
-    print("Ordinary devices available with the module", state)
+print("output", len(play_delay), "samples", summary(play_delay))
+print("mic", len(mic_delay), "samples", summary(mic_delay))
+daemon.terminate()
+assert daemon.wait() == 0

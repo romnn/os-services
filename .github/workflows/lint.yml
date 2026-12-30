@@ -43,7 +43,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libcap-dev libclang-dev libdrm-dev \
-            libegl-dev libgles-dev libseccomp-dev libva-dev meson nasm ninja-build
+            libegl-dev libgles-dev libpipewire-0.3-dev libseccomp-dev libva-dev meson nasm ninja-build
       # Clippy still builds the native capture code on Linux.
       - uses: actions/cache@v6
         id: ffmpeg

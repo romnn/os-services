@@ -13,7 +13,7 @@ pub struct Input {
 }
 
 const MISSING: &str =
-    "The PipeWire microphone is unavailable. Check the sound installation on that computer.";
+    "The PipeWire microphone is unavailable. Check that OS Services and PipeWire are running on that computer.";
 
 impl Input {
     pub fn new(session: Session) -> Self {

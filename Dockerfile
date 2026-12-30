@@ -23,6 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libdrm-dev \
     libegl-dev \
     libgles-dev \
+    libpipewire-0.3-dev \
     libseccomp-dev \
     libva-dev \
     meson \
@@ -73,6 +74,7 @@ RUN baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vendor/v
 # removed so cargo cannot take them for a build of the real sources.
 COPY rust-toolchain.toml Cargo.toml Cargo.lock build.rs ./
 COPY .cargo ./.cargo
+COPY src/direct/pipewire.c ./src/direct/
 COPY src/video/bit_rate.h ./src/video/
 COPY src/video/kms/native ./src/video/kms/native
 COPY vendor/nusb ./vendor/nusb

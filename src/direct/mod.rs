@@ -309,7 +309,6 @@ fn serve(
         waker: waker.clone(),
     };
     thread::scope(|scope| {
-        scope.spawn(move || doors.keep(look, shutdown));
         scope.spawn(|| {
             video::run(
                 wanted,
@@ -335,9 +334,32 @@ fn serve(
             video_limit: settings.video.direct,
             waker: waker.clone(),
         };
+        #[cfg(target_os = "linux")]
+        let look = after_the_devices(look, threads.desktop.as_ref());
+        scope.spawn(move || doors.keep(look, shutdown));
         serve_viewers(&mut poll, &arrivals, &threads, shutdown);
     });
     Ok(())
+}
+
+/// The same instance must win the audio routes and the listening port, so there is no
+/// place to listen while another one still has the devices.
+#[cfg(target_os = "linux")]
+fn after_the_devices(
+    look: impl Fn() -> io::Result<Look> + Send,
+    desktop: Option<&Desktop>,
+) -> impl Fn() -> io::Result<Look> + Send {
+    let devices = desktop.and_then(|desktop| desktop.audio.devices.clone());
+    move || {
+        let places = look()?;
+        if devices
+            .as_ref()
+            .is_some_and(pipewire::Devices::waiting_for_owner)
+        {
+            return Err(io::Error::other("waiting for the PipeWire routes"));
+        }
+        Ok(places)
+    }
 }
 
 impl Desktop {
