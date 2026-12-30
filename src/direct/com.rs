@@ -1,4 +1,4 @@
-//! What the sound of the computer and the viewer's microphone both need of Windows.
+//! COM and output notifications for Windows sound capture.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},

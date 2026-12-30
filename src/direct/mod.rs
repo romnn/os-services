@@ -11,7 +11,7 @@
 //! for the viewer (`displays`), and one looks whether the viewer is still
 //! known (`pairing::watch`). On a system where the service can, one more
 //! captures the sound (`sound`), one tracks the pointer (`pointer`), and on
-//! macOS and Windows one gives programs the viewer's microphone (`microphone`).
+//! macOS one gives programs the viewer's microphone (`microphone`).
 //! On Linux, PipeWire has one thread for both directions (`pipewire`).
 //! On Linux one asks the desktop to stay awake (`awake`). When
 //! the viewer asks, a thread measures CPU usage (`load`). Each shell of the
@@ -34,6 +34,7 @@ mod input;
 mod load;
 #[cfg(target_os = "linux")]
 pub mod logind;
+#[cfg_attr(windows, expect(dead_code, reason = "Unix-only backend"))]
 pub mod microphone;
 mod newcomer;
 pub mod pairing;

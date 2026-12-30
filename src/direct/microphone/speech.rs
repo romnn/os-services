@@ -99,12 +99,12 @@ impl Speech {
 #[cfg(test)]
 pub mod tests {
     use super::{
-        super::{windows_blocks, Microphone, BLOCK},
+        super::{Microphone, BLOCK},
         *,
     };
     use opus_rs::{Application, OpusEncoder};
     use serde_json::Value;
-    use std::{f32::consts::TAU, sync::Arc, time::Duration};
+    use std::{f32::consts::TAU, sync::Arc};
 
     /// How loud the voice of these tests is at its peaks.
     const PEAK: f32 = 8_000.0;
@@ -143,62 +143,6 @@ pub mod tests {
             .map(|&sample| f32::from(sample).powi(2))
             .sum();
         (2.0 * sum / samples.len() as f32).sqrt()
-    }
-
-    /// The viewer sends a packet every 480 samples. The output takes 480
-    /// samples on its own clock, and one wakeup can be much too late.
-    #[test]
-    fn a_slow_fast_or_stalled_output_stays_close_to_the_viewer() {
-        let tone = voice(BLOCK);
-        for (period, stall) in [(485, 0), (475, 0), (480, 12_000)] {
-            let (mut microphone, session) = Microphone::new();
-            microphone.turn(true, true, Value::Null);
-            let received = session.requests.recv().unwrap().voice.unwrap();
-            let start = Instant::now();
-            let mut speech = Speech::new(start);
-            let mut sent = 0;
-            let mut padding = 0_usize;
-            let mut now = 0;
-            let mut oldest = 0;
-            let mut heard = 0;
-            for tick in 0..800 {
-                now += period;
-                if tick == 400 || tick == 600 {
-                    now += stall;
-                    // First the device stops, then only the writer stalls.
-                    if tick == 600 && stall > 0 {
-                        padding = 0;
-                    }
-                }
-                while sent + BLOCK <= now {
-                    microphone.play(packet(&tone, BLOCK, sent / BLOCK));
-                    sent += BLOCK;
-                }
-                padding = padding.saturating_sub(BLOCK);
-                let blocks = windows_blocks(padding);
-                let at = start + Duration::from_secs_f64(now as f64 / f64::from(RATE));
-                speech.prepare(at, blocks, received.take().unwrap());
-                for _ in 0..blocks {
-                    let samples = speech.next_block();
-                    if loudness(samples) > PEAK / 2.0 {
-                        heard += 1;
-                    }
-                    // Count from packet arrival to playback, including the
-                    // samples ahead of this block in the shared engine.
-                    if tick >= 100 {
-                        let first = speech.block.timestamp.wrapping_sub(FIRST) as usize;
-                        let age = (now + padding).abs_diff(first + BLOCK);
-                        oldest = oldest.max(age);
-                    }
-                    padding += BLOCK;
-                }
-                assert_eq!(padding, 2 * BLOCK);
-            }
-            assert!(
-                oldest <= 4 * BLOCK && heard >= 760,
-                "period {period}, stall {stall}, oldest {oldest} samples, {heard} blocks heard"
-            );
-        }
     }
 
     /// How much later than its best the network hands over a packet, in

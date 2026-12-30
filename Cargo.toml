@@ -88,14 +88,10 @@ keycode = "1.0"
 # The sound for a viewer: a port of libopus. It is Rust alone, so the program
 # links no library for it.
 opus-rs = "0.1"
-# The viewer's voice at an even pace: a port of WebRTC's NetEq, with a decoder
-# for Opus that is Rust alone as well.
-neteq = { version = "1.0", default-features = false, features = ["ropus"] }
 
 [target.'cfg(windows)'.dependencies]
 # Windows itself encrypts the direct connection.
 str0m = { git = "https://github.com/romnn/str0m", rev = "2f5da40f871716aac6a7d776fe811e819cfaff45", default-features = false, features = ["wincrypto"] }
-# The sound that the computer plays, and the viewer's voice for programs.
 wasapi = "0.28"
 winapi = { version = "0.3", features = ["accctrl", "aclapi", "consoleapi", "d3d11", "d3dcommon", "dxgi", "dxgi1_2", "dxgiformat", "dxgitype", "handleapi", "jobapi2", "libloaderapi", "memoryapi", "processenv", "processthreadsapi", "sddl", "securitybaseapi", "softpub", "synchapi", "timeapi", "unknwnbase", "winbase", "wincon", "wincrypt", "winerror", "wingdi", "wintrust", "winuser"] }
 
@@ -108,13 +104,11 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
-    "Win32_Media_Audio",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_Power",
@@ -126,12 +120,14 @@ features = [
     "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
-    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# The viewer's voice at an even pace: a port of WebRTC's NetEq, with a decoder
+# for Opus that is Rust alone as well.
+neteq = { version = "1.0", default-features = false, features = ["ropus"] }
 # OpenSSL encrypts the direct connection. It is built from source and linked into
 # the program, which on Linux has it already for the update check.
 str0m = { git = "https://github.com/romnn/str0m", rev = "2f5da40f871716aac6a7d776fe811e819cfaff45", default-features = false, features = ["openssl", "vendored"] }

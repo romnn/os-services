@@ -1,15 +1,6 @@
 //! The viewer's voice, as a microphone for the programs of this computer. They
 //! hear it only while the viewer has its microphone on, and a thread of its own
 //! serves it: the sound system can be slow or gone, and the network does not wait.
-//!
-//! Each system has a [`platform::Output`], which programs record from:
-//!
-//! - PipeWire already owns one and clocks the voice itself (`pipewire`).
-//! - macOS and Windows take one only from a driver that an administrator
-//!   installed, so it plays into that (`macos`, `windows`).
-//!
-//! The output says when it takes more of the voice. If its clock falls behind,
-//! [`Speech`] skips what would keep the viewer late.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -17,50 +8,41 @@ mod linux;
 mod macos;
 #[cfg(target_os = "linux")]
 pub(super) mod pipewire;
+#[cfg(unix)]
 mod speech;
-#[cfg(windows)]
-mod windows;
 
 #[cfg(target_os = "macos")]
 use macos as platform;
-#[cfg(windows)]
-use windows as platform;
 
 #[cfg(target_os = "macos")]
 pub use macos::driver;
 use mio::Waker;
 use serde_json::Value;
-use speech::Speech;
 use std::{
     collections::VecDeque,
-    mem,
     sync::{mpsc, Arc, Mutex, Weak},
     thread::Scope,
     time::Duration,
 };
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use {
     platform::Output,
     std::{error::Error, thread, time::Instant},
 };
+#[cfg(unix)]
+use {speech::Speech, std::mem};
 
 /// The samples of a second, on the one channel that a voice has.
+#[cfg(unix)]
 const RATE: u32 = 48_000;
 /// The samples of a block, which is 10 ms.
+#[cfg(unix)]
 pub(super) const BLOCK: usize = RATE as usize / 100;
+#[cfg(unix)]
 const TICK: Duration = Duration::from_millis(10);
-/// Windows takes a block each period. Keep one more for a late wakeup,
-/// even if the shared engine allocated room for much more.
-#[cfg(any(windows, test))]
-const WINDOWS_BUFFER: usize = 2 * BLOCK;
-
-#[cfg(any(windows, test))]
-fn windows_blocks(padding: usize) -> usize {
-    WINDOWS_BUFFER.saturating_sub(padding) / BLOCK
-}
 
 /// How long to wait before the output is opened again.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 const REOPEN_DELAY: Duration = Duration::from_millis(250);
 /// How long the output can be gone, as while the sound system starts anew, before the
 /// viewer hears why programs do not hear it any more.
@@ -235,12 +217,13 @@ impl Voice {
         self.waiting.strong_count() > 0
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn still_wanted(&self) -> Result<(), &'static str> {
         self.is_on().then_some(()).ok_or("the viewer turned it off")
     }
 
     /// The packets that came since the last time. None once it has ended.
+    #[cfg(unix)]
     fn take(&self) -> Option<VecDeque<Packet>> {
         let waiting = self.waiting.upgrade()?;
         let packets = mem::take(&mut *waiting.lock().unwrap());
@@ -248,17 +231,19 @@ impl Voice {
     }
 }
 
-/// Starts the thread that serves the microphone.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub fn start<'scope>(_: &'scope Scope<'scope, '_>, _: &'scope Waker) -> Microphones {
     Microphones {
         sessions: None,
+        #[cfg(target_os = "linux")]
         missing: linux::missing,
+        #[cfg(windows)]
+        missing: || Some("Microphone input from the viewer is not supported on Windows"),
     }
 }
 
 /// Starts the thread that serves the microphone.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub fn start<'scope>(scope: &'scope Scope<'scope, '_>, waker: &'scope Waker) -> Microphones {
     let (sessions, wanted) = mpsc::channel();
     scope.spawn(|| run(wanted, waker));
@@ -270,7 +255,7 @@ pub fn start<'scope>(scope: &'scope Scope<'scope, '_>, waker: &'scope Waker) -> 
 
 /// Serves the viewers one after the other. `waker` tells the network of what there is
 /// for the viewer.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
     for Session { requests, news } in sessions {
         let tell = |what| {
@@ -294,7 +279,7 @@ fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
 
 /// Gives programs the voice until the viewer turns its microphone off. Says with
 /// `answer` whether they have it, and returns why they lost it, if they did.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn give(voice: &Voice, answer: impl FnOnce(Result<(), String>)) -> Result<(), String> {
     if !voice.is_on() {
         answer(Ok(()));
@@ -314,7 +299,6 @@ fn give(voice: &Voice, answer: impl FnOnce(Result<(), String>)) -> Result<(), St
     let mut result = play(output, voice, &mut deadline);
     while let Err(error) = result {
         // A change of user ends this voice even if the driver comes back.
-        #[cfg(target_os = "macos")]
         voice.check_screen()?;
         let until = deadline.get_or_insert_with(|| {
             eprintln!("direct: the microphone is gone: {error}");
@@ -334,7 +318,7 @@ fn give(voice: &Voice, answer: impl FnOnce(Result<(), String>)) -> Result<(), St
 }
 
 /// Plays the voice until the viewer turns its microphone off or the output is gone.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn play(
     mut output: Output,
     voice: &Voice,
@@ -368,7 +352,6 @@ fn play(
             if !voice.is_on() {
                 return Ok(());
             }
-            #[cfg(target_os = "macos")]
             voice.check_screen()?;
             output.write(block)?;
         }
@@ -470,7 +453,7 @@ mod tests {
 
     /// A call that turns the microphone off ends a voice that the thread has not
     /// come to yet.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn turning_it_off_ends_the_voice_before() {
         let (mut microphone, session) = Microphone::new();
