@@ -26,6 +26,9 @@ fn main() {
         return;
     }
     require_nasm();
+    if target_os == "linux" {
+        build_pipewire();
+    }
     if target_os == "macos" {
         let sources = [
             "src/macos/event_loop.m",
@@ -71,6 +74,20 @@ fn main() {
         println!("cargo:rerun-if-changed=packaging/windows/app.manifest");
     }
     build_ffmpeg_users(&target_os);
+}
+
+fn build_pipewire() {
+    let source = "src/direct/pipewire.c";
+    let headers = pkg_config::Config::new()
+        .cargo_metadata(false)
+        .probe("libpipewire-0.3")
+        .expect("PipeWire development headers");
+    cc::Build::new()
+        .includes(headers.include_paths)
+        .file(source)
+        .compile("pipewire_client");
+    println!("cargo:rustc-link-lib=dl");
+    println!("cargo:rerun-if-changed={source}");
 }
 
 /// On x86-64, nasm builds the assembly of OpenH264. The crate builds it without

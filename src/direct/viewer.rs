@@ -141,7 +141,7 @@ pub struct Audio {
     sounds: Result<Sounds, NoSound>,
     microphones: Option<Microphones>,
     #[cfg(target_os = "linux")]
-    devices: Option<super::pipewire::Devices>,
+    pub(super) devices: Option<super::pipewire::Devices>,
 }
 
 pub enum NoSound {
@@ -252,8 +252,6 @@ pub struct Viewer<'a> {
     sound_track: Option<Mid>,
     /// Lives with the connection until [`SILENCE`] drops it; starts again when heard.
     audio: Option<AudioSession>,
-    #[cfg(target_os = "linux")]
-    pipewire: Option<&'a super::pipewire::Devices>,
     /// What brings the viewer's voice.
     voice_track: Option<VoiceTrack>,
     bandwidth: Bitrate,
@@ -287,6 +285,8 @@ pub struct Viewer<'a> {
 
 struct AudioSession {
     sound: Option<(Pt, Sound)>,
+    #[cfg(target_os = "linux")]
+    pulse: Option<Sound>,
     microphone: Option<Microphone>,
     #[cfg(target_os = "linux")]
     #[expect(dead_code, reason = "releases the PipeWire devices on drop")]
@@ -512,8 +512,6 @@ impl<'a> Viewer<'a> {
             track: None,
             sound_track: None,
             audio: None,
-            #[cfg(target_os = "linux")]
-            pipewire: None,
             voice_track: None,
             bandwidth: FIRST_ESTIMATE,
             video_limits,
@@ -835,10 +833,6 @@ impl<'a> Viewer<'a> {
         let (files, session) = Files::new();
         desktop.files.send(session)?;
         let audio = &desktop.audio;
-        #[cfg(target_os = "linux")]
-        {
-            self.pipewire = audio.devices.as_ref().filter(|_| super::pipewire::loaded());
-        }
         self.audio = Some(self.start_audio(audio));
         Ok(Shared {
             workers: desktop,
@@ -881,12 +875,13 @@ impl<'a> Viewer<'a> {
     fn start_audio(&mut self, audio: &Audio) -> AudioSession {
         let payload = self.payload(self.sound_track, Codec::Opus);
         #[cfg(target_os = "linux")]
-        if let Some(devices) = self.pipewire {
+        if let Some(devices) = &audio.devices {
             let hear = audio.sounds.is_ok() && payload.is_some();
             let speak = audio.microphones.is_some() && self.voice_track.is_some();
             let (claim, sound, microphone) = devices.open(hear, speak);
             return AudioSession {
                 sound: payload.zip(sound),
+                pulse: None,
                 microphone,
                 claim,
             };
@@ -903,6 +898,8 @@ impl<'a> Viewer<'a> {
             });
         AudioSession {
             sound,
+            #[cfg(target_os = "linux")]
+            pulse: None,
             microphone: self
                 .voice_track
                 .as_ref()
@@ -1038,7 +1035,11 @@ impl<'a> Viewer<'a> {
             return Ok(json!({"enabled": false}));
         };
         #[cfg(target_os = "linux")]
-        if self.pipewire.is_some() {
+        if audio
+            .devices
+            .as_ref()
+            .is_some_and(super::pipewire::Devices::has_microphone)
+        {
             return Ok(json!({"enabled": true}));
         }
         match (microphones.missing)() {
@@ -1199,7 +1200,11 @@ impl<'a> Viewer<'a> {
             let audio = &desktop.audio;
             audio.sounds.as_ref().is_ok_and(|worker| {
                 #[cfg(target_os = "linux")]
-                if self.pipewire.is_some() {
+                if audio
+                    .devices
+                    .as_ref()
+                    .is_some_and(super::pipewire::Devices::has_output)
+                {
                     return true;
                 }
                 (worker.is_available)()
@@ -1487,7 +1492,37 @@ impl<'a> Viewer<'a> {
     }
 
     fn send_sound(&mut self) -> Result<(), Box<dyn Error>> {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self
+            .audio
+            .as_mut()
+            .filter(|session| session.sound.is_some())
+        {
+            let audio = self.threads.desktop.as_ref().map(|desktop| &desktop.audio);
+            let fallback = audio.filter(|audio| {
+                audio
+                    .devices
+                    .as_ref()
+                    .is_some_and(|devices| !devices.has_output())
+            });
+            if let Some(sounds) = fallback.and_then(|audio| audio.sounds.as_ref().ok()) {
+                if session.pulse.is_none() {
+                    let (sound, capture) = Sound::new();
+                    if sounds.sessions.send(capture).is_ok() {
+                        session.pulse = Some(sound);
+                    }
+                }
+            } else {
+                session.pulse = None;
+            }
+        }
         while let Some((payload, sound)) = self.audio.as_ref().and_then(|a| a.sound.as_ref()) {
+            #[cfg(target_os = "linux")]
+            let sound = self
+                .audio
+                .as_ref()
+                .and_then(|a| a.pulse.as_ref())
+                .unwrap_or(sound);
             let Some(packet) = sound.next() else { break };
             let time = MediaTime::new(packet.position, Frequency::FORTY_EIGHT_KHZ);
             let writer = self.sound_track.and_then(|track| self.rtc.writer(track));

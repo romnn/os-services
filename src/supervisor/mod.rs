@@ -33,8 +33,6 @@ pub mod linux;
 mod publisher;
 #[cfg(target_os = "linux")]
 mod sign_in;
-#[cfg(target_os = "linux")]
-pub(crate) mod sound;
 mod unit_files;
 pub mod update;
 #[cfg(windows)]
@@ -67,7 +65,6 @@ const USAGE: &str = "usage: ipkvm-os-services [--run | \
                      --serve [<address:port>] | \
                      --install-service [--serve] | \
                      --uninstall-service [--serve] | \
-                     --install-sound | --uninstall-sound | \
                      --pair | --print-key | --list-viewers | --forget-viewer <name> | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 #[cfg(windows)]
@@ -119,9 +116,6 @@ pub enum Action {
     #[cfg(target_os = "linux")]
     InstallBeforeSignIn,
     UninstallDirectService,
-    /// Build or remove the PipeWire module for this computer.
-    #[cfg(target_os = "linux")]
-    SoundModule(sound::ModuleAction),
     /// Install the driver through which programs hear a viewer. Needs root.
     #[cfg(target_os = "macos")]
     InstallMicrophone,
@@ -228,8 +222,6 @@ impl Action {
     #[cfg(target_os = "linux")]
     fn linux(args: &[&str]) -> Result<Self, String> {
         match *args {
-            ["--install-sound"] => Ok(Self::SoundModule(sound::ModuleAction::Install)),
-            ["--uninstall-sound"] => Ok(Self::SoundModule(sound::ModuleAction::Remove)),
             [unit_files::START_FLAG, unit] => Ok(Self::StartService(unit.into())),
             [linux::USB_ACCESS_FLAG] => Ok(Self::InstallUsbAccess),
             [linux::CAPTURE_ACCESS_FLAG] => Ok(Self::InstallCaptureAccess),
@@ -268,8 +260,6 @@ impl Action {
             Self::InstallMicrophone => driver::install(),
             #[cfg(target_os = "macos")]
             Self::UninstallMicrophone => driver::uninstall(),
-            #[cfg(target_os = "linux")]
-            Self::SoundModule(action) => sound::module(action),
             Self::Pair => about_viewers("pair", commands::pair),
             Self::PrintKey => about_viewers("print the key", commands::print_key),
             Self::ListViewers => about_viewers("list the viewers", commands::list_viewers),
@@ -381,10 +371,6 @@ fn install_direct_service(
 ) -> Result<(), Box<dyn Error>> {
     refuse_root("install the service")?;
     let DirectService { program, runs } = install()?;
-    #[cfg(target_os = "linux")]
-    if let Err(error) = sound::enable() {
-        eprintln!("could not set up the PipeWire devices: {error}");
-    }
     let pair = command(std::env::args_os().next(), &program, "--pair");
     match commands::after_setup(runs, &pair)? {
         AfterSetup::Code(text) => show(&text),
@@ -406,9 +392,10 @@ fn command(typed: Option<OsString>, program: &Path, flag: &str) -> String {
 
 fn uninstall_direct_service() -> Result<(), Box<dyn Error>> {
     refuse_root("remove the service")?;
+    platform::uninstall_direct()?;
     #[cfg(target_os = "linux")]
-    sound::disable()?;
-    platform::uninstall_direct()
+    crate::direct::pipewire::remove();
+    Ok(())
 }
 
 /// Runs a command about the viewers of the direct service, and shows its answer.
@@ -1511,14 +1498,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_access_flags_select_their_installers() {
-        assert_eq!(
-            action(&["--install-sound"]),
-            Ok(Action::SoundModule(sound::ModuleAction::Install))
-        );
-        assert_eq!(
-            action(&["--uninstall-sound"]),
-            Ok(Action::SoundModule(sound::ModuleAction::Remove))
-        );
         assert_eq!(
             action(&[linux::USB_ACCESS_FLAG]),
             Ok(Action::InstallUsbAccess)
