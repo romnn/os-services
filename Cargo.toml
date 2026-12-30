@@ -72,7 +72,7 @@ socket2 = { version = "0.6.7", features = ["all"] }
 if-addrs = "0.16"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # How the service and a viewer know each other, with both roles.
-jetkvm-desktop-pairing = { git = "https://github.com/romnn/jetkvm-desktop-rs", rev = "0cf7b294a25d2d5d6ea731358066afae2fd93463" }
+jetkvm-desktop-pairing = { git = "https://github.com/romnn/jetkvm-desktop-rs", rev = "15de3b9a89954088b49e87d6b75b0103753c7423" }
 # The clipboard with the marks of a secret, which the viewer reads the same way.
 jetkvm-desktop-clipboard = { git = "https://github.com/romnn/jetkvm-desktop-rs", rev = "2184a86061eab971ed9da5e1522e4123dae01678" }
 # The image of the pointer, for a viewer that draws it.
