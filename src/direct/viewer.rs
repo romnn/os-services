@@ -1147,6 +1147,9 @@ impl<'a> Viewer<'a> {
         if drawn != self.pointer.is_some() {
             let height = self.picture.as_ref().map_or(0, |picture| picture.size.1);
             self.pointer = drawn.then(|| Pointer::open(pointers, height)).flatten();
+            if let (None, Phase::Showing { input, .. }) = (&self.pointer, &mut self.phase) {
+                input.set_caught(false);
+            }
         }
         Ok(Value::Null)
     }
@@ -1391,6 +1394,9 @@ impl<'a> Viewer<'a> {
         };
         let room = self.outgoing.is_empty() && queued(&mut self.rtc, calls) == 0;
         if let Some(look) = pointer.next(room) {
+            if let Phase::Showing { input, .. } = &mut self.phase {
+                input.set_caught(look["caught"] == true);
+            }
             self.notify("guestPointer", &look);
         }
     }

@@ -217,6 +217,13 @@ impl Device for XServer {
         Ok(true)
     }
 
+    fn move_by(&mut self, dx: i16, dy: i16) -> Result<bool, Box<dyn Error>> {
+        if (dx, dy) != (0, 0) {
+            self.fake(MOTION_NOTIFY_EVENT, 1, dx, dy)?;
+        }
+        Ok(true)
+    }
+
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
         let event = [BUTTON_RELEASE_EVENT, BUTTON_PRESS_EVENT][usize::from(down)];
         self.fake(event, BUTTONS[bit], 0, 0)
@@ -378,6 +385,8 @@ mod tests {
         }
         observer.expect("+b1 +b2 -b1 -b2");
         assert_eq!(observer.pointer(), (100, 349));
+        server.move_by(15, -10).unwrap();
+        assert_eq!(observer.pointer(), (115, 339));
         assert!(!server.fine_wheel());
         server.turn_wheel(2, -1).unwrap();
         observer.expect("+b4 -b4 +b4 -b4 +b6 -b6");

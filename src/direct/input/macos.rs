@@ -237,6 +237,20 @@ impl Quartz {
         Ok(())
     }
 
+    fn post_motion(&self, moved: CGPoint) -> Result<bool, Box<dyn Error>> {
+        if (moved.x, moved.y) == (0.0, 0.0) {
+            return Ok(true);
+        }
+        let (kind, button) = match self.buttons.trailing_zeros() {
+            0 => (CGEventType::LeftMouseDragged, 0),
+            1 => (CGEventType::RightMouseDragged, 1),
+            held @ 2..=7 => (CGEventType::OtherMouseDragged, held as usize),
+            _ => (CGEventType::MouseMoved, 0),
+        };
+        self.post_mouse(kind, button, moved)?;
+        Ok(true)
+    }
+
     /// Posts that the content moves up and to the left, which is how macOS counts.
     fn post_scroll(
         &self,
@@ -320,20 +334,13 @@ impl Device for Quartz {
 
     fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
         let from = std::mem::replace(&mut self.at, CGPoint::new(x.into(), y.into()));
-        let moved = CGPoint::new(self.at.x - from.x, self.at.y - from.y);
         // A report that only presses a button is no move. An application
         // would take it for the start of a drag.
-        if (moved.x, moved.y) == (0.0, 0.0) {
-            return Ok(true);
-        }
-        let (kind, button) = match self.buttons.trailing_zeros() {
-            0 => (CGEventType::LeftMouseDragged, 0),
-            1 => (CGEventType::RightMouseDragged, 1),
-            held @ 2..=7 => (CGEventType::OtherMouseDragged, held as usize),
-            _ => (CGEventType::MouseMoved, 0),
-        };
-        self.post_mouse(kind, button, moved)?;
-        Ok(true)
+        self.post_motion(CGPoint::new(self.at.x - from.x, self.at.y - from.y))
+    }
+
+    fn move_by(&mut self, dx: i16, dy: i16) -> Result<bool, Box<dyn Error>> {
+        self.post_motion(CGPoint::new(dx.into(), dy.into()))
     }
 
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
@@ -676,11 +683,13 @@ mod tests {
         quartz.key(COMMAND, true).unwrap();
         quartz.button(3, true).unwrap();
         quartz.point(-301, 58).unwrap();
+        quartz.move_by(7, -3).unwrap();
         assert_eq!(
             read(&lines)[1..],
             [
                 "OtherMouseDown 3 at -311,58 by 0,0 clicks 1 [100008]",
                 "OtherMouseDragged 3 at -301,58 by 10,0 clicks 1 [100008]",
+                "OtherMouseDragged 3 at -301,58 by 7,-3 clicks 1 [100008]",
             ]
         );
     }
