@@ -4,7 +4,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 ## Unreleased
 
-- **Under Wayland, the mouse works beside a program that remaps keys,** such as xremap. It took over the one device that had the keyboard and the mouse of a viewer, and passed on only the keys. It still remaps the keys that a viewer sends. ([#251](https://github.com/romnn/os-services/pull/251))
+- **Under Wayland, the mouse works beside a program that remaps keys,** such as xremap. It took over the one device that had the keyboard and the mouse of a viewer, and lost where the mouse is. It still remaps the keys that a viewer sends. ([#251](https://github.com/romnn/os-services/pull/251))
 
 ## 1.1.0
 

@@ -26,13 +26,12 @@ use std::{
 /// of a worn-out button, and drops the click.
 const BOUNCE: Duration = Duration::from_millis(26);
 
-/// A desktop reads each device by itself. After a key, a click waits until this
-/// long after it, and so does a key after a click. Otherwise the click could
-/// overtake the Ctrl before it when the network delivers both at once.
+/// A desktop reads each device by itself, so a click could overtake the Ctrl
+/// before it when the network delivers both at once. This long after a key, a
+/// click or the wheel goes in, and a key after those. In GNOME and sway, most of
+/// such clicks came without their Ctrl at 0 ms, a few on a busy computer at 2 ms,
+/// and none at 10 ms.
 const TURN: Duration = Duration::from_millis(10);
-
-/// Both devices have it.
-const NAME: &str = "IP-KVM OS Services";
 
 /// The end of the pointer's range, in both directions.
 const POINTER_RANGE: i32 = 32_767;
@@ -114,7 +113,9 @@ impl Uinput {
     fn create(stage: Stage) -> io::Result<Self> {
         let device = || -> io::Result<_> {
             let id = InputId::new(BusType::BUS_VIRTUAL, 0, 0, 0);
-            Ok(VirtualDevice::builder()?.name(NAME).input_id(id))
+            Ok(VirtualDevice::builder()?
+                .name("IP-KVM OS Services")
+                .input_id(id))
         };
         let keys: AttributeSet<KeyCode> = (0..=u8::MAX)
             .filter_map(key)
@@ -145,39 +146,14 @@ impl Uinput {
         })
     }
 
-    /// Moves the mouse, unless it would be on the desktop of another user. False
-    /// then.
-    fn go(&mut self, events: &[InputEvent]) -> io::Result<bool> {
+    /// Moves the mouse or turns its wheel, unless that would be on the desktop of
+    /// another user. False then.
+    fn emit_mouse(&mut self, events: &[InputEvent]) -> io::Result<bool> {
         if !logind::has_screen(&self.stage) {
             return Ok(false);
         }
         self.mouse.emit(events)?;
         Ok(true)
-    }
-
-    /// Presses or releases a key. A release always goes to the kernel, which
-    /// would else hold the key down after the switch back.
-    fn press_key(&mut self, key: KeyCode, down: bool) -> io::Result<()> {
-        if down && !logind::has_screen(&self.stage) {
-            return Ok(());
-        }
-        wait_since(self.clicked, TURN);
-        self.keyboard
-            .emit(&[KeyEvent::new(key, down.into()).into()])?;
-        self.typed = Some(Instant::now());
-        Ok(())
-    }
-
-    /// Does the same for a button.
-    fn press_button(&mut self, button: KeyCode, down: bool) -> io::Result<()> {
-        if down && !logind::has_screen(&self.stage) {
-            return Ok(());
-        }
-        wait_since(self.typed, TURN);
-        self.mouse
-            .emit(&[KeyEvent::new(button, down.into()).into()])?;
-        self.clicked = Some(Instant::now());
-        Ok(())
     }
 }
 
@@ -215,24 +191,31 @@ impl Device for Uinput {
         Ok(self.place.as_mut().and_then(Place::bounds))
     }
 
+    /// A release always goes to the kernel, which would else hold the key down
+    /// after the switch back.
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
         if let Some(key) = key(usage) {
-            self.press_key(key, down)?;
+            wait_since(self.clicked, TURN);
+            if !down || logind::has_screen(&self.stage) {
+                self.keyboard
+                    .emit(&[KeyEvent::new(key, down.into()).into()])?;
+                self.typed = Some(Instant::now());
+            }
         }
         Ok(())
     }
 
     fn tap_media_key(&mut self, key: MediaKey) -> Result<(), Box<dyn Error>> {
-        if let Some(key) = media_key(key) {
-            self.press_key(key, true)?;
-            self.press_key(key, false)?;
+        if let Some(key) = media_key(key).filter(|_| logind::has_screen(&self.stage)) {
+            self.keyboard
+                .emit(&[KeyEvent::new(key, 1).into(), KeyEvent::new(key, 0).into()])?;
         }
         Ok(())
     }
 
     fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
         let moved = |axis, to| -> InputEvent { AbsoluteAxisEvent::new(axis, to).into() };
-        Ok(self.go(&[
+        Ok(self.emit_mouse(&[
             // The kernel drops a position that is the mouse's last one. But
             // the pointer can be elsewhere: another mouse moved it, or the
             // desktop did not know this one yet.
@@ -247,21 +230,27 @@ impl Device for Uinput {
             return Ok(logind::has_screen(&self.stage));
         }
         let ev = |c, v: i16| RelativeAxisEvent::new(c, v.into()).into();
-        Ok(self.go(&[
+        Ok(self.emit_mouse(&[
             ev(RelativeAxisCode::REL_X, dx),
             ev(RelativeAxisCode::REL_Y, dy),
         ])?)
     }
 
+    /// A release always goes to the kernel, as that of a key does.
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
+        wait_since(self.typed, TURN);
         if down {
             // The two clicks of a double click arrive together after the network
             // held them back.
             wait_since(self.released[bit], BOUNCE);
-            self.press_button(BUTTONS[bit], true)?;
-        } else {
-            self.press_button(BUTTONS[bit], false)?;
-            self.released[bit] = Some(Instant::now());
+        }
+        if !down || logind::has_screen(&self.stage) {
+            self.mouse
+                .emit(&[KeyEvent::new(BUTTONS[bit], down.into()).into()])?;
+            self.clicked = Some(Instant::now());
+        }
+        if !down {
+            self.released[bit] = self.clicked;
         }
         Ok(())
     }
@@ -275,10 +264,10 @@ impl Device for Uinput {
                 let (part, notch) = wheel_step(&mut self.left[at], distance);
                 distance -= part;
                 // The kernel drops the one that is 0.
-                self.go(&[turned(fine, part), turned(whole, notch)])?;
+                self.emit_mouse(&[turned(fine, part), turned(whole, notch)])?;
+                self.clicked = Some(Instant::now());
             }
         }
-        self.clicked = Some(Instant::now());
         Ok(())
     }
 }
