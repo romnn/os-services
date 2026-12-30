@@ -485,6 +485,19 @@ impl Device for Injector<'_> {
         })))
     }
 
+    fn move_by(&mut self, dx: i16, dy: i16) -> Result<bool, Box<dyn Error>> {
+        if (dx, dy) == (0, 0) {
+            self.check_input();
+            return Ok(self.takes_input());
+        }
+        Ok(self.windows.enter(mouse(MOUSEINPUT {
+            dx: dx.into(),
+            dy: dy.into(),
+            dwFlags: MOUSEEVENTF_MOVE,
+            ..MOUSEINPUT::default()
+        })))
+    }
+
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
         if down {
             self.press(Held::Button(bit));

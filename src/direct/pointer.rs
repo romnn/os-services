@@ -68,6 +68,9 @@ pub struct Session {
 pub enum Look {
     /// The program in front hides it, as while the user types.
     Hidden,
+    /// A program hides and holds it, as a 3D program or game does.
+    #[cfg(any(not(target_os = "macos"), test))]
+    Caught,
     /// It is there, and the system does not tell its shape.
     Unknown,
     Shape(Shape),
@@ -164,6 +167,8 @@ impl Look {
     fn message(&self) -> Value {
         match self {
             Self::Hidden => json!({"hidden": true}),
+            #[cfg(any(not(target_os = "macos"), test))]
+            Self::Caught => json!({"hidden": true, "caught": true}),
             Self::Unknown => json!({}),
             Self::Shape(shape) => {
                 let (x, y) = shape.hot_spot;
@@ -283,5 +288,9 @@ mod tests {
         assert_eq!(pointer.next(false), None);
         assert_eq!(pointer.next(true), Some(shape(2).message()));
         assert_eq!(pointer.next(true), None);
+        assert_eq!(
+            Look::Caught.message(),
+            json!({"hidden": true, "caught": true})
+        );
     }
 }

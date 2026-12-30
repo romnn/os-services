@@ -395,6 +395,12 @@ When `videoInputState` or `getVideoState` reports `guestInput.keyboard: true` an
 
 The viewer should check the reported system before capturing a key so unsupported keys stay with the local desktop.
 
+#### Relative mouse on a direct connection
+
+While `guestPointerSet` is active, `guestPointer` adds `"caught": true` beside `"hidden": true` when a program hides and holds the pointer (Linux under X11 and Windows; macOS and Wayland never set it). Older viewers ignore the field.
+
+When `videoInputState` or `getVideoState` reports `guestInput.mouse: true`, the viewer can send `[0x82, dx_hi, dx_lo, dy_hi, dy_lo, buttons]` on `hidrpc` to move the pointer relatively by two big-endian signed 16-bit counts and update the held buttons wherever the pointer is. While a program has caught the pointer, absolute pointer reports (`0x03`) move and press nothing, and only release held buttons.
+
 #### Display choice on a direct connection
 
 A viewer sends `guestDisplaySet` with `{"id":null,"choice":0}` to list the displays or `{"id":"…","choice":1}` to select one. The ID is opaque. Each new choice in the connection has a higher number, up to 2³⁰ − 1. Retrying a call with the same number has no further effect. A service that supports the call returns `true` on acceptance. Otherwise it returns `METHOD_NOT_FOUND`.

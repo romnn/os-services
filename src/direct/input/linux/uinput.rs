@@ -108,14 +108,16 @@ impl Uinput {
             let range = AbsInfo::new(0, 0, POINTER_RANGE, 0, 0, 0);
             UinputAbsSetup::new(axis, range)
         };
-        let wheels: AttributeSet<RelativeAxisCode> = WHEELS.into_iter().flatten().collect();
+        let mut relative: AttributeSet<RelativeAxisCode> = WHEELS.into_iter().flatten().collect();
+        relative.insert(RelativeAxisCode::REL_X);
+        relative.insert(RelativeAxisCode::REL_Y);
         let device = VirtualDevice::builder()?
             .name("IP-KVM OS Services")
             .input_id(InputId::new(BusType::BUS_VIRTUAL, 0, 0, 0))
             .with_keys(&keys)?
             .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_X))?
             .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_Y))?
-            .with_relative_axes(&wheels)?
+            .with_relative_axes(&relative)?
             .build()?;
         Ok(Self {
             device,
@@ -198,6 +200,17 @@ impl Device for Uinput {
             moved(AbsoluteAxisCode::ABS_X, x ^ 1),
             moved(AbsoluteAxisCode::ABS_X, x),
             moved(AbsoluteAxisCode::ABS_Y, y),
+        ])?)
+    }
+
+    fn move_by(&mut self, dx: i16, dy: i16) -> Result<bool, Box<dyn Error>> {
+        if (dx, dy) == (0, 0) {
+            return Ok(logind::has_screen(&self.stage));
+        }
+        let ev = |c, v: i16| RelativeAxisEvent::new(c, v.into()).into();
+        Ok(self.emit(&[
+            ev(RelativeAxisCode::REL_X, dx),
+            ev(RelativeAxisCode::REL_Y, dy),
         ])?)
     }
 

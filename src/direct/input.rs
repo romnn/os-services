@@ -62,6 +62,8 @@ const KEYPRESS_KEEP_ALIVE: u8 = 0x09;
 const SCROLL_REPORT: u8 = 0x80;
 /// A direct-only tap with a two-byte, big-endian USB consumer usage.
 const MEDIA_KEY: u8 = 0x81;
+/// Direct-only relative mouse movement: big-endian i16 dx, dy and button bits.
+const MOVE_REPORT: u8 = 0x82;
 
 /// The USB usage page of the keys.
 const KEYBOARD_PAGE: u16 = 0x07;
@@ -150,6 +152,7 @@ pub struct Input {
     changes: usize,
     orders: Orders,
     reports: mpsc::Receiver<Report>,
+    caught: bool,
 }
 
 /// The thread's end of a viewer's input.
@@ -278,6 +281,8 @@ enum Order {
     ObserveButtons(u8),
     /// The viewer gets pictures of this from now on, or none.
     Show(Option<Shown>),
+    /// Whether a program on this computer holds the pointer.
+    Caught(bool),
     ReleaseAll,
 }
 
@@ -329,8 +334,15 @@ impl Input {
             changes: 0,
             orders,
             reports,
+            caught: false,
         };
         (input, session)
+    }
+
+    pub fn set_caught(&mut self, caught: bool) {
+        if std::mem::replace(&mut self.caught, caught) != caught {
+            self.orders.add(Order::Caught(caught));
+        }
     }
 
     pub fn enter(&self, message: Vec<u8>) {
@@ -340,7 +352,10 @@ impl Input {
     /// A press or release while input is forbidden still counts when deciding
     /// whether the next report is a new press.
     pub fn observe_buttons(&self, message: &[u8]) {
-        if let Some(buttons) = pointer_buttons(message) {
+        if let Some(buttons) = pointer_buttons(message).or(match *message {
+            [MOVE_REPORT, _, _, _, _, buttons] => Some(buttons),
+            _ => None,
+        }) {
             self.orders.add(Order::ObserveButtons(buttons));
         }
     }
@@ -438,6 +453,7 @@ impl Session {
                 Some(Order::Enter(message)) => desktop.enter(message)?,
                 Some(Order::ObserveButtons(buttons)) => desktop.reported = *buttons,
                 Some(Order::Show(shown)) => desktop.show(shown.clone())?,
+                Some(Order::Caught(caught)) => desktop.caught = *caught,
                 Some(Order::ReleaseAll) => desktop.release_all()?,
                 None => {}
             }
@@ -527,6 +543,8 @@ trait Device {
     /// Moves the pointer to a position within the bounds. False when the desktop did not
     /// take that.
     fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>>;
+    /// Moves the pointer relatively by mouse counts. False when refused.
+    fn move_by(&mut self, dx: i16, dy: i16) -> Result<bool, Box<dyn Error>>;
     /// Presses or releases the button with this bit in a pointer report.
     fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>>;
     /// Turns the wheel by these notches, up and to the right.
@@ -561,6 +579,8 @@ struct Desktop<'a> {
     /// The bits of those that the viewer last said are down. Only one that was
     /// not among them is a press.
     reported: u8,
+    /// While true, absolute positions move nothing.
+    caught: bool,
 }
 
 impl Drop for Desktop<'_> {
@@ -582,6 +602,7 @@ impl<'a> Desktop<'a> {
             keys: BTreeSet::new(),
             buttons: 0,
             reported: 0,
+            caught: false,
         }
     }
 
@@ -697,7 +718,9 @@ impl<'a> Desktop<'a> {
                     u32::from_be_bytes([y0, y1, y2, y3]),
                 );
                 let mut held = buttons & self.buttons;
-                let place = self.place()?.filter(|(reach, _)| reach.has(x, y));
+                let place = self
+                    .place()?
+                    .filter(|(reach, _)| !self.caught && reach.has(x, y));
                 if let Some((reach, bounds)) = place {
                     let (x, y) = bounds.position(reach, x, y);
                     let moved = self.device.point(x, y)?;
@@ -709,6 +732,7 @@ impl<'a> Desktop<'a> {
                 self.reported = buttons;
                 self.hold_buttons(held)
             }
+            [MOVE_REPORT, x0, x1, y0, y1, buttons] => self.enter_move([x0, x1], [y0, y1], buttons),
             [WHEEL_REPORT, vertical, horizontal] => match self.place()? {
                 Some(_) if self.is_pointer_there => {
                     self.device.turn_wheel(vertical as i8, horizontal as i8)
@@ -724,6 +748,17 @@ impl<'a> Desktop<'a> {
             },
             _ => Ok(()),
         }
+    }
+
+    fn enter_move(&mut self, x: [u8; 2], y: [u8; 2], buttons: u8) -> Result<(), Box<dyn Error>> {
+        let mut held = buttons & self.buttons;
+        let (dx, dy) = (i16::from_be_bytes(x), i16::from_be_bytes(y));
+        if self.shown.is_some() && self.device.move_by(dx, dy)? {
+            self.is_pointer_there = true;
+            held |= buttons & !self.reported;
+        }
+        self.reported = buttons;
+        self.hold_buttons(held)
     }
 
     /// How long the keys that are down stay down unless the viewer says
@@ -964,6 +999,15 @@ mod tests {
             }
             self.write(format!("{x},{y}"))?;
             Ok(true)
+        }
+
+        fn move_by(&mut self, dx: i16, dy: i16) -> Result<bool, Box<dyn Error>> {
+            self.check_input();
+            let ok = self.takes_input && !self.screen.lock().unwrap().refuses_moves;
+            if ok && (dx, dy) != (0, 0) {
+                self.write(format!("by {dx},{dy}"))?;
+            }
+            Ok(ok)
         }
 
         fn button(&mut self, bit: usize, down: bool) -> Result<(), Box<dyn Error>> {
@@ -1719,5 +1763,28 @@ mod tests {
         assert!(desktop.do_what_is_due(heard).unwrap() <= ANSWER_LOOK);
         assert_eq!(read(&lines), "display +4 -4");
         assert_eq!(desktop.control(), None);
+    }
+
+    #[test]
+    fn relative_moves_apply_and_positions_stop_while_caught() -> Result<(), Box<dyn Error>> {
+        let (mut desktop, lines) = desktop();
+        desktop.show(Some(first(Source::numbered(1))))?;
+        desktop.caught = true;
+        desktop.enter(&pointer_report(0, 0, 1))?;
+        desktop.enter(&[MOVE_REPORT, 0, 12, 0xff, 0xfb, 2])?;
+        desktop.enter(&pointer_report(LAST, LAST, 0))?;
+        desktop.caught = false;
+        desktop.enter(&pointer_report(0, 0, 1))?;
+        assert_eq!(read(&lines), "display by 12,-5 +b1 -b1 100,0 +b0");
+        let (_poll, waker) = waker();
+        let (mut input, session) = Input::new(waker);
+        for c in [false, true, true] {
+            input.set_caught(c);
+        }
+        for _ in 0..3 {
+            input.enter(vec![MOVE_REPORT, 0, 3, 0, 4, 0]);
+        }
+        assert_eq!(session.orders.lock().as_ref().unwrap().orders.len(), 4);
+        Ok(())
     }
 }
