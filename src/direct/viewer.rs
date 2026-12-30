@@ -1491,7 +1491,7 @@ impl<'a> Viewer<'a> {
             },
         ) = (room, &self.phase)
         {
-            if let Some(look) = video.cursor.rpc_drained() {
+            if let Some(look) = video.cursor.next() {
                 self.notify("guestPointer", &look);
             }
         }

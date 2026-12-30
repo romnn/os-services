@@ -1648,7 +1648,7 @@ fn a_viewer_can_draw_the_pointer() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_wayland_plane_stays_in_the_picture_until_its_shape_reaches_the_viewer() {
+fn a_wayland_viewer_gets_the_shape_that_its_pictures_leave_out() {
     with_pointer_source(
         Stage::Ordinary,
         "",
@@ -1659,10 +1659,9 @@ fn a_wayland_plane_stays_in_the_picture_until_its_shape_reaches_the_viewer() {
             let answer = client.call(1, "guestPointerSet", &json!({"drawn": true}));
             assert_eq!(answer["result"], json!(null), "{answer}");
             let shape = Arc::new(json!({"png": "AA==", "x": 1, "y": 2}));
-            assert!(!capture.cursor.omit(Some(&shape)));
+            assert!(capture.cursor.omit(Some(&shape)));
             let told = client.hear(|message| message["method"] == "guestPointer");
             assert_eq!(&told["params"], shape.as_ref());
-            client.wait_until(|_| capture.cursor.omit(Some(&shape)));
 
             assert!(!capture.cursor.omit(None));
             let answer = client.call(2, "guestPointerSet", &json!({"drawn": false}));

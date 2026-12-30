@@ -10,5 +10,8 @@ that reuses a theme image also uses its hotspot.
 A cursor that cannot be matched or read stays with capture. A missing plane
 may mean the compositor draws the cursor itself, so those pictures also
 stay with capture. `guestPointerSet` uses the existing per-picture ownership
-bit. Capture leaves out a matched visible cursor only after its shape has
-been delivered on the RPC channel.
+bit. Capture leaves a matched visible cursor out of every picture, and its shape
+goes to the viewer on the RPC channel. The viewer keeps the last shape until
+then, which can be wrong for a moment. Waiting for the shape instead would put
+the pointer back into the picture for a round trip at each change, as between
+the arrow and the hand in a browser.
