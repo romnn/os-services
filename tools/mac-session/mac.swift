@@ -127,9 +127,16 @@ func showWindow() {
     Thread.detachNewThread {
         while let line = readLine() { DispatchQueue.main.async { content.take(line) } }
     }
+    let resized = NotificationCenter.default.addObserver(
+        forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+    ) { _ in
+        guard let screen = NSScreen.screens.first?.frame else { return }
+        let frame = window.frameRect(forContentRect: screen.insetBy(dx: screen.width / 4, dy: screen.height / 4))
+        window.setFrame(frame, display: true)
+    }
     window.makeKeyAndOrderFront(nil)
     app.activate(ignoringOtherApps: true)
-    withExtendedLifetime((monitor, timer)) { app.run() }
+    withExtendedLifetime((monitor, timer, resized)) { app.run() }
 }
 
 func pointer() throws {

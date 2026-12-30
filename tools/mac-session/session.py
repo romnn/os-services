@@ -705,6 +705,8 @@ def wake_the_display():
 
 
 def see_the_lock_screen():
+    # Previous checks such as `without_a_display` can leave macOS on another display or mode.
+    size = json.loads(run(MAC, "facts"))["size"]
     try:
         run(MAC, "lock")
     except Failed as failure:
@@ -712,7 +714,7 @@ def see_the_lock_screen():
     until(
         "the lock screen should be over the window",
         lambda: record("locked")[-1:],
-        lambda last: last == [f"{here['size']} neither"],
+        lambda last: last == [f"{size} neither"],
     )
 
 
