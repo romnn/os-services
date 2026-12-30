@@ -398,7 +398,11 @@ impl Stream {
             self.active_limits = self.limits();
             #[cfg(target_os = "macos")]
             let opened = {
-                super::permissions::screen()?;
+                // At the login window ScreenCaptureKit presents the grant at
+                // first capture, once the session has the console.
+                if _stage.has_desktop() {
+                    super::permissions::screen()?;
+                }
                 self.open(order, &mut feed, low_bandwidth_video)
             };
             #[cfg(not(target_os = "macos"))]

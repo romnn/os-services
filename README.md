@@ -49,7 +49,7 @@ Good for:
 
 Not for:
 
-- **A computer that nobody has signed in to,** without a JetKVM. The program starts when you sign in, so it shows no BIOS, and nothing right after a restart. Only on Linux, it can [show the sign-in screen too](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/sign-in-screen/).
+- **A computer that nobody has signed in to,** without a JetKVM. The program starts when you sign in, so it shows no BIOS, and nothing right after a restart. It can show the sign-in screen too, [on Linux](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/sign-in-screen/) and [on a Mac](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/mac/#before-you-sign-in).
 - **Administering Windows without a JetKVM.** [Some things](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/windows/#what-does-not-work) do not work: the lock screen, questions whether an app may make changes, and input to programs that run as an administrator.
 - **Several viewers at once.** Each of the two ways has one. A new one asks before it takes over, except on a JetKVM.
 - **A JetKVM that keeps OS Services up to date.** It does that for [the original](https://github.com/jetkvm/os-services), but not for this fork.

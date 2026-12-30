@@ -78,6 +78,8 @@ fn build_macos_helpers(out: &Path, archive: &Path) {
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
+    // Without this section, macOS drops the keys that a program sends to the login window.
+    println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__CGPreLoginApp,__cgpreloginapp,/dev/null");
     for source in sources.iter().chain(&captures) {
         println!("cargo:rerun-if-changed={source}");
     }

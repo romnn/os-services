@@ -112,6 +112,9 @@ pub enum Stage {
     /// No screen is available while another user is signed in.
     #[cfg(any(target_os = "linux", test))]
     SignIn(Option<String>),
+    /// The macOS session that launchd stops when someone signs in.
+    #[cfg(target_os = "macos")]
+    LoginWindow,
 }
 
 impl Stage {
@@ -122,6 +125,8 @@ impl Stage {
             Self::SignedIn(_) => true,
             #[cfg(any(target_os = "linux", test))]
             Self::SignIn(_) => false,
+            #[cfg(target_os = "macos")]
+            Self::LoginWindow => false,
         }
     }
 }
@@ -137,17 +142,27 @@ const CALLERS: Token = Token(3);
 /// desktop, which can be before the networks, and each of them can go, come back or
 /// change the address at any time.
 pub fn run(address: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
-    run_until(address, Stage::Ordinary, || false)
+    run_until(address, Store::of_user()?, Stage::Ordinary, || false)
 }
 
 /// Does the same for one stage of the computer, until that `is_over`.
 #[cfg(target_os = "linux")]
 pub fn run_stage(stage: Stage, is_over: impl Fn() -> bool + Sync) -> Result<(), Box<dyn Error>> {
-    run_until(None, stage, is_over)
+    run_until(None, Store::of_user()?, stage, is_over)
+}
+
+/// Serves known viewers with the selected account's identity at the login window.
+#[cfg(target_os = "macos")]
+pub fn run_login_window(
+    store: Store,
+    is_over: impl Fn() -> bool + Sync,
+) -> Result<(), Box<dyn Error>> {
+    run_until(None, store, Stage::LoginWindow, is_over)
 }
 
 fn run_until(
     address: Option<SocketAddr>,
+    store: Store,
     stage: Stage,
     is_over: impl Fn() -> bool + Sync,
 ) -> Result<(), Box<dyn Error>> {
@@ -156,7 +171,6 @@ fn run_until(
             return Err(format!("{ip} is not this computer's address in a tailnet").into());
         }
     }
-    let store = Store::of_user()?;
     let settings = Settings::load(&store.settings);
     if settings.allow_terminal && stage.has_desktop() {
         eprintln!("direct: viewers can open a shell");
@@ -225,8 +239,16 @@ impl House {
         let name = gethostname::gethostname();
         let name = name.to_string_lossy();
         let name = name.split('.').next().unwrap_or_default().trim();
+        #[cfg(not(target_os = "macos"))]
+        let key = store.key()?;
+        #[cfg(target_os = "macos")]
+        let key = if stage == Stage::LoginWindow {
+            store.existing_key()?
+        } else {
+            store.key()?
+        };
         Ok(Self {
-            key: Arc::new(store.key()?),
+            key: Arc::new(key),
             name: Name::new(name)
                 .map_err(|error| format!("this computer has no usable name: {error}"))?,
             store: store.clone(),

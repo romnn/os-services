@@ -5,6 +5,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 ## Unreleased
 
 - **Under Wayland, the mouse works beside a program that remaps keys,** such as xremap. It took over the one device that had the keyboard and the mouse of a viewer, and lost where the mouse is. It still remaps the keys that a viewer sends. ([#251](https://github.com/romnn/os-services/pull/251))
+- **Reach a Mac before anybody has signed in:** after an administrator runs `sudo ipkvm-os-services --install-mac-sign-in <user>` once, viewers that this user has let in see the login window and can sign in. The desktop follows by itself. Run the command again after each update. With FileVault, unlock the disk first after starting the Mac. Tailscale's app for the Mac connects only after somebody has signed in, so before that, only viewers in the local network reach the Mac, or those of a [`tailscaled` that starts with the Mac](https://github.com/tailscale/tailscale/wiki/Tailscaled-on-macOS). ([#243](https://github.com/romnn/os-services/pull/243))
 
 ## 1.1.0
 

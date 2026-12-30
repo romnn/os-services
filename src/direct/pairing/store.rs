@@ -41,6 +41,7 @@ struct Pairing<'a> {
 }
 
 impl Store {
+    #[cfg(not(target_os = "macos"))]
     pub fn of_user() -> Result<Self, String> {
         let (folder, settings) = dirs::data_local_dir()
             .zip(Settings::path())
@@ -49,6 +50,20 @@ impl Store {
             folder: folder.join(FOLDER),
             settings,
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn of_user() -> Result<Self, String> {
+        let home = dirs::home_dir().ok_or("the user has no home folder")?;
+        Ok(Self::of_mac_home(&home))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn of_mac_home(home: &Path) -> Self {
+        Self {
+            folder: home.join("Library/Application Support").join(FOLDER),
+            settings: Settings::mac_path(home),
+        }
     }
 
     /// All files in one folder, for a test.
@@ -81,6 +96,13 @@ impl Store {
         let path = self.key_file();
         self.read_or_make_key(&path)
             .map_err(|error| format!("cannot use the key {}: {error}", path.display()))
+    }
+
+    /// Reads the key without writing to the account's files as root.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn existing_key(&self) -> Result<KeyPair, String> {
+        let path = self.key_file();
+        read_key(&path).map_err(|error| format!("cannot use the key {}: {error}", path.display()))
     }
 
     fn read_or_make_key(&self, path: &Path) -> io::Result<KeyPair> {
@@ -318,6 +340,18 @@ fn read_key(path: &Path) -> io::Result<KeyPair> {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn reading_the_key_does_not_create_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::in_folder(folder.path());
+        assert!(store.existing_key().is_err());
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+        assert_eq!(
+            store.key().unwrap().public(),
+            store.existing_key().unwrap().public()
+        );
+    }
 
     fn in_a_new_folder() -> (tempfile::TempDir, Store) {
         let folder = tempfile::tempdir().unwrap();

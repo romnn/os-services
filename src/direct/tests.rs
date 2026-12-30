@@ -92,7 +92,12 @@ fn finds(addresses: &[&str]) -> Look {
 
 fn with_entrance(stage: Stage, test: impl FnOnce(Entrance<'_>, End<'_>)) {
     let folder = tempfile::tempdir().unwrap();
-    let house = Arc::new(House::open(&Store::in_folder(folder.path()), stage).unwrap());
+    let store = Store::in_folder(folder.path());
+    #[cfg(target_os = "macos")]
+    if stage == Stage::LoginWindow {
+        store.key().unwrap();
+    }
+    let house = Arc::new(House::open(&store, stage).unwrap());
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
     let (mut doors, arrivals) = doors(&house, &waker, &poll, finds(&[HERE]));
@@ -2077,7 +2082,16 @@ fn the_service_accepts_a_code_on_the_active_desktop() {
 /// ask for.
 #[test]
 fn a_viewer_gets_the_screen_alone_before_the_sign_in() {
-    let stage = Stage::SignIn(Some("ACTIVE=c1".into()));
+    check_sign_in_viewer(Stage::SignIn(Some("ACTIVE=c1".into())));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_login_window_viewer_gets_only_the_screen_and_input() {
+    check_sign_in_viewer(Stage::LoginWindow);
+}
+
+fn check_sign_in_viewer(stage: Stage) {
     with_service_at(stage, "allow-terminal = true", |service| {
         // A code from the desktop can still be valid when the user switches away.
         assert!(!service.store.service_runs());
