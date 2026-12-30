@@ -7,7 +7,7 @@ use super::{
     feed::{self, Next, Selection, System},
     Capture, Dark, Failure, Limits, Order, Picture, Target,
 };
-use crate::direct::input::{self, Bounds};
+use crate::direct::input::{self, Activity, Bounds};
 use crate::macos::screen_capture::{self, Frame, Refusal, ScreenCapture};
 use crate::protocol::VideoCodec;
 use crate::video::{
@@ -199,6 +199,7 @@ impl Drop for Running {
 }
 
 pub struct Mac {
+    power: Power,
     refusal: Arc<Refusal>,
     pub limits: Limits,
     /// A change of rate alone leaves the stream and its last picture valid.
@@ -222,6 +223,9 @@ impl System for Mac {
         if !has_the_screen() {
             return Err(ANOTHERS);
         }
+        // Without a display too: a monitor that sleeps can count as one that is not
+        // connected.
+        self.power.keep_on();
         let displays = Display::all().unwrap_or_default();
         let none = if displays.is_empty() { NONE } else { ASLEEP };
         let mut active = 0;
@@ -289,8 +293,13 @@ impl System for Mac {
 }
 
 impl Mac {
-    pub fn new(refusal: Arc<Refusal>) -> Self {
+    pub fn new(refusal: Arc<Refusal>, allow_idle_sleep: bool) -> Self {
         Self {
+            power: Power {
+                allow_idle_sleep,
+                woke: false,
+                activity: Activity::default(),
+            },
             refusal,
             limits: Limits::default(),
             refresh: None,
@@ -322,6 +331,24 @@ fn has_the_screen() -> bool {
     let key = CFString::from_static_string("kCGSSessionOnConsoleKey");
     let on = session.find(&key).and_then(|on| on.downcast::<CFBoolean>());
     on.is_some_and(bool::from)
+}
+
+/// Turns the display on for a viewer, as the mouse does for a user at the Mac: a
+/// display that sleeps has no picture.
+struct Power {
+    /// Whether the display may go off again. The viewer's input turns it on then.
+    allow_idle_sleep: bool,
+    woke: bool,
+    activity: Activity,
+}
+
+impl Power {
+    fn keep_on(&mut self) {
+        if !self.woke || !self.allow_idle_sleep {
+            self.activity.declare();
+            self.woke = true;
+        }
+    }
 }
 
 struct Refresh {

@@ -166,28 +166,6 @@ struct Unheard {
     displays: mpsc::Receiver<displays::Session>,
 }
 
-fn audio_to(
-    sounds: mpsc::Sender<sound::Session>,
-    microphones: mpsc::Sender<microphone::Session>,
-    settings: &Settings,
-) -> Audio {
-    Audio::new(
-        settings,
-        || {
-            Some(Sounds {
-                sessions: sounds,
-                is_available: || true,
-            })
-        },
-        || Microphones {
-            sessions: Some(microphones),
-            #[cfg(target_os = "macos")]
-            worker: std::thread::current(),
-            missing: || Some("Install the driver"),
-        },
-    )
-}
-
 /// Serves those who arrive until the end, with the look at the lists as the only
 /// thread behind it.
 fn serve_arrivals<'scope>(
@@ -208,20 +186,32 @@ fn serve_arrivals<'scope>(
     let (pointers, looks) = mpsc::channel();
     let (sounds, heard) = mpsc::channel();
     #[cfg(target_os = "linux")]
-    let (keeper, requests) = mpsc::channel();
+    let (awake, requests) = mpsc::channel();
     let (microphones, voices) = mpsc::channel();
     let (displays, choosers) = mpsc::channel();
     let desktop = Desktop {
         #[cfg(target_os = "linux")]
-        awake: Some(awake::Keeper(keeper)),
-        #[cfg(not(target_os = "linux"))]
-        awake: None,
+        awake: Some(awake),
         clipboards,
         copies: std::sync::mpsc::sync_channel(1).0,
         allow_file_copy: false,
         files,
         displays,
-        audio: audio_to(sounds, microphones, &settings),
+        audio: Audio::new(
+            &settings,
+            || {
+                Some(Sounds {
+                    sessions: sounds,
+                    is_available: || true,
+                })
+            },
+            || Microphones {
+                sessions: Some(microphones),
+                #[cfg(target_os = "macos")]
+                worker: std::thread::current(),
+                missing: || Some("Install the driver"),
+            },
+        ),
         pointers: pointer_source(pointers),
         terminal: settings.allow_terminal,
     };

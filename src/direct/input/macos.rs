@@ -5,7 +5,11 @@
 //! that a key repeats.
 
 use super::{key_map, whole_steps, Bounds, Device, MediaKey, Repeat, Source, FIRST_MODIFIER};
-use crate::direct::{awake::Activity, permissions};
+use crate::direct::permissions;
+use core_foundation::{
+    base::TCFType as _,
+    string::{CFString, CFStringRef},
+};
 use core_graphics::{
     display::CGDisplay,
     event::{
@@ -20,7 +24,6 @@ use dispatch2::run_on_main;
 use foreign_types::ForeignType;
 use objc2_app_kit::NSEvent;
 use std::{
-    cell::RefCell,
     error::Error,
     time::{Duration, Instant},
 };
@@ -87,17 +90,62 @@ extern "C" {
 
 pub fn open() -> Result<Box<dyn Device>, Box<dyn Error>> {
     permissions::input()?;
-    let activity = RefCell::new(Activity::default());
-    let post = move |event: &CGEvent| {
-        activity.borrow_mut().declare();
-        event.post(CGEventTapLocation::Session);
-    };
+    let post = |event: &CGEvent| event.post(CGEventTapLocation::Session);
     let quartz = Quartz::new(Settings::read(), Box::new(post))?;
     Ok(Box::new(quartz))
 }
 
-pub fn turn_display_on() {
-    Activity::default().declare();
+/// kIOPMUserActiveRemote
+const USER_ACTIVE_REMOTE: u32 = 1;
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOPMAssertionDeclareUserActivity(
+        name: CFStringRef,
+        user: u32,
+        assertion_id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+}
+
+/// Tells macOS that somebody uses the Mac, which turns its display on and puts its
+/// sleep off by as long as the user set. The events of a program do not do that. It
+/// is one activity for as long as this lives, since macOS writes each new one into
+/// its log.
+#[derive(Default)]
+pub struct Activity {
+    /// What macOS calls this activity; 0 before there is one.
+    assertion_id: u32,
+    last: Option<Instant>,
+}
+
+impl Activity {
+    /// Any number of calls costs one a second.
+    pub fn declare(&mut self) {
+        if self.last.is_some_and(|last| last.elapsed().as_secs() < 1) {
+            return;
+        }
+        self.last = Some(Instant::now());
+        let name = CFString::from_static_string("IP-KVM OS Services shows the screen");
+        // When it fails, the display sleeps as it does without a viewer.
+        //
+        // SAFETY: the name lives until the call returns, and the ID is the one
+        // of the last call, which this one can write to.
+        unsafe {
+            IOPMAssertionDeclareUserActivity(
+                name.as_concrete_TypeRef(),
+                USER_ACTIVE_REMOTE,
+                &mut self.assertion_id,
+            );
+        }
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        // SAFETY: the ID is this activity's own, or 0, which macOS refuses.
+        unsafe { IOPMAssertionRelease(self.assertion_id) };
+    }
 }
 
 /// How the keyboard and the mouse of the Mac are set, when a viewer comes.

@@ -5,7 +5,10 @@ use super::{
     encoder::{failed, Encoder},
     frame_interval, Capture, Dark, Failure, Limits, Order, Picture,
 };
-use crate::direct::{input::Bounds, screen};
+use crate::direct::{
+    input::{self, Bounds},
+    screen,
+};
 use crate::protocol::VideoCodec;
 use crate::video::{
     clock::now_us,
@@ -22,6 +25,9 @@ use std::{
 use windows::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY},
+    System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    },
 };
 
 const NONE: Dark = Dark {
@@ -75,10 +81,12 @@ pub fn open(
     order: Order,
     limits: Limits,
     target: &super::Target,
+    power: &mut Power,
 ) -> Result<(Display, impl Capture), Failure> {
     if let Some(dark) = screen::hides_the_desktop() {
         return Err(Failure::Dark(dark));
     }
+    power.turn_display_on();
     let displays = Display::all().map_err(failed)?;
     let display = super::choose(displays, target, Failure::Dark(NONE))?;
     let native = (display.width(), display.height());
@@ -263,5 +271,42 @@ impl Screen {
             self.refresh_hz = display.fixed_refresh_hz();
         }
         Ok(())
+    }
+}
+
+/// Turns the display on for a viewer, and keeps it and the computer on for as long as
+/// this lives. It holds for the thread that made it.
+pub struct Power {
+    /// Whether both may sleep. The viewer's input turns the display on then.
+    allow_idle_sleep: bool,
+    woke: bool,
+}
+
+impl Power {
+    pub fn new(allow_idle_sleep: bool) -> Self {
+        if !allow_idle_sleep {
+            // SAFETY: this only sets a flag of the thread.
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+            };
+        }
+        Self {
+            allow_idle_sleep,
+            woke: false,
+        }
+    }
+
+    fn turn_display_on(&mut self) {
+        if !self.woke || !self.allow_idle_sleep {
+            input::turn_display_on();
+            self.woke = true;
+        }
+    }
+}
+
+impl Drop for Power {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
     }
 }

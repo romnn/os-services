@@ -29,7 +29,7 @@ mod windows;
 #[cfg(target_os = "linux")]
 pub use linux::Place;
 #[cfg(target_os = "macos")]
-pub use macos::{bounds, turn_display_on};
+pub use macos::{bounds, Activity};
 
 #[cfg(target_os = "linux")]
 use linux as platform;

@@ -21,6 +21,7 @@
 //! video, input and pairing watch run.
 
 mod access;
+#[cfg(target_os = "linux")]
 mod awake;
 #[cfg(target_os = "linux")]
 mod burst;
@@ -335,6 +336,8 @@ fn serve(
             video::run(
                 wanted,
                 &house.stage,
+                #[cfg(not(target_os = "linux"))]
+                settings.allow_idle_sleep,
                 #[cfg(target_os = "macos")]
                 settings.low_bandwidth_video,
                 &waker,
@@ -397,7 +400,8 @@ impl Desktop {
         let (copies, requests) = mpsc::sync_channel(1);
         scope.spawn(|| copied::run(requests, waker));
         Self {
-            awake: settings.keep_awake.then(|| awake::Keeper::start(scope)),
+            #[cfg(target_os = "linux")]
+            awake: (!settings.allow_idle_sleep).then(|| awake::start(scope)),
             clipboards,
             copies,
             allow_file_copy: settings.allow_file_copy,

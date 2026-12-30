@@ -310,6 +310,7 @@ impl Video {
 pub fn run(
     streams: mpsc::Receiver<Stream>,
     stage: &Stage,
+    #[cfg(not(target_os = "linux"))] allow_idle_sleep: bool,
     #[cfg(target_os = "macos")] low_bandwidth_video: bool,
     waker: &Waker,
 ) {
@@ -318,6 +319,8 @@ pub fn run(
     for mut stream in streams {
         if let Err(error) = stream.serve(
             stage,
+            #[cfg(not(target_os = "linux"))]
+            allow_idle_sleep,
             #[cfg(target_os = "macos")]
             low_bandwidth_video,
             waker,
@@ -378,6 +381,7 @@ impl Stream {
     fn serve(
         &mut self,
         _stage: &Stage,
+        #[cfg(not(target_os = "linux"))] allow_idle_sleep: bool,
         #[cfg(target_os = "macos")] low_bandwidth_video: bool,
         waker: &Waker,
     ) -> Result<(), String> {
@@ -385,17 +389,15 @@ impl Stream {
             return Ok(());
         };
         #[cfg(not(target_os = "linux"))]
-        {
-            crate::video::ram::forget_failures();
-            // A display that sleeps has no picture. If it goes off again, the
-            // viewer's input turns it on.
-            super::input::turn_display_on();
-        }
+        crate::video::ram::forget_failures();
+        #[cfg(windows)]
+        let mut power = platform::Power::new(allow_idle_sleep);
         // When the first picture has to be there, however often the display
         // changes before it.
         let mut deadline = None;
         #[cfg(target_os = "macos")]
-        let mut feed = platform::Feed::new(platform::Mac::new(self.refusal.clone()));
+        let mut feed =
+            platform::Feed::new(platform::Mac::new(self.refusal.clone(), allow_idle_sleep));
         loop {
             if self.follow() {
                 deadline = None;
@@ -410,8 +412,10 @@ impl Stream {
                 }
                 self.open(order, &mut feed, low_bandwidth_video)
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             let opened = self.open(order, _stage);
+            #[cfg(windows)]
+            let opened = self.open(order, &mut power);
             let captured = match opened {
                 Ok(Some((mut capture, began))) => {
                     deadline = deadline.or_else(due);
@@ -465,7 +469,8 @@ impl Stream {
     fn open(
         &mut self,
         order: Order,
-        _stage: &Stage,
+        #[cfg(target_os = "linux")] stage: &Stage,
+        #[cfg(windows)] power: &mut platform::Power,
     ) -> Result<Option<(impl Capture, Began)>, Failure> {
         let opened = self.first_codec(|codec| {
             platform::open(
@@ -473,8 +478,10 @@ impl Stream {
                 order,
                 self.active_limits,
                 &self.choice.target,
+                #[cfg(windows)]
+                power,
                 #[cfg(target_os = "linux")]
-                _stage.clone(),
+                stage.clone(),
                 #[cfg(target_os = "linux")]
                 &self.cursor,
             )
@@ -525,7 +532,7 @@ impl Stream {
     /// an encoder for. None when the viewer is gone.
     fn first_codec<T>(
         &self,
-        open: impl Fn(VideoCodec) -> Result<T, Failure>,
+        mut open: impl FnMut(VideoCodec) -> Result<T, Failure>,
     ) -> Result<Option<(VideoCodec, T)>, Failure> {
         let mut missing = Failure::NoEncoder(String::new());
         for &codec in &self.codecs {

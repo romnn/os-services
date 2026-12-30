@@ -1,10 +1,12 @@
+//! Keeps a Linux computer awake and its display on while a viewer is connected.
+//!
 //! The desktop, the display server and logind can each act on an idle timer of
-//! their own. Each request lasts only as long as an open file or connection.
+//! their own. Each request lasts only as long as an open file or connection, so
+//! even a crash leaves the user's settings in effect.
 
 mod console;
 mod wayland;
 
-use super::REASON;
 use crate::services::accessibility::on_x11;
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
@@ -24,6 +26,7 @@ use zbus::{message::Flags, Message, OwnedFd};
 use zruntime::{mpmc, SharedRuntime};
 
 const NAME: &str = "IP-KVM OS Services";
+const REASON: &str = "A viewer sees the screen";
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// GNOME's idle flag. Its suspend flag would also stop a user who asks for sleep.
 const IDLE: u32 = 8;
@@ -37,27 +40,24 @@ pub struct Awake {
     _held: mpmc::Receiver<Box<dyn Send>>,
 }
 
-/// The way to the thread that asks for the inhibitors.
-pub struct Keeper(pub mpsc::Sender<Request>);
-
-impl Keeper {
-    /// A slow desktop must not hold up the network or the first picture.
-    pub fn start<'scope>(scope: &'scope thread::Scope<'scope, '_>) -> Self {
-        let (requests, viewers) = mpsc::channel::<Request>();
-        scope.spawn(move || {
-            for viewer in viewers.into_iter().filter(|viewer| !viewer.is_closed()) {
-                // The viewer may have left, or there may be no display server.
-                let _ = inhibit(&viewer);
-            }
-        });
-        Self(requests)
-    }
-
-    pub fn keep(&self) -> Awake {
+impl Awake {
+    pub fn new(requests: &mpsc::Sender<Request>) -> Self {
         let (request, held) = mpmc::unbounded();
-        let _ = self.0.send(request);
-        Awake { _held: held }
+        let _ = requests.send(request);
+        Self { _held: held }
     }
+}
+
+/// A slow desktop must not hold up the network or the first picture.
+pub fn start<'scope>(scope: &'scope thread::Scope<'scope, '_>) -> mpsc::Sender<Request> {
+    let (requests, viewers) = mpsc::channel::<Request>();
+    scope.spawn(move || {
+        for viewer in viewers.into_iter().filter(|viewer| !viewer.is_closed()) {
+            // The viewer may have left, or there may be no display server.
+            let _ = inhibit(&viewer);
+        }
+    });
+    requests
 }
 
 fn inhibit(viewer: &Request) -> Result<(), Box<dyn Error>> {
@@ -221,7 +221,7 @@ mod tests {
         let path = directory.path().join("display");
         let listener = UnixListener::bind(&path).unwrap();
         let (requests, viewers) = mpsc::channel();
-        let viewer = Keeper(requests).keep();
+        let viewer = Awake::new(&requests);
         let stream = display_socket(&viewers.recv().unwrap(), path).unwrap();
         let (stream, _) = DefaultStream::from_unix_stream(stream).unwrap();
         thread::scope(|scope| {
