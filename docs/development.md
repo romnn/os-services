@@ -44,6 +44,22 @@ muted. A call that stays open after it leaves hears the real microphone again. P
 keeps local routes across a service restart. After a kill during a call, the restarted
 service restores the local routes. The [isolated bench](../tools/sound-bench) tests this graph.
 
+## Microphone for a direct connection on a Mac
+
+Select the real input in Sound, run `sudo ipkvm-os-services --install-microphone`,
+then select **jetkvm-desktop**. Repeat the install after updating the service.
+The installer saves the real input. To choose another, set `audio.microphone`
+to its Core Audio UID in `~/.config/ipkvm-os-services/config.toml` and restart the
+service. `SwitchAudioSource -a -t input -f json` lists the UIDs.
+
+Allow the service to use the real input in **System Settings → Privacy &
+Security → Microphone**. Apps hear the viewer while its microphone is connected,
+or silence if it is muted or `allow-microphone = false`. When the viewer leaves
+or the connection times out, the real microphone returns to ongoing recordings
+in the signed-in account. Those recordings also resume after a service restart.
+
+`sudo ipkvm-os-services --uninstall-microphone` removes the driver and saved UID.
+
 ## Lint all three systems on Linux
 
 After setup, run `mise install --locked` and then `task lint:fc`.

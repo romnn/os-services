@@ -19,6 +19,7 @@ import base64
 import ipaddress
 import json
 import os
+import plistlib
 import re
 import shutil
 import signal
@@ -46,6 +47,7 @@ LIMIT = 120
 ACTIVITY = "IP-KVM OS Services shows the screen"
 # The microphone of the service, and the driver that has it.
 MICROPHONE = "com.jetkvm.os-services.microphone"
+DEFAULT_INPUT = Path("/Library/Audio/jetkvm-desktop.input")
 DRIVER = Path("/Library/Audio/Plug-Ins/HAL/jetkvm-desktop.driver")
 PRIVATE = [ipaddress.ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
 
@@ -325,11 +327,17 @@ def playing():
         raise NotTested("this Mac has no sound device")
     sound = FOLDER / "tone.wav"
     tone.write(sound, 5 * LIMIT)
-    player = Program("afplay", "afplay", sound)
+    # macOS leaves out of the sound what a capture's own family of processes plays, which a child
+    # of this program would belong to.
+    job, domain = FOLDER / "tone.plist", f"gui/{os.getuid()}"
+    label = "com.jetkvm.os-services.test-tone"
+    arguments = ["/usr/bin/afplay", str(sound)]
+    job.write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": arguments, "RunAtLoad": True}))
+    run("launchctl", "bootstrap", domain, job)
     try:
         yield
     finally:
-        player.end()
+        run("launchctl", "bootout", f"{domain}/{label}")
 
 
 def receive_packets():
@@ -414,8 +422,6 @@ def listen_together(viewer, silent):
 @contextmanager
 def recorded_speakers():
     """Has the Mac play on the output that can be recorded, and returns the one before."""
-    if not (EXAMPLES / "sound").exists():
-        raise NotTested("this viewer's client has no example that listens")
     if SPEAKERS not in run("system_profiler", "SPAudioDataType"):
         raise NotTested(f"{SPEAKERS} is not installed")
     before = run("SwitchAudioSource", "-c", "-t", "output").strip()
@@ -435,10 +441,10 @@ def play_on(output):
     )
 
 
-def restart_service(low_bandwidth_video):
+def restart_service(**settings):
     global service
     service.end()
-    write_settings(low_bandwidth_video)
+    write_settings(**settings)
     service = start_service()
 
 
@@ -508,32 +514,39 @@ def speaker():
 
 @contextmanager
 def program_that_records():
-    """Records from the microphone the whole time, as a program does. Its `heard` checks how it heard the
-    viewer in these turns, after a moment in which it must hear no more."""
+    """Record from the virtual microphone until finish collects the samples."""
     if not may_listen:
         raise NotTested("programs on this Mac may not use a microphone")
-    recording = FOLDER / "microphone.json"
+    recording = FOLDER / f"microphone-{time.time_ns()}.json"
+    print(f"recording to {recording.name}", flush=True)
     recorder = Program("recorder", MAC, "listen", MICROPHONE, recording)
 
-    def heard(turns):
-        time.sleep(2)
+    def finish():
         recorder.process.stdin.close()
         if recorder.wait() != 0:
             raise Failed(f"the recording failed: {recorder.lines[-1:]}")
-        parts = [(end, base64.b64decode(samples)) for end, samples in json.loads(recording.read_text())]
-        try:
-            lines = microphone_tone.check(microphone_tone.Recording(parts), turns)
-        except microphone_tone.Wrong as wrong:
-            raise Failed(str(wrong))
-        for line in lines:
-            print(f"programs hear the viewer {line}", flush=True)
+        data = json.loads(recording.read_text())
+        parts = [(end, base64.b64decode(samples)) for end, samples in data["parts"]]
+        return data["started"], parts
 
     try:
         recorder.says("^records$")
-        yield heard
+        yield finish
     finally:
-        recorder.process.kill()
-        recorder.wait()
+        if recorder.process.poll() is None:
+            recorder.process.stdin.close()
+            recorder.wait()
+
+
+def heard(finish, turns):
+    time.sleep(2)
+    _, parts = finish()
+    try:
+        lines = microphone_tone.check(microphone_tone.Recording(parts), turns)
+    except microphone_tone.Wrong as wrong:
+        raise Failed(f"{wrong} (on and off at {turns})") from wrong
+    for line in lines:
+        print(f"programs hear the viewer {line}", flush=True)
 
 
 def speak(viewer):
@@ -564,7 +577,15 @@ def speak_to_programs():
     say("spctl", "--status")
     say("xattr", "-l", SERVICE)
     # This looks first whether macOS loads the driver by itself.
-    print(run("sudo", "-n", SERVICE, "--install-microphone"), flush=True)
+    before = None
+    if SPEAKERS in run("system_profiler", "SPAudioDataType"):
+        before = run("SwitchAudioSource", "-c", "-t", "input").strip()
+        run("SwitchAudioSource", "-t", "input", "-s", SPEAKERS)
+    try:
+        print(run("sudo", "-n", SERVICE, "--install-microphone"), flush=True)
+    finally:
+        if before:
+            run("SwitchAudioSource", "-t", "input", "-s", before)
     say("codesign", "--display", "--verbose=2", DRIVER)
     say("xattr", "-lr", DRIVER)
     # And not its output, which macOS shows to nobody.
@@ -573,8 +594,88 @@ def speak_to_programs():
     hear_a_viewer_come_and_go()
 
 
+def hear_the_room():
+    """The second service passes BlackHole into a recording before the first gets a viewer."""
+    with recorded_speakers():
+        uid = DEFAULT_INPUT.read_text()
+        home = HOMES / "room-service"
+        settings = home / ".config/ipkvm-os-services/config.toml"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(f"allow-sound = false\n[audio]\nmicrophone = {json.dumps(uid)}\n")
+        restart_service(allow_sound=False, microphone="")
+
+        def start_room():
+            return Program("room-service", "/usr/bin/env", f"HOME={home}", SERVICE, "--serve", "127.0.0.1:8081")
+
+        with playing():
+            room = start_room()
+            try:
+                room.says("waiting for a viewer at")
+                for allowed in (True, False):
+                    restart_service(allow_sound=False, allow_microphone=allowed, microphone="")
+                    with program_that_records() as finish:
+                        time.sleep(4)
+                        joining = time.time()
+                        with speaker() as viewer:
+                            joined = time.time()
+                            if not allowed:
+                                viewer.command("on", "^refused: it has no microphone: (Nothing|Off)$")
+                            time.sleep(2)
+                            leaving = time.time()
+                            if allowed:
+                                viewer.crash()
+                            else:
+                                service.crash()
+                        time.sleep(4)
+                        began, parts = finish()
+                    measure_room(began, parts, joining, joined, leaving)
+                with program_that_records() as finish:
+                    time.sleep(1)
+                    room.crash()
+                    room = start_room()
+                    room.says("waiting for a viewer at")
+                    restarted = time.time()
+                    time.sleep(4)
+                    _, parts = finish()
+                if not tone.continuous(b"".join(data for at, data in parts if at > restarted + 0.25)):
+                    raise Failed("the ongoing recording did not hear the room again after restart")
+            finally:
+                room.end()
+                restart_service(allow_sound=False)
+
+        def running():
+            return run(MAC, "running", uid).strip()
+
+        until("the input should close", running, lambda state: state == "idle")
+        with program_that_records():
+            until("the input should reopen", running, lambda state: state == "running")
+        until("the input should close", running, lambda state: state == "idle")
+
+
+def measure_room(began, parts, joining, joined, leaving):
+    sounds = microphone_tone.Recording(parts).sounds
+    quiet = next((sound for sound in sounds if sound.kind == microphone_tone.SILENCE
+                  and sound.begin >= joining - 0.1 and sound.end > joined + 1), None)
+    if quiet is None:
+        raise Failed("the room did not go quiet while the viewer was connected")
+    room_before = [sound for sound in sounds if sound.kind == 0 and sound.end <= quiet.begin]
+    room_after = [sound for sound in sounds if sound.kind == 0 and sound.begin >= quiet.end]
+    if not room_before or not room_after:
+        raise Failed("the recording did not hear the room before and after the viewer")
+    start = room_before[0].begin - began
+    stop = room_before[-1].end - joined
+    back = room_after[0].begin - leaving
+    print(f"room starts after {start * 1000:.0f} ms, stops {stop * 1000:+.0f} ms from ready, returns after {back * 1000:.0f} ms", flush=True)
+    if (start >= 0.2 or quiet.begin > joined + 0.025 or not -0.02 <= back < 0.2
+            or room_before[-1].end < joining - 0.1 or quiet.end < leaving - 0.02):
+        raise Failed("the room did not start or hand over promptly")
+    for begin, end in ((began + 0.2, joining), (leaving + 0.2, float("inf"))):
+        if not tone.continuous(b"".join(data for at, data in parts if begin < at < end)):
+            raise Failed("the room was interrupted outside the viewer's session")
+
+
 def hear_a_viewer_come_and_go():
-    with program_that_records() as heard, speaker() as viewer:
+    with speaker() as viewer, program_that_records() as finish:
         time.sleep(2)
         turns = []
         for _ in range(2):
@@ -586,27 +687,27 @@ def hear_a_viewer_come_and_go():
         turns.append((began, time.time()))
         # It is gone without a word.
         viewer.crash()
-        heard(turns)
+        heard(finish, turns)
 
 
 def hear_a_viewer():
-    with program_that_records() as heard, speaker() as viewer:
+    with speaker() as viewer, program_that_records() as finish:
         time.sleep(1)
         began = speak(viewer)
         off = time.time()
         turn(viewer, "off")
-        heard([(began, off)])
+        heard(finish, [(began, off)])
 
 
 def kill_the_service():
     """What the viewer said is gone with the service."""
     global service
-    with program_that_records() as heard, speaker() as viewer:
+    with speaker() as viewer, program_that_records() as finish:
         time.sleep(1)
         began = speak(viewer)
         off = time.time()
         service.crash()
-        heard([(began, off)])
+        heard(finish, [(began, off)])
     service = start_service()
 
 
@@ -636,7 +737,7 @@ def load_with_a_certificate():
 
 def uninstall_the_microphone():
     run("sudo", "-n", SERVICE, "--uninstall-microphone")
-    if DRIVER.exists() or microphones() != 0:
+    if DRIVER.exists() or DEFAULT_INPUT.exists() or microphones() != 0:
         raise Failed("nothing of the microphone should be left")
 
 
@@ -881,6 +982,7 @@ CHECKS = {
 }
 VOICE_CHECKS = {
     "programs hear a viewer through the microphone": speak_to_programs,
+    "the room returns as soon as the viewer leaves": hear_the_room,
     "what a viewer said is gone with the service": kill_the_service,
     "the microphone can be installed again": install_again,
     "it loads with a certificate too": load_with_a_certificate,
@@ -900,12 +1002,16 @@ def make_key(home):
     return run("/usr/bin/env", f"HOME={home}", SERVICE, "--print-key").strip()
 
 
-def write_settings(low_bandwidth_video):
+def write_settings(allow_sound=True, allow_microphone=True, microphone=None, low_bandwidth_video=False):
     settings = HOME / ".config/ipkvm-os-services/config.toml"
     settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text(
-        f"allow-terminal = true\nlow-bandwidth-video = {str(low_bandwidth_video).lower()}\n\n"
+        "allow-terminal = true\n"
+        f"allow-sound = {str(allow_sound).lower()}\n"
+        f"allow-microphone = {str(allow_microphone).lower()}\n"
+        f"low-bandwidth-video = {str(low_bandwidth_video).lower()}\n\n"
         f'[viewers]\nsession = "{VIEWER}"\n'
+        + (f"[audio]\nmicrophone = {json.dumps(microphone)}\n" if microphone is not None else "")
     )
 
 
@@ -917,7 +1023,7 @@ def introduce():
     os.environ["VIEWER_KEY"] = str(viewer / "Library/Application Support/ipkvm-os-services/key")
     VIEWER = make_key(viewer)
     os.environ["COMPUTER_KEY"] = make_key(HOME)
-    write_settings(low_bandwidth_video=False)
+    write_settings(allow_sound=False)
 
 
 def start_service():
@@ -926,7 +1032,7 @@ def start_service():
     return program
 
 
-def check(name, test, rights):
+def check(name, test, rights, required=False):
     """Runs a test that needs these rights, and returns the line that says how it went."""
     global service
     try:
@@ -939,7 +1045,8 @@ def check(name, test, rights):
         if service.process.poll() is not None:
             raise Failed(f"the service ended: {service.lines[-5:]}")
     except NotTested as reason:
-        return f"NOT TESTED  {name}: {' '.join(str(reason).split())}"
+        outcome = "FAIL" if required else "NOT TESTED"
+        return f"{outcome:12}{name}: {' '.join(str(reason).split())}"
     except Exception as failure:
         # What the Mac itself shows then.
         subprocess.run(["screencapture", "-x", FOLDER / f"failed-{test.__name__}.png"], timeout=LIMIT)
@@ -957,9 +1064,11 @@ may_listen = here.pop("use a microphone")
 service = start_service()
 window = Program("window", MAC, "window")
 results = []
-for checks, rights in ((NETWORK_CHECKS, {}), (VOICE_CHECKS, {}), (CHECKS, here)):
+for checks, rights in ((VOICE_CHECKS, {}), (NETWORK_CHECKS, {}), (CHECKS, here)):
+    if checks is NETWORK_CHECKS:
+        restart_service()
     for name, test in checks.items():
-        results.append(check(name, test, rights))
+        results.append(check(name, test, rights, required=checks is VOICE_CHECKS))
         print(results[-1], flush=True)
 # The failures first, then what was not tested.
 (FOLDER / "results.txt").write_text("\n".join(sorted(results, key=lambda line: line[0])) + "\n")

@@ -12,22 +12,16 @@ pub(super) mod pipewire;
 mod speech;
 
 #[cfg(target_os = "macos")]
-use macos as platform;
-
-#[cfg(target_os = "macos")]
-pub use macos::driver;
+pub use macos::{driver, local::Local};
 use mio::Waker;
 use serde_json::Value;
+#[cfg(target_os = "macos")]
+use std::thread::Thread;
 use std::{
     collections::VecDeque,
     sync::{mpsc, Arc, Mutex, Weak},
     thread::Scope,
     time::Duration,
-};
-#[cfg(target_os = "macos")]
-use {
-    platform::Output,
-    std::{error::Error, thread, time::Instant},
 };
 #[cfg(unix)]
 use {speech::Speech, std::mem};
@@ -54,8 +48,10 @@ const MOST_WAITING: usize = 50;
 
 /// The way to the thread that serves the microphone.
 pub struct Microphones {
-    /// The thread serves one viewer after another. None on Linux (`pipewire`).
+    /// The macOS thread serves one viewer after another.
     pub sessions: Option<mpsc::Sender<Session>>,
+    #[cfg(target_os = "macos")]
+    pub worker: Thread,
     /// What someone has to do before programs can hear a viewer. None when they
     /// can now.
     pub missing: fn() -> Option<&'static str>,
@@ -64,6 +60,8 @@ pub struct Microphones {
 /// The network's end of a viewer's microphone, which is off at first.
 pub struct Microphone {
     requests: mpsc::Sender<Request>,
+    #[cfg(target_os = "macos")]
+    worker: WakeWorker,
     news: mpsc::Receiver<News>,
     /// What waits for the thread while it is on. Programs hear nothing any more
     /// once this is dropped.
@@ -94,6 +92,17 @@ pub struct Session {
     news: mpsc::Sender<News>,
 }
 
+#[cfg(target_os = "macos")]
+struct WakeWorker(Thread);
+
+#[cfg(target_os = "macos")]
+impl Drop for WakeWorker {
+    fn drop(&mut self) {
+        // The sender has already dropped, so the worker sees the disconnect.
+        self.0.unpark();
+    }
+}
+
 /// To turn the microphone on, with this voice, or off. The thread carries one
 /// out after the other, so the voice of the one before has ended by then.
 struct Request {
@@ -108,8 +117,6 @@ pub struct Voice {
     waiting: Weak<Mutex<VecDeque<Packet>>>,
     /// Whether the viewer knows when the service ends the voice.
     can_end: bool,
-    #[cfg(target_os = "macos")]
-    lost_screen: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One packet of Opus. They come as the network has them: out of order, some
@@ -127,7 +134,10 @@ impl Microphones {
     /// The microphone of a viewer. None when the thread is gone, and then the
     /// viewer is offered none.
     pub fn open(&self) -> Option<Microphone> {
-        let (microphone, session) = Microphone::new();
+        let (microphone, session) = Microphone::channel(
+            #[cfg(target_os = "macos")]
+            self.worker.clone(),
+        );
         if self.sessions.as_ref()?.send(session).is_err() {
             eprintln!("direct: no microphone for this viewer: its thread is gone");
             return None;
@@ -137,11 +147,21 @@ impl Microphones {
 }
 
 impl Microphone {
+    #[cfg(any(target_os = "linux", test))]
     pub fn new() -> (Self, Session) {
+        Self::channel(
+            #[cfg(target_os = "macos")]
+            std::thread::current(),
+        )
+    }
+
+    fn channel(#[cfg(target_os = "macos")] worker: Thread) -> (Self, Session) {
         let (requests, wanted) = mpsc::channel();
         let (sender, news) = mpsc::channel();
         let microphone = Self {
             requests,
+            #[cfg(target_os = "macos")]
+            worker: WakeWorker(worker),
             news,
             waiting: None,
             pending: 0,
@@ -163,11 +183,11 @@ impl Microphone {
         let voice = self.waiting.as_ref().map(|active| Voice {
             waiting: Arc::downgrade(&active.packets),
             can_end: notify_ended,
-            #[cfg(target_os = "macos")]
-            lost_screen: Arc::default(),
         });
         self.pending += 1;
         let _ = self.requests.send(Request { call, voice });
+        #[cfg(target_os = "macos")]
+        self.worker.0.unpark();
     }
 
     /// Whether an active voice asked to hear if the service ends it.
@@ -217,11 +237,6 @@ impl Voice {
         self.waiting.strong_count() > 0
     }
 
-    #[cfg(target_os = "macos")]
-    fn still_wanted(&self) -> Result<(), &'static str> {
-        self.is_on().then_some(()).ok_or("the viewer turned it off")
-    }
-
     /// The packets that came since the last time. None once it has ended.
     #[cfg(unix)]
     fn take(&self) -> Option<VecDeque<Packet>> {
@@ -246,115 +261,15 @@ pub fn start<'scope>(_: &'scope Scope<'scope, '_>, _: &'scope Waker) -> Micropho
 #[cfg(target_os = "macos")]
 pub fn start<'scope>(scope: &'scope Scope<'scope, '_>, waker: &'scope Waker) -> Microphones {
     let (sessions, wanted) = mpsc::channel();
-    scope.spawn(|| run(wanted, waker));
+    let worker = scope.spawn(|| {
+        for session in wanted {
+            macos::serve(session, waker);
+        }
+    });
     Microphones {
         sessions: Some(sessions),
-        missing: platform::missing,
-    }
-}
-
-/// Serves the viewers one after the other. `waker` tells the network of what there is
-/// for the viewer.
-#[cfg(target_os = "macos")]
-fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
-    for Session { requests, news } in sessions {
-        let tell = |what| {
-            // The viewer can be gone by now.
-            let _ = news.send(what);
-            let _ = waker.wake();
-        };
-        for Request { call, voice } in requests {
-            let answer = |result| tell(News::Answer { call, result });
-            match voice {
-                Some(voice) => {
-                    if let Err(reason) = give(&voice, answer) {
-                        tell(News::Ended { voice, reason });
-                    }
-                }
-                None => answer(Ok(())),
-            }
-        }
-    }
-}
-
-/// Gives programs the voice until the viewer turns its microphone off. Says with
-/// `answer` whether they have it, and returns why they lost it, if they did.
-#[cfg(target_os = "macos")]
-fn give(voice: &Voice, answer: impl FnOnce(Result<(), String>)) -> Result<(), String> {
-    if !voice.is_on() {
-        answer(Ok(()));
-        return Ok(());
-    }
-    let output = match Output::open(voice) {
-        Ok(output) => output,
-        Err(error) => {
-            eprintln!("direct: no microphone for programs: {error}");
-            answer(Err(error.to_string()));
-            return Ok(());
-        }
-    };
-    answer(Ok(()));
-    eprintln!("direct: the viewer's microphone is on");
-    let mut deadline = None;
-    let mut result = play(output, voice, &mut deadline);
-    while let Err(error) = result {
-        // A change of user ends this voice even if the driver comes back.
-        voice.check_screen()?;
-        let until = deadline.get_or_insert_with(|| {
-            eprintln!("direct: the microphone is gone: {error}");
-            Instant::now() + PATIENCE
-        });
-        if voice.can_end && Instant::now() >= *until {
-            return Err(error.to_string());
-        }
-        thread::sleep(REOPEN_DELAY);
-        if !voice.is_on() {
-            break;
-        }
-        result = Output::open(voice).and_then(|output| play(output, voice, &mut deadline));
-    }
-    eprintln!("direct: the viewer's microphone is off");
-    Ok(())
-}
-
-/// Plays the voice until the viewer turns its microphone off or the output is gone.
-#[cfg(target_os = "macos")]
-fn play(
-    mut output: Output,
-    voice: &Voice,
-    deadline: &mut Option<Instant>,
-) -> Result<(), Box<dyn Error>> {
-    // What came before the output was there is too old.
-    voice.take();
-    let mut speech = None;
-    loop {
-        let wanted = output.wait()?;
-        // It can have ended during that wait.
-        let Some(packets) = voice.take() else {
-            return Ok(());
-        };
-        // An idle microphone is working. The next program that records hears
-        // nothing of what came before it.
-        let Some((now, blocks)) = wanted else {
-            *deadline = None;
-            speech = None;
-            continue;
-        };
-        // The first batch fills an empty queue. Only the next one shows that the
-        // driver took some of it.
-        if speech.is_some() {
-            *deadline = None;
-        }
-        let speech = speech.get_or_insert_with(|| Speech::new(now));
-        speech.prepare(now, blocks, packets);
-        for _ in 0..blocks {
-            let block = speech.next_block();
-            if !voice.is_on() {
-                return Ok(());
-            }
-            voice.check_screen()?;
-            output.write(block)?;
-        }
+        worker: worker.thread().clone(),
+        missing: macos::missing,
     }
 }
 
@@ -390,6 +305,8 @@ mod tests {
     fn without_its_thread_there_is_no_microphone() {
         let microphones = Microphones {
             sessions: Some(mpsc::channel().0),
+            #[cfg(target_os = "macos")]
+            worker: std::thread::current(),
             missing: || None,
         };
         assert!(microphones.open().is_none());
@@ -449,21 +366,5 @@ mod tests {
             assert_eq!(microphone.waiting.is_some(), is_turned_on_again);
             assert_eq!(microphone.notifies_ended(), is_turned_on_again);
         }
-    }
-
-    /// A call that turns the microphone off ends a voice that the thread has not
-    /// come to yet.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn turning_it_off_ends_the_voice_before() {
-        let (mut microphone, session) = Microphone::new();
-        microphone.turn(true, true, 1.into());
-        microphone.turn(false, false, 2.into());
-        let cancelled = session.requests.recv().unwrap().voice.unwrap();
-        assert!(!cancelled.is_on());
-        give(&cancelled, |answer| answer.unwrap()).unwrap();
-        let off = session.requests.recv().unwrap();
-        assert!(off.voice.is_none());
-        assert_eq!(off.call, 2);
     }
 }

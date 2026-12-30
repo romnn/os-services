@@ -36,6 +36,7 @@ class Sound:
     begin: float
     end: float
     steps: int
+    peak: int
 
 
 class Recording:
@@ -59,14 +60,7 @@ class Recording:
             end = min(read, end)
             recorded.append((end, samples))
             end -= len(samples) / (2 * RATE)
-        recording = cls(recorded[::-1])
-        # Between two silences, four overlapping 20 ms looks can contain at most
-        # a 5 ms click, shorter than one 10 ms block from the viewer.
-        sounds = recording.sounds
-        for before, sound, after in zip(sounds, sounds[1:], sounds[2:]):
-            if before.kind == after.kind == SILENCE and sound.kind == NOISE and sound.steps * STEP <= LOOK:
-                sound.kind = SILENCE
-        return recording
+        return cls(recorded[::-1])
 
     def time(self, sample):
         """Use the time of this part because the clock of a virtual device can drift."""
@@ -78,12 +72,13 @@ class Recording:
             return list(accumulate(marks, initial=0))
 
         waves = count(a < 0 <= b for a, b in zip(self.samples, self.samples[1:]))
-        # The last bits can be noise of a conversion, which nobody hears.
-        heard = count(abs(sample) >= 8 for sample in self.samples)
+        # A single sample appears in four overlapping looks.
+        # Measure the RMS level so a few low bits stay quiet and a sharp click still counts.
+        energy = count(sample * sample for sample in self.samples)
         loud = count(abs(sample) > 1_000 for sample in self.samples)
 
         def kind(at):
-            if heard[at + LOOK] == heard[at]:
+            if energy[at + LOOK] - energy[at] < LOOK * 8**2:
                 return SILENCE
             pitch = (waves[at + LOOK] - waves[at]) * RATE // LOOK
             digit = (pitch - 900) // 200
@@ -97,7 +92,8 @@ class Recording:
             looks = list(looks)
             begin = self.time(looks[0] + middle)
             end = self.time(looks[-1] + middle + STEP)
-            sounds.append(Sound(what, begin, end, len(looks)))
+            samples = self.samples[looks[0] : looks[-1] + LOOK]
+            sounds.append(Sound(what, begin, end, len(looks), max(map(abs, samples))))
         return sounds
 
 
@@ -152,7 +148,7 @@ def check_turn(sounds, on, off):
     after = round(1000 * (sounds[-1].end - off))
     if after > max(late) + 1000 * TAIL:
         raise Wrong(
-            f"programs heard the viewer for {after} ms after the end, and {late} ms late before. "
+            f"programs heard sound {after} ms after the end, and the viewer {late} ms late before. "
             f"The last sounds were {sounds[-3:]}"
         )
     return f"{late} ms late, and for {after} ms after the end"

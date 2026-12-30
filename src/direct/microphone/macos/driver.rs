@@ -2,13 +2,18 @@
 //! It is a plug-in of the sound system, outside of the kernel. An administrator
 //! installs it for all users of the Mac.
 
-use super::{output, version, VERSION};
+use super::{device, expect_ours, model, property, string, INPUT, OUTPUT, ROOM};
+use objc2_core_audio::{
+    kAudioDevicePropertyDeviceUID, kAudioHardwarePropertyDefaultInputDevice,
+    kAudioObjectSystemObject, kAudioObjectUnknown, AudioObjectID,
+};
 use std::{
     error::Error,
     ffi::CString,
     fs,
     io::{self, Write as _},
-    path::Path,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -18,6 +23,8 @@ use std::{
 const FOLDER: &str = "/Library/Audio/Plug-Ins/HAL";
 /// Where it is once it is installed.
 pub const PATH: &str = "/Library/Audio/Plug-Ins/HAL/jetkvm-desktop.driver";
+/// Outside the signed bundle so that saving a UID leaves its signature intact.
+pub(super) const DEFAULT_INPUT: &str = "/Library/Audio/jetkvm-desktop.input";
 /// The plug-in as build.rs built it.
 const ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jetkvm-desktop.driver.tar"));
 /// How long macOS has to load it by itself.
@@ -25,8 +32,8 @@ const FIRST_PATIENCE: Duration = Duration::from_secs(3);
 /// How long macOS has to start its sound system again.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// Installs it, or replaces the one that is there, which comes back if macOS does not
-/// load the new one.
+/// Installs it, or replaces the one that is there, leaving the Mac as it was
+/// found if macOS does not load the new one.
 pub fn install() -> Result<(), Box<dyn Error>> {
     let _lock = lock_folder()?;
     let staging = tempfile::tempdir_in(Path::new(FOLDER).parent().unwrap())?;
@@ -34,34 +41,94 @@ pub fn install() -> Result<(), Box<dyn Error>> {
     let installed = Path::new(PATH);
     let prepared = staging.path().join(installed.file_name().unwrap());
     let replaces = installed.try_exists()?;
+    let previous = loaded_model();
     // A previous removal can have left the driver loaded without a file.
-    let restart = replaces || output() != Ok(None);
-    if replaces {
-        exchange(&prepared, installed)?;
-    } else {
-        fs::rename(&prepared, installed)?;
-    }
-    if let Err(error) = load(restart) {
-        if replaces {
-            if let Err(rollback) = exchange(&prepared, installed) {
-                let saved = staging.keep();
-                return Err(format!(
-                    "{error}. Could not restore the driver from {}: {rollback}",
-                    saved.display()
-                )
-                .into());
-            }
-            restart_the_sound_system()?;
-        } else {
-            fs::rename(installed, &prepared)?;
+    let restart = replaces || device(OUTPUT) != Ok(None);
+    let saved_input = prepare_default_input(staging.path())?;
+    place(&prepared, installed, replaces)?;
+    let loaded = load(restart).and_then(|()| {
+        if let Some(saved) = saved_input {
+            fs::rename(saved, DEFAULT_INPUT)?;
         }
-        return Err(error);
+        Ok(())
+    });
+    if let Err(err) = loaded {
+        if let Err(rollback) = place(installed, &prepared, replaces) {
+            let saved = staging.keep();
+            return Err(format!(
+                "{err}. Could not restore the driver from {}: {rollback}",
+                saved.display()
+            )
+            .into());
+        }
+        restart_the_sound_system()?;
+        if !wait_until(PATIENCE, || match (replaces, &previous) {
+            (true, Some(model)) => loaded_model().as_ref() == Some(model),
+            (true, None) => true,
+            (false, _) => driver_absent(),
+        }) {
+            return Err(format!(
+                "{err}. macOS did not reload the restored state. Restart the Mac."
+            )
+            .into());
+        }
+        return Err(err);
     }
-    println!(
-        "Programs on this Mac now find a microphone named jetkvm-desktop. They hear a viewer \
-         through it while the viewer has its microphone on, and silence otherwise."
-    );
+    println!("Choose jetkvm-desktop as the microphone. Allow IP-KVM OS Services to use the real microphone when a program first records.");
+    if !Path::new(DEFAULT_INPUT).try_exists()? {
+        eprintln!("Select a real microphone and rerun the installer, or set [audio] microphone in config.toml.");
+    }
     Ok(())
+}
+
+/// Saves the real input in staging so a failed install leaves the old choice alone.
+fn prepare_default_input(staging: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    if Path::new(DEFAULT_INPUT).try_exists()? {
+        return Ok(None);
+    }
+    let Some(uid) = default_input()? else {
+        return Ok(None);
+    };
+    let saved = staging.join("input");
+    fs::write(&saved, uid)?;
+    fs::set_permissions(&saved, fs::Permissions::from_mode(0o644))?;
+    Ok(Some(saved))
+}
+
+fn place(from: &Path, to: &Path, replaces: bool) -> io::Result<()> {
+    if replaces {
+        exchange(from, to)
+    } else {
+        fs::rename(from, to)
+    }
+}
+
+fn loaded_model() -> Option<String> {
+    let id = device(OUTPUT).ok().flatten()?;
+    model(id).ok()
+}
+
+fn driver_absent() -> bool {
+    [INPUT, OUTPUT, ROOM]
+        .into_iter()
+        .all(|uid| device(uid) == Ok(None))
+}
+
+fn default_input() -> Result<Option<String>, String> {
+    // SAFETY: this property returns an AudioObjectID without a qualifier.
+    let device = unsafe {
+        property(
+            kAudioObjectSystemObject as AudioObjectID,
+            kAudioHardwarePropertyDefaultInputDevice,
+            &(),
+            kAudioObjectUnknown,
+        )
+    }?;
+    if device == kAudioObjectUnknown {
+        return Ok(None);
+    }
+    let uid = string(device, kAudioDevicePropertyDeviceUID)?;
+    Ok((uid != INPUT).then_some(uid))
 }
 
 /// Both directories stay in place until the swap succeeds.
@@ -93,15 +160,19 @@ fn unpack(folder: &Path) -> Result<(), Box<dyn Error>> {
 
 /// A previously loaded plug-in stays until the sound system ends.
 fn load(restart: bool) -> Result<(), Box<dyn Error>> {
-    let is_loaded = || {
-        let loaded = output().ok().flatten().map(version);
-        loaded.is_some_and(|version| version.as_deref() == Ok(VERSION))
+    let loaded = || {
+        [INPUT, OUTPUT, ROOM].into_iter().all(|uid| {
+            device(uid)
+                .ok()
+                .flatten()
+                .is_some_and(|id| expect_ours(id, uid).is_ok())
+        })
     };
-    if !restart && wait_until(FIRST_PATIENCE, is_loaded) {
+    if !restart && wait_until(FIRST_PATIENCE, loaded) {
         return Ok(());
     }
     restart_the_sound_system()?;
-    if !wait_until(PATIENCE, is_loaded) {
+    if !wait_until(PATIENCE, loaded) {
         return Err("macOS does not load the microphone".into());
     }
     Ok(())
@@ -113,8 +184,11 @@ pub fn uninstall() -> Result<(), Box<dyn Error>> {
         return Err("the microphone is not installed".into());
     }
     fs::remove_dir_all(PATH)?;
+    if Path::new(DEFAULT_INPUT).try_exists()? {
+        fs::remove_file(DEFAULT_INPUT)?;
+    }
     restart_the_sound_system()?;
-    if !wait_until(PATIENCE, || output() == Ok(None)) {
+    if !wait_until(PATIENCE, driver_absent) {
         return Err("macOS still has the microphone. Restart the Mac.".into());
     }
     println!("The microphone jetkvm-desktop is gone.");
