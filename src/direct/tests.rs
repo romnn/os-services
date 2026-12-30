@@ -1791,7 +1791,10 @@ fn sound_and_the_microphone_need_separate_permission() {
                 assert_eq!(set["error"]["code"], -32601);
             }
             assert_eq!(service.threads.sounds.try_recv().is_ok(), sound);
-            assert_eq!(service.threads.microphones.try_recv().is_ok(), microphone);
+            // A Mac opens it all the same, as its programs hear silence then instead of
+            // the room.
+            let opened = microphone || cfg!(target_os = "macos");
+            assert_eq!(service.threads.microphones.try_recv().is_ok(), opened);
         });
     }
 }
