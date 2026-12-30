@@ -11,12 +11,12 @@ use super::{
     load::Load,
     microphone::{self, Microphone, Microphones, News},
     newcomer::{Arrival, Caller, Connection},
-    pairing::{watch::Seat, Settings},
+    pairing::{watch::Seat, DirectVideo, Settings},
     pointer::{self, Pointer},
     shells::Shells,
     signaling::{self, End},
     sound::{Sound, Sounds},
-    video::{Dark, Order, Output, Picture, Stream, Video},
+    video::{self, Dark, Order, Output, Picture, Stream, Video},
     Door, SHUTDOWN_POLL, SIGNALS,
 };
 use crate::protocol::{ClipboardCapabilities, VideoCodec};
@@ -56,9 +56,9 @@ const MOST_BANDWIDTH: Bitrate = Bitrate::mbps(150);
 /// The share of the estimated bandwidth that the encoder gets. The rest
 /// empties the queues on the way and carries what is sent again.
 const ENCODER_SHARE: f64 = 0.7;
-/// The encoder's bounds. More than the upper one leaves H.265's Main tier.
+/// The encoder's default bounds.
 const LEAST_KBPS: f64 = 1_000.0;
-const MOST_KBPS: f64 = 50_000.0;
+const MOST_KBPS: i32 = 50_000;
 /// No new picture while the ones before need longer than this to leave.
 const MOST_QUEUED: Duration = Duration::from_millis(20);
 /// Leave a second for the reason to reach the viewer before its own
@@ -114,6 +114,8 @@ pub struct Threads {
     pub seats: mpsc::Sender<Weak<Seat>>,
     /// None at the sign-in screen.
     pub desktop: Option<Desktop>,
+    /// Video limits from this computer's settings file.
+    pub video_limit: DirectVideo,
     /// Wakes the network thread, for the threads of the viewer's shells.
     pub waker: Arc<Waker>,
 }
@@ -255,6 +257,9 @@ pub struct Viewer<'a> {
     /// What brings the viewer's voice.
     voice_track: Option<VoiceTrack>,
     bandwidth: Bitrate,
+    /// Effective direct video limits combining the viewer's wish and local settings.
+    video_limits: video::Limits,
+    max_kbps: i32,
     /// Whether the viewer needs a keyframe to go on.
     keyframe: bool,
     /// The channel for the viewer's calls, once it is open.
@@ -490,6 +495,7 @@ impl<'a> Viewer<'a> {
     fn new(connection: Connection, seat: Arc<Seat>, door: Arc<Door>, threads: &'a Threads) -> Self {
         let now = Instant::now();
         let audio = threads.audio_direction(Direction::SendRecv);
+        let (video_limits, max_kbps) = effective_limits(None, None, None, threads.video_limit);
         Self {
             connection,
             seat,
@@ -510,6 +516,8 @@ impl<'a> Viewer<'a> {
             pipewire: None,
             voice_track: None,
             bandwidth: FIRST_ESTIMATE,
+            video_limits,
+            max_kbps,
             keyframe: false,
             calls: None,
             hid: None,
@@ -533,7 +541,9 @@ impl<'a> Viewer<'a> {
         let candidate = Candidate::host(self.door.address, "udp")?;
         self.rtc.add_local_candidate(candidate);
         self.drain()?;
-        self.rtc.bwe().set_bitrate(Bitrate::ZERO, MOST_BANDWIDTH);
+        self.rtc
+            .bwe()
+            .set_bitrate(Bitrate::ZERO, bwe_ceiling(self.max_kbps));
         let answer = self.rtc.sdp_api().accept_offer(wanted)?;
         self.answer = offer.answer(&answer.to_sdp_string());
         self.drain()?;
@@ -863,6 +873,7 @@ impl<'a> Viewer<'a> {
             #[cfg(target_os = "macos")]
             self.refusal.clone(),
         );
+        pictures.set_limits(self.video_limits);
         self.threads.streams.send(stream)?;
         Ok(Some(pictures))
     }
@@ -1090,6 +1101,7 @@ impl<'a> Viewer<'a> {
                 }
             }
             ("guestPointerSet", _) => self.set_pointer(params),
+            ("guestVideoSet", _) => self.set_video(params),
             ("guestNumbers", Some(Shared { load, .. })) => {
                 match load.request(id.clone(), &self.threads.waker) {
                     Ok(()) => return None,
@@ -1136,6 +1148,42 @@ impl<'a> Viewer<'a> {
             let height = self.picture.as_ref().map_or(0, |picture| picture.size.1);
             self.pointer = drawn.then(|| Pointer::open(pointers, height)).flatten();
         }
+        Ok(Value::Null)
+    }
+
+    /// Applies the viewer's resolution, frame rate and bitrate wishes within local settings.
+    fn set_video(&mut self, params: &Value) -> Result<Value, (i32, &'static str)> {
+        let map = params.as_object().ok_or(INVALID_PARAMS)?;
+        let bounded = |key, min: u64, max: u64| match map.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .filter(|&n| (min..=max).contains(&n))
+                .map(|n| Some(n as u32))
+                .ok_or(INVALID_PARAMS),
+        };
+        let size = match (bounded("width", 2, 16_384)?, bounded("height", 2, 16_384)?) {
+            (Some(w), Some(h)) => Some((w as usize, h as usize)),
+            (None, None) => None,
+            _ => return Err(INVALID_PARAMS),
+        };
+        let (limits, max_kbps) = effective_limits(
+            size,
+            bounded("fps", 1, 1_000)?,
+            bounded("kbps", 1, 1_000_000)?,
+            self.threads.video_limit,
+        );
+        self.video_limits = limits;
+        self.max_kbps = max_kbps;
+        if let Phase::Showing {
+            video: Some(video), ..
+        } = &self.phase
+        {
+            video.set_limits(limits);
+        }
+        self.rtc
+            .bwe()
+            .set_bitrate(Bitrate::ZERO, bwe_ceiling(max_kbps));
         Ok(Value::Null)
     }
 
@@ -1553,7 +1601,7 @@ impl<'a> Viewer<'a> {
         let leaves_in = queued.unwrap_or(0) as f64 / bytes_a_second.max(1.0);
         if leaves_in <= MOST_QUEUED.as_secs_f64() {
             video.order(Order {
-                kbps: encoder_kbps(self.bandwidth),
+                kbps: encoder_kbps(self.bandwidth, self.max_kbps),
                 keyframe: std::mem::take(&mut self.keyframe),
                 pointer: self.pointer.is_none(),
             });
@@ -1616,9 +1664,34 @@ fn answer(id: &Value, result: Result<Value, (i32, &str)>) -> Value {
     }
 }
 
+/// Effective direct video limits: the viewer's wish (or defaults) capped by local settings.
+fn effective_limits(
+    size: Option<(usize, usize)>,
+    fps: Option<u32>,
+    kbps: Option<u32>,
+    local: DirectVideo,
+) -> (video::Limits, i32) {
+    let (vw, vh) = size.unwrap_or(video::DEFAULT_SIZE);
+    let max_size = local
+        .resolution
+        .map_or((vw, vh), |(lw, lh)| (vw.min(lw), vh.min(lh)));
+    let max_fps = fps
+        .unwrap_or(video::FPS as u32)
+        .min(local.frame_rate.unwrap_or(u32::MAX));
+    let max_kbps = kbps
+        .unwrap_or(MOST_KBPS as u32)
+        .min(local.bitrate.map_or(u32::MAX, |mbps| mbps * 1_000)) as i32;
+    (video::Limits { max_size, max_fps }, max_kbps)
+}
+
+fn bwe_ceiling(max_kbps: i32) -> Bitrate {
+    Bitrate::kbps((f64::from(max_kbps) / ENCODER_SHARE).ceil() as u64).max(MOST_BANDWIDTH)
+}
+
 /// The encoder's bitrate for a connection of this bandwidth.
-fn encoder_kbps(bandwidth: Bitrate) -> i32 {
-    (bandwidth.as_f64() / 1000.0 * ENCODER_SHARE).clamp(LEAST_KBPS, MOST_KBPS) as i32
+fn encoder_kbps(bandwidth: Bitrate, max_kbps: i32) -> i32 {
+    let max = f64::from(max_kbps).max(1.0);
+    (bandwidth.as_f64() / 1000.0 * ENCODER_SHARE).clamp(LEAST_KBPS.min(max), max) as i32
 }
 
 #[cfg(test)]
@@ -1666,9 +1739,11 @@ mod tests {
 
     #[test]
     fn the_encoder_gets_its_share_within_bounds() {
-        assert_eq!(encoder_kbps(Bitrate::mbps(20)), 14_000);
-        assert_eq!(encoder_kbps(Bitrate::kbps(100)), 1_000);
-        assert_eq!(encoder_kbps(Bitrate::mbps(500)), 50_000);
+        assert_eq!(encoder_kbps(Bitrate::mbps(20), MOST_KBPS), 14_000);
+        assert_eq!(encoder_kbps(Bitrate::kbps(100), MOST_KBPS), 1_000);
+        assert_eq!(encoder_kbps(Bitrate::mbps(500), MOST_KBPS), 50_000);
+        assert_eq!(encoder_kbps(Bitrate::mbps(500), 100_000), 100_000);
+        assert_eq!(encoder_kbps(Bitrate::mbps(500), 500), 500);
     }
 
     /// str0m always sends in the packetization mode 1.
@@ -1707,7 +1782,7 @@ mod tests {
     #[test]
     fn the_largest_picture_is_within_what_is_agreed_on() {
         let (width, height) = (3840, 2160);
-        let mut encoder = OpenH264::new((width, height), FPS, MOST_KBPS as i32).unwrap();
+        let mut encoder = OpenH264::new((width, height), FPS, MOST_KBPS).unwrap();
         let sampling = YuvChromaSubsampling::Yuv420;
         let picture = YuvPlanarImageMut::alloc(width as u32, height as u32, sampling);
         let picture = encoder.encode(&picture.to_fixed(), false, true, Instant::now());

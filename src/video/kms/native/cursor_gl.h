@@ -162,8 +162,8 @@ class CursorGL {
     return eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context);
   }
 
-  // Draws the scanout `desc` describes into `target`, a texture of this
-  // context, with the cursor on top when it is visible.
+  // Draws the scanout `desc` describes into `target` of width x height, a
+  // texture of this context, with the cursor on top when it is visible.
   Drawn draw_scanout(const drmtap_dmabuf_desc &desc, GLuint target, int width, int height,
                      const drmtap_cursor_info &cursor) {
     if (!make_current())
@@ -171,7 +171,12 @@ class CursorGL {
     Imported source(this);
     if (!source.load_dmabuf(desc))
       return Drawn::ImportRefused;
-    return draw(source.texture, target, width, height, cursor) ? Drawn::Ok : Drawn::Failed;
+    const int source_width = int(desc.width), source_height = int(desc.height);
+    if (width != source_width || height != source_height)
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    return draw(source.texture, target, width, height, cursor, source_width, source_height)
+               ? Drawn::Ok
+               : Drawn::Failed;
   }
 
  private:

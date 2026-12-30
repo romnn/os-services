@@ -209,7 +209,8 @@ impl KmsPipeline {
         let target = self.target.as_ref().expect("configure sets the target");
         let fps = quality.effective_fps() as i32;
         let kbps = quality.effective_kbps(self.default_kbps) as i32;
-        wait_for_scanout(wire, || target.open(self.codec, fps, kbps, GOP_FRAMES))
+        let max = crate::video::ADVERTISED_MAX;
+        wait_for_scanout(wire, || target.open(self.codec, fps, kbps, GOP_FRAMES, max))
     }
 
     fn set_capture_rate(

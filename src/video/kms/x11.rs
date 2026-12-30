@@ -11,7 +11,7 @@ use crate::protocol::VideoCodec;
 use crate::video::{
     clock::now_us,
     display::Area,
-    fit_advertised,
+    fit_size,
     message::Reach,
     openh264::{self, MOST_FPS},
     schedule::Slot,
@@ -57,6 +57,7 @@ pub(super) struct Wanted {
     pub framerate: i32,
     pub kbps: i32,
     pub gop: i32,
+    pub max_size: (usize, usize),
 }
 
 /// An encoder on the GPU, of what a pixmap holds.
@@ -87,16 +88,16 @@ pub(super) fn open(
         Ok(encoder) => return Ok(Box::new(encoder)),
         Err(failure) => cpu_replaces_gpu(failure, wanted.codec)?,
     }
-    let picture = Reads::open(output)?;
+    let picture = Reads::open(output, wanted.max_size)?;
     let cpu = SoftwareEncoder::new(picture, wanted.framerate, wanted.kbps)?;
     Ok(Box::new(cpu))
 }
 
 /// Opens the output, and gives the size of a stream of it.
-fn open_screen(output: &str) -> Result<(Screen, (usize, usize)), KmsFailure> {
+fn open_screen(output: &str, max: (usize, usize)) -> Result<(Screen, (usize, usize)), KmsFailure> {
     let screen = made(Screen::open(None, output))?.ok_or(KmsFailure::NoScanout)?;
     let (width, height) = screen.shown().size;
-    Ok((screen, fit_advertised((width as usize, height as usize))))
+    Ok((screen, fit_size((width as usize, height as usize), max)))
 }
 
 /// What opens the capture, or its failure once the log has the reason.
@@ -141,7 +142,7 @@ struct X11Encoder {
 
 impl X11Encoder {
     fn open(output: &str, backend: Backend, wanted: Wanted) -> Result<Self, KmsFailure> {
-        let (mut screen, size) = open_screen(output)?;
+        let (mut screen, size) = open_screen(output, wanted.max_size)?;
         let (pixmap, encoder): (_, Box<dyn PixmapEncoder>) = match backend {
             Backend::Nvenc => {
                 let pixmap = made(Pixmap::new(&screen))?;
@@ -306,8 +307,8 @@ struct Reads {
 }
 
 impl Reads {
-    fn open(output: &str) -> Result<Self, KmsFailure> {
-        let (mut screen, size) = open_screen(output)?;
+    fn open(output: &str, max_size: (usize, usize)) -> Result<Self, KmsFailure> {
+        let (mut screen, size) = open_screen(output, max_size)?;
         screen.follow_pointer();
         let (memory, last) = made(Memory::pair(&screen, as_u32(size)))?;
         Ok(Self {
@@ -481,7 +482,7 @@ mod tests {
             output: shown.expect("no monitor is on").name,
             nvidia: true,
         };
-        let open = |codec| target.open(codec, 60, 5_000, 600);
+        let open = |codec| target.open(codec, 60, 5_000, 600, (3840, 2160));
         // The caller retries with H.264 only for a missing encoder.
         assert_eq!(
             open(VideoCodec::H265).map(drop),

@@ -91,7 +91,7 @@ impl Display {
 
 /// A display shows no more pictures than its refresh rate, and copies between
 /// two of them would be the same. A mode that names no rate limits nothing.
-fn shown_fps(most: u64, refresh_hz: u32) -> u64 {
+pub(crate) fn shown_fps(most: u64, refresh_hz: u32) -> u64 {
     match refresh_hz {
         0 => most,
         refresh_hz => most.min(refresh_hz.into()),

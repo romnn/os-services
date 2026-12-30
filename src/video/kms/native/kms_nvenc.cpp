@@ -343,7 +343,8 @@ extern "C" {
 // failure returns nullptr and stores why in `failure` (a KmsOpenFailure).
 void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
                             const char *encoder_name, int32_t framerate,
-                            int32_t kbs, int32_t gop, int32_t *failure) {
+                            int32_t kbs, int32_t gop, int32_t max_width,
+                            int32_t max_height, int32_t *failure) {
   auto self = new KmsNvenc();
   self->kbs = kbs;
   self->fps = framerate;
@@ -364,16 +365,15 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
   // one. Drawing the first frame proves that EGL imports the scanout.
   const char *node = self->capture.lib->render_node(self->capture.ctx);
   self->capture.adopt(first.desc);
-  self->width = self->capture.width;
-  self->height = self->capture.height;
+  fit_size(self->capture.width, self->capture.height, max_width, max_height,
+           self->width, self->height);
   if (!self->gl.init(node, 3) || !make_target(self)) {
     LOG_ERROR(std::string("EGL on ") + (node ? node : "no render node") +
               " failed");
     *failure = KMS_PIPELINE_FAILED;
   } else {
-    switch (self->gl.draw_scanout(first.desc, self->target,
-                                  self->capture.width, self->capture.height,
-                                  drmtap_cursor_info{})) {
+    switch (self->gl.draw_scanout(first.desc, self->target, self->width,
+                                  self->height, drmtap_cursor_info{})) {
     case CursorGL::Drawn::Ok:
       break;
     case CursorGL::Drawn::ImportRefused:
@@ -395,6 +395,14 @@ void *kms_nvenc_new_encoder(const char *device, uint32_t connector_id,
   }
   self->capture.start_pacing(self->fps);
   return self;
+}
+
+int32_t kms_nvenc_snapshot_dimensions(void *handle, int32_t *width,
+                                      int32_t *height) {
+  auto self = static_cast<KmsNvenc *>(handle);
+  *width = self->capture.width;
+  *height = self->capture.height;
+  return 0;
 }
 
 int32_t kms_nvenc_dimensions(void *handle, int32_t *width, int32_t *height) {
@@ -464,7 +472,7 @@ int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
   }
   self->cursor_missing = !drawable;
   CursorGL::Drawn drawn = self->gl.draw_scanout(
-      grabbed.desc, self->target, self->capture.width, self->capture.height,
+      grabbed.desc, self->target, self->width, self->height,
       drawable ? cursor : drmtap_cursor_info{});
   self->capture.release(grabbed);
   self->stages.mark("draw");

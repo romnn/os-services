@@ -3,7 +3,7 @@
 
 use super::{store::FOLDER, Listed, Mistake, Unreadable};
 use jetkvm_desktop_pairing::PublicKey;
-use serde::Deserialize;
+use serde::{de::Error as _, Deserialize, Deserializer};
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -32,10 +32,53 @@ pub struct Settings {
     /// The devices behind the PipeWire output and microphone.
     #[cfg(target_os = "linux")]
     pub audio: Audio,
+    /// Video limits of this computer.
+    pub video: Video,
     /// The viewers that the user lets in.
     pub viewers: Vec<Listed>,
     /// The keys that this version does not know, such as those of a newer one.
     unknown: Vec<String>,
+}
+
+/// Settings under `[video]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Video {
+    pub direct: DirectVideo,
+}
+
+/// Optional limits for direct connections under `[video.direct]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct DirectVideo {
+    #[serde(default, deserialize_with = "resolution")]
+    pub resolution: Option<(usize, usize)>,
+    #[serde(default, deserialize_with = "rate")]
+    pub frame_rate: Option<u32>,
+    #[serde(default, deserialize_with = "rate")]
+    pub bitrate: Option<u32>,
+}
+
+fn resolution<'de, D: Deserializer<'de>>(d: D) -> Result<Option<(usize, usize)>, D::Error> {
+    let Some(text) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let side = |s: &str| {
+        s.parse()
+            .ok()
+            .filter(|v| !s.starts_with('+') && (2..=16_384).contains(v))
+    };
+    text.split_once('x')
+        .and_then(|(w, h)| side(w).zip(side(h)))
+        .map(Some)
+        .ok_or_else(|| D::Error::custom(r#"expected WIDTHxHEIGHT, such as "3840x2160""#))
+}
+
+fn rate<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    match Option::<u32>::deserialize(d)? {
+        Some(n) if !(1..=1_000).contains(&n) => Err(D::Error::custom("expected 1..=1000")),
+        value => Ok(value),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -58,6 +101,7 @@ struct Text {
     low_bandwidth_video: bool,
     #[cfg(target_os = "linux")]
     audio: Audio,
+    video: Video,
     viewers: BTreeMap<String, Spanned<PublicKey>>,
 }
 
@@ -132,6 +176,7 @@ impl Settings {
             low_bandwidth_video,
             #[cfg(target_os = "linux")]
             audio,
+            video,
             viewers,
         } = super::parse_with(text, |key| unknown.push(key))?;
         Ok(Self {
@@ -144,6 +189,7 @@ impl Settings {
             low_bandwidth_video,
             #[cfg(target_os = "linux")]
             audio,
+            video,
             viewers: super::listed(text, viewers)?,
             unknown,
         })
@@ -206,6 +252,7 @@ mod tests {
         let settings = Settings::parse(&text).unwrap();
         assert!(settings.allow_file_copy);
         assert!(settings.allow_terminal && settings.reachable_from_local_network);
+        assert_eq!(settings.video.direct, DirectVideo::default());
         let [viewer] = &settings.viewers[..] else {
             panic!("{settings:?}");
         };
@@ -232,6 +279,9 @@ mod tests {
             (format!("[viewers]\nlaptop = \"{private}\"\n"), 2),
             (twice, 4),
             (long, 3),
+            ("[video.direct]\nresolution = \"4K\"\n".to_owned(), 2),
+            ("[video.direct]\nframe-rate = 0\n".to_owned(), 2),
+            ("[video.direct]\nbitrate = 0\n".to_owned(), 2),
         ] {
             let mistake = Settings::parse(&text).unwrap_err();
             assert_eq!(mistake.line, line, "{text}: {}", mistake.reason);
@@ -276,5 +326,15 @@ mod tests {
         assert!(Settings::read(&path).is_err());
         // The folder itself is no file.
         assert!(Settings::read(folder.path()).is_err());
+    }
+
+    #[test]
+    fn reads_direct_video_limits() {
+        let text = "[video.direct]\nresolution = \"3840x2160\"\nframe-rate = 60\nbitrate = 100\n";
+        let video = Settings::parse(text).unwrap().video.direct;
+        assert_eq!(
+            (video.resolution, video.frame_rate, video.bitrate),
+            (Some((3840, 2160)), Some(60), Some(100))
+        );
     }
 }

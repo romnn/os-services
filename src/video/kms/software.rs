@@ -48,6 +48,9 @@ extern "C" {
 /// What a display shows, read into memory.
 pub(super) trait Pixels {
     fn size(&self) -> (usize, usize);
+    fn scales(&self) -> bool {
+        true
+    }
     fn watch_display(&self) -> DisplayWatch;
     /// `Capture::area`.
     fn area(&self) -> Option<Area> {
@@ -120,6 +123,10 @@ impl Scanout {
 impl Pixels for Scanout {
     fn size(&self) -> (usize, usize) {
         (self.width, self.height)
+    }
+
+    fn scales(&self) -> bool {
+        false
     }
 
     fn watch_display(&self) -> DisplayWatch {
@@ -220,6 +227,10 @@ fn even((width, height): (usize, usize)) -> (usize, usize) {
 impl<P: Pixels> Capture for SoftwareEncoder<P> {
     fn size(&self) -> (usize, usize) {
         even(self.picture.size())
+    }
+
+    fn scales(&self) -> bool {
+        self.picture.scales()
     }
 
     fn area(&self) -> Option<Area> {

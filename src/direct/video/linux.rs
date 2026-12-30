@@ -3,23 +3,23 @@
 
 mod layout;
 
-use super::{Capture, Dark, Failure, Order, Picture, Target, FPS};
+use super::{frame_interval, Capture, Dark, Failure, Limits, Order, Picture, Target};
 use crate::direct::{
     input::{Bounds, Place},
     logind, Stage,
 };
 use crate::protocol::VideoCodec;
-use crate::video::display::{CaptureTarget, Display};
-use crate::video::kms::{self, KmsFailure, Pull, GOP_FRAMES};
+use crate::video::{
+    display::{shown_fps, CaptureTarget, Display},
+    fit_size,
+    kms::{self, KmsFailure, Pull, GOP_FRAMES},
+};
 use layout::Layout;
 use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
 
-/// The longest that a pull waits for a still screen to change, and with it a
-/// keyframe that the viewer asks for meanwhile.
-const PULL_WAIT: Duration = Duration::from_micros(1_000_000 / FPS as u64);
 /// What the viewer reads while no display shows a picture. A monitor that
 /// sleeps can count as one that is not connected.
 const ASLEEP: Dark = Dark {
@@ -105,6 +105,8 @@ struct Screen {
     watch: kms::DisplayWatch,
     sign_in: Option<Arc<Layout>>,
     capture: Box<dyn kms::Capture>,
+    native_size: (usize, usize),
+    display_hz: u32,
     fps: i32,
     stage: Stage,
 }
@@ -158,6 +160,7 @@ fn probe(stage: &Stage, target: &Target) -> Result<(Display, bool), Failure> {
 pub fn open(
     codec: VideoCodec,
     order: Order,
+    limits: Limits,
     target: &Target,
     stage: Stage,
 ) -> Result<(Display, impl Capture), Failure> {
@@ -175,15 +178,13 @@ pub fn open(
     };
     let (display, alone) = probe(&stage, target)?;
     // The look at the displays took a while.
-    if let CaptureTarget::Drm { device, .. } = display.target() {
-        if !may_open(device, &stage) {
-            return Err(Failure::Changed("the screen changed hands".into()));
-        }
+    if matches!(display.target(), CaptureTarget::Drm { device, .. } if !may_open(device, &stage)) {
+        return Err(Failure::Changed("the screen changed hands".into()));
     }
-    let fps = display.shown_fps(FPS as u64) as i32;
+    let fps = display.shown_fps(u64::from(limits.max_fps)) as i32;
     let mut capture = display
         .target()
-        .open(codec, fps, order.kbps, GOP_FRAMES)
+        .open(codec, fps, order.kbps, GOP_FRAMES, limits.max_size)
         .map_err(open_failure)?;
     capture.draw_pointer(order.pointer);
     let watch = capture.watch_display();
@@ -193,8 +194,7 @@ pub fn open(
         Some(area) => (Some(Bounds::on_the_x_screen(area)), None),
         None if stage.has_desktop() => {
             let mut place = Place::follow(&name, plane.clone());
-            let bounds = place.as_mut().and_then(Place::wait);
-            (bounds, place)
+            (place.as_mut().and_then(Place::wait), place)
         }
         None => {
             let only = alone && sign_in.as_ref().is_some_and(|layout| layout.alone(&name));
@@ -208,11 +208,17 @@ pub fn open(
         plane,
         sign_in: sign_in.as_ref().map(Arc::downgrade).unwrap_or_default(),
     };
+    let native_size = capture.area().map_or_else(
+        || capture.snapshot_size(),
+        |_| (display.width(), display.height()),
+    );
     let screen = Screen {
         place,
         source,
         watch,
         capture,
+        native_size,
+        display_hz: display.refresh_hz(),
         fps,
         stage,
         sign_in,
@@ -249,8 +255,18 @@ impl Capture for Screen {
         self.capture.encoder_name()
     }
 
-    fn set_rate(&mut self, kbps: i32) -> bool {
-        self.capture.set_rate(self.fps, kbps)
+    fn needs_reopen(&self, max_size: (usize, usize)) -> bool {
+        self.capture.scales() && fit_size(self.native_size, max_size) != self.capture.size()
+    }
+
+    fn set_rate(&mut self, max_fps: u32, kbps: i32) -> bool {
+        let fps = shown_fps(u64::from(max_fps), self.display_hz) as i32;
+        if self.capture.set_rate(fps, kbps) {
+            self.fps = fps;
+            true
+        } else {
+            false
+        }
     }
 
     fn draw_pointer(&mut self, drawn: bool) {
@@ -258,7 +274,8 @@ impl Capture for Screen {
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
-        let pull = self.capture.next(keyframe, PULL_WAIT, &mut |unit| {
+        let wait = frame_interval(self.fps as u32).min(Duration::from_millis(17));
+        let pull = self.capture.next(keyframe, wait, &mut |unit| {
             pictures.push(Picture {
                 data: unit.data.to_vec(),
                 keyframe: unit.keyframe,
@@ -288,7 +305,9 @@ impl Capture for Screen {
         }
         match pull {
             Pull::Encoded | Pull::Idle => Ok(()),
-            Pull::ScanoutChanged => Err(Failure::Changed("the display changed".into())),
+            Pull::ScanoutChanged | Pull::RateRejected => {
+                Err(Failure::Changed("the display or rate changed".into()))
+            }
             ended => Err(Failure::Fatal(format!(
                 "the capture failed ({ended:?}); the log has why"
             ))),
