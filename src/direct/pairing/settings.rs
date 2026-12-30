@@ -26,6 +26,8 @@ pub struct Settings {
     pub allow_sound: bool,
     /// Whether programs on this computer can hear the viewer.
     pub allow_microphone: bool,
+    /// Whether the computer and its display stay on while a viewer is connected.
+    pub keep_awake: bool,
     /// Whether VideoToolbox encodes with its low-latency rate control for viewers.
     #[cfg(target_os = "macos")]
     pub low_bandwidth_video: bool,
@@ -100,6 +102,7 @@ struct Text {
     reachable_from_local_network: bool,
     allow_sound: Option<bool>,
     allow_microphone: Option<bool>,
+    keep_awake: Option<bool>,
     #[cfg(target_os = "macos")]
     low_bandwidth_video: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -182,6 +185,7 @@ impl Settings {
             reachable_from_local_network,
             allow_sound,
             allow_microphone,
+            keep_awake,
             #[cfg(target_os = "macos")]
             low_bandwidth_video,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -195,6 +199,7 @@ impl Settings {
             reachable_from_local_network,
             allow_sound: allow_sound.unwrap_or(true),
             allow_microphone: allow_microphone.unwrap_or(true),
+            keep_awake: keep_awake.unwrap_or(true),
             #[cfg(target_os = "macos")]
             low_bandwidth_video,
             #[cfg(target_os = "linux")]
@@ -229,6 +234,12 @@ mod tests {
             assert!(!settings.reachable_from_local_network);
             assert!(settings.viewers.is_empty());
         }
+    }
+
+    #[test]
+    fn the_computer_stays_awake_unless_the_user_turns_that_off() {
+        assert!(Settings::parse("").unwrap().keep_awake);
+        assert!(!Settings::parse("keep-awake = false").unwrap().keep_awake);
     }
 
     #[cfg(target_os = "macos")]

@@ -21,7 +21,6 @@
 //! video, input and pairing watch run.
 
 mod access;
-#[cfg(target_os = "linux")]
 mod awake;
 #[cfg(target_os = "linux")]
 mod burst;
@@ -398,8 +397,7 @@ impl Desktop {
         let (copies, requests) = mpsc::sync_channel(1);
         scope.spawn(|| copied::run(requests, waker));
         Self {
-            #[cfg(target_os = "linux")]
-            awake: awake::start(scope),
+            awake: settings.keep_awake.then(|| awake::Keeper::start(scope)),
             clipboards,
             copies,
             allow_file_copy: settings.allow_file_copy,

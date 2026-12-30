@@ -3,6 +3,7 @@
 //! encoder, so packets leave when they are due and answers are read at once.
 
 use super::{
+    awake,
     clipboard::{self, Clipboard},
     copied,
     displays::{self, Displays, Offered},
@@ -123,8 +124,8 @@ pub struct Threads {
 /// All that a viewer can use beside the picture, the keyboard and the mouse. It
 /// belongs to the user who is signed in, so what is new belongs here too.
 pub struct Desktop {
-    #[cfg(target_os = "linux")]
-    pub awake: mpsc::Sender<super::awake::Request>,
+    /// None when the computer may sleep under a viewer.
+    pub awake: Option<awake::Keeper>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
     pub copies: mpsc::SyncSender<copied::Request>,
@@ -397,8 +398,7 @@ enum Phase<'a> {
 /// What one viewer uses of the [`Desktop`].
 struct Shared<'a> {
     workers: &'a Desktop,
-    #[cfg(target_os = "linux")]
-    _awake: super::awake::Awake,
+    _awake: Option<awake::Awake>,
     load: Load,
     power: Option<super::power::Power>,
     clipboard: Clipboard,
@@ -902,8 +902,7 @@ impl<'a> Viewer<'a> {
             power: desktop
                 .terminal
                 .then(|| super::power::Power::new(self.door.place.wake_address())),
-            #[cfg(target_os = "linux")]
-            _awake: super::awake::Awake::new(&desktop.awake),
+            _awake: desktop.awake.as_ref().map(awake::Keeper::keep),
         })
     }
 

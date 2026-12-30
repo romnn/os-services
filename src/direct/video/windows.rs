@@ -5,10 +5,7 @@ use super::{
     encoder::{failed, Encoder},
     frame_interval, Capture, Dark, Failure, Limits, Order, Picture,
 };
-use crate::direct::{
-    input::{self, Bounds},
-    screen,
-};
+use crate::direct::{input::Bounds, screen};
 use crate::protocol::VideoCodec;
 use crate::video::{
     clock::now_us,
@@ -25,9 +22,6 @@ use std::{
 use windows::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY},
-    System::Power::{
-        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
-    },
 };
 
 const NONE: Dark = Dark {
@@ -85,7 +79,6 @@ pub fn open(
     if let Some(dark) = screen::hides_the_desktop() {
         return Err(Failure::Dark(dark));
     }
-    let awake = Awake::new();
     let displays = Display::all().map_err(failed)?;
     let display = super::choose(displays, target, Failure::Dark(NONE))?;
     let native = (display.width(), display.height());
@@ -106,7 +99,6 @@ pub fn open(
         redraw: false,
         encoder,
         due: Instant::now(),
-        _awake: awake,
     };
     Ok((display, screen))
 }
@@ -166,7 +158,6 @@ struct Screen {
     encoder: Encoder,
     /// When the next picture is taken at the earliest.
     due: Instant,
-    _awake: Awake,
 }
 
 impl Capture for Screen {
@@ -272,27 +263,5 @@ impl Screen {
             self.refresh_hz = display.fixed_refresh_hz();
         }
         Ok(())
-    }
-}
-
-/// Turns the display on, and keeps it and the computer on while a viewer is there.
-/// It holds for the thread that made it.
-struct Awake;
-
-impl Awake {
-    fn new() -> Self {
-        // SAFETY: this only sets a flag of the thread.
-        unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
-        };
-        input::turn_display_on();
-        Self
-    }
-}
-
-impl Drop for Awake {
-    fn drop(&mut self) {
-        // SAFETY: as above.
-        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
     }
 }

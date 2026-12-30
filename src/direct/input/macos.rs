@@ -5,7 +5,7 @@
 //! that a key repeats.
 
 use super::{key_map, whole_steps, Bounds, Device, MediaKey, Repeat, Source, FIRST_MODIFIER};
-use crate::direct::permissions;
+use crate::direct::{awake::Activity, permissions};
 use core_graphics::{
     display::CGDisplay,
     event::{
@@ -20,6 +20,7 @@ use dispatch2::run_on_main;
 use foreign_types::ForeignType;
 use objc2_app_kit::NSEvent;
 use std::{
+    cell::RefCell,
     error::Error,
     time::{Duration, Instant},
 };
@@ -86,9 +87,17 @@ extern "C" {
 
 pub fn open() -> Result<Box<dyn Device>, Box<dyn Error>> {
     permissions::input()?;
-    let post = |event: &CGEvent| event.post(CGEventTapLocation::Session);
+    let activity = RefCell::new(Activity::default());
+    let post = move |event: &CGEvent| {
+        activity.borrow_mut().declare();
+        event.post(CGEventTapLocation::Session);
+    };
     let quartz = Quartz::new(Settings::read(), Box::new(post))?;
     Ok(Box::new(quartz))
+}
+
+pub fn turn_display_on() {
+    Activity::default().declare();
 }
 
 /// How the keyboard and the mouse of the Mac are set, when a viewer comes.

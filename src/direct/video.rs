@@ -385,7 +385,12 @@ impl Stream {
             return Ok(());
         };
         #[cfg(not(target_os = "linux"))]
-        crate::video::ram::forget_failures();
+        {
+            crate::video::ram::forget_failures();
+            // A display that sleeps has no picture. If it goes off again, the
+            // viewer's input turns it on.
+            super::input::turn_display_on();
+        }
         // When the first picture has to be there, however often the display
         // changes before it.
         let mut deadline = None;
