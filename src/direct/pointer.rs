@@ -1,7 +1,7 @@
 //! What the pointer of this computer looks like, for a viewer whose own desktop
-//! draws it. The pictures of that viewer have no pointer, which would be as late
-//! as they are. A thread of its own looks, as a look can take longer than a picture
-//! may.
+//! draws it. Pictures that leave the pointer to the viewer carry none of their own.
+//! On Wayland, capture reads the cursor plane it would otherwise draw. Other
+//! desktops use a watcher on its own thread.
 
 #[cfg(any(windows, test))]
 mod inverting;
@@ -11,6 +11,10 @@ mod linux;
 mod macos;
 #[cfg(not(target_os = "linux"))]
 mod polled;
+#[cfg(target_os = "linux")]
+pub(super) mod theme;
+#[cfg(target_os = "linux")]
+pub(super) mod wayland;
 #[cfg(windows)]
 mod windows;
 
@@ -32,9 +36,26 @@ use std::sync::{
     mpsc, Arc, Weak,
 };
 
-/// Starts the thread. None on a system whose pictures always have the pointer, and
-/// then no viewer can ask for anything else.
-pub use watch::start;
+/// Where a desktop can obtain a cursor for a viewer.
+pub enum Source {
+    Watch(mpsc::Sender<Session>),
+    #[cfg(target_os = "linux")]
+    Wayland,
+    InPicture,
+}
+
+/// Starts a watcher if the desktop needs one.
+pub fn start<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    waker: &'scope mio::Waker,
+) -> Source {
+    #[cfg(target_os = "linux")]
+    if crate::services::accessibility::on_wayland() {
+        theme::start_loading();
+        return Source::Wayland;
+    }
+    watch::start(scope, waker).map_or(Source::InPicture, Source::Watch)
+}
 
 /// The network's end for a viewer that draws the pointer. The looks end once it is
 /// dropped.
@@ -170,21 +191,18 @@ impl Look {
             #[cfg(any(not(target_os = "macos"), test))]
             Self::Caught => json!({"hidden": true, "caught": true}),
             Self::Unknown => json!({}),
-            Self::Shape(shape) => {
-                let (x, y) = shape.hot_spot;
-                let png = STANDARD.encode(shape.png());
-                // The shape before would be wrong, and one that no message has room for is
-                // like one that is not known.
-                if png.len() > LARGEST_MESSAGE - 1024 {
-                    return Self::Unknown.message();
-                }
-                json!({"x": x, "y": y, "png": png})
-            }
+            Self::Shape(shape) => shape.message().unwrap_or_else(|| Self::Unknown.message()),
         }
     }
 }
 
 impl Shape {
+    fn message(&self) -> Option<Value> {
+        let (x, y) = self.hot_spot;
+        let png = STANDARD.encode(self.png());
+        (png.len() <= LARGEST_MESSAGE - 1024).then(|| json!({"x": x, "y": y, "png": png}))
+    }
+
     fn png(&self) -> Vec<u8> {
         let mut file = Vec::new();
         let mut encoder = png::Encoder::new(&mut file, self.width, self.height);

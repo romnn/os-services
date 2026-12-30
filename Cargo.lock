@@ -1403,6 +1403,7 @@ dependencies = [
  "windows",
  "wl-clipboard-rs",
  "x11rb",
+ "xcursor",
  "yuv",
  "zbus",
  "zruntime",
@@ -3726,6 +3727,12 @@ name = "x11rb-protocol"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
+
+[[package]]
+name = "xcursor"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
 
 [[package]]
 name = "xtask"

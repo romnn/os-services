@@ -69,6 +69,23 @@ typedef void (*KmsPacketCallback)(const uint8_t *data, int32_t len,
                                   int32_t key, uint64_t pts_us,
                                   const void *obj);
 
+// Lets the direct capture omit this frame's cursor plane. An empty sample
+// leaves ownership with the picture, where the compositor may draw it.
+struct KmsCursorFilter {
+  bool (*omit)(void *, uint64_t, int32_t, int32_t, const uint32_t *);
+  void *context;
+
+  drmtap_cursor_info for_picture(uint64_t pts, drmtap_cursor_info cursor) const {
+    if (!omit)
+      return cursor;
+    const bool readable = cursor.visible && cursor.pixels && cursor.width &&
+                          cursor.height && cursor.width <= 1024 && cursor.height <= 1024;
+    const bool omitted = omit(context, pts, cursor.width, cursor.height,
+                              readable ? cursor.pixels : nullptr);
+    return omitted ? drmtap_cursor_info{} : cursor;
+  }
+};
+
 void log_av_error(const char *operation, int error);
 
 // libdrmtap entry points, resolved once from libdrmtap.so.0.

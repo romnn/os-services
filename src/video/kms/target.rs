@@ -27,6 +27,17 @@ pub struct AccessUnit<'a> {
     pub pointer: bool,
 }
 
+/// A separate cursor plane in the pixels of the captured framebuffer.
+pub struct CursorImage<'a> {
+    pub size: (i32, i32),
+    /// Premultiplied ARGB8888 words in row order.
+    pub pixels: &'a [u32],
+}
+
+/// Returns true to leave a separate plane out of the picture. None means
+/// that capture cannot tell a hidden cursor from one already in the scanout.
+pub type CursorFilter = Box<dyn FnMut(Option<CursorImage<'_>>) -> bool + Send>;
+
 /// An open capture of one display, and its encoder.
 pub trait Capture {
     /// The size of the stream.
@@ -49,6 +60,8 @@ pub trait Capture {
     /// Asks the capture to include or omit the pointer. Each access unit says
     /// which setting the capture used.
     fn draw_pointer(&mut self, _drawn: bool) {}
+    /// Lets a direct viewer take over a separate cursor once it has its shape.
+    fn filter_cursor(&mut self, _filter: CursorFilter) {}
     /// The next pull waits for `slot`, and can be idle when that has no new
     /// picture.
     fn set_slot(&mut self, slot: Slot);

@@ -1,7 +1,6 @@
 //! The pointer of an X11 session, through XFixes. The server tells when the
 //! cursor changes, so the thread sleeps without polling and opens an X11
-//! connection only while a viewer draws the pointer. Wayland is not here yet,
-//! so `start` returns `None` there.
+//! connection only while a viewer draws the pointer.
 
 use super::{Look, Session, Shape};
 use crate::services::accessibility::on_x11;

@@ -441,7 +441,8 @@ void kms_nvenc_set_slot(void *handle, uint32_t delay_us, uint32_t window_us) {
 
 // NVENC never waits for a change: the capture keeps its own clock.
 int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
-                       const void *obj, int32_t force_idr, uint32_t) {
+                       const void *obj, int32_t force_idr, uint32_t,
+                       KmsCursorFilter filter) {
   auto self = static_cast<KmsNvenc *>(handle);
   self->stages.begin_frame();
   if (!self->capture.wait_for_frame())
@@ -473,7 +474,7 @@ int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
   self->cursor_missing = !drawable;
   CursorGL::Drawn drawn = self->gl.draw_scanout(
       grabbed.desc, self->target, self->width, self->height,
-      drawable ? cursor : drmtap_cursor_info{});
+      filter.for_picture(pts_us, drawable ? cursor : drmtap_cursor_info{}));
   self->capture.release(grabbed);
   self->stages.mark("draw");
   if (drawn != CursorGL::Drawn::Ok) {

@@ -86,10 +86,13 @@ const VALUE_ROLES: [u32; 4] = [42, 48, 51, 103];
 /// Whether the desktop session is an X11 session. A Wayland session with
 /// Xwayland also has a `DISPLAY`.
 pub fn on_x11() -> bool {
-    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    let wayland = set("WAYLAND_DISPLAY")
-        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland");
-    set("DISPLAY") && !wayland
+    std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()) && !on_wayland()
+}
+
+/// Whether the desktop session is a Wayland session.
+pub fn on_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland")
 }
 
 /// Tells the applications that an accessibility client is present. Qt

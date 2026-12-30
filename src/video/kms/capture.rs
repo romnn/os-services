@@ -5,7 +5,7 @@
 //! an H.264 encoder converts the frame, and OpenH264 encodes it on the CPU.
 
 use super::refresh::{Crtc, DisplayWatch};
-use super::target::{probe_targets, AccessUnit, Capture};
+use super::target::{probe_targets, AccessUnit, Capture, CursorFilter, CursorImage};
 use crate::protocol::VideoCodec;
 use crate::usb_access::capture_command;
 use crate::video::{
@@ -13,14 +13,56 @@ use crate::video::{
     message::Reach,
     schedule::Slot,
 };
-use std::collections::VecDeque;
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
 use std::path::Path;
 use std::time::{Duration, Instant};
+use std::{cell::RefCell, collections::VecDeque};
 
 pub(super) type PacketCallback = extern "C" fn(*const u8, i32, i32, u64, *const c_void);
+
+#[repr(C)]
+pub(super) struct RawCursorFilter {
+    omit: Option<extern "C" fn(*mut c_void, u64, i32, i32, *const u32) -> bool>,
+    context: *mut c_void,
+}
+
+impl RawCursorFilter {
+    pub(super) fn with<F>(decide: Option<&mut F>, read: impl FnOnce(Self) -> i32) -> i32
+    where
+        F: FnMut(u64, Option<CursorImage<'_>>) -> bool,
+    {
+        extern "C" fn omit<F>(
+            context: *mut c_void,
+            pts: u64,
+            width: i32,
+            height: i32,
+            pixels: *const u32,
+        ) -> bool
+        where
+            F: FnMut(u64, Option<CursorImage<'_>>) -> bool,
+        {
+            // SAFETY: the native call borrows `decide` only for this pull.
+            let decide = unsafe { &mut *context.cast::<F>() };
+            let image = (!pixels.is_null()).then(|| CursorImage {
+                size: (width, height),
+                // SAFETY: the native capture lends a complete, validated image
+                // for this callback only.
+                pixels: unsafe { std::slice::from_raw_parts(pixels, (width * height) as usize) },
+            });
+            decide(pts, image)
+        }
+
+        let context: *mut c_void = decide.map_or(std::ptr::null_mut(), |decide| {
+            std::ptr::from_mut(decide).cast()
+        });
+        read(Self {
+            omit: (!context.is_null()).then_some(omit::<F>),
+            context,
+        })
+    }
+}
 
 extern "C" {
     fn kms_vaapi_new_encoder(
@@ -46,6 +88,7 @@ extern "C" {
         obj: *const c_void,
         force_idr: i32,
         longest_wait_us: u32,
+        cursor: RawCursorFilter,
     ) -> i32;
     fn kms_vaapi_snapshot(handle: *mut c_void, out: *mut u8, len: usize, pointer: i32) -> i32;
     pub(super) fn kms_vaapi_encoder_name(handle: *mut c_void) -> *const c_char;
@@ -74,6 +117,7 @@ extern "C" {
         obj: *const c_void,
         force_idr: i32,
         longest_wait_us: u32,
+        cursor: RawCursorFilter,
     ) -> i32;
     fn kms_nvenc_snapshot(handle: *mut c_void, out: *mut u8, len: usize, pointer: i32) -> i32;
     fn kms_nvenc_encoder_name(handle: *mut c_void) -> *const c_char;
@@ -100,7 +144,14 @@ struct Functions {
     crtc: unsafe extern "C" fn(*mut c_void, *mut Crtc) -> i32,
     set_rate: unsafe extern "C" fn(*mut c_void, i32, i32) -> i32,
     set_slot: unsafe extern "C" fn(*mut c_void, u32, u32),
-    next: unsafe extern "C" fn(*mut c_void, PacketCallback, *const c_void, i32, u32) -> i32,
+    next: unsafe extern "C" fn(
+        *mut c_void,
+        PacketCallback,
+        *const c_void,
+        i32,
+        u32,
+        RawCursorFilter,
+    ) -> i32,
     snapshot: unsafe extern "C" fn(*mut c_void, *mut u8, usize, i32) -> i32,
     encoder_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     destroy: unsafe extern "C" fn(*mut c_void),
@@ -312,6 +363,8 @@ pub struct KmsEncoder {
     handle: *mut c_void,
     pub width: u32,
     pub height: u32,
+    cursor: Option<CursorFilter>,
+    pointers: PointerHistory,
 }
 
 // The handle is used only from the worker thread that owns the pipeline.
@@ -319,24 +372,39 @@ unsafe impl Send for KmsEncoder {}
 
 /// When the pointer setting changed in the stream's `pts_us` timeline.
 #[derive(Clone, Copy)]
-pub(super) struct PointerChange {
-    pub(super) pts_us: u64,
-    pub(super) drawn: bool,
+struct PointerChange {
+    pts_us: u64,
+    drawn: bool,
 }
 
-/// Without B frames packets come in order, even when the encoder holds one
-/// back or drops the first picture after a change.
-pub(super) fn pointer_at(changes: &mut VecDeque<PointerChange>, pts_us: u64) -> bool {
-    while changes.get(1).is_some_and(|next| next.pts_us <= pts_us) {
-        changes.pop_front();
+#[derive(Default)]
+pub(super) struct PointerHistory(RefCell<VecDeque<PointerChange>>);
+
+impl PointerHistory {
+    pub(super) fn record(&self, pts_us: u64, drawn: bool) {
+        let mut changes = self.0.borrow_mut();
+        if changes.back().map_or(!drawn, |last| last.drawn != drawn) {
+            changes.push_back(PointerChange { pts_us, drawn });
+        }
     }
-    changes.front().is_none_or(|change| change.drawn)
+
+    /// Without B frames packets come in order, even when the encoder holds one
+    /// back or drops the first picture after a change.
+    fn at(&self, pts_us: u64) -> bool {
+        let mut changes = self.0.borrow_mut();
+        while changes.get(1).is_some_and(|next| next.pts_us <= pts_us) {
+            changes.pop_front();
+        }
+        changes
+            .front()
+            .is_none_or(|change| change.pts_us > pts_us || change.drawn)
+    }
 }
 
 pub(super) struct CallbackState<'a> {
     pub(super) callback: &'a mut dyn FnMut(AccessUnit<'_>),
     pub(super) reach: Option<Reach>,
-    pub(super) pointers: Option<&'a mut VecDeque<PointerChange>>,
+    pub(super) pointers: &'a PointerHistory,
 }
 
 pub(super) extern "C" fn trampoline(
@@ -348,10 +416,7 @@ pub(super) extern "C" fn trampoline(
 ) {
     let state = unsafe { &mut *(obj as *mut CallbackState) };
     let data = unsafe { std::slice::from_raw_parts(data, len as usize) };
-    let pointer = state
-        .pointers
-        .as_deref_mut()
-        .is_none_or(|changes| pointer_at(changes, pts_us));
+    let pointer = state.pointers.at(pts_us);
     (state.callback)(AccessUnit {
         data,
         keyframe: key != 0,
@@ -398,6 +463,8 @@ impl KmsEncoder {
             handle,
             width: width as u32,
             height: height as u32,
+            cursor: None,
+            pointers: PointerHistory::default(),
         })
     }
 }
@@ -438,26 +505,39 @@ impl Capture for KmsEncoder {
         }
     }
 
+    fn filter_cursor(&mut self, filter: CursorFilter) {
+        self.cursor = Some(filter);
+    }
+
     fn next(
         &mut self,
         force_idr: bool,
         longest_wait: Duration,
         callback: &mut dyn FnMut(AccessUnit<'_>),
     ) -> Pull {
+        let pointers = &self.pointers;
         let mut state = CallbackState {
             callback,
             reach: None,
-            pointers: None,
+            pointers,
         };
-        let code = unsafe {
+        let mut filter = self.cursor.as_mut();
+        let filtering = filter.is_some();
+        let mut decide = |pts_us, image: Option<CursorImage<'_>>| {
+            let omit = filter.as_deref_mut().is_some_and(|filter| filter(image));
+            pointers.record(pts_us, !omit);
+            omit
+        };
+        let code = RawCursorFilter::with(filtering.then_some(&mut decide), |filter| unsafe {
             (self.functions.next)(
                 self.handle,
                 trampoline,
                 &mut state as *mut CallbackState as *const c_void,
                 force_idr as i32,
                 longest_wait.as_micros() as u32,
+                filter,
             )
-        };
+        });
         Pull::from_code(code)
     }
 
@@ -545,28 +625,18 @@ pub fn h265_enabled(target: &CaptureTarget) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{pointer_at, probe_order, PointerChange};
-    use std::collections::VecDeque;
+    use super::{probe_order, PointerHistory};
 
     #[test]
     fn a_late_packet_keeps_its_pointer_even_across_a_dropped_frame() {
-        let mut changes = VecDeque::from([
-            PointerChange {
-                pts_us: 0,
-                drawn: true,
-            },
-            PointerChange {
-                pts_us: 20,
-                drawn: false,
-            },
-            PointerChange {
-                pts_us: 40,
-                drawn: true,
-            },
-        ]);
-        assert!(pointer_at(&mut changes, 10));
-        assert!(!pointer_at(&mut changes, 30));
-        assert!(pointer_at(&mut changes, 40));
+        let pointers = PointerHistory::default();
+        pointers.record(10, true);
+        pointers.record(20, false);
+        pointers.record(30, false);
+        pointers.record(40, true);
+        assert!(pointers.at(10));
+        assert!(!pointers.at(30));
+        assert!(pointers.at(40));
     }
 
     #[test]

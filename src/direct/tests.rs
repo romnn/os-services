@@ -170,6 +170,7 @@ fn serve_arrivals<'scope>(
     mut poll: Poll,
     arrivals: mpsc::Receiver<Arrival>,
     shutdown: &'scope AtomicBool,
+    pointer_source: fn(mpsc::Sender<pointer::Session>) -> pointer::Source,
 ) -> Unheard {
     let settings = Settings::load(&house.store.settings);
     let (streams, wanted) = mpsc::channel();
@@ -205,7 +206,7 @@ fn serve_arrivals<'scope>(
                 missing: || Some("Install the driver"),
             },
         ),
-        pointers: Some(pointers),
+        pointers: pointer_source(pointers),
         terminal: settings.allow_terminal,
     };
     let threads = Threads {
@@ -237,6 +238,15 @@ fn with_service(test: impl FnOnce(&Service)) {
 }
 
 fn with_service_at(stage: Stage, settings: &str, test: impl FnOnce(&Service)) {
+    with_pointer_source(stage, settings, pointer::Source::Watch, test);
+}
+
+fn with_pointer_source(
+    stage: Stage,
+    settings: &str,
+    pointer_source: fn(mpsc::Sender<pointer::Session>) -> pointer::Source,
+    test: impl FnOnce(&Service),
+) {
     with_entrance(stage, |entrance, end| {
         let Entrance {
             house,
@@ -253,7 +263,15 @@ fn with_service_at(stage: Stage, settings: &str, test: impl FnOnce(&Service)) {
             test(&Service {
                 address: door.listener.local_addr().unwrap(),
                 packets: door.address,
-                threads: serve_arrivals(scope, house, waker, poll, arrivals, shutdown),
+                threads: serve_arrivals(
+                    scope,
+                    house,
+                    waker,
+                    poll,
+                    arrivals,
+                    shutdown,
+                    pointer_source,
+                ),
                 key: house.key.public(),
                 store: house.store.clone(),
             });
@@ -773,7 +791,15 @@ fn a_viewer_that_was_removed_after_its_offer_is_soon_out() {
             let Entrance {
                 house, poll, waker, ..
             } = entrance;
-            let _threads = serve_arrivals(scope, house, waker, poll, arrivals, shutdown);
+            let _threads = serve_arrivals(
+                scope,
+                house,
+                waker,
+                poll,
+                arrivals,
+                shutdown,
+                pointer::Source::Watch,
+            );
             assert_eq!(end(&mut socket).0, NOT_KNOWN);
         });
     });
@@ -1154,7 +1180,15 @@ fn with_networks(
         let service = Service {
             address,
             packets,
-            threads: serve_arrivals(scope, &house, &waker, poll, arrivals, shutdown),
+            threads: serve_arrivals(
+                scope,
+                &house,
+                &waker,
+                poll,
+                arrivals,
+                shutdown,
+                pointer::Source::Watch,
+            ),
             key: house.key.public(),
             store: house.store.clone(),
         };
@@ -1301,7 +1335,15 @@ fn an_offer_at_a_closed_door_gets_no_place() {
             let Entrance {
                 house, poll, waker, ..
             } = entrance;
-            let _threads = serve_arrivals(scope, house, waker, poll, arrivals, shutdown);
+            let _threads = serve_arrivals(
+                scope,
+                house,
+                waker,
+                poll,
+                arrivals,
+                shutdown,
+                pointer::Source::Watch,
+            );
             // It gets no answer either.
             let Message::Close(Some(frame)) = socket.read().unwrap() else {
                 panic!("an answer");
@@ -1596,6 +1638,32 @@ fn a_viewer_can_draw_the_pointer() {
         while !is_drawn() {}
         assert_eq!(pointer.height(), None);
     });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wayland_plane_stays_in_the_picture_until_its_shape_reaches_the_viewer() {
+    with_pointer_source(
+        Stage::Ordinary,
+        "",
+        |_| pointer::Source::Wayland,
+        |service| {
+            let mut client = Client::connect(service, &service.knows("viewer"));
+            let capture = service.threads.streams.recv_timeout(PATIENCE).unwrap();
+            let answer = client.call(1, "guestPointerSet", &json!({"drawn": true}));
+            assert_eq!(answer["result"], json!(null), "{answer}");
+            let shape = Arc::new(json!({"png": "AA==", "x": 1, "y": 2}));
+            assert!(!capture.cursor.omit(Some(&shape)));
+            let told = client.hear(|message| message["method"] == "guestPointer");
+            assert_eq!(&told["params"], shape.as_ref());
+            client.wait_until(|_| capture.cursor.omit(Some(&shape)));
+
+            assert!(!capture.cursor.omit(None));
+            let answer = client.call(2, "guestPointerSet", &json!({"drawn": false}));
+            assert_eq!(answer["result"], json!(null), "{answer}");
+            assert!(!capture.cursor.omit(Some(&shape)));
+        },
+    );
 }
 
 /// The ciphers of a viewer, which note the one that the picture has.

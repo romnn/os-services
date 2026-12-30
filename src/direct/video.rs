@@ -174,6 +174,8 @@ pub struct Video {
     limits: Arc<Mutex<Limits>>,
     /// Whether the last order still waits for its answer.
     pub ordered: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) cursor: std::sync::Arc<super::pointer::wayland::Cursor>,
 }
 
 /// The thread's end of a viewer's video.
@@ -191,6 +193,8 @@ pub struct Stream {
     choice: Choice,
     limits: Arc<Mutex<Limits>>,
     active_limits: Limits,
+    #[cfg(target_os = "linux")]
+    pub(super) cursor: std::sync::Arc<super::pointer::wayland::Cursor>,
 }
 
 /// A choice belongs to the capture that answers it, even when the viewer asks
@@ -241,12 +245,16 @@ impl Video {
         let (sender, output) = mpsc::channel();
         let (choices, chosen) = mpsc::channel();
         let limits = Arc::new(Mutex::new(Limits::default()));
+        #[cfg(target_os = "linux")]
+        let cursor = std::sync::Arc::default();
         let video = Self {
             orders,
             output,
             choices,
             limits: Arc::clone(&limits),
             ordered: false,
+            #[cfg(target_os = "linux")]
+            cursor: std::sync::Arc::clone(&cursor),
         };
         let stream = Stream {
             #[cfg(target_os = "macos")]
@@ -259,6 +267,8 @@ impl Video {
             choice: Choice::default(),
             limits,
             active_limits: Limits::default(),
+            #[cfg(target_os = "linux")]
+            cursor,
         };
         (video, stream)
     }
@@ -456,6 +466,8 @@ impl Stream {
                 &self.choice.target,
                 #[cfg(target_os = "linux")]
                 _stage.clone(),
+                #[cfg(target_os = "linux")]
+                &self.cursor,
             )
         })?;
         Ok(opened.map(|(codec, (display, capture))| {

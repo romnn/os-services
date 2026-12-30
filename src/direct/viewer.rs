@@ -130,8 +130,7 @@ pub struct Desktop {
     pub copies: Option<mpsc::SyncSender<copied::Request>>,
     pub displays: mpsc::Sender<displays::Session>,
     pub audio: Audio,
-    /// None on a system whose pictures always have the pointer.
-    pub pointers: Option<mpsc::Sender<pointer::Session>>,
+    pub pointers: pointer::Source,
     /// Whether a viewer can open a shell.
     pub terminal: bool,
 }
@@ -811,7 +810,16 @@ impl<'a> Viewer<'a> {
                 self.calls = Some(id);
                 self.report_state();
             }
-            Event::ChannelClose(id) if self.calls == Some(id) => self.calls = None,
+            Event::ChannelClose(id) if self.calls == Some(id) => {
+                self.calls = None;
+                #[cfg(target_os = "linux")]
+                if let Phase::Showing {
+                    video: Some(video), ..
+                } = &self.phase
+                {
+                    video.cursor.enable(false);
+                }
+            }
             Event::ChannelOpen(id, label) if label == "hidrpc" => self.hid = Some(id),
             Event::ChannelClose(id) if self.hid == Some(id) => {
                 self.hid = None;
@@ -1185,16 +1193,30 @@ impl<'a> Viewer<'a> {
     /// Leaves the pointer to the viewer, which hears what it looks like from then
     /// on, or draws it into the pictures again.
     fn set_pointer(&mut self, params: &Value) -> Result<Value, (i32, &'static str)> {
-        let desktop = self.threads.desktop.as_ref();
-        let pointers = desktop.and_then(|all| all.pointers.as_ref());
-        let pointers = pointers.ok_or(METHOD_NOT_FOUND)?;
-        let drawn = params["drawn"].as_bool().ok_or(INVALID_PARAMS)?;
-        if drawn != self.pointer.is_some() {
-            let height = self.picture.as_ref().map_or(0, |picture| picture.size.1);
-            self.pointer = drawn.then(|| Pointer::open(pointers, height)).flatten();
-            if let (None, Phase::Showing { input, .. }) = (&self.pointer, &mut self.phase) {
-                input.set_caught(false);
+        let desktop = self.threads.desktop.as_ref().ok_or(METHOD_NOT_FOUND)?;
+        let drawn = || params["drawn"].as_bool().ok_or(INVALID_PARAMS);
+        match &desktop.pointers {
+            pointer::Source::InPicture => return Err(METHOD_NOT_FOUND),
+            pointer::Source::Watch(pointers) => {
+                let drawn = drawn()?;
+                if drawn != self.pointer.is_some() {
+                    let height = self.picture.as_ref().map_or(0, |picture| picture.size.1);
+                    self.pointer = drawn.then(|| Pointer::open(pointers, height)).flatten();
+                }
             }
+            #[cfg(target_os = "linux")]
+            pointer::Source::Wayland => {
+                let Phase::Showing {
+                    video: Some(video), ..
+                } = &self.phase
+                else {
+                    return Err(METHOD_NOT_FOUND);
+                };
+                video.cursor.enable(drawn()?);
+            }
+        }
+        if let (None, Phase::Showing { input, .. }) = (&self.pointer, &mut self.phase) {
+            input.set_caught(false);
         }
         Ok(Value::Null)
     }
@@ -1438,15 +1460,27 @@ impl<'a> Viewer<'a> {
     }
 
     fn serve_pointer(&mut self) {
-        let (Some(pointer), Some(calls)) = (&mut self.pointer, self.calls) else {
+        let Some(calls) = self.calls else {
             return;
         };
         let room = self.outgoing.is_empty() && queued(&mut self.rtc, calls) == 0;
-        if let Some(look) = pointer.next(room) {
+        if let Some(look) = self.pointer.as_mut().and_then(|pointer| pointer.next(room)) {
             if let Phase::Showing { input, .. } = &mut self.phase {
                 input.set_caught(look["caught"] == true);
             }
             self.notify("guestPointer", &look);
+        }
+        #[cfg(target_os = "linux")]
+        if let (
+            true,
+            Phase::Showing {
+                video: Some(video), ..
+            },
+        ) = (room, &self.phase)
+        {
+            if let Some(look) = video.cursor.rpc_drained() {
+                self.notify("guestPointer", &look);
+            }
         }
     }
 
