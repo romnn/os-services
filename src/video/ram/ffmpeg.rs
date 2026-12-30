@@ -20,6 +20,7 @@ extern "C" {
         height: c_int,
         fps: c_int,
         kbps: c_int,
+        videotoolbox_fast: c_int,
         y_stride: *mut c_int,
         uv_offset: *mut c_int,
         uv_stride: *mut c_int,
@@ -54,7 +55,15 @@ pub struct Codec {
 
 impl Codec {
     /// Opens the FFmpeg encoder `name`, or None when this computer cannot.
-    pub fn open(name: &str, (width, height): (usize, usize), fps: u64, kbps: u32) -> Option<Self> {
+    pub fn open(
+        name: &str,
+        (width, height): (usize, usize),
+        fps: u64,
+        kbps: u32,
+        #[cfg(target_os = "macos")] videotoolbox_fast: bool,
+    ) -> Option<Self> {
+        #[cfg(windows)]
+        let videotoolbox_fast = false;
         let name = CString::new(name).ok()?;
         let (mut y_stride, mut uv_offset, mut uv_stride) = (0, 0, 0);
         let raw = unsafe {
@@ -64,6 +73,7 @@ impl Codec {
                 height as c_int,
                 fps as c_int,
                 kbps as c_int,
+                c_int::from(videotoolbox_fast),
                 &mut y_stride,
                 &mut uv_offset,
                 &mut uv_stride,

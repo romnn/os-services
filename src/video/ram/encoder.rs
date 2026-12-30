@@ -47,6 +47,14 @@ pub fn has_h265(size: (usize, usize), native_fps: u64) -> bool {
     found.is_some()
 }
 
+/// Whether FFmpeg enables VideoToolbox's low-latency rate control for `name`.
+/// On Intel Macs only H.264 has it; letting Intel HEVC fail over to H.264
+/// avoids unbounded HEVC while keeping hardware encoding.
+#[cfg(target_os = "macos")]
+fn has_low_latency_rate_control(name: &str) -> bool {
+    name == "h264_videotoolbox" || (cfg!(target_arch = "aarch64") && name == "hevc_videotoolbox")
+}
+
 /// Gives the encoders that failed another chance, for a new viewer.
 pub fn forget_failures() {
     CANDIDATES.lock().unwrap().forget_failures();
@@ -94,7 +102,7 @@ impl VideoEncoder {
         let (width, height) = size;
         let candidates = CANDIDATES.lock().unwrap().of(codec, size);
         for name in candidates {
-            match Self::with(name, codec, size, quality) {
+            match Self::open_candidate(name, codec, size, quality) {
                 Ok(encoder) => return Ok(encoder),
                 Err(reason) => {
                     eprintln!("{name} cannot encode {width}x{height}: {reason}");
@@ -107,6 +115,33 @@ impl VideoEncoder {
             VideoCodec::H265 => "H.265",
         };
         Err(format!("no encoder for {codec} at {width}x{height}"))
+    }
+
+    /// Opens `name`, retrying with VideoToolbox's low-latency rate control when
+    /// fast mode fails on a codec that has it.
+    fn open_candidate(
+        name: &'static str,
+        codec: VideoCodec,
+        size: (usize, usize),
+        quality: QualityTarget,
+    ) -> Result<Self, Box<dyn Error>> {
+        let opened = Self::with(name, codec, size, quality);
+        #[cfg(target_os = "macos")]
+        if let Err(reason) = &opened {
+            if quality.videotoolbox_fast && has_low_latency_rate_control(name) {
+                let (width, height) = size;
+                eprintln!(
+                    "{name} cannot encode {width}x{height} in fast mode ({reason}); \
+                     retrying with low-latency rate control"
+                );
+                let fallback = QualityTarget {
+                    videotoolbox_fast: false,
+                    ..quality
+                };
+                return Self::with(name, codec, size, fallback);
+            }
+        }
+        opened
     }
 
     /// Opens this encoder. One in hardware has encoded a blank picture then: it can
@@ -127,7 +162,15 @@ impl VideoEncoder {
         let inner = if is_software {
             SoftwareCodec::open(size, fps, bitrate).map(Inner::Software)
         } else {
-            Codec::open(name, size, fps, bitrate).map(Inner::Hardware)
+            Codec::open(
+                name,
+                size,
+                fps,
+                bitrate,
+                #[cfg(target_os = "macos")]
+                quality.videotoolbox_fast,
+            )
+            .map(Inner::Hardware)
         };
         let mut encoder = Self {
             inner: inner.ok_or("it does not open")?,
@@ -206,12 +249,20 @@ impl VideoEncoder {
     ) -> Result<Vec<Packet>, Box<dyn Error>> {
         let started = Instant::now();
         let mut packets = match (&mut self.inner, picture) {
-            (Inner::Hardware(codec), Some(picture)) => {
-                codec.encode(picture, pts_ms).map_err(|code| {
+            (Inner::Hardware(codec), Some(picture)) => match codec.encode(picture, pts_ms) {
+                Ok(packets) => packets,
+                #[cfg(target_os = "macos")]
+                Err(code)
+                    if self.quality.videotoolbox_fast
+                        && has_low_latency_rate_control(self.name) =>
+                {
+                    return self.fallback_encode(picture, pts_ms, code);
+                }
+                Err(code) => {
                     CANDIDATES.lock().unwrap().failed(self.name);
-                    format!("{} could not encode: {code}", self.name)
-                })?
-            }
+                    return Err(format!("{} could not encode: {code}", self.name).into());
+                }
+            },
             (Inner::Hardware(_), None) => Vec::new(),
             (Inner::Software(codec), picture) => {
                 #[cfg(windows)]
@@ -238,6 +289,38 @@ impl VideoEncoder {
         if self.first {
             self.wait_for_keyframe(&mut packets);
         }
+        Ok(packets)
+    }
+
+    /// Reopens this VideoToolbox encoder with low-latency rate control after a
+    /// fast-mode encode failure, such as a rejected bitrate change, so hardware
+    /// encoding keeps running without interrupting the viewer.
+    #[cfg(target_os = "macos")]
+    fn fallback_encode(
+        &mut self,
+        picture: &Image,
+        pts_ms: i64,
+        code: i32,
+    ) -> Result<Vec<Packet>, Box<dyn Error>> {
+        eprintln!(
+            "{} could not encode in fast mode ({code}); retrying with low-latency rate control",
+            self.name
+        );
+        let Nv12Layout { width, height, .. } = self.nv12_layout();
+        let fallback = QualityTarget {
+            videotoolbox_fast: false,
+            ..self.quality
+        };
+        let mut replacement = match Self::with(self.name, self.codec, (width, height), fallback) {
+            Ok(encoder) => encoder,
+            Err(reason) => {
+                CANDIDATES.lock().unwrap().failed(self.name);
+                return Err(reason);
+            }
+        };
+        replacement.set_bitrate(self.bitrate);
+        let packets = replacement.encode(Some(picture), pts_ms)?;
+        *self = replacement;
         Ok(packets)
     }
 
@@ -432,31 +515,26 @@ mod tests {
         }
     }
 
-    /// The encoded size of each of `frames` frames of noise from an encoder
-    /// opened at 8000 kbit/s, which changes to 1000 kbit/s before frame
-    /// `change`. Each frame needs more bits than either bitrate allows, so
-    /// the sizes follow the bitrate. The noise spans 32 levels: full-range
-    /// noise needs more than 1000 kbit/s on hevc_qsv even at its coarsest
-    /// quantizer.
+    /// The encoded size of each of `frames` frames of noise, optionally
+    /// changing bitrate before frame `at`. Each frame needs more bits than the
+    /// tested bitrates allow, so the sizes follow the bitrate. The noise spans
+    /// 32 levels: full-range noise needs more than 1000 kbit/s on hevc_qsv even
+    /// at its coarsest quantizer.
     fn noise_sizes(
         name: &'static str,
         codec: VideoCodec,
+        quality: QualityTarget,
         frames: i64,
-        change: Option<i64>,
+        change: Option<(i64, u32)>,
     ) -> Vec<usize> {
-        let quality = QualityTarget {
-            kbps: Some(8000),
-            max_fps: Some(30),
-            ..QualityTarget::default()
-        };
         let mut encoder =
             VideoEncoder::with(name, codec, (1280, 720), quality).expect("encoder opens");
         let mut pixels = vec![128; encoder.nv12_layout().buffer_len()];
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
-        (0..frames)
+        let sizes = (0..frames)
             .map(|frame| {
-                if change == Some(frame) {
-                    encoder.set_bitrate(1000);
+                if let Some((_, kbps)) = change.filter(|&(at, _)| at == frame) {
+                    encoder.set_bitrate(kbps);
                 }
                 for byte in &mut pixels[..1280 * 720] {
                     state ^= state << 13;
@@ -467,33 +545,233 @@ mod tests {
                 let packets = encode(&mut encoder, &pixels, frame * 33);
                 packets.iter().map(|packet| packet.data.len()).sum()
             })
-            .collect()
+            .collect();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            encoder.quality.videotoolbox_fast, quality.videotoolbox_fast,
+            "{name} left fast mode"
+        );
+        sizes
     }
 
     #[test]
     #[ignore = "requires a hardware H.264 encoder"]
     fn encoders_apply_a_new_bitrate() {
+        #[cfg(not(target_os = "macos"))]
+        let cases = [(8000, 1000, false)];
+        #[cfg(target_os = "macos")]
+        let cases = [(8000, 1000, false), (8000, 2000, true), (2000, 8000, true)];
         for (name, codec) in probed() {
-            let sizes = noise_sizes(name, codec, 120, Some(60));
-            let before: usize = sizes[30..60].iter().sum();
-            let after: usize = sizes[90..120].iter().sum();
-            assert!(
-                after * 2 < before,
-                "{name} kept its bitrate: {before} bytes in 30 frames at 8000 kbit/s, {after} at 1000 kbit/s"
-            );
+            for (open, next, fast) in cases {
+                let quality = QualityTarget {
+                    kbps: Some(open),
+                    max_fps: Some(30),
+                    #[cfg(target_os = "macos")]
+                    videotoolbox_fast: fast,
+                    ..QualityTarget::default()
+                };
+                let sizes = noise_sizes(name, codec, quality, 120, Some((60, next)));
+                let before: usize = sizes[30..60].iter().sum();
+                let after: usize = sizes[90..120].iter().sum();
+                let followed = if next < open {
+                    after > 0 && after * 2 < before
+                } else {
+                    before > 0 && before * 2 < after
+                };
+                assert!(
+                    followed,
+                    "{name} (fast={fast}) kept its bitrate: {before} bytes in 30 frames at {open} kbit/s, {after} at {next} kbit/s"
+                );
+            }
         }
     }
 
     #[test]
     #[ignore = "requires a hardware H.264 encoder"]
     fn encoders_apply_a_bitrate_set_before_the_first_frame() {
+        #[cfg(not(target_os = "macos"))]
+        let cases = [(8000, 1000, false)];
+        #[cfg(target_os = "macos")]
+        let cases = [(8000, 1000, false), (2000, 8000, true)];
         for (name, codec) in probed() {
-            let kept: usize = noise_sizes(name, codec, 60, None)[30..].iter().sum();
-            let changed: usize = noise_sizes(name, codec, 60, Some(0))[30..].iter().sum();
-            assert!(
-                changed * 2 < kept,
-                "{name} kept its bitrate: {changed} bytes in 30 frames after a change to 1000 kbit/s before the first frame, {kept} without it"
-            );
+            for (open, next, fast) in cases {
+                let quality = QualityTarget {
+                    kbps: Some(open),
+                    max_fps: Some(30),
+                    #[cfg(target_os = "macos")]
+                    videotoolbox_fast: fast,
+                    ..QualityTarget::default()
+                };
+                let kept: usize = noise_sizes(name, codec, quality, 60, None)[30..]
+                    .iter()
+                    .sum();
+                let changed: usize = noise_sizes(name, codec, quality, 60, Some((0, next)))[30..]
+                    .iter()
+                    .sum();
+                let followed = if next < open {
+                    changed > 0 && changed * 2 < kept
+                } else {
+                    kept > 0 && kept * 2 < changed
+                };
+                assert!(
+                    followed,
+                    "{name} (fast={fast}) kept its bitrate: {changed} bytes in 30 frames after a change to {next} kbit/s before the first frame, {kept} at {open} kbit/s"
+                );
+            }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod videotoolbox {
+    use super::*;
+
+    const FPS: u64 = 60;
+    const TARGETS: [u32; 3] = [8_000, 3_000, 16_000];
+
+    #[test]
+    #[ignore = "requires hardware H.264 and H.265 encoders"]
+    fn encoders_measure_videotoolbox() {
+        let mut failed = Vec::new();
+        for size in [(1920, 1080), (3024, 1964)] {
+            let scenes = scenes(size);
+            for (name, codec) in ffmpeg::NAMES
+                .into_iter()
+                .zip([VideoCodec::H264, VideoCodec::H265])
+            {
+                // In the order of the targets, for each mode.
+                let mut dropped = [[0; TARGETS.len()]; 2];
+                for fast in [false, true] {
+                    let quality = QualityTarget {
+                        kbps: Some(TARGETS[0]),
+                        max_fps: Some(FPS),
+                        videotoolbox_fast: fast,
+                        ..QualityTarget::default()
+                    };
+                    let mut encoder = VideoEncoder::with(name, codec, size, quality).unwrap();
+                    for (phase, target) in TARGETS.into_iter().enumerate() {
+                        encoder.set_bitrate(target);
+                        let frames = measure(&mut encoder, &scenes, phase as u64 * FPS * 2);
+                        assert_eq!(
+                            encoder.quality.videotoolbox_fast, fast,
+                            "{name} left fast mode at {target} kbps"
+                        );
+                        dropped[usize::from(fast)][phase] =
+                            report(name, size, fast, target, &frames);
+                    }
+                }
+                let [low_bandwidth, fast] = dropped;
+                // Allow a couple of frames of slack for jitter on a shared runner.
+                if (0..TARGETS.len()).any(|phase| fast[phase] > low_bandwidth[phase] + 2) {
+                    failed.push((name, size, dropped));
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "the fast mode dropped more pictures: {failed:?}"
+        );
+    }
+
+    fn scenes((width, height): (usize, usize)) -> Vec<Image> {
+        let mut seed = 41_u32;
+        let mut pixels = vec![128; Nv12Layout::packed((width, height)).buffer_len()];
+        // Each scene changes the whole image, with the detail of a desktop
+        // and with luma levels in the video range.
+        (0..8)
+            .map(|_| {
+                for (y, band) in pixels[..width * height].chunks_mut(width * 16).enumerate() {
+                    let mut row = vec![0; width];
+                    for tile in row.chunks_mut(16) {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        tile.fill(32 + (seed >> 25) as u8);
+                    }
+                    for (dy, scanline) in band.chunks_exact_mut(width).enumerate() {
+                        scanline.copy_from_slice(&row);
+                        scanline[0..width / 2]
+                            .iter_mut()
+                            .step_by(13)
+                            .for_each(|byte| {
+                                *byte = if (y + dy) % 4 == 0 { 220 } else { 22 };
+                            });
+                    }
+                }
+                Image::new((width, height), Some(&pixels)).expect("a frame")
+            })
+            .collect()
+    }
+
+    fn measure(encoder: &mut VideoEncoder, scenes: &[Image], first: u64) -> Vec<(Duration, usize)> {
+        let start = Instant::now();
+        (0..FPS * 2)
+            .map(|i| {
+                let scheduled = Duration::from_micros(i * 1_000_000 / FPS);
+                std::thread::sleep(scheduled.saturating_sub(start.elapsed()));
+                let keyframe = i == 0 || i == FPS;
+                if keyframe {
+                    encoder.request_keyframe();
+                }
+                let expect_idr = keyframe || encoder.first;
+                // The still period ends with a scene change without a keyframe
+                // request. The later keyframe also sees a different scene.
+                let scene = if i < FPS / 2 {
+                    0
+                } else {
+                    i as usize % scenes.len()
+                };
+                let pts = ((first + i + 1) * 1_000 / FPS) as i64;
+                let packets = encoder.encode(Some(&scenes[scene]), pts).unwrap();
+                let mut bytes = 0;
+                let mut idr = false;
+                for packet in packets {
+                    assert_eq!(packet.pts_ms, pts, "{} withheld a frame", encoder.name);
+                    let unit = encoder.unit(packet).unwrap();
+                    idr |= unit.idr;
+                    bytes += unit.data.len();
+                }
+                // Low-latency rate control drops a picture now and then, also one
+                // that was to be a keyframe. The report counts what is dropped.
+                assert!(
+                    idr == expect_idr || bytes == 0 || !encoder.quality.videotoolbox_fast,
+                    "{} frame {i}",
+                    encoder.name
+                );
+                (encoder.last_encode, bytes)
+            })
+            .collect()
+    }
+
+    fn report(
+        name: &str,
+        (w, h): (usize, usize),
+        fast: bool,
+        target: u32,
+        frames: &[(Duration, usize)],
+    ) -> usize {
+        let mut times: Vec<_> = frames[FPS as usize / 2..]
+            .iter()
+            .map(|(time, _)| time.as_secs_f64() * 1_000.0)
+            .collect();
+        times.sort_by(f64::total_cmp);
+        let dropped = frames.iter().filter(|(_, bytes)| *bytes == 0).count();
+        let rolling_kbps = |count: usize| {
+            let max = frames
+                .windows(count)
+                .map(|window| window.iter().map(|(_, bytes)| bytes).sum::<usize>())
+                .max()
+                .unwrap();
+            max as f64 * 8.0 * FPS as f64 / (count as f64 * 1_000.0)
+        };
+        let peak = rolling_kbps(FPS as usize);
+        let burst = rolling_kbps(2);
+        let mode = if fast { "fast" } else { "low-bandwidth" };
+        let key = frames[0].1.max(frames[FPS as usize].1);
+        let scene = frames[FPS as usize / 2].1;
+        eprintln!(
+            "videotoolbox: {name} {w}x{h} {mode} at {target} kbps: encode p50 {:.1} ms, p90 {:.1} ms, peak 1 s {peak:.0} kbps, peak 2 frames {burst:.0} kbps, keyframe {key} bytes, scene change {scene} bytes, {dropped} drops",
+            times[times.len() / 2],
+            times[times.len() * 9 / 10],
+        );
+        dropped
     }
 }

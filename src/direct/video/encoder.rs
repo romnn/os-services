@@ -31,9 +31,12 @@ impl Encoder {
         size: (usize, usize),
         fps: u64,
         kbps: i32,
+        #[cfg(target_os = "macos")] videotoolbox_fast: bool,
     ) -> Result<Self, Failure> {
         let quality = QualityTarget {
             max_fps: Some(fps),
+            #[cfg(target_os = "macos")]
+            videotoolbox_fast,
             ..QualityTarget::default()
         };
         let mut encoder = VideoEncoder::open(codec, size, quality).map_err(Failure::NoEncoder)?;

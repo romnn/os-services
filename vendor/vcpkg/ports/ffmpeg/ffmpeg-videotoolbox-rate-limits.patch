@@ -1,0 +1,234 @@
+--- a/libavcodec/videotoolboxenc.c
++++ b/libavcodec/videotoolboxenc.c
+@@ -276,6 +276,7 @@
+     int frames_before;
+     int frames_after;
+     int constant_bit_rate;
++    int low_latency_rate_control;
+ 
+     int allow_sw;
+     int require_sw;
+@@ -1241,6 +1242,49 @@
+     return 0;
+ }
+ 
++static int vtenc_set_rate_limits(AVCodecContext *avctx)
++{
++    VTEncContext *vtctx = avctx->priv_data;
++    int64_t max_rate = avctx->rc_max_rate;
++    int64_t buffer = avctx->rc_buffer_size;
++    int64_t bytes[] = { max_rate / 8, buffer / 8 };
++    double seconds[] = { 1.0, (double)buffer / max_rate };
++    const void *values[4] = { NULL };
++    int count = buffer ? 4 : 2;
++    int result = AVERROR(ENOMEM);
++    CFArrayRef limits = NULL;
++
++    for (int i = 0; i < count; i += 2) {
++        values[i] = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bytes[i / 2]);
++        values[i + 1] = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &seconds[i / 2]);
++        if (!values[i] || !values[i + 1])
++            goto done;
++    }
++    limits = CFArrayCreate(kCFAllocatorDefault, values, count, &kCFTypeArrayCallBacks);
++    if (!limits)
++        goto done;
++
++    OSStatus status = VTSessionSetProperty(vtctx->session,
++                                           kVTCompressionPropertyKey_DataRateLimits,
++                                           limits);
++    result = 0;
++    if (status) {
++        av_log(avctx, AV_LOG_ERROR, "Error setting data rate limits: %d\n", status);
++        // Older HEVC encoders may lack this property.
++        // Fast mode and a short burst window require the encoder to enforce limits.
++        if (buffer || !vtctx->low_latency_rate_control || vtctx->codec_id != AV_CODEC_ID_HEVC)
++            result = AVERROR_EXTERNAL;
++    }
++
++done:
++    if (limits)
++        CFRelease(limits);
++    for (int i = 0; i < count; i++)
++        if (values[i])
++            CFRelease(values[i]);
++    return result;
++}
++
+ static int vtenc_create_encoder(AVCodecContext   *avctx,
+                                 CMVideoCodecType codec_type,
+                                 CFStringRef      profile_level,
+@@ -1252,14 +1296,7 @@
+ {
+     VTEncContext *vtctx = avctx->priv_data;
+     SInt32       bit_rate = avctx->bit_rate;
+-    SInt32       max_rate = avctx->rc_max_rate;
+     CFNumberRef  bit_rate_num;
+-    CFNumberRef  bytes_per_second;
+-    CFNumberRef  one_second;
+-    CFArrayRef   data_rate_limits;
+-    int64_t      bytes_per_second_value = 0;
+-    int64_t      one_second_value = 0;
+-    void         *nums[2];
+ 
+     int status = VTCompressionSessionCreate(kCFAllocatorDefault,
+                                             avctx->width,
+@@ -1365,51 +1402,19 @@
+         }
+     }
+ 
+-    if ((vtctx->codec_id == AV_CODEC_ID_H264 || vtctx->codec_id == AV_CODEC_ID_HEVC)
+-            && max_rate > 0) {
+-        bytes_per_second_value = max_rate >> 3;
+-        bytes_per_second = CFNumberCreate(kCFAllocatorDefault,
+-                                          kCFNumberSInt64Type,
+-                                          &bytes_per_second_value);
+-        if (!bytes_per_second) {
+-            return AVERROR(ENOMEM);
+-        }
+-        one_second_value = 1;
+-        one_second = CFNumberCreate(kCFAllocatorDefault,
+-                                    kCFNumberSInt64Type,
+-                                    &one_second_value);
+-        if (!one_second) {
+-            CFRelease(bytes_per_second);
+-            return AVERROR(ENOMEM);
+-        }
+-        nums[0] = (void *)bytes_per_second;
+-        nums[1] = (void *)one_second;
+-        data_rate_limits = CFArrayCreate(kCFAllocatorDefault,
+-                                         (const void **)nums,
+-                                         2,
+-                                         &kCFTypeArrayCallBacks);
+-
+-        if (!data_rate_limits) {
+-            CFRelease(bytes_per_second);
+-            CFRelease(one_second);
+-            return AVERROR(ENOMEM);
+-        }
+-        status = VTSessionSetProperty(vtctx->session,
+-                                      kVTCompressionPropertyKey_DataRateLimits,
+-                                      data_rate_limits);
+-
+-        CFRelease(bytes_per_second);
+-        CFRelease(one_second);
+-        CFRelease(data_rate_limits);
++    if ((vtctx->codec_id == AV_CODEC_ID_H264 || vtctx->codec_id == AV_CODEC_ID_HEVC) &&
++        avctx->rc_max_rate > 0) {
++        status = vtenc_set_rate_limits(avctx);
++        if (status < 0)
++            return status;
++    }
+ 
+-        if (status) {
+-            av_log(avctx, AV_LOG_ERROR, "Error setting max bitrate property: %d\n", status);
+-            // kVTCompressionPropertyKey_DataRateLimits is available for HEVC
+-            // now but not on old release. There is no document about since
+-            // when. So ignore the error if it failed for hevc.
+-            if (vtctx->codec_id != AV_CODEC_ID_HEVC)
+-                return AVERROR_EXTERNAL;
+-        }
++    if ((avctx->flags & AV_CODEC_FLAG_LOW_DELAY) && !vtctx->low_latency_rate_control) {
++        status = set_encoder_int_property_or_log(avctx,
++                                                 kVTCompressionPropertyKey_MaxFrameDelayCount,
++                                                 "MaxFrameDelayCount", 0);
++        if (status < 0)
++            return status;
+     }
+ 
+     if (vtctx->codec_id == AV_CODEC_ID_HEVC && vtctx->alpha_quality > 0.0) {
+@@ -1778,8 +1783,7 @@
+     }
+ #endif
+ 
+-    // low-latency mode: eliminate frame reordering, follow a one-in-one-out encoding mode
+-    if ((avctx->flags & AV_CODEC_FLAG_LOW_DELAY) &&
++    if ((avctx->flags & AV_CODEC_FLAG_LOW_DELAY) && vtctx->low_latency_rate_control &&
+         ((avctx->codec_id == AV_CODEC_ID_H264) || (TARGET_CPU_ARM64 && avctx->codec_id == AV_CODEC_ID_HEVC))) {
+         if (!avctx->bit_rate) {
+             av_log(avctx, AV_LOG_ERROR, "Doesn't support automatic bitrate in low_delay mode, "
+@@ -2545,7 +2549,7 @@
+  * frame. The session takes the new rate from the next frame on, with no key
+  * frame.
+  */
+-static void vtenc_follow_bit_rate(AVCodecContext *avctx, VTEncContext *vtctx)
++static int vtenc_follow_bit_rate(AVCodecContext *avctx, VTEncContext *vtctx)
+ {
+     CFStringRef key;
+     CFNumberRef number;
+@@ -2554,16 +2558,34 @@
+ 
+     if (avctx->codec_id == AV_CODEC_ID_PRORES || avctx->bit_rate <= 0 ||
+         !vtctx->session_bit_rate || vtctx->session_bit_rate == avctx->bit_rate)
+-        return;
++        return 0;
++
++    // Keep the average within the hard limit while changing both properties.
++    if (avctx->rc_max_rate > 0 && avctx->bit_rate > vtctx->session_bit_rate) {
++        int ret = vtenc_set_rate_limits(avctx);
++        if (ret < 0)
++            return ret;
++    }
+ 
+     key = vtctx->constant_bit_rate ? compat_keys.kVTCompressionPropertyKey_ConstantBitRate
+                                    : kVTCompressionPropertyKey_AverageBitRate;
+     rate = (SInt32)FFMIN(avctx->bit_rate, INT32_MAX);
+     number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &rate);
+     if (!number)
+-        return;
++        return AVERROR(ENOMEM);
+     status = VTSessionSetProperty(vtctx->session, key, number);
+     CFRelease(number);
++    if (avctx->rc_max_rate > 0) {
++        if (status) {
++            av_log(avctx, AV_LOG_ERROR, "Cannot change the average bit rate: %d\n", status);
++            return AVERROR_EXTERNAL;
++        }
++        if (avctx->bit_rate < vtctx->session_bit_rate) {
++            int ret = vtenc_set_rate_limits(avctx);
++            if (ret < 0)
++                return ret;
++        }
++    }
+     if (!status) {
+         vtctx->session_bit_rate = avctx->bit_rate;
+         vtctx->refused_bit_rate = 0;
+@@ -2573,6 +2595,7 @@
+                avctx->bit_rate, (int)status);
+         vtctx->refused_bit_rate = avctx->bit_rate;
+     }
++    return 0;
+ }
+ 
+ static int vtenc_send_frame(AVCodecContext *avctx,
+@@ -2607,7 +2630,9 @@
+     }
+ #endif
+ 
+-    vtenc_follow_bit_rate(avctx, vtctx);
++    status = vtenc_follow_bit_rate(avctx, vtctx);
++    if (status < 0)
++        goto out;
+     time = CMTimeMake(frame->pts * avctx->time_base.num, avctx->time_base.den);
+ 
+     vtenc_submitted_add(vtctx, node);
+@@ -2616,7 +2641,9 @@
+         vtctx->session,
+         cv_img,
+         time,
+-        kCMTimeInvalid,
++        avctx->rc_max_rate > 0 && avctx->framerate.num > 0
++            ? CMTimeMake(avctx->framerate.den, avctx->framerate.num)
++            : kCMTimeInvalid,
+         frame_dict,
+         node,
+         NULL
+@@ -2906,6 +2933,8 @@
+         OFFSET(frames_before), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE }, \
+     { "frames_after", "Other frames will come after the frames in this session. This helps smooth concatenation issues.", \
+         OFFSET(frames_after), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE }, \
++    { "low_latency_rate_control", "Enable VideoToolbox rate control in low-delay mode", \
++        OFFSET(low_latency_rate_control), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VE }, \
+     { "prio_speed", "prioritize encoding speed", OFFSET(prio_speed), AV_OPT_TYPE_BOOL, \
+         { .i64 = -1 }, -1, 1, VE }, \
+     { "power_efficient", "Set to 1 to enable more power-efficient encoding if supported.", \

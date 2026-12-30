@@ -88,6 +88,8 @@ pub struct QualityTarget {
     pub kbps: Option<u32>,
     pub max_fps: Option<u64>,
     pub native_fps: u64,
+    #[cfg(target_os = "macos")]
+    pub videotoolbox_fast: bool,
 }
 
 impl Default for QualityTarget {
@@ -96,6 +98,8 @@ impl Default for QualityTarget {
             kbps: None,
             max_fps: None,
             native_fps: FPS,
+            #[cfg(target_os = "macos")]
+            videotoolbox_fast: false,
         }
     }
 }
@@ -107,6 +111,8 @@ impl QualityTarget {
             kbps: (config.target_kbps != 0).then_some(config.target_kbps),
             max_fps: (max_fps != 0 && max_fps < native_fps).then_some(max_fps),
             native_fps,
+            #[cfg(target_os = "macos")]
+            videotoolbox_fast: false,
         }
     }
 

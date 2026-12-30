@@ -309,7 +309,15 @@ fn serve(
     };
     thread::scope(|scope| {
         scope.spawn(move || doors.keep(look, shutdown));
-        scope.spawn(|| video::run(wanted, &house.stage, &waker));
+        scope.spawn(|| {
+            video::run(
+                wanted,
+                &house.stage,
+                #[cfg(target_os = "macos")]
+                settings.low_bandwidth_video,
+                &waker,
+            )
+        });
         #[cfg(target_os = "linux")]
         scope.spawn(|| input::run(sessions, &house.stage));
         #[cfg(not(target_os = "linux"))]

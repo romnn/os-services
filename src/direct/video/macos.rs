@@ -85,8 +85,19 @@ impl Source {
 
 pub type Feed = feed::Feed<Mac>;
 
-pub fn encoder(codec: VideoCodec, shown: Shown, order: Order) -> Result<Encoder, Failure> {
-    Encoder::open(codec, shown.size, FPS as u64, order.kbps)
+pub fn encoder(
+    codec: VideoCodec,
+    shown: Shown,
+    order: Order,
+    low_bandwidth_video: bool,
+) -> Result<Encoder, Failure> {
+    Encoder::open(
+        codec,
+        shown.size,
+        FPS as u64,
+        order.kbps,
+        !low_bandwidth_video,
+    )
 }
 
 /// An open capture of a display, and its encoder. It ends with the picture that it

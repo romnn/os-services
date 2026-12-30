@@ -18,6 +18,8 @@ on:
       - '!src/direct/com.rs'
       - tools/mac-session/**
       - tools/tone.py
+      - src/video/ram/**
+      - vendor/vcpkg/ports/ffmpeg/**
       - vendor/vcpkg/ports/libaspl/**
       - .github/workflows/mac-session.yml
 
@@ -64,7 +66,15 @@ jobs:
 
       # They are ignored elsewhere, as they need a hardware encoder.
       - name: Test the encoder
-        run: cargo test --release --locked --package ipkvm-os-services encoders_ -- --ignored --nocapture
+        run: |
+          set -o pipefail
+          cargo test --release --locked --package ipkvm-os-services encoders_ -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/encoder.txt"
+      - name: Show the encoder measurements
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/encoder.txt" ]; then
+            { grep -o 'videotoolbox: .*' "$RUNNER_TEMP/encoder.txt" || true; } | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # Only now, because the key of the cache above counts every manifest.
       - name: Check out the viewer
