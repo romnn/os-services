@@ -83,7 +83,7 @@ pub fn run(sessions: mpsc::Receiver<Session>, waker: &Waker) {
         for Call { id, request } in &session.calls {
             let access = Access::default();
             let result = match request {
-                Request::Get => content(access.get()),
+                Request::Get => content(access.snapshot()),
                 Request::Set(text) => {
                     json!({"status": name(access.set(text, allowed.primary))})
                 }
@@ -115,11 +115,19 @@ fn content(content: GetResult) -> Value {
         truncated,
         text,
         nothing,
+        count,
+        picture,
     } = content;
     let status = name(status);
-    let whole = json!({"status": status, "truncated": false, "text": text, "nothing": nothing});
+    let mut whole = json!({"status": status, "truncated": false, "text": text, "nothing": nothing});
     if truncated || whole.to_string().len() > LONGEST_RESULT {
-        return json!({"status": status, "truncated": true, "text": "", "nothing": false});
+        whole["truncated"] = json!(true);
+        whole["text"] = json!("");
+        whole["nothing"] = json!(false);
+    }
+    if let Some(count) = count {
+        whole["count"] = json!(count);
+        whole["picture"] = json!(picture);
     }
     whole
 }
@@ -161,6 +169,22 @@ mod tests {
             });
             assert_eq!(result, expected);
         }
+    }
+
+    #[test]
+    fn a_picture_reply_reports_its_count_without_pixels() {
+        let picture = GetResult {
+            count: Some(12),
+            picture: true,
+            ..without_text(ClipboardStatus::Empty)
+        };
+        assert_eq!(
+            content(picture),
+            json!({
+                "status": "empty", "truncated": false, "text": "", "nothing": false,
+                "count": 12, "picture": true,
+            })
+        );
     }
 
     #[test]

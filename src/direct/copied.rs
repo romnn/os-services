@@ -1,63 +1,88 @@
-//! A viewer can ask for the files on this computer's clipboard. Only the
-//! desktop supplies paths. The viewer returns credit on the same ordered
-//! channel and closes it to stop the copy.
+//! Clipboard file and picture transfers use ordered channels and return credit
+//! as they consume data. Closing a channel cancels the copy.
 
-use super::viewer::Outgoing;
+use super::{files, viewer::Outgoing};
 use crate::{protocol::codec::valid_file_name, services::clipboard};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, OpenOptions};
+use jetkvm_desktop_clipboard::LARGEST_PNG;
 use mio::Waker;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     io::{self, Read},
     path::PathBuf,
-    sync::mpsc,
+    sync::{mpsc, Arc, Weak},
     time::Duration,
 };
 use str0m::channel::{ChannelData, ChannelId};
 
 pub const LABEL: &str = "guest-file-paste";
+pub const PICTURE_LABEL: &str = "guest-clipboard-png";
+const WINDOW: usize = 512 * 1024;
+const CHUNK: usize = 32 * 1024;
+const IDLE: Duration = Duration::from_secs(30);
 
-#[derive(Deserialize)]
-struct Credit {
-    bytes: u64,
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Files,
+    Picture(crate::protocol::ClipboardCapabilities),
 }
 
 pub struct Copy {
     pub channel: ChannelId,
-    replies: mpsc::SyncSender<Credit>,
+    kind: Kind,
+    _grant: Arc<()>,
+    replies: mpsc::SyncSender<ChannelData>,
     messages: mpsc::Receiver<Outgoing>,
 }
 
 pub struct Request {
     channel: ChannelId,
-    replies: mpsc::Receiver<Credit>,
+    kind: Kind,
+    grant: Weak<()>,
+    replies: mpsc::Receiver<ChannelData>,
     messages: mpsc::SyncSender<Outgoing>,
 }
 
 impl Copy {
-    pub fn start(channel: ChannelId, worker: &mpsc::SyncSender<Request>) -> Option<Self> {
-        let (replies, incoming) = mpsc::sync_channel(8);
+    pub fn start(
+        channel: ChannelId,
+        kind: Kind,
+        worker: &mpsc::SyncSender<Request>,
+    ) -> Option<Self> {
+        let room = match kind {
+            Kind::Files => 8,
+            Kind::Picture(_) => WINDOW / CHUNK,
+        };
+        let (replies, incoming) = mpsc::sync_channel(room);
         let (outgoing, messages) = mpsc::sync_channel(4);
+        let grant = Arc::new(());
         worker
             .try_send(Request {
                 channel,
+                kind,
+                grant: Arc::downgrade(&grant),
                 replies: incoming,
                 messages: outgoing,
             })
             .ok()?;
         Some(Self {
             channel,
+            kind,
+            _grant: grant,
             replies,
             messages,
         })
     }
 
-    pub fn receive(&self, message: &ChannelData) -> bool {
-        !message.binary
-            && serde_json::from_slice(&message.data)
-                .is_ok_and(|reply| self.replies.try_send(reply).is_ok())
+    pub fn receive(&self, message: ChannelData) -> bool {
+        let valid = if message.binary {
+            matches!(self.kind, Kind::Picture(_)) && (5..=4 + CHUNK).contains(&message.data.len())
+        } else {
+            message.data.len() <= 128
+        };
+        valid && self.replies.try_send(message).is_ok()
     }
 
     pub fn next(&self) -> Option<Outgoing> {
@@ -69,11 +94,13 @@ impl Copy {
 /// thread or open a second set of files.
 pub fn run(requests: mpsc::Receiver<Request>, waker: &Waker) {
     for request in requests {
-        let result = selection().and_then(|entries| request.send(entries, waker));
-        let answer = match result {
-            Ok(()) => json!({"done": true}),
-            Err(reason) => json!({"error": reason}),
+        let result = match request.kind {
+            Kind::Files => selection()
+                .and_then(|entries| request.send(entries, waker))
+                .map(|()| json!({"done": true})),
+            Kind::Picture(allowed) => request.picture(allowed, waker),
         };
+        let answer = result.unwrap_or_else(|reason| json!({"error": reason}));
         // The channel may already be closed.
         let _ = request.text(answer, waker);
     }
@@ -176,34 +203,101 @@ impl Request {
         self.text(json!({"entries": entries}), waker)?;
         let mut credit = 0;
         for (id, entry) in (1u32..).zip(entries) {
-            let Some(mut source) = entry.source else {
-                continue;
-            };
-            let mut left = source.size;
-            while left > 0 {
-                if credit == 0 {
-                    credit = self
-                        .replies
-                        .recv_timeout(Duration::from_secs(30))
-                        .map_err(|_| "File transfer stopped")?
-                        .bytes;
-                    if !(1..=512 * 1024).contains(&credit) {
-                        return Err("Invalid file credit");
-                    }
-                }
-                let length = left.min(credit).min(32 * 1024);
-                let mut data = id.to_le_bytes().to_vec();
-                data.resize(4 + length as usize, 0);
-                source
-                    .file
-                    .read_exact(&mut data[4..])
-                    .map_err(|_| "Cannot read a copied file")?;
-                self.put(true, data, waker)?;
-                left -= length;
-                credit -= length;
+            if let Some(source) = entry.source {
+                self.send_bytes(id, source.size, source.file, &mut credit, waker)?;
             }
         }
         Ok(())
+    }
+
+    fn send_bytes(
+        &self,
+        id: u32,
+        mut left: u64,
+        mut source: impl Read,
+        credit: &mut usize,
+        waker: &Waker,
+    ) -> Result<(), &'static str> {
+        while left > 0 {
+            if *credit == 0 {
+                *credit = self.control()?["bytes"]
+                    .as_u64()
+                    .filter(|bytes| (1..=WINDOW as u64).contains(bytes))
+                    .ok_or("Invalid transfer credit")? as usize;
+            }
+            let length = left.min((*credit).min(CHUNK) as u64) as usize;
+            let mut data = id.to_le_bytes().to_vec();
+            data.resize(4 + length, 0);
+            source
+                .read_exact(&mut data[4..])
+                .map_err(|_| "Cannot read copy")?;
+            self.put(true, data, waker)?;
+            left -= length as u64;
+            *credit -= length;
+        }
+        Ok(())
+    }
+
+    fn message(&self) -> Result<ChannelData, &'static str> {
+        self.replies
+            .recv_timeout(IDLE)
+            .map_err(|_| "Transfer stopped")
+    }
+
+    fn control(&self) -> Result<Value, &'static str> {
+        let message = self.message()?;
+        if message.binary {
+            return Err("Expected a transfer control message");
+        }
+        serde_json::from_slice(&message.data).map_err(|_| "Invalid transfer control message")
+    }
+
+    fn picture(
+        &self,
+        allowed: crate::protocol::ClipboardCapabilities,
+        waker: &Waker,
+    ) -> Result<Value, &'static str> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Picture {
+            Read { read: u64 },
+            Write { write: u64, size: usize },
+        }
+        match serde_json::from_value(self.control()?).map_err(|_| "Invalid picture request")? {
+            Picture::Read { read } if allowed.read => {
+                let png =
+                    clipboard::read_picture(read).ok_or("The picture is no longer available")?;
+                self.text(json!({"size": png.len()}), waker)?;
+                self.send_bytes(1, png.len() as u64, png.as_slice(), &mut 0, waker)?;
+                Ok(json!({"done": true}))
+            }
+            Picture::Write { write, size }
+                if allowed.write && (1..=LARGEST_PNG).contains(&size) =>
+            {
+                let png = self.receive_picture(size, waker)?;
+                let count = clipboard::write_picture(write, &png, self.grant.clone())
+                    .ok_or("The clipboard did not take the picture")?;
+                Ok(json!({"count": count}))
+            }
+            _ => Err("Picture transfer refused"),
+        }
+    }
+
+    fn receive_picture(&self, size: usize, waker: &Waker) -> Result<Vec<u8>, &'static str> {
+        let mut png = Vec::with_capacity(size);
+        while png.len() < size {
+            let mut credit = (size - png.len()).min(WINDOW);
+            self.text(json!({"bytes": credit}), waker)?;
+            while credit > 0 {
+                let message = self.message()?;
+                let data = files::data(1, message.binary, &message.data)
+                    .filter(|data| (1..=CHUNK.min(credit)).contains(&data.len()))
+                    .ok_or("Unexpected picture data")?;
+                png.extend_from_slice(data);
+                credit -= data.len();
+            }
+        }
+        Ok(png)
     }
 
     fn text(&self, value: Value, waker: &Waker) -> Result<(), &'static str> {
@@ -259,12 +353,12 @@ mod tests {
         let mut rtc = str0m::RtcConfig::new().build(Instant::now());
         let id = rtc.sdp_api().add_channel(LABEL.into());
         let (worker, requests) = mpsc::sync_channel(1);
-        let copy = Copy::start(id, &worker).unwrap();
+        let copy = Copy::start(id, Kind::Files, &worker).unwrap();
         let request = requests.recv().unwrap();
         let poll = mio::Poll::new().unwrap();
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
         let reply = |value: Value| {
-            assert!(copy.receive(&ChannelData {
+            assert!(copy.receive(ChannelData {
                 id,
                 binary: false,
                 data: value.to_string().into_bytes()
@@ -289,6 +383,52 @@ mod tests {
             assert_eq!(next().data, b"\x04\0\0\0de");
             assert_eq!(sent.join().unwrap(), Ok(()));
         });
+    }
+
+    #[test]
+    fn a_picture_needs_all_its_bytes_before_it_can_be_written() {
+        let mut rtc = str0m::RtcConfig::new().build(Instant::now());
+        let channel = rtc.sdp_api().add_channel(PICTURE_LABEL.into());
+        let allowed = crate::protocol::ClipboardCapabilities {
+            read: true,
+            write: true,
+            primary: false,
+            os: crate::protocol::GuestOs::Linux,
+        };
+        let poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let (worker, requests) = mpsc::sync_channel(1);
+        for complete in [true, false] {
+            let copy = Copy::start(channel, Kind::Picture(allowed), &worker).unwrap();
+            let request = requests.recv().unwrap();
+            std::thread::scope(|scope| {
+                let waker = &waker;
+                let upload = scope.spawn(move || request.receive_picture(3, waker));
+                let grant = copy.messages.recv_timeout(Duration::from_secs(5)).unwrap();
+                let Outgoing::Message(grant) = grant else {
+                    panic!()
+                };
+                assert_eq!(grant.data, b"{\"bytes\":3}");
+                assert!(copy.receive(ChannelData {
+                    id: channel,
+                    binary: true,
+                    data: b"\x01\0\0\0a".to_vec()
+                }));
+                if complete {
+                    assert!(copy.receive(ChannelData {
+                        id: channel,
+                        binary: true,
+                        data: b"\x01\0\0\0bc".to_vec()
+                    }));
+                } else {
+                    drop(copy);
+                }
+                assert_eq!(
+                    upload.join().unwrap().ok(),
+                    complete.then(|| b"abc".to_vec())
+                );
+            });
+        }
     }
 
     #[cfg(unix)]

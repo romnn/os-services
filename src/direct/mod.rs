@@ -373,16 +373,14 @@ impl Desktop {
         let (files, received) = mpsc::channel();
         scope.spawn(|| clipboard::run(shared, waker));
         scope.spawn(|| files::run(received, waker));
-        let copies = settings.allow_file_copy.then(|| {
-            let (copies, requests) = mpsc::sync_channel(1);
-            scope.spawn(|| copied::run(requests, waker));
-            copies
-        });
+        let (copies, requests) = mpsc::sync_channel(1);
+        scope.spawn(|| copied::run(requests, waker));
         Self {
             #[cfg(target_os = "linux")]
             awake: awake::start(scope),
             clipboards,
             copies,
+            allow_file_copy: settings.allow_file_copy,
             displays: displays::start(scope, waker),
             files,
             audio: Audio::start(scope, waker, settings),

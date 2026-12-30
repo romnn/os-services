@@ -154,7 +154,7 @@ fn label(transfer_id: u32) -> String {
 }
 
 /// The data in a message for this transfer: it follows the ID of the transfer.
-fn data(transfer_id: u32, binary: bool, message: &[u8]) -> Option<&[u8]> {
+pub(super) fn data(transfer_id: u32, binary: bool, message: &[u8]) -> Option<&[u8]> {
     let (id, data) = message.split_first_chunk()?;
     (binary && u32::from_le_bytes(*id) == transfer_id).then_some(data)
 }

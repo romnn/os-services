@@ -615,6 +615,16 @@ On GNOME without Xwayland, the service has no focused window to receive Wayland 
 - If the viewer cannot establish which copy the shortcut belongs to, on failure or after two seconds, it drops the paste and subsequent key presses queued behind it. Key releases still go through. Other keys need no clipboard round trip.
 - OK means the requested plain text is on the clipboard and, when advertised, the primary selection. The sender leaves a selection alone when it can confirm that the text is already there. On Windows the read must release the clipboard before the write. Elsewhere a slow owner gives way to the new text. Putting an earlier text back counts as a new copy, even immediately after a paste.
 
+### Pictures over a direct connection
+
+A direct `guestClipboardGet` can include the desktop's `count` and a `picture` flag. The flag means that the copy at that count holds an unmarked picture and has no plain text or file selection. A reply without `count` supports text exchange alone.
+
+Each picture transfer uses an ordered `guest-clipboard-png` channel. The viewer sends `{"read": count}` with clipboard read permission, or `{"write": count, "size": png_bytes}` with clipboard write permission. On a read, the service replies with `{"size": png_bytes}` after checking the count and secret marks. The size is 1 byte to 12 MiB, and the picture must have at most 16,777,216 pixels.
+
+The receiver grants up to 512 KiB at a time with `{"bytes": credit}`. The sender sends binary chunks with transfer ID 1 as a little-endian `u32`, followed by 1 to 32 KiB of PNG data within that credit. The service ends a read with `{"done": true}`. On a write it checks that the destination count still matches and replies with `{"count": new_count}` after the clipboard accepts the PNG. The primary selection remains available for text.
+
+The service can reply with `{"error": reason}`. Closing the channel or idling for 30 seconds stops the transfer. An incomplete or invalid picture does not replace the clipboard. Clipboard permissions govern the transfer independently of file copy permission.
+
 ## Terminal service
 
 The terminal service runs shells on the target for the terminal in the browser. The KVM opens and closes each terminal session and sends the keystrokes. The sender sends the shell's output. A shell runs as the user of the desktop session in which the sender runs.
