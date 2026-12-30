@@ -4,6 +4,8 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 ## Unreleased
 
+- **Under Wayland, the mouse works beside a program that remaps keys,** such as xremap. It took over the one device that had the keyboard and the mouse of a viewer, and passed on only the keys. It still remaps the keys that a viewer sends.
+
 ## 1.1.0
 
 - **On a Mac, leave jetkvm-desktop selected as your microphone.** After you [update the service and driver](docs/development.md#microphone-for-a-direct-connection-on-a-mac), apps hear the viewer’s microphone throughout the connection, or silence when it’s muted. When the viewer leaves or the service restarts, the real microphone returns to ongoing recordings in the active account. Recordings in other accounts can’t turn it on. ([#235](https://github.com/romnn/os-services/pull/235))

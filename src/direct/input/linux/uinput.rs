@@ -1,7 +1,7 @@
-//! An input device that the kernel offers to the desktop like one on USB,
-//! through `/dev/uinput`. Every compositor takes it, whatever it lets programs
-//! do. The kernel removes it with the process, however that ends, and a
-//! desktop releases what a device held that is gone.
+//! A keyboard and a mouse that the kernel offers to the desktop like those on
+//! USB, through `/dev/uinput`. Every compositor takes them, whatever it lets
+//! programs do. The kernel removes them with the process, however that ends, and
+//! a desktop releases what a device held that is gone.
 //!
 //! The mouse is absolute, so the desktop spreads its positions over all
 //! displays, as it does those of a KVM's mouse.
@@ -25,6 +25,14 @@ use std::{
 /// For 25 ms after a button's release, libinput takes a press for the bounce
 /// of a worn-out button, and drops the click.
 const BOUNCE: Duration = Duration::from_millis(26);
+
+/// A desktop reads each device by itself. After a key, a click waits until this
+/// long after it, and so does a key after a click. Otherwise the click could
+/// overtake the Ctrl before it when the network delivers both at once.
+const TURN: Duration = Duration::from_millis(10);
+
+/// Both devices have it.
+const NAME: &str = "IP-KVM OS Services";
 
 /// The end of the pointer's range, in both directions.
 const POINTER_RANGE: i32 = 32_767;
@@ -50,11 +58,16 @@ const WHEELS: [[RelativeAxisCode; 2]; 2] = [
     ],
 ];
 
-/// Keyboard and mouse are one device: a desktop reads each device by itself,
-/// so a click could overtake the Ctrl before it when both come at once.
+/// Two devices, since a program that remaps keys, such as xremap, takes over each
+/// device that has letters, and passes on no absolute positions.
 pub struct Uinput {
-    device: VirtualDevice,
+    keyboard: VirtualDevice,
+    mouse: VirtualDevice,
     stage: Stage,
+    /// When a key was last pressed or released.
+    typed: Option<Instant>,
+    /// When a button or the wheel last did something.
+    clicked: Option<Instant>,
     /// When each button was released last.
     released: [Option<Instant>; input::BUTTONS],
     /// The place of the display that the viewer sees.
@@ -99,11 +112,15 @@ impl Uinput {
     }
 
     fn create(stage: Stage) -> io::Result<Self> {
+        let device = || -> io::Result<_> {
+            let id = InputId::new(BusType::BUS_VIRTUAL, 0, 0, 0);
+            Ok(VirtualDevice::builder()?.name(NAME).input_id(id))
+        };
         let keys: AttributeSet<KeyCode> = (0..=u8::MAX)
             .filter_map(key)
             .chain(MediaKey::ALL.into_iter().filter_map(media_key))
-            .chain(BUTTONS)
             .collect();
+        let buttons: AttributeSet<KeyCode> = BUTTONS.into_iter().collect();
         let axis = |axis| {
             let range = AbsInfo::new(0, 0, POINTER_RANGE, 0, 0, 0);
             UinputAbsSetup::new(axis, range)
@@ -111,16 +128,16 @@ impl Uinput {
         let mut relative: AttributeSet<RelativeAxisCode> = WHEELS.into_iter().flatten().collect();
         relative.insert(RelativeAxisCode::REL_X);
         relative.insert(RelativeAxisCode::REL_Y);
-        let device = VirtualDevice::builder()?
-            .name("IP-KVM OS Services")
-            .input_id(InputId::new(BusType::BUS_VIRTUAL, 0, 0, 0))
-            .with_keys(&keys)?
-            .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_X))?
-            .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_Y))?
-            .with_relative_axes(&relative)?
-            .build()?;
         Ok(Self {
-            device,
+            keyboard: device()?.with_keys(&keys)?.build()?,
+            mouse: device()?
+                .with_keys(&buttons)?
+                .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_X))?
+                .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_Y))?
+                .with_relative_axes(&relative)?
+                .build()?,
+            typed: None,
+            clicked: None,
             stage,
             released: [None; input::BUTTONS],
             place: None,
@@ -128,25 +145,46 @@ impl Uinput {
         })
     }
 
-    /// Enters these events, unless they would go to the desktop of another
-    /// user. False then.
-    fn emit(&mut self, events: &[InputEvent]) -> io::Result<bool> {
+    /// Moves the mouse, unless it would be on the desktop of another user. False
+    /// then.
+    fn go(&mut self, events: &[InputEvent]) -> io::Result<bool> {
         if !logind::has_screen(&self.stage) {
             return Ok(false);
         }
-        self.device.emit(events)?;
+        self.mouse.emit(events)?;
         Ok(true)
     }
 
-    /// Presses or releases a key or a button. A release always goes to the
-    /// kernel, which would else hold the key down after the switch back.
-    fn press(&mut self, key: KeyCode, down: bool) -> io::Result<()> {
-        let event = KeyEvent::new(key, down.into()).into();
-        if down {
-            self.emit(&[event]).map(drop)
-        } else {
-            self.device.emit(&[event])
+    /// Presses or releases a key. A release always goes to the kernel, which
+    /// would else hold the key down after the switch back.
+    fn press_key(&mut self, key: KeyCode, down: bool) -> io::Result<()> {
+        if down && !logind::has_screen(&self.stage) {
+            return Ok(());
         }
+        wait_since(self.clicked, TURN);
+        self.keyboard
+            .emit(&[KeyEvent::new(key, down.into()).into()])?;
+        self.typed = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Does the same for a button.
+    fn press_button(&mut self, button: KeyCode, down: bool) -> io::Result<()> {
+        if down && !logind::has_screen(&self.stage) {
+            return Ok(());
+        }
+        wait_since(self.typed, TURN);
+        self.mouse
+            .emit(&[KeyEvent::new(button, down.into()).into()])?;
+        self.clicked = Some(Instant::now());
+        Ok(())
+    }
+}
+
+/// Waits until this long after that moment.
+fn wait_since(moment: Option<Instant>, time: Duration) {
+    if let Some(moment) = moment {
+        thread::sleep(time.saturating_sub(moment.elapsed()));
     }
 }
 
@@ -179,21 +217,22 @@ impl Device for Uinput {
 
     fn key(&mut self, usage: u8, down: bool) -> Result<(), Box<dyn Error>> {
         if let Some(key) = key(usage) {
-            self.press(key, down)?;
+            self.press_key(key, down)?;
         }
         Ok(())
     }
 
     fn tap_media_key(&mut self, key: MediaKey) -> Result<(), Box<dyn Error>> {
         if let Some(key) = media_key(key) {
-            self.emit(&[KeyEvent::new(key, 1).into(), KeyEvent::new(key, 0).into()])?;
+            self.press_key(key, true)?;
+            self.press_key(key, false)?;
         }
         Ok(())
     }
 
     fn point(&mut self, x: i32, y: i32) -> Result<bool, Box<dyn Error>> {
         let moved = |axis, to| -> InputEvent { AbsoluteAxisEvent::new(axis, to).into() };
-        Ok(self.emit(&[
+        Ok(self.go(&[
             // The kernel drops a position that is the mouse's last one. But
             // the pointer can be elsewhere: another mouse moved it, or the
             // desktop did not know this one yet.
@@ -208,7 +247,7 @@ impl Device for Uinput {
             return Ok(logind::has_screen(&self.stage));
         }
         let ev = |c, v: i16| RelativeAxisEvent::new(c, v.into()).into();
-        Ok(self.emit(&[
+        Ok(self.go(&[
             ev(RelativeAxisCode::REL_X, dx),
             ev(RelativeAxisCode::REL_Y, dy),
         ])?)
@@ -218,18 +257,17 @@ impl Device for Uinput {
         if down {
             // The two clicks of a double click arrive together after the network
             // held them back.
-            if let Some(released) = self.released[bit] {
-                thread::sleep(BOUNCE.saturating_sub(released.elapsed()));
-            }
-            self.press(BUTTONS[bit], true)?;
+            wait_since(self.released[bit], BOUNCE);
+            self.press_button(BUTTONS[bit], true)?;
         } else {
-            self.press(BUTTONS[bit], false)?;
+            self.press_button(BUTTONS[bit], false)?;
             self.released[bit] = Some(Instant::now());
         }
         Ok(())
     }
 
     fn scroll(&mut self, up: i32, right: i32) -> Result<(), Box<dyn Error>> {
+        wait_since(self.typed, TURN);
         for (at, mut distance) in [up, right].into_iter().enumerate() {
             let turned = |axis, by| -> InputEvent { RelativeAxisEvent::new(axis, by).into() };
             let [fine, whole] = WHEELS[at];
@@ -237,9 +275,10 @@ impl Device for Uinput {
                 let (part, notch) = wheel_step(&mut self.left[at], distance);
                 distance -= part;
                 // The kernel drops the one that is 0.
-                self.emit(&[turned(fine, part), turned(whole, notch)])?;
+                self.go(&[turned(fine, part), turned(whole, notch)])?;
             }
         }
+        self.clicked = Some(Instant::now());
         Ok(())
     }
 }
@@ -304,7 +343,8 @@ mod tests {
     #[ignore = "connects an input device to this computer; needs root, signed in at its screen"]
     fn the_kernel_gets_what_the_viewer_does() {
         let mut input = Uinput::open(Stage::Ordinary).unwrap();
-        let mut node = node(&mut input.device);
+        let mut keyboard = node(&mut input.keyboard);
+        let mut node = node(&mut input.mouse);
         let (x, y) = (AbsoluteAxisCode::ABS_X.0, AbsoluteAxisCode::ABS_Y.0);
         input.point(32_767, 32_767).unwrap();
         assert_eq!(arrived(&mut node), [(x, 32_766), (x, 32_767), (y, 32_767)]);
@@ -331,7 +371,7 @@ mod tests {
         for key in MediaKey::ALL {
             input.tap_media_key(key).unwrap();
             let code = media_key(key).unwrap().0;
-            assert_eq!(arrived(&mut node), [(code, 1), (code, 0)]);
+            assert_eq!(arrived(&mut keyboard), [(code, 1), (code, 0)]);
         }
 
         // The button is still down. Pressed again at once, it waits until that
@@ -349,10 +389,12 @@ mod tests {
             input.key(usage, true).unwrap();
         }
         let (a, meta) = (KeyCode::KEY_A.0, KeyCode::KEY_RIGHTMETA.0);
-        assert_eq!(arrived(&mut node), [(a, 1), (meta, 1)]);
-        // The desktop loses the device, and with it what that holds.
+        assert_eq!(arrived(&mut keyboard), [(a, 1), (meta, 1)]);
+        // The desktop loses the devices, and with them what they hold.
         drop(input);
-        let gone = node.fetch_events().err().unwrap();
-        assert_eq!(gone.raw_os_error(), Some(libc::ENODEV));
+        for mut node in [keyboard, node] {
+            let gone = node.fetch_events().err().unwrap();
+            assert_eq!(gone.raw_os_error(), Some(libc::ENODEV));
+        }
     }
 }
