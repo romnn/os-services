@@ -5,12 +5,16 @@
 use super::{
     encoder::Encoder,
     feed::{self, Next, Selection, System},
-    Capture, Dark, Failure, Order, Picture, Target, FPS,
+    Capture, Dark, Failure, Limits, Order, Picture, Target,
 };
 use crate::direct::input::{self, Bounds};
 use crate::macos::screen_capture::{self, Frame, Refusal, ScreenCapture};
 use crate::protocol::VideoCodec;
-use crate::video::{clock::now_us, display::Display};
+use crate::video::{
+    clock::now_us,
+    display::{shown_fps, Display},
+    fit_size,
+};
 use core_foundation::{
     base::{CFType, TCFType as _},
     boolean::CFBoolean,
@@ -94,7 +98,7 @@ pub fn encoder(
     Encoder::open(
         codec,
         shown.size,
-        FPS as u64,
+        shown.fps,
         order.kbps,
         !low_bandwidth_video,
     )
@@ -141,9 +145,14 @@ impl Capture for Screen<'_> {
         self.encoder.name()
     }
 
-    fn set_rate(&mut self, kbps: i32) -> bool {
-        self.encoder.set_rate(kbps);
-        true
+    fn needs_reopen(&self, max_size: (usize, usize)) -> bool {
+        fit_size(self.shown.native, max_size) != self.shown.size
+    }
+
+    fn set_rate(&mut self, max_fps: u32, kbps: i32) -> bool {
+        let hz = self.feed.system.refresh.as_ref().map_or(0, |r| r.mode.hz);
+        let fps = shown_fps(u64::from(max_fps), hz);
+        fps == self.shown.fps && self.encoder.set_rate(fps, kbps)
     }
 
     fn draw_pointer(&mut self, drawn: bool) {
@@ -176,12 +185,14 @@ impl Capture for Screen<'_> {
     }
 }
 
-/// A display, its place in the desktop and the size of its pictures.
+/// A display, its place in the desktop and the size and rate of its pictures.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Shown {
     pub id: CGDirectDisplayID,
     bounds: Option<Bounds>,
+    native: (usize, usize),
     size: (usize, usize),
+    fps: u64,
 }
 
 /// ScreenCaptureKit can take seconds to start and to stop a stream. Neither keeps
@@ -205,6 +216,7 @@ impl Drop for Running {
 pub struct Mac {
     power: Power,
     refusal: Arc<Refusal>,
+    pub limits: Limits,
     /// A change of rate alone leaves the stream and its last picture valid.
     refresh: Option<Refresh>,
     /// Why ScreenCaptureKit gave no stream the last time, as the log knows it.
@@ -233,7 +245,7 @@ impl System for Mac {
         let none = if displays.is_empty() { NONE } else { ASLEEP };
         let mut active = 0;
         let on = displays.into_iter().filter_map(|display| {
-            let mode = Mode::current(display.id())?;
+            let mode = Mode::current(display.id(), self.limits)?;
             let rank = target.rank(&display)?;
             active += 1;
             Some((rank, mode))
@@ -263,9 +275,8 @@ impl System for Mac {
         let refusal = self.refusal.clone();
         thread::spawn(move || {
             let (width, height) = shown.size;
-            let fps = FPS as u64;
             let started =
-                ScreenCapture::start(shown.id, width, height, fps, pointer, Some(&refusal));
+                ScreenCapture::start(shown.id, width, height, shown.fps, pointer, Some(&refusal));
             // Dropping a queued result must not make the video thread wait for a stop.
             let _ = sender.send(started.map(|screen| Running(Some(screen))));
         });
@@ -301,6 +312,7 @@ impl Mac {
         Self {
             power: Power::default(),
             refusal,
+            limits: Limits::default(),
             refresh: None,
             told: String::new(),
         }
@@ -392,17 +404,26 @@ impl Mode {
     /// The size and rate of the same mode, or None while the display sleeps or
     /// mirrors another. The picture has the shape of the display's place in the
     /// desktop, also while rotated, at the scale of the mode.
-    fn current(id: CGDirectDisplayID) -> Option<Self> {
+    fn current(id: CGDirectDisplayID, limits: Limits) -> Option<Self> {
         let display = CGDisplay::new(id);
         let mode = display.display_mode().filter(|_| display.is_active())?;
         let scale = mode.pixel_width() as f64 / mode.width() as f64;
         let place = display.bounds().size;
-        let size = pixels((place.width, place.height), scale)?;
+        let native = pixels((place.width, place.height), scale)?;
+        let size = fit_size(native, limits.max_size);
         let bounds = input::bounds(display);
+        let hz = mode.refresh_rate().round() as u32;
+        let fps = shown_fps(u64::from(limits.max_fps), hz);
         Some(Self {
-            shown: Shown { id, bounds, size },
+            shown: Shown {
+                id,
+                bounds,
+                native,
+                size,
+                fps,
+            },
             id: mode.mode_id(),
-            hz: mode.refresh_rate().round() as u32,
+            hz,
         })
     }
 }

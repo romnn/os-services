@@ -259,10 +259,12 @@ impl CursorCompositor {
         due: bool,
         layout: Nv12Layout,
         origin: (i32, i32),
+        display_size: (usize, usize),
         frame: &mut Image,
         callback: impl FnOnce(&Image, bool) -> R,
     ) -> Option<R> {
-        self.draw_state(Cursor::state(origin), due, layout, frame, callback)
+        let state = Cursor::state(origin, display_size, layout);
+        self.draw_state(state, due, layout, frame, callback)
     }
 
     fn draw_state<R>(
@@ -366,9 +368,10 @@ impl Cursor {
         &mut self,
         layout: &Nv12Layout,
         origin: (i32, i32),
+        display_size: (usize, usize),
     ) -> io::Result<Option<(CursorShape, RECT)>> {
         Ok(self
-            .place(Self::state(origin), layout)?
+            .place(Self::state(origin, display_size, *layout), layout)?
             .map(|pointer| (pointer.shape, pointer.bounds)))
     }
 
@@ -405,7 +408,7 @@ impl Cursor {
         Ok(pixels::pointer_bgra(drawn.on_black, drawn.on_white))
     }
 
-    fn state(origin: (i32, i32)) -> CursorState {
+    fn state(origin: (i32, i32), display_size: (usize, usize), layout: Nv12Layout) -> CursorState {
         // The secure desktop hides the pointer from this session.
         let Ok(info) = cursor_info() else {
             return CursorState {
@@ -415,12 +418,18 @@ impl Cursor {
                 shown: false,
             };
         };
+        let (mut x, mut y) = (info.ptScreenPos.x - origin.0, info.ptScreenPos.y - origin.1);
+        let (dw, dh) = display_size;
+        if dw > 0 && dh > 0 && (dw, dh) != (layout.width, layout.height) {
+            x = (i64::from(x) * layout.width as i64).div_euclid(dw as i64) as i32;
+            y = (i64::from(y) * layout.height as i64).div_euclid(dh as i64) as i32;
+        }
         // A hidden pointer keeps its handle and position so an idle pass still
         // sends a frame when it moves. A game can draw its own into the frame.
         CursorState {
             handle: info.hCursor,
-            x: info.ptScreenPos.x - origin.0,
-            y: info.ptScreenPos.y - origin.1,
+            x,
+            y,
             shown: is_shown(&info),
         }
     }

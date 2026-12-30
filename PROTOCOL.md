@@ -403,6 +403,12 @@ From then on, `videoInputState.guestDisplays` lists each display's `id`, `name`,
 
 A new choice gives a fresh picture even on a still display. Pictures already in flight keep their original number. If the requested display is missing or failed, the pictures of the fallback display carry the new number too. Only presenting a picture with that number confirms the choice to the viewer.
 
+#### Video limits on a direct connection
+
+A viewer sends `guestVideoSet` on the control channel when it opens and whenever the user changes a limit, carrying only the fields that are set: `width` and `height` (both in `2..=16384`, or both omitted), `fps` (`1..=1000`), and `kbps` (`1..=1000000`). An empty object `{}` resets the viewer's wish to the defaults (`3840x2160`, `60` fps, `50000` kbit/s).
+
+OS Services accepts `guestVideoSet` on both the desktop and the sign-in screen, returning `null` (or `INVALID_PARAMS` for out-of-range or half-specified sizes). Older services return `METHOD_NOT_FOUND`, which the viewer ignores. OS Services caps each dimension, frame rate and bitrate at the lower of the viewer's wish, its own `[video.direct]` setting (uncapped when omitted), and what its display, encoder and network support. Frame rate and bitrate apply in place where the encoder allows; a new encoded size reopens capture and scales proportionally without enlarging, keeping pointer coordinates mapped to the full display. Nothing is reported back.
+
 ### `video.snapshot` and `video.image`
 
 A snapshot is a still image of the stream. The KVM asks for one when it needs a picture of the target while the sender sends the video: the KVM has the encoded stream and no picture then.

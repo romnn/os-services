@@ -540,25 +540,6 @@ int32_t encode_in_software(KmsEncoder *self, int32_t force_idr, uint64_t pts_us,
   return KMS_PULL_ENCODED;
 }
 
-// The size of the stream of a scanout of width x height.
-void fit_output(KmsEncoder *self, int width, int height) {
-  self->output_width = width;
-  self->output_height = height;
-  // Match the advertised video capabilities in src/protocol/mod.rs.
-  constexpr int max_width = 3840;
-  constexpr int max_height = 2160;
-  if (width <= max_width && height <= max_height)
-    return;
-  // Fit the scanout proportionally. NV12 requires even dimensions.
-  if (int64_t(max_width) * height <= int64_t(max_height) * width) {
-    self->output_width = max_width;
-    self->output_height = std::max(2, int(int64_t(height) * max_width / width) & ~1);
-  } else {
-    self->output_width = std::max(2, int(int64_t(width) * max_height / height) & ~1);
-    self->output_height = max_height;
-  }
-}
-
 // Builds the pipeline for pictures like the one in `desc`. Its geometry, format
 // and modifier fix the whole pipeline, so everything is built here rather than
 // off the first streamed frame: an import or encoder this machine cannot do
@@ -621,7 +602,7 @@ extern "C" {
 // failure returns nullptr and stores why in `failure` (a KmsOpenFailure).
 void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, const char *encoder_name,
                             int32_t framerate, int32_t kbs, int32_t gop,
-                            int32_t *failure) {
+                            int32_t max_width, int32_t max_height, int32_t *failure) {
   auto self = new KmsEncoder();
   self->kbs = kbs;
   self->fps = framerate;
@@ -637,7 +618,8 @@ void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, const cha
   }
   if (const char *node = self->capture.lib->render_node(self->capture.ctx))
     self->node = node;
-  fit_output(self, int(first.desc.width), int(first.desc.height));
+  fit_size(int(first.desc.width), int(first.desc.height), max_width, max_height,
+           self->output_width, self->output_height);
   *failure = build(self, first.desc);
   self->capture.release(first);
   if (*failure != KMS_OPENED) {

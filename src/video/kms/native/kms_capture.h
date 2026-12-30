@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -322,3 +323,22 @@ class KmsCursor {
   drmtap_cursor_info image = {};
   std::vector<uint32_t> pixels;
 };
+
+// Fits `width x height` into `max_width x max_height`, preserving shape, with
+// even dimensions and without enlarging.
+inline void fit_size(int width, int height, int max_width, int max_height,
+                     int &out_width, int &out_height) {
+  if (max_width <= 0 || max_height <= 0 ||
+      (width <= max_width && height <= max_height)) {
+    out_width = std::max(2, width & ~1);
+    out_height = std::max(2, height & ~1);
+    return;
+  }
+  if (int64_t(max_width) * height <= int64_t(max_height) * width) {
+    out_width = std::max(2, max_width & ~1);
+    out_height = std::max(2, int(int64_t(height) * max_width / width) & ~1);
+  } else {
+    out_width = std::max(2, int(int64_t(width) * max_height / height) & ~1);
+    out_height = std::max(2, max_height & ~1);
+  }
+}

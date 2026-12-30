@@ -75,6 +75,11 @@ impl SoftwareCodec {
         self.encoder.set_kbps(kbps as i32, Instant::now());
     }
 
+    pub fn set_rate(&mut self, fps: u64, kbps: u32) {
+        self.encoder.framerate = (fps as i32).min(crate::video::openh264::MOST_FPS);
+        self.encoder.set_kbps(kbps as i32, Instant::now());
+    }
+
     /// Makes the next frame an IDR.
     pub fn request_keyframe(&mut self) {
         self.keyframe = true;

@@ -11,7 +11,7 @@ pub mod watch;
 pub use codes::Codes;
 use jetkvm_desktop_pairing::{Name, PublicKey};
 use serde::de::DeserializeOwned;
-pub use settings::Settings;
+pub use settings::{DirectVideo, Settings};
 use std::{collections::BTreeMap, fmt};
 pub use store::Store;
 use toml::Spanned;

@@ -31,6 +31,10 @@ pub struct AccessUnit<'a> {
 pub trait Capture {
     /// The size of the stream.
     fn size(&self) -> (usize, usize);
+    /// Whether this capture scales to a requested maximum size.
+    fn scales(&self) -> bool {
+        true
+    }
     /// The part of the X screen that every picture of this capture shows, which
     /// is where a click in the picture belongs. None for a scanout, whose place
     /// only the compositor knows.
@@ -80,14 +84,15 @@ impl CaptureTarget {
         }
     }
 
-    /// Opens the capture and its encoder. Only a grab of the scanout runs the
-    /// capture helper, so only that asks for a helper of this build.
+    /// Opens the capture and its encoder within `max_size`. Only a grab of the
+    /// scanout runs the capture helper, so only that asks for a helper of this build.
     pub fn open(
         &self,
         codec: VideoCodec,
         framerate: i32,
         kbps: i32,
         gop: i32,
+        max_size: (usize, usize),
     ) -> Result<Box<dyn Capture>, KmsFailure> {
         match self {
             Self::Drm { device, connector } => {
@@ -95,7 +100,15 @@ impl CaptureTarget {
                     return Err(KmsFailure::HelperOlder);
                 }
                 let (backend, connector) = (self.backend(), *connector);
-                match KmsEncoder::new(backend, device, connector, codec, framerate, kbps, gop) {
+                match KmsEncoder::new(
+                    backend,
+                    (device, connector),
+                    codec,
+                    framerate,
+                    kbps,
+                    gop,
+                    max_size,
+                ) {
                     Ok(encoder) => Ok(Box::new(encoder)),
                     Err(failure) => {
                         cpu_replaces_gpu(failure, codec)?;
@@ -111,6 +124,7 @@ impl CaptureTarget {
                     framerate,
                     kbps,
                     gop,
+                    max_size,
                 };
                 x11::open(output, self.backend(), wanted)
             }

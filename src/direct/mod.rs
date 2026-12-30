@@ -332,6 +332,7 @@ fn serve(
                 .stage
                 .has_desktop()
                 .then(|| Desktop::start(scope, &waker, settings)),
+            video_limit: settings.video.direct,
             waker: waker.clone(),
         };
         serve_viewers(&mut poll, &arrivals, &threads, shutdown);

@@ -59,25 +59,40 @@ pub fn within_idr_holdoff(last_idr: Option<Instant>) -> bool {
     last_idr.is_some_and(|at| at.elapsed() < RECOVERY_IDR_HOLDOFF)
 }
 
+/// The largest size that `video.capabilities` advertises.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub const ADVERTISED_MAX: (usize, usize) = (
+    crate::protocol::CAPTURE_MAX_WIDTH as usize,
+    crate::protocol::CAPTURE_MAX_HEIGHT as usize,
+);
+
 /// The size of a stream for a display of `size`: the display's own, or the
 /// largest one of its shape within what `video.capabilities` advertises.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub fn fit_advertised(size: (usize, usize)) -> (usize, usize) {
-    use crate::protocol::{CAPTURE_MAX_HEIGHT, CAPTURE_MAX_WIDTH};
+    fit_size(size, ADVERTISED_MAX)
+}
 
-    let (width, height) = size;
-    let max_width = CAPTURE_MAX_WIDTH as usize;
-    let max_height = CAPTURE_MAX_HEIGHT as usize;
-    if width <= max_width && height <= max_height {
-        return size;
+/// The largest even size of `size`'s shape that fits within `max`, without enlarging.
+pub fn fit_size((width, height): (usize, usize), (max_w, max_h): (usize, usize)) -> (usize, usize) {
+    if width == 0 || height == 0 {
+        return (0, 0);
     }
-    let (width, height) = if max_width * height <= max_height * width {
-        (max_width, height * max_width / width)
+    let (w, h) = if width <= max_w && height <= max_h {
+        (width, height)
+    } else if max_w as u64 * height as u64 <= max_h as u64 * width as u64 {
+        (
+            max_w,
+            (height as u64 * max_w as u64 / width as u64) as usize,
+        )
     } else {
-        (width * max_height / height, max_height)
+        (
+            (width as u64 * max_h as u64 / height as u64) as usize,
+            max_h,
+        )
     };
     // NV12 chroma samples cover two pixels on each axis.
-    ((width & !1).max(2), (height & !1).max(2))
+    ((w & !1).max(2), (h & !1).max(2))
 }
 
 /// The quality fields of a video.config. `kbps` overrides the default

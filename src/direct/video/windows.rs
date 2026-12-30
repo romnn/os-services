@@ -2,8 +2,8 @@
 //! KVM. The picture includes the pointer unless the viewer draws it.
 
 use super::{
-    encoder::{failed, Encoder, FRAME},
-    Capture, Dark, Failure, Order, Picture, FPS,
+    encoder::{failed, Encoder},
+    frame_interval, Capture, Dark, Failure, Limits, Order, Picture,
 };
 use crate::direct::{
     input::{self, Bounds},
@@ -13,7 +13,8 @@ use crate::protocol::VideoCodec;
 use crate::video::{
     clock::now_us,
     desktop::{Monitor, Pass, Target},
-    display::Display,
+    display::{shown_fps, Display},
+    fit_size,
     ram::{cursor::CursorCompositor, dxgi::Desktop},
     stream::capture_size,
 };
@@ -33,10 +34,6 @@ const NONE: Dark = Dark {
     reason: "no display is connected",
     takes_input: true,
 };
-
-/// The time to the next picture after one that came on time: a little less than
-/// `FRAME`, so that a display at this rate shows each of them.
-const SPACING: Duration = Duration::from_micros(FRAME.as_micros() as u64 * 19 / 20);
 
 /// The part of a display that the pictures show, and its place in the desktop.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +79,7 @@ impl Source {
 pub fn open(
     codec: VideoCodec,
     order: Order,
+    limits: Limits,
     target: &super::Target,
 ) -> Result<(Display, impl Capture), Failure> {
     if let Some(dark) = screen::hides_the_desktop() {
@@ -90,13 +88,18 @@ pub fn open(
     let awake = Awake::new();
     let displays = Display::all().map_err(failed)?;
     let display = super::choose(displays, target, Failure::Dark(NONE))?;
-    let size = capture_size((display.width(), display.height()));
-    let fps = display.shown_fps(FPS as u64);
+    let native = (display.width(), display.height());
+    let size = fit_size(native, limits.max_size);
+    let display_hz = display.refresh_hz();
+    let fps = display.shown_fps(u64::from(limits.max_fps));
     let encoder = Encoder::open(codec, size, fps, order.kbps)?;
     let desktop = Desktop::open(&display, encoder.layout())
         .map_err(|err| unreadable(err, &display.target()))?;
     let screen = Screen {
         desktop,
+        native,
+        size,
+        display_hz,
         refresh_hz: display.fixed_refresh_hz(),
         cursor: CursorCompositor::new().map_err(failed)?,
         draws_pointer: order.pointer,
@@ -152,6 +155,9 @@ fn unreadable(err: io::Error, target: &Target) -> Failure {
 /// An open capture of a display, and its encoder.
 struct Screen {
     desktop: Desktop,
+    native: (usize, usize),
+    size: (usize, usize),
+    display_hz: u32,
     refresh_hz: u32,
     cursor: CursorCompositor,
     draws_pointer: bool,
@@ -165,7 +171,7 @@ struct Screen {
 
 impl Capture for Screen {
     fn size(&self) -> (usize, usize) {
-        self.source().size
+        self.size
     }
 
     fn refresh_hz(&self) -> u32 {
@@ -180,9 +186,13 @@ impl Capture for Screen {
         self.encoder.name()
     }
 
-    fn set_rate(&mut self, kbps: i32) -> bool {
-        self.encoder.set_rate(kbps);
-        true
+    fn needs_reopen(&self, max_size: (usize, usize)) -> bool {
+        fit_size(self.native, max_size) != self.size
+    }
+
+    fn set_rate(&mut self, max_fps: u32, kbps: i32) -> bool {
+        let fps = shown_fps(u64::from(max_fps), self.display_hz);
+        self.encoder.set_rate(fps, kbps)
     }
 
     fn draw_pointer(&mut self, drawn: bool) {
@@ -191,8 +201,10 @@ impl Capture for Screen {
     }
 
     fn next(&mut self, keyframe: bool, pictures: &mut Vec<Picture>) -> Result<(), Failure> {
+        let frame_time = frame_interval(self.encoder.fps() as u32);
+        let spacing = Duration::from_micros(frame_time.as_micros() as u64 * 19 / 20);
         // All waits of this order end here.
-        let deadline = Instant::now() + FRAME;
+        let deadline = Instant::now() + frame_time;
         // The picture is taken after the wait, so it is the newest.
         let due = self.due.min(deadline);
         thread::sleep(due.saturating_duration_since(Instant::now()));
@@ -233,7 +245,7 @@ impl Capture for Screen {
             encoded = true;
         }
         if encoded {
-            self.due = (self.due + FRAME).clamp(taken, taken + SPACING);
+            self.due = (self.due + frame_time).clamp(taken, taken + spacing);
         }
         Ok(())
     }

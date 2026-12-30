@@ -211,6 +211,7 @@ fn serve_arrivals<'scope>(
         inputs,
         seats,
         desktop: house.stage.has_desktop().then_some(desktop),
+        video_limit: settings.video.direct,
         waker: waker.clone(),
     };
     scope.spawn(move || watch::run(taken, &house.store, waker));
@@ -2049,6 +2050,46 @@ fn a_viewer_gets_the_screen_alone_before_the_sign_in() {
             assert_eq!(answer["error"]["code"], -32601, "{method}: {answer}");
         }
         assert!(client.is_served());
+    });
+}
+
+#[test]
+fn a_viewer_can_ask_for_video_limits_capped_by_local_settings() {
+    let settings = "[video.direct]\nresolution = \"2560x1440\"\nframe-rate = 90\nbitrate = 80\n";
+    let lim = |max_size, max_fps| video::Limits { max_size, max_fps };
+    with_service_at(Stage::Ordinary, settings, |service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let capture = service.threads.streams.try_recv().unwrap();
+        assert_eq!(capture.limits(), lim((2560, 1440), 60));
+        let _ = capture.orders.recv_timeout(PATIENCE).unwrap();
+        let cases = [
+            (
+                json!({"width": 3840, "height": 2160, "fps": 120, "kbps": 100_000}),
+                lim((2560, 1440), 90),
+            ),
+            (
+                json!({"width": 1920, "height": 1080, "fps": 30, "kbps": 2_000}),
+                lim((1920, 1080), 30),
+            ),
+            (json!({}), lim((2560, 1440), 60)),
+        ];
+        for (id, (params, expected)) in (1..).zip(cases) {
+            let reply = client.call(id, "guestVideoSet", &params);
+            assert_eq!(reply["result"], json!(null));
+            // Limits update immediately, even before capture sends a picture (e.g. Dark).
+            assert_eq!(capture.limits(), expected);
+            if id == 2 {
+                capture.output.send(Ok(pictures(None, 60, vec![]))).unwrap();
+                assert_eq!(capture.orders.recv_timeout(PATIENCE).unwrap().kbps, 2_000);
+            }
+        }
+        let bad = client.call(4, "guestVideoSet", &json!({"width": 1920}));
+        assert_eq!(bad["error"]["code"], -32602);
+    });
+    with_service_at(Stage::SignIn(Some("ACTIVE=c1".into())), "", |service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let reply = client.call(1, "guestVideoSet", &json!({"fps": 120}));
+        assert_eq!(reply["result"], json!(null));
     });
 }
 

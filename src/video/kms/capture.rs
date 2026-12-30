@@ -30,6 +30,8 @@ extern "C" {
         framerate: i32,
         kbs: i32,
         gop: i32,
+        max_width: i32,
+        max_height: i32,
         failure: *mut i32,
     ) -> *mut c_void;
     fn kms_vaapi_snapshot_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32)
@@ -56,8 +58,12 @@ extern "C" {
         framerate: i32,
         kbs: i32,
         gop: i32,
+        max_width: i32,
+        max_height: i32,
         failure: *mut i32,
     ) -> *mut c_void;
+    fn kms_nvenc_snapshot_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32)
+        -> i32;
     fn kms_nvenc_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32) -> i32;
     fn kms_nvenc_crtc(handle: *mut c_void, display: *mut Crtc) -> i32;
     fn kms_nvenc_set_rate(handle: *mut c_void, framerate: i32, kbs: i32) -> i32;
@@ -74,8 +80,17 @@ extern "C" {
     fn kms_nvenc_destroy(handle: *mut c_void);
 }
 
-type NewEncoder =
-    unsafe extern "C" fn(*const c_char, u32, *const c_char, i32, i32, i32, *mut i32) -> *mut c_void;
+type NewEncoder = unsafe extern "C" fn(
+    *const c_char,
+    u32,
+    *const c_char,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    *mut i32,
+) -> *mut c_void;
 
 /// The C functions of one backend; both backends have the same signatures.
 struct Functions {
@@ -107,7 +122,7 @@ const VAAPI: Functions = Functions {
 const NVENC: Functions = Functions {
     new_encoder: kms_nvenc_new_encoder,
     dimensions: kms_nvenc_dimensions,
-    snapshot_dimensions: kms_nvenc_dimensions,
+    snapshot_dimensions: kms_nvenc_snapshot_dimensions,
     crtc: kms_nvenc_crtc,
     set_rate: kms_nvenc_set_rate,
     set_slot: kms_nvenc_set_slot,
@@ -349,12 +364,12 @@ pub(super) extern "C" fn trampoline(
 impl KmsEncoder {
     pub fn new(
         backend: Backend,
-        device: &str,
-        connector_id: u32,
+        (device, connector_id): (&str, u32),
         codec: VideoCodec,
         framerate: i32,
         kbps: i32,
         gop: i32,
+        (max_width, max_height): (usize, usize),
     ) -> Result<Self, KmsFailure> {
         let functions = backend.functions();
         let c_device = CString::new(device).expect("device path has no NUL");
@@ -368,6 +383,8 @@ impl KmsEncoder {
                 framerate,
                 kbps,
                 gop,
+                max_width as i32,
+                max_height as i32,
                 &mut failure,
             )
         };
@@ -476,7 +493,7 @@ fn probe_encoder(
     target: &CaptureTarget,
     codec: VideoCodec,
 ) -> Result<Box<dyn Capture>, KmsFailure> {
-    target.open(codec, 30, 2000, 30)
+    target.open(codec, 30, 2000, 30, (3840, 2160))
 }
 
 /// A target the pipeline works on, and the H.264 encoder it opened.

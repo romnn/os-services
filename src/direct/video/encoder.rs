@@ -1,6 +1,6 @@
 //! The encoders of Windows and macOS (`video::ram`), for the pictures of a viewer.
 
-use super::{Failure, Picture, FPS};
+use super::{frame_interval, Failure, Picture};
 use crate::protocol::VideoCodec;
 use crate::video::{
     clock::now_us,
@@ -11,13 +11,11 @@ use std::{collections::VecDeque, time::Duration};
 
 /// How often a still screen is sent again, which makes it sharper.
 pub const REPEAT: Duration = Duration::from_millis(250);
-/// How long the encoder has for a picture before it gets the same one again, for
-/// a viewer that needs a keyframe.
-pub const FRAME: Duration = Duration::from_micros(1_000_000 / FPS as u64);
 
 /// An open encoder for pictures of one size.
 pub struct Encoder {
     encoder: VideoEncoder,
+    frame: Duration,
     /// The time of the last picture, whether the encoder dropped that or not; 0
     /// before the first.
     last_us: u64,
@@ -37,16 +35,24 @@ impl Encoder {
             max_fps: Some(fps),
             #[cfg(target_os = "macos")]
             videotoolbox_fast,
+            native_fps: fps,
             ..QualityTarget::default()
         };
         let mut encoder = VideoEncoder::open(codec, size, quality).map_err(Failure::NoEncoder)?;
         // `quality` would allow no more than four times the default for a KVM.
         encoder.set_bitrate(kbps as u32);
+        let frame = frame_interval(encoder.quality.effective_fps() as u32);
         Ok(Self {
             encoder,
+            frame,
             last_us: 0,
             pointers: VecDeque::from([(0, true)]),
         })
+    }
+
+    #[cfg(windows)]
+    pub fn fps(&self) -> u64 {
+        self.encoder.quality.effective_fps()
     }
 
     pub fn name(&self) -> String {
@@ -64,15 +70,20 @@ impl Encoder {
         self.encoder.nv12_layout()
     }
 
-    pub fn set_rate(&mut self, kbps: i32) {
-        self.encoder.set_bitrate(kbps as u32);
+    pub fn set_rate(&mut self, fps: u64, kbps: i32) -> bool {
+        if self.encoder.set_rate(fps, kbps as u32) {
+            self.frame = frame_interval(self.encoder.quality.effective_fps() as u32);
+            true
+        } else {
+            false
+        }
     }
 
     /// How long until a screen that stays still is encoded again. A viewer that
     /// needs a keyframe sees nothing until it comes.
     pub fn due_in(&self, keyframe: bool) -> Duration {
         let often = keyframe || self.keeps_picture();
-        let pause = if often { FRAME } else { REPEAT };
+        let pause = if often { self.frame } else { REPEAT };
         pause.saturating_sub(Duration::from_micros(now_us().saturating_sub(self.last_us)))
     }
 

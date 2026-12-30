@@ -28,17 +28,37 @@ use crate::video::FIRST_FRAME_TIMEOUT;
 use mio::Waker;
 pub use platform::Source;
 use std::{
-    sync::mpsc,
+    sync::{mpsc, Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
-/// The pictures of a second. The capture takes no more than the display
-/// shows.
+/// The default limits of a direct connection when neither side sets another.
+pub const DEFAULT_SIZE: (usize, usize) = (3840, 2160);
 pub const FPS: i32 = 60;
 /// How long to wait before the display is opened again after an open that gave
 /// no picture: while none has one, or when it changed meanwhile.
 const REOPEN_DELAY: Duration = Duration::from_millis(100);
+
+/// The resolution and frame rate limits for the running capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_size: (usize, usize),
+    pub max_fps: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_size: DEFAULT_SIZE,
+            max_fps: FPS as u32,
+        }
+    }
+}
+
+pub fn frame_interval(fps: u32) -> Duration {
+    Duration::from_micros(1_000_000 / u64::from(fps.max(1)))
+}
 
 /// The network's order for the next picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,8 +136,12 @@ trait Capture {
         false
     }
     fn encoder_name(&self) -> String;
-    /// Changes the bitrate of the running encoder. False when it cannot.
-    fn set_rate(&mut self, kbps: i32) -> bool;
+    /// Whether `max_size` changes the encoded size of this capture and needs a new one.
+    fn needs_reopen(&self, _max_size: (usize, usize)) -> bool {
+        false
+    }
+    /// Changes the frame rate limit and bitrate of the running encoder. False when it cannot.
+    fn set_rate(&mut self, max_fps: u32, kbps: i32) -> bool;
     /// Asks the capture to include or omit the pointer. Each picture says
     /// which setting the capture used.
     fn draw_pointer(&mut self, _drawn: bool) {}
@@ -147,6 +171,7 @@ pub struct Video {
     orders: mpsc::Sender<Order>,
     output: mpsc::Receiver<Result<Output, String>>,
     choices: mpsc::Sender<Choice>,
+    limits: Arc<Mutex<Limits>>,
     /// Whether the last order still waits for its answer.
     pub ordered: bool,
 }
@@ -164,6 +189,8 @@ pub struct Stream {
     pub(super) output: mpsc::Sender<Result<Output, String>>,
     pub(super) choices: mpsc::Receiver<Choice>,
     choice: Choice,
+    limits: Arc<Mutex<Limits>>,
+    active_limits: Limits,
 }
 
 /// A choice belongs to the capture that answers it, even when the viewer asks
@@ -213,10 +240,12 @@ impl Video {
         let (orders, ordered) = mpsc::channel();
         let (sender, output) = mpsc::channel();
         let (choices, chosen) = mpsc::channel();
+        let limits = Arc::new(Mutex::new(Limits::default()));
         let video = Self {
             orders,
             output,
             choices,
+            limits: Arc::clone(&limits),
             ordered: false,
         };
         let stream = Stream {
@@ -228,8 +257,15 @@ impl Video {
             output: sender,
             choices: chosen,
             choice: Choice::default(),
+            limits,
+            active_limits: Limits::default(),
         };
         (video, stream)
+    }
+
+    /// Updates resolution and frame rate limits immediately, including while opening or `Dark`.
+    pub fn set_limits(&self, limits: Limits) {
+        *self.limits.lock().unwrap_or_else(PoisonError::into_inner) = limits;
     }
 
     /// Unlike orders, choices can arrive while a display is still opening.
@@ -283,6 +319,10 @@ pub fn run(
 }
 
 impl Stream {
+    pub(super) fn limits(&self) -> Limits {
+        *self.limits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Each new choice needs a fresh picture, even on the same still display.
     /// A new list can also bring a missing display back for the same choice.
     fn follow(&mut self) -> bool {
@@ -345,6 +385,7 @@ impl Stream {
             if self.follow() {
                 deadline = None;
             }
+            self.active_limits = self.limits();
             #[cfg(target_os = "macos")]
             let opened = {
                 super::permissions::screen()?;
@@ -411,6 +452,7 @@ impl Stream {
             platform::open(
                 codec,
                 order,
+                self.active_limits,
                 &self.choice.target,
                 #[cfg(target_os = "linux")]
                 _stage.clone(),
@@ -439,6 +481,7 @@ impl Stream {
             return Ok(None);
         }
         feed.target.clone_from(&self.choice.target);
+        feed.system.limits = self.active_limits;
         let shown = feed.first(order.pointer)?;
         let opened =
             self.first_codec(|codec| platform::encoder(codec, shown, order, low_bandwidth_video));
@@ -488,18 +531,12 @@ impl Stream {
         mut deadline: Option<Instant>,
         waker: &Waker,
     ) -> Result<Filled, Failure> {
-        let mut kbps = order.kbps;
-        let mut pointer = order.pointer;
+        let mut current = *order;
         let mut began = Some(began);
         loop {
-            // A choice can overtake even the first picture of this capture.
-            if self.follow() || (order.kbps != kbps && !capture.set_rate(order.kbps)) {
+            // A choice or new size can overtake even the first picture of this capture.
+            if self.follow() || !self.apply(capture, &mut current, *order) {
                 return Ok(Filled::UntilCaptureEnded);
-            }
-            kbps = order.kbps;
-            if order.pointer != pointer {
-                capture.draw_pointer(order.pointer);
-                pointer = order.pointer;
             }
             let pictures = match self.take(capture, order.keyframe, deadline) {
                 // A Mac knows why the picture is gone. Other systems reopen a
@@ -573,6 +610,27 @@ impl Stream {
             }
         }
         Ok(pictures)
+    }
+    /// Applies changed limits, bitrate and pointer settings to a running capture.
+    /// False when the capture must reopen.
+    fn apply(&mut self, capture: &mut impl Capture, current: &mut Order, next: Order) -> bool {
+        let next_limits = self.limits();
+        if next_limits.max_size != self.active_limits.max_size
+            && capture.needs_reopen(next_limits.max_size)
+        {
+            return false;
+        }
+        if (next_limits.max_fps != self.active_limits.max_fps || next.kbps != current.kbps)
+            && !capture.set_rate(next_limits.max_fps, next.kbps)
+        {
+            return false;
+        }
+        if next.pointer != current.pointer {
+            capture.draw_pointer(next.pointer);
+        }
+        self.active_limits = next_limits;
+        *current = next;
+        true
     }
 }
 
@@ -657,6 +715,7 @@ mod tests {
         display: u8,
         refresh_hz: u32,
         mouse_unreachable: bool,
+        accept_rate: bool,
         answers: std::vec::IntoIter<Answer>,
         asked: Vec<String>,
     }
@@ -667,6 +726,7 @@ mod tests {
                 display: 1,
                 refresh_hz: 60,
                 mouse_unreachable: false,
+                accept_rate: true,
                 answers: answers.into_iter(),
                 asked: Vec::new(),
             }
@@ -704,9 +764,17 @@ mod tests {
             "fake".into()
         }
 
-        fn set_rate(&mut self, kbps: i32) -> bool {
-            self.asked.push(format!("rate {kbps}"));
-            true
+        fn needs_reopen(&self, max_size: (usize, usize)) -> bool {
+            crate::video::fit_size(self.size(), max_size) != self.size()
+        }
+
+        fn set_rate(&mut self, max_fps: u32, kbps: i32) -> bool {
+            if max_fps == FPS as u32 {
+                self.asked.push(format!("rate {kbps}"));
+            } else {
+                self.asked.push(format!("rate {max_fps} {kbps}"));
+            }
+            self.accept_rate
         }
 
         fn draw_pointer(&mut self, drawn: bool) {
@@ -1186,5 +1254,48 @@ mod tests {
 
         assert_eq!(filled, Ok(Filled::ViewerLeft));
         assert!(capture.asked.is_empty());
+    }
+
+    #[test]
+    fn video_limits_update_in_place_or_reopen_on_size_change() {
+        let mut poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let (mut video, mut stream) = video();
+        let mut capture = Fake::new(vec![Answer::Picture, Answer::Picture, Answer::Picture]);
+        let req = Order {
+            kbps: 7_000,
+            keyframe: false,
+            pointer: true,
+        };
+        thread::scope(|scope| {
+            let capture = &mut capture;
+            scope.spawn(move || {
+                let mut next = stream.orders.recv().unwrap();
+                let mut fixed = Fake::new(vec![Answer::Picture]);
+                fixed.accept_rate = false;
+                for cap in [capture, &mut fixed] {
+                    stream.active_limits = stream.limits();
+                    let got = stream.fill(&mut next, cap, first_began(), due(), &waker);
+                    assert_eq!(got, Ok(Filled::UntilCaptureEnded));
+                }
+            });
+            let mut ask = |max_size, max_fps| {
+                video.set_limits(Limits { max_size, max_fps });
+                order(&mut video, &mut poll, req).began.is_some()
+            };
+            assert!(ask(DEFAULT_SIZE, 60));
+            // Larger cap than 1080p neither reopens nor calls set_rate.
+            assert!(!ask((2560, 1440), 60));
+            assert!(!ask((2560, 1440), 120));
+            // Smaller cap reopens into `fixed`, which then rejects the frame rate change.
+            assert!(ask((1280, 720), 120));
+            video.set_limits(Limits {
+                max_size: (1280, 720),
+                max_fps: 30,
+            });
+            video.order(req);
+        });
+        let want = ["picture", "picture", "rate 120 7000", "picture"];
+        assert_eq!(capture.asked, want);
     }
 }

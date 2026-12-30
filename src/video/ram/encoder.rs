@@ -217,6 +217,24 @@ impl VideoEncoder {
         self.bitrate = kbps;
     }
 
+    /// Changes the frame rate and bitrate in place where supported; false otherwise.
+    pub fn set_rate(&mut self, fps: u64, kbps: u32) -> bool {
+        if fps == self.quality.effective_fps() {
+            self.set_bitrate(kbps);
+            return true;
+        }
+        match &mut self.inner {
+            Inner::Software(codec) => {
+                let fps = fps.min(openh264::MOST_FPS as u64);
+                codec.set_rate(fps, kbps);
+                self.quality.max_fps = Some(fps);
+                self.bitrate = kbps;
+                true
+            }
+            Inner::Hardware(_) => false,
+        }
+    }
+
     /// The NV12 layout the encoder reads, where a picture does not bring its own.
     pub fn nv12_layout(&self) -> Nv12Layout {
         match &self.inner {

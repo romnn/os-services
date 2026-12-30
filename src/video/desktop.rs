@@ -107,8 +107,8 @@ pub trait Monitor {
     /// Opens GDI on the display of `target`.
     fn gdi(target: &Target) -> io::Result<Self::Gdi>;
 
-    /// Opens a DXGI duplication of the display.
-    fn duplicate(&self, pool: Self::Pool) -> io::Result<Self::Dxgi>;
+    /// Opens a DXGI duplication of the display scaled to `size`.
+    fn duplicate(&self, size: (usize, usize), pool: Self::Pool) -> io::Result<Self::Dxgi>;
 }
 
 enum Dxgi<D> {
@@ -165,8 +165,8 @@ impl Frame<'_> {
         if let Cached::Fixed(included) = self.pointer {
             return due.then(|| use_pixels(self.nv12, included));
         }
-        let (layout, origin) = (self.layout(), self.target.origin);
-        cursor.draw(due, layout, origin, self.nv12, use_pixels)
+        let (layout, origin, size) = (self.layout(), self.target.origin, self.target.size);
+        cursor.draw(due, layout, origin, size, self.nv12, use_pixels)
     }
 }
 
@@ -251,7 +251,8 @@ impl<M: Monitor> Desktop<M> {
         }
         let now = Instant::now();
         if self.dxgi_due(now) {
-            self.dxgi = match display.duplicate(pool) {
+            let size = (self.layout.width, self.layout.height);
+            self.dxgi = match display.duplicate(size, pool) {
                 Ok(dxgi) => Dxgi::Open(dxgi),
                 Err(err) => {
                     if matches!(self.dxgi, Dxgi::AfterFirst) {
@@ -275,8 +276,10 @@ impl<M: Monitor> Desktop<M> {
     /// When the viewer draws the pointer, only pixels without it may go out.
     pub fn next(&mut self, deadline: Instant, with_pointer: bool) -> io::Result<Pass<'_>> {
         let (width, height) = self.target.size;
-        // Encoders take even sizes, so an odd display loses its last row or column.
-        if (self.layout.width, self.layout.height) != (width & !1, height & !1) {
+        // Encoders take even sizes up to the display's own.
+        if !(1..=(width & !1)).contains(&self.layout.width)
+            || !(1..=(height & !1)).contains(&self.layout.height)
+        {
             return Err(io::Error::other(format!(
                 "the encoder takes {}x{}, and the display is {width}x{height}",
                 self.layout.width, self.layout.height
@@ -554,7 +557,7 @@ mod tests {
             Ok(Gdi { last: None })
         }
 
-        fn duplicate(&self, _: ()) -> io::Result<Way> {
+        fn duplicate(&self, _: (usize, usize), _: ()) -> io::Result<Way> {
             if self.duplicates {
                 SCRIPT.with_borrow_mut(|script| script.opened.push(Way::Dxgi));
                 Ok(Way::Dxgi)

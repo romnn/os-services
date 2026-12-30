@@ -57,7 +57,10 @@ use winapi::{
         },
         d3dcommon::D3D_DRIVER_TYPE_UNKNOWN,
         unknwnbase::IUnknown,
-        wingdi::{BitBlt, CreateDCW, DeleteDC, GdiFlush, CAPTUREBLT, SRCCOPY},
+        wingdi::{
+            BitBlt, CreateDCW, DeleteDC, GdiFlush, SetStretchBltMode, StretchBlt, CAPTUREBLT,
+            HALFTONE, SRCCOPY,
+        },
     },
     Interface,
 };
@@ -98,14 +101,14 @@ impl Monitor for Display {
         Gdi::new(target)
     }
 
-    fn duplicate(&self, pool: Self::Pool) -> io::Result<Duplication> {
+    fn duplicate(&self, size: (usize, usize), pool: Self::Pool) -> io::Result<Duplication> {
         let output = self
             .dxgi
             .as_ref()
             .ok_or_else(|| io::Error::other(format!("DXGI does not list {}", self.name())))?;
         let pool = pool.filter(|pool| same_adapter(&pool.device(), output));
         Pool::with_lock(pool.as_deref(), || {
-            Duplication::new(output, self, pool.clone())
+            Duplication::new(output, self, size, pool.clone())
         })
         .map_err(|err| io::Error::other(format!("DXGI duplication failed ({err})")))
     }
@@ -154,7 +157,12 @@ pub struct Duplication {
 }
 
 impl Duplication {
-    fn new(output: &Output, display: &Display, pool: Option<Arc<Pool>>) -> io::Result<Self> {
+    fn new(
+        output: &Output,
+        display: &Display,
+        size: (usize, usize),
+        pool: Option<Arc<Pool>>,
+    ) -> io::Result<Self> {
         let (width, height) = (display.width(), display.height());
         let (device, context) = capture_device(output, pool.as_deref())?;
         let duplication = created(|out| unsafe {
@@ -176,14 +184,15 @@ impl Duplication {
         } else {
             (width as u32, height as u32)
         };
-        let size = (width & !1, height & !1);
+        let size = (size.0 & !1, size.1 & !1);
         let converter = match Converter::new(&device, &context, source, size, rotation) {
             Ok(converter) => Some(converter),
-            // The CPU conversion does not rotate. GDI captures a rotated
-            // display upright.
-            Err(err) if rotation >= DXGI_MODE_ROTATION_ROTATE90 => {
+            // The CPU conversion does not rotate or scale. GDI handles both.
+            Err(err)
+                if rotation >= DXGI_MODE_ROTATION_ROTATE90 || size != (width & !1, height & !1) =>
+            {
                 return Err(io::Error::other(format!(
-                    "a rotated display needs the GPU NV12 conversion: {err}"
+                    "scaling or rotating needs the GPU NV12 conversion: {err}"
                 )))
             }
             Err(err) => {
@@ -194,7 +203,7 @@ impl Duplication {
         let direct = pool
             .as_ref()
             .and(converter.as_ref())
-            .and_then(|converter| converter.direct(display.origin()));
+            .and_then(|converter| converter.direct(display.origin(), (width, height)));
         Ok(Self {
             device,
             context,
@@ -439,9 +448,12 @@ impl Duplication {
                 }
             }
         }
-        if self.rotation >= DXGI_MODE_ROTATION_ROTATE90 {
+        if self.rotation >= DXGI_MODE_ROTATION_ROTATE90
+            || (layout.width, layout.height)
+                != (desc.Width as usize & !1, desc.Height as usize & !1)
+        {
             return Err(io::Error::other(
-                "a rotated display needs the GPU NV12 conversion",
+                "a rotated or scaled display needs the GPU NV12 conversion",
             ));
         }
         self.convert_on_cpu(texture, desc, layout, nv12)?;
@@ -746,6 +758,7 @@ enum Icon {
 struct Direct {
     cursor: Cursor,
     origin: (i32, i32),
+    display_size: (usize, usize),
     /// The latest pointer shape. Only an inverted pointer leaves the
     /// desktop with a clean background in memory for idle redraws.
     icon: Option<(CursorShape, Icon)>,
@@ -761,7 +774,8 @@ impl Direct {
         if !matches!(self.icon, Some((_, Icon::Invert))) {
             return false;
         }
-        let Ok(Some((shape, rect))) = self.cursor.pointer(layout, self.origin) else {
+        let Ok(Some((shape, rect))) = self.cursor.pointer(layout, self.origin, self.display_size)
+        else {
             return false;
         };
         matches!(self.icon(converter, device, shape, rect), Ok(Icon::Invert))
@@ -777,7 +791,7 @@ impl Direct {
         draw_pointer: bool,
     ) -> io::Result<Option<Texture>> {
         let pointer = if draw_pointer {
-            self.cursor.pointer(layout, self.origin)
+            self.cursor.pointer(layout, self.origin, self.display_size)
         } else {
             Ok(None)
         };
@@ -936,7 +950,7 @@ impl Converter {
         }
     }
 
-    fn direct(&self, origin: (i32, i32)) -> Option<Direct> {
+    fn direct(&self, origin: (i32, i32), display_size: (usize, usize)) -> Option<Direct> {
         if !self.can_blend_pointer {
             return None;
         }
@@ -953,6 +967,7 @@ impl Converter {
         Some(Direct {
             cursor,
             origin,
+            display_size,
             icon: None,
         })
     }
@@ -1100,9 +1115,7 @@ pub struct Gdi {
 
 impl Gdi {
     fn new(target: &Target) -> io::Result<Self> {
-        let (width, height) = target.size;
-        let mut surface = Surface::new()?;
-        surface.resize(width, height)?;
+        let surface = Surface::new()?;
         let name: Vec<u16> = target.name.encode_utf16().chain([0]).collect();
         let screen = unsafe { CreateDCW(name.as_ptr(), ptr::null(), ptr::null(), ptr::null()) };
         if screen.is_null() {
@@ -1133,24 +1146,28 @@ impl Bitmap for Gdi {
         let started = Instant::now();
         let shown_us = now_us();
         let (width, height) = self.size;
+        let scaled = (layout.width, layout.height) != (width & !1, height & !1);
+        let (dw, dh) = if scaled {
+            (layout.width, layout.height)
+        } else {
+            self.size
+        };
+        self.surface.resize(dw, dh)?;
+        let (dc, src, flags) = (self.surface.dc(), self.screen, SRCCOPY | CAPTUREBLT);
+        let (sw, sh, ow, oh) = (width as i32, height as i32, dw as i32, dh as i32);
         let copied = unsafe {
-            BitBlt(
-                self.surface.dc(),
-                0,
-                0,
-                width as i32,
-                height as i32,
-                self.screen,
-                0,
-                0,
-                SRCCOPY | CAPTUREBLT,
-            )
+            if scaled {
+                SetStretchBltMode(dc, HALFTONE);
+                StretchBlt(dc, 0, 0, ow, oh, src, 0, 0, sw, sh, flags)
+            } else {
+                BitBlt(dc, 0, 0, sw, sh, src, 0, 0, flags)
+            }
         };
         if copied == FALSE {
             return Err(io::Error::last_os_error());
         }
         unsafe { GdiFlush() };
-        let stride = width * BGRA_BYTES;
+        let stride = dw * BGRA_BYTES;
         let bgra = self.surface.pixels();
         if self.last == *bgra {
             std::thread::sleep(timeout.saturating_sub(started.elapsed()));
@@ -1207,7 +1224,7 @@ mod hardware {
         let context = immediate_context(&device);
         let source = (size.0 as u32, size.1 as u32);
         let converter = Converter::new(&device, &context, source, size, 0).unwrap();
-        converter.direct((0, 0)).unwrap();
+        converter.direct((0, 0), size).unwrap();
 
         let black = bgra_texture(&device, size.0, size.1, &vec![0; size.0 * size.1 * 4]).unwrap();
         // A white pointer with a transparent top half over a black desktop.
