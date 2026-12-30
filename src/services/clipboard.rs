@@ -2,10 +2,10 @@
 //! and writes it for its paste action, while clipboard sharing is on in
 //! its settings. Only text crosses to a KVM, and content a password manager
 //! marks as concealed is never read. A direct viewer can also request the
-//! file list when the computer allows it.
+//! file list and exchange pictures when the computer allows it.
 
 use crate::protocol::{ClipboardCapabilities, ClipboardStatus, GuestOs, CLIPBOARD_MAX_TEXT};
-use jetkvm_desktop_clipboard::{Clipboard, Error, Held};
+use jetkvm_desktop_clipboard::{Changes, Clipboard, DecodedPicture, Error, Held};
 #[cfg(not(windows))]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -24,9 +24,9 @@ use std::{
 /// the abandoned thread so the next request starts clean.
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Clipboard handles are not Send on every platform, and on X11 the pasted
-/// text lives only as long as the handle that set it. One thread owns the
-/// handle and serves every request until a call hangs and it is replaced.
+/// Clipboard handles are not Send on every platform, and arboard serves
+/// the X11 selection while a clipboard handle is open. One thread owns
+/// all writes until a call hangs and the thread is replaced.
 enum Request {
     /// None when the clipboard does not open, else whether the handle has a
     /// primary selection.
@@ -34,7 +34,14 @@ enum Request {
     /// A probe that logs nothing when the clipboard does not open.
     Recheck(mpsc::Sender<Option<bool>>),
     Files(mpsc::Sender<Option<Vec<PathBuf>>>),
-    Read(mpsc::Sender<Result<Held, ClipboardStatus>>),
+    ReadText(mpsc::Sender<Contents>),
+    Snapshot(mpsc::Sender<Contents>),
+    Picture {
+        picture: DecodedPicture,
+        expected: u64,
+        access: Access,
+        reply: mpsc::Sender<Option<()>>,
+    },
     Set {
         text: String,
         access: Access,
@@ -50,9 +57,14 @@ pub struct GetResult {
     /// The clipboard holds nothing at all, as after a restart of the
     /// computer. The status Empty also stands for a picture or files.
     pub nothing: bool,
+    pub count: Option<u64>,
+    pub picture: bool,
 }
 
+type Contents = Result<(Held, Option<u64>), ClipboardStatus>;
+
 static WORKER: OnceLock<Mutex<mpsc::Sender<Request>>> = OnceLock::new();
+static CHANGES: OnceLock<Changes> = OnceLock::new();
 
 /// Advertises access only when the clipboard opens, so a guest without one
 /// (a Linux session whose compositor exposes no clipboard, say) sends no
@@ -283,8 +295,19 @@ impl Access {
     }
 
     pub fn get(self) -> GetResult {
-        let result = match call(self.deadline, Request::Read, Err(ClipboardStatus::Failed)) {
-            Ok(held) if self.active() => content(held),
+        self.read(Request::ReadText)
+    }
+
+    pub fn snapshot(self) -> GetResult {
+        self.read(Request::Snapshot)
+    }
+
+    fn read(self, request: impl FnOnce(mpsc::Sender<Contents>) -> Request) -> GetResult {
+        let result = match call(self.deadline, request, Err(ClipboardStatus::Failed)) {
+            Ok((held, count)) if self.active() => GetResult {
+                count,
+                ..content(held)
+            },
             Ok(_) => without_text(ClipboardStatus::Failed),
             Err(status) => without_text(status),
         };
@@ -308,6 +331,43 @@ impl Access {
         log_answer("set", status, bytes);
         status
     }
+}
+
+/// The transfer worker reads and encodes pictures with its own clipboard
+/// handle so that a slow owner can't hold up text requests.
+pub fn read_picture(expected: u64) -> Option<Vec<u8>> {
+    let changes = CHANGES.get()?;
+    let picture = Clipboard::open()
+        .ok()?
+        .capture_picture(changes, expected)
+        .ok()??;
+    let png = picture.into_png().ok()?;
+    (changes.count() == expected).then_some(png)
+}
+
+pub fn write_picture(expected: u64, png: &[u8], grant: Weak<()>) -> Option<u64> {
+    let picture = DecodedPicture::from_png(png).ok()?;
+    let changes = CHANGES.get()?;
+    let until = deadline();
+    call(
+        until,
+        |reply| Request::Picture {
+            picture,
+            expected,
+            access: Access {
+                sharing: Some(grant),
+                deadline: until,
+            },
+            reply,
+        },
+        None,
+    )?;
+    // Only the transfer waits for the Linux watcher to report the write.
+    while changes.count() == expected && Instant::now() < until {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let count = changes.count();
+    (count != expected).then_some(count)
 }
 
 /// The entire file selection, if the desktop supplies it in time.
@@ -369,7 +429,7 @@ fn spawn() -> mpsc::Sender<Request> {
 }
 
 fn serve(requests: mpsc::Receiver<Request>) {
-    let mut clipboard: Option<Clipboard> = None;
+    let mut clipboard = None;
     for request in requests {
         if clipboard.is_none() {
             clipboard = match Clipboard::open() {
@@ -390,19 +450,29 @@ fn serve(requests: mpsc::Receiver<Request>) {
                 let primary = clipboard.is_some().then_some(false);
                 let _ = reply.send(primary);
             }
-            Request::Read(reply) => {
-                let held = match clipboard.as_mut() {
-                    Some(handle) => handle.read(false).map_err(|err| {
-                        eprintln!("ipkvm-os-services: clipboard read failed: {}", reason(&err));
-                        ClipboardStatus::Failed
-                    }),
-                    None => Err(ClipboardStatus::Unsupported),
-                };
-                let _ = reply.send(held);
+            Request::ReadText(reply) => {
+                let _ = reply.send(read(clipboard.as_mut(), None));
+            }
+            Request::Snapshot(reply) => {
+                let changes = clipboard.as_ref().and_then(changes);
+                let _ = reply.send(read(clipboard.as_mut(), changes));
             }
             Request::Files(reply) => {
                 let paths = clipboard.as_ref().and_then(|_| file_list());
                 let _ = reply.send(paths);
+            }
+            Request::Picture {
+                picture,
+                expected,
+                access,
+                reply,
+            } => {
+                let written = clipboard.as_mut().and_then(|handle| {
+                    publish_picture(expected, &access, CHANGES.get()?.count(), || {
+                        handle.copy_picture(picture)
+                    })
+                });
+                let _ = reply.send(written);
             }
             Request::Set {
                 text,
@@ -418,6 +488,36 @@ fn serve(requests: mpsc::Receiver<Request>) {
             }
         }
     }
+}
+
+fn publish_picture(
+    expected: u64,
+    access: &Access,
+    count: u64,
+    publish: impl FnOnce() -> Result<(), Error>,
+) -> Option<()> {
+    if count != expected || !access.active() {
+        return None;
+    }
+    publish().ok()
+}
+
+fn changes(handle: &Clipboard) -> Option<&'static Changes> {
+    if CHANGES.get().is_none() {
+        let _ = CHANGES.set(handle.watch().ok()?);
+    }
+    CHANGES.get()
+}
+
+fn read(handle: Option<&mut Clipboard>, changes: Option<&Changes>) -> Contents {
+    let handle = handle.ok_or(ClipboardStatus::Unsupported)?;
+    let count = changes.map(Changes::count);
+    let held = handle.read(false).map_err(|err| {
+        eprintln!("ipkvm-os-services: clipboard read failed: {}", reason(&err));
+        ClipboardStatus::Failed
+    })?;
+    let count = count.filter(|count| changes.map(Changes::count) == Some(*count));
+    Ok((held, count))
 }
 
 /// An error with what caused it. No error has anything of the content.
@@ -443,6 +543,10 @@ fn content(held: Held) -> GetResult {
         }
         Held::Secret(_) => without_text(ClipboardStatus::Denied),
         Held::Other => without_text(ClipboardStatus::Empty),
+        Held::Picture => GetResult {
+            picture: true,
+            ..without_text(ClipboardStatus::Empty)
+        },
     }
 }
 
@@ -452,6 +556,8 @@ pub fn without_text(status: ClipboardStatus) -> GetResult {
         truncated: false,
         text: String::new(),
         nothing: false,
+        count: None,
+        picture: false,
     }
 }
 
@@ -660,6 +766,22 @@ mod tests {
             };
             assert_eq!(written, expected);
         }
+    }
+
+    #[test]
+    fn a_queued_picture_yields_to_newer_text_or_a_revoked_grant() {
+        let grant = Arc::new(());
+        let access = Access::shared(&grant);
+        assert!(publish_picture(1, &access, 1, || Ok(())).is_some());
+        assert!(publish_picture(1, &access, 2, || panic!("newer text must stay")).is_none());
+        drop(grant);
+        assert!(publish_picture(1, &access, 1, || panic!("the viewer left")).is_none());
+    }
+
+    #[test]
+    fn a_damaged_picture_never_reaches_the_clipboard_worker() {
+        let grant = Arc::new(());
+        assert!(write_picture(1, b"invalid", Arc::downgrade(&grant)).is_none());
     }
 
     #[test]

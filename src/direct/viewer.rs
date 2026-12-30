@@ -127,7 +127,8 @@ pub struct Desktop {
     pub awake: mpsc::Sender<super::awake::Request>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
-    pub copies: Option<mpsc::SyncSender<copied::Request>>,
+    pub copies: mpsc::SyncSender<copied::Request>,
+    pub allow_file_copy: bool,
     pub displays: mpsc::Sender<displays::Session>,
     pub audio: Audio,
     pub pointers: pointer::Source,
@@ -406,15 +407,11 @@ struct Shared<'a> {
 }
 
 impl Shared<'_> {
-    fn start_copy(&mut self, id: ChannelId) -> bool {
+    fn start_copy(&mut self, id: ChannelId, kind: copied::Kind) -> bool {
         if self.files.copy.is_some() {
             return false;
         }
-        self.files.copy = self
-            .workers
-            .copies
-            .as_ref()
-            .and_then(|worker| copied::Copy::start(id, worker));
+        self.files.copy = copied::Copy::start(id, kind, &self.workers.copies);
         self.files.copy.is_some()
     }
 }
@@ -826,14 +823,10 @@ impl<'a> Viewer<'a> {
                 self.release_input();
             }
             Event::ChannelData(data) => self.on_message(data)?,
-            Event::ChannelOpen(id, label) if label == copied::LABEL => {
-                if !self
-                    .phase
-                    .desktop_mut()
-                    .is_some_and(|shared| shared.start_copy(id))
-                {
-                    self.outgoing.push_back(Outgoing::Close(id));
-                }
+            Event::ChannelOpen(id, label)
+                if matches!(label.as_str(), copied::LABEL | copied::PICTURE_LABEL) =>
+            {
+                self.start_copy(id, &label);
             }
             Event::ChannelOpen(id, label) => {
                 if let Some(Shared { files, shells, .. }) = self.phase.desktop_mut() {
@@ -850,6 +843,25 @@ impl<'a> Viewer<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Starts a copy of files or of a picture, or closes its channel if it is not allowed.
+    fn start_copy(&mut self, id: ChannelId, label: &str) {
+        let clipboard = self.clipboard;
+        let started = self.phase.desktop_mut().is_some_and(|shared| {
+            if label == copied::LABEL && shared.workers.allow_file_copy {
+                shared.start_copy(id, copied::Kind::Files)
+            } else if label == copied::PICTURE_LABEL {
+                clipboard
+                    .filter(|c| c.read || c.write)
+                    .is_some_and(|allowed| shared.start_copy(id, copied::Kind::Picture(allowed)))
+            } else {
+                false
+            }
+        });
+        if !started {
+            self.outgoing.push_back(Outgoing::Close(id));
+        }
     }
 
     /// Starts to serve the viewer, which is connected.
@@ -995,9 +1007,10 @@ impl<'a> Viewer<'a> {
                     .as_ref()
                     .filter(|copy| copy.channel == message.id)
                 {
-                    if !copy.receive(&message) {
+                    let id = message.id;
+                    if !copy.receive(message) {
                         files.copy = None;
-                        self.outgoing.push_back(Outgoing::Close(message.id));
+                        self.outgoing.push_back(Outgoing::Close(id));
                     }
                     return Ok(());
                 }
@@ -1333,7 +1346,7 @@ impl<'a> Viewer<'a> {
             guest_clipboard: clipboard,
             guest_file: GuestFile {
                 receive: desktop.is_some(),
-                send: desktop.is_some_and(|shared| shared.workers.copies.is_some()),
+                send: desktop.is_some_and(|shared| shared.workers.allow_file_copy),
             },
             guest_sound_allowed: audio.is_some_and(|a| !matches!(a.sounds, Err(NoSound::Denied))),
             guest_microphone_allowed: audio.is_some_and(|a| a.allowed_microphones().is_some()),
