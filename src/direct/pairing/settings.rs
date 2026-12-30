@@ -137,14 +137,18 @@ impl Settings {
 
     /// Where the user sets it. None for a user without a home folder.
     pub fn path() -> Option<PathBuf> {
-        // A Mac's own folder for settings is hidden from people, and the viewer
-        // reads its settings here too.
-        let folder = if cfg!(target_os = "macos") {
-            dirs::home_dir().map(|home| home.join(".config"))
-        } else {
-            dirs::config_dir()
-        };
-        Some(folder?.join(FOLDER).join("config.toml"))
+        #[cfg(target_os = "macos")]
+        {
+            dirs::home_dir().as_deref().map(Self::mac_path)
+        }
+        #[cfg(not(target_os = "macos"))]
+        dirs::config_dir().map(|folder| folder.join(FOLDER).join("config.toml"))
+    }
+
+    // The viewer uses this settings folder on macOS too.
+    #[cfg(target_os = "macos")]
+    pub(super) fn mac_path(home: &Path) -> PathBuf {
+        home.join(".config").join(FOLDER).join("config.toml")
     }
 
     pub fn read(path: &Path) -> Result<Self, Unreadable> {

@@ -327,8 +327,7 @@ impl Mac {
     }
 }
 
-/// Whether the desktop of this user is on the displays, and not that of another one
-/// or the login window.
+/// Whether this process's session is the one on the displays.
 fn has_the_screen() -> bool {
     // SAFETY: this takes nothing, and returns a dictionary to release, or null for a
     // program without a desktop.

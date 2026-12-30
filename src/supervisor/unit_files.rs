@@ -81,7 +81,7 @@ pub enum Start {
 }
 
 /// Has `--serve` show the sign-in screen while the user has no desktop.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub const BEFORE_SIGN_IN_FLAG: &str = "--before-sign-in";
 
 /// The systemd user unit that starts the service with the graphical session.
@@ -306,6 +306,33 @@ pub fn launchd_plist(service: Service, executable: &str, log: &str) -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
+pub(super) const LOGIN_WINDOW_LABEL: &str = "com.jetkvm.os-services.sign-in";
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn login_window_plist(executable: &str, user: &str) -> String {
+    let (executable, user) = (xml_escape(executable), xml_escape(user));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LOGIN_WINDOW_LABEL}</string>
+  <key>AssociatedBundleIdentifiers</key><string>{APP_IDENTIFIER}</string>
+  <key>ProgramArguments</key><array>
+    <string>{executable}</string><string>--serve</string>
+    <string>{BEFORE_SIGN_IN_FLAG}</string><string>{user}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>LimitLoadToSessionType</key><string>LoginWindow</string>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -405,6 +432,19 @@ mod tests {
         let plist = launchd_plist(Service::Kvm, "/Applications/A&B.app/x", "/Users/u/<log>");
         assert!(plist.contains("<string>/Applications/A&amp;B.app/x</string>"));
         assert!(plist.contains("<string>/Users/u/&lt;log&gt;</string>"));
+    }
+
+    #[test]
+    fn the_login_window_agent_names_its_session_program_and_user() {
+        let plist = login_window_plist("/Applications/A&B.app/x", "owner");
+        assert!(plist.contains("<key>LimitLoadToSessionType</key><string>LoginWindow</string>"));
+        assert!(
+            plist.contains("<string>/Applications/A&amp;B.app/x</string><string>--serve</string>")
+        );
+        assert!(plist.contains("<string>--before-sign-in</string><string>owner</string>"));
+        assert!(
+            plist.contains("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>")
+        );
     }
 
     #[test]

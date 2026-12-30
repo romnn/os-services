@@ -29,6 +29,8 @@ mod installed;
 pub mod keeper;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+mod mac_sign_in;
 #[cfg(target_os = "linux")]
 mod publisher;
 #[cfg(target_os = "linux")]
@@ -57,6 +59,7 @@ const USAGE: &str = "usage: ipkvm-os-services [--run | \
                      --serve [<address:port>] | \
                      --install-service [--serve] | \
                      --uninstall-service [--serve] | \
+                     --install-mac-sign-in <user> | --uninstall-mac-sign-in | \
                      --install-microphone | --uninstall-microphone | \
                      --pair | --print-key | --list-viewers | --forget-viewer <name> | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
@@ -115,6 +118,9 @@ pub enum Action {
     /// Register it to start with the computer, before anybody has signed in.
     #[cfg(target_os = "linux")]
     InstallBeforeSignIn,
+    /// Install, remove or run the macOS login-window agent. Needs root.
+    #[cfg(target_os = "macos")]
+    MacSignIn(mac_sign_in::Action),
     UninstallDirectService,
     /// Install the driver through which programs hear a viewer. Needs root.
     #[cfg(target_os = "macos")]
@@ -187,6 +193,10 @@ impl Action {
             },
             #[cfg(target_os = "linux")]
             ["--serve", unit_files::BEFORE_SIGN_IN_FLAG] => Ok(Self::ServeBeforeSignIn),
+            #[cfg(target_os = "macos")]
+            ["--serve", unit_files::BEFORE_SIGN_IN_FLAG, user] => {
+                Ok(Self::MacSignIn(mac_sign_in::Action::Serve(user.into())))
+            }
             #[cfg(target_os = "linux")]
             ["--install-service", "--serve", unit_files::BEFORE_SIGN_IN_FLAG] => {
                 Ok(Self::InstallBeforeSignIn)
@@ -204,6 +214,12 @@ impl Action {
             ["--uninstall-service"] => Ok(Self::UninstallService),
             ["--install-service", "--serve"] => Ok(Self::InstallDirectService),
             ["--uninstall-service", "--serve"] => Ok(Self::UninstallDirectService),
+            #[cfg(target_os = "macos")]
+            ["--install-mac-sign-in", user] => {
+                Ok(Self::MacSignIn(mac_sign_in::Action::Install(user.into())))
+            }
+            #[cfg(target_os = "macos")]
+            ["--uninstall-mac-sign-in"] => Ok(Self::MacSignIn(mac_sign_in::Action::Uninstall)),
             #[cfg(target_os = "macos")]
             ["--install-microphone"] => Ok(Self::InstallMicrophone),
             #[cfg(target_os = "macos")]
@@ -255,6 +271,8 @@ impl Action {
             Self::InstallDirectService => install_direct_service(platform::install_direct),
             #[cfg(target_os = "linux")]
             Self::InstallBeforeSignIn => install_direct_service(platform::install_before_sign_in),
+            #[cfg(target_os = "macos")]
+            Self::MacSignIn(action) => action.perform(),
             Self::UninstallDirectService => uninstall_direct_service(),
             #[cfg(target_os = "macos")]
             Self::InstallMicrophone => driver::install(),

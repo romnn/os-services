@@ -110,6 +110,18 @@ If two copies of the service run, they take the USB session of the KVM from each
 
 On macOS, a service that you start manually does not offer updates to the KVM.
 
+To test the macOS login window, install the service with `--install-service --serve`,
+allow it under Screen & System Audio Recording and Accessibility, and pair a viewer.
+Before sign-in, the viewer has to be in the local network, with
+`reachable-from-local-network = true`, or the Mac has to run `tailscaled`.
+Run `sudo ipkvm-os-services --install-mac-sign-in <user>`, then sign out. The first
+viewer sees the macOS screen recording prompt over the login window and clicks
+**Allow**. The viewer should reconnect after signing in to the same account.
+
+The command copies the app to `/Library/PrivilegedHelperTools`, so run it again after
+each build. `sudo ipkvm-os-services --uninstall-mac-sign-in` removes the copy and the
+login-window access.
+
 ## Test sound with two Windows users
 
 1. As a standard user, install the service with `--install-service --serve` so it runs with the scheduled task's permissions. Connect a viewer and play sound on the computer. Both the speakers and the viewer should play it.
