@@ -297,7 +297,6 @@ impl Mac {
         Self {
             power: Power {
                 allow_idle_sleep,
-                woke: false,
                 activity: Activity::default(),
             },
             refusal,
@@ -338,15 +337,13 @@ fn has_the_screen() -> bool {
 struct Power {
     /// Whether the display may go off again. The viewer's input turns it on then.
     allow_idle_sleep: bool,
-    woke: bool,
     activity: Activity,
 }
 
 impl Power {
     fn keep_on(&mut self) {
-        if !self.woke || !self.allow_idle_sleep {
+        if !self.allow_idle_sleep || !self.activity.is_declared() {
             self.activity.declare();
-            self.woke = true;
         }
     }
 }

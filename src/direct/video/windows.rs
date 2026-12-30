@@ -274,8 +274,8 @@ impl Screen {
     }
 }
 
-/// Turns the display on for a viewer, and keeps it and the computer on for as long as
-/// this lives. It holds for the thread that made it.
+/// Keeps the computer awake for a viewer, and its display on once the viewer may see
+/// it, for as long as this lives. It holds for the thread that made it.
 pub struct Power {
     /// Whether both may sleep. The viewer's input turns the display on then.
     allow_idle_sleep: bool,
@@ -286,9 +286,7 @@ impl Power {
     pub fn new(allow_idle_sleep: bool) -> Self {
         if !allow_idle_sleep {
             // SAFETY: this only sets a flag of the thread.
-            unsafe {
-                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
-            };
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
         }
         Self {
             allow_idle_sleep,
@@ -297,10 +295,17 @@ impl Power {
     }
 
     fn turn_display_on(&mut self) {
-        if !self.woke || !self.allow_idle_sleep {
-            input::turn_display_on();
-            self.woke = true;
+        if self.woke && self.allow_idle_sleep {
+            return;
         }
+        if !self.allow_idle_sleep {
+            // SAFETY: as above.
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+            };
+        }
+        input::turn_display_on();
+        self.woke = true;
     }
 }
 

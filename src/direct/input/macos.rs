@@ -120,6 +120,10 @@ pub struct Activity {
 }
 
 impl Activity {
+    pub fn is_declared(&self) -> bool {
+        self.assertion_id != 0
+    }
+
     /// Any number of calls costs one a second.
     pub fn declare(&mut self) {
         if self.last.is_some_and(|last| last.elapsed().as_secs() < 1) {
