@@ -22,13 +22,27 @@ pub struct Speech {
     block: AudioFrame,
     /// How far the output has kept up with the clock of this computer.
     through: Instant,
+    payload_type: u8,
 }
 
 impl Speech {
-    /// The number of Opus here. There is no other.
     const OPUS: u8 = 111;
+    #[cfg(any(target_os = "macos", test))]
+    const PCM: u8 = 112;
 
     pub fn new(now: Instant) -> Self {
+        // Opus is always called stereo, and comes out as one channel.
+        Self::with_format(now, Self::OPUS, SdpAudioFormat::new("opus", RATE as i32, 2))
+    }
+
+    /// Uncompressed 16-bit big-endian mono PCM at 48 kHz (`L16`), for local
+    /// capture whose clock can drift from the driver's.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn pcm(now: Instant) -> Self {
+        Self::with_format(now, Self::PCM, SdpAudioFormat::new("L16", RATE as i32, 1))
+    }
+
+    fn with_format(now: Instant, payload_type: u8, format: SdpAudioFormat) -> Self {
         let config = Config {
             max_delay_ms: MOST_DELAY,
             smart_flushing: Some(SmartFlushingConfig {
@@ -38,19 +52,18 @@ impl Speech {
             ..Config::default()
         };
         let mut neteq = NetEq::builder(config).build();
-        // Opus is always called stereo, and comes out as one channel.
-        let opus = SdpAudioFormat::new("opus", RATE as i32, 2);
-        neteq.register_payload_type(Self::OPUS.into(), &opus);
+        neteq.register_payload_type(payload_type.into(), &format);
         Self {
             neteq,
             block: AudioFrame::new(),
             through: now,
+            payload_type,
         }
     }
 
     fn add(&mut self, packet: &Packet) {
         let header = RtpHeader {
-            payload_type: Self::OPUS,
+            payload_type: self.payload_type,
             // Both start again from zero every now and then.
             sequence_number: packet.number as u16,
             timestamp: packet.position as u32,
@@ -104,7 +117,7 @@ pub mod tests {
     };
     use opus_rs::{Application, OpusEncoder};
     use serde_json::Value;
-    use std::{f32::consts::TAU, sync::Arc};
+    use std::{f32::consts::TAU, sync::Arc, time::Duration};
 
     /// How loud the voice of these tests is at its peaks.
     const PEAK: f32 = 8_000.0;
@@ -270,6 +283,65 @@ pub mod tests {
             }
             let settled = loudness(&heard[heard.len() / 2..]);
             assert!((settled / PEAK - 1.0).abs() < 0.05, "{settled} of {PEAK}");
+        }
+    }
+
+    #[test]
+    fn pcm_room_tracks_clock_drift_and_mismatched_buffers() {
+        let tone: Arc<[u8]> = (0..BLOCK)
+            .flat_map(|at| ((PEAK * (at as f32 * TAU / 48.0).sin()).round() as i16).to_be_bytes())
+            .collect();
+        for (output_block, input_block, rate) in [
+            (64, BLOCK, 48_000.0),
+            (2_048, BLOCK, 48_000.0),
+            (512, 512, 48_000.0 * 0.999),
+            (512, 768, 48_000.0 * 1.001),
+        ] {
+            let start = Instant::now();
+            let mut speech = Speech::pcm(start);
+            let capacity = output_block + 2 * BLOCK;
+            let mut ring = VecDeque::with_capacity(capacity);
+            let mut heard = Vec::new();
+            let mut captured = 0;
+            for callback in 1..=60 * RATE as usize / output_block {
+                let elapsed = (callback * output_block) as f64 / f64::from(RATE);
+                let samples = (elapsed * rate) as usize / input_block * input_block;
+                heard.extend((0..output_block).map(|_| ring.pop_front().unwrap_or(0)));
+                let blocks = (capacity - ring.len()) / BLOCK;
+                if blocks == 0 {
+                    continue;
+                }
+                let packets = (captured..samples / BLOCK)
+                    .map(|number| Packet {
+                        number: number as u64,
+                        position: (number * BLOCK) as u64,
+                        data: Arc::clone(&tone),
+                    })
+                    .collect();
+                captured = samples / BLOCK;
+                speech.prepare(start + Duration::from_secs_f64(elapsed), blocks, packets);
+                for _ in 0..blocks {
+                    ring.extend(speech.next_block());
+                }
+                if elapsed >= 1.0 {
+                    let played = (speech.block.timestamp as f64 - ring.len() as f64) / rate;
+                    assert!(elapsed - played < 0.12);
+                }
+            }
+            let tenth = RATE as usize / 10;
+            assert!(heard[..2 * tenth]
+                .iter()
+                .any(|&sample| f32::from(sample).abs() > PEAK / 2.0));
+            for window in heard[2 * tenth..].chunks_exact(tenth) {
+                let waves = window
+                    .windows(2)
+                    .filter(|pair| pair[0] < 0 && pair[1] >= 0)
+                    .count();
+                assert!(
+                    waves.abs_diff(100) <= 5,
+                    "{output_block}/{input_block} at {rate} Hz"
+                );
+            }
         }
     }
 }

@@ -29,9 +29,11 @@ pub struct Settings {
     /// Whether VideoToolbox encodes with its low-latency rate control for viewers.
     #[cfg(target_os = "macos")]
     pub low_bandwidth_video: bool,
-    /// The devices behind the PipeWire output and microphone.
+    /// The local devices behind the virtual ones.
     #[cfg(target_os = "linux")]
     pub audio: Audio,
+    #[cfg(target_os = "macos")]
+    pub audio: Option<Audio>,
     /// Video limits of this computer.
     pub video: Video,
     /// The viewers that the user lets in.
@@ -81,10 +83,11 @@ fn rate<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Audio {
+    #[cfg(target_os = "linux")]
     pub speakers: Option<String>,
     pub microphone: Option<String>,
 }
@@ -99,7 +102,7 @@ struct Text {
     allow_microphone: Option<bool>,
     #[cfg(target_os = "macos")]
     low_bandwidth_video: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     audio: Audio,
     video: Video,
     viewers: BTreeMap<String, Spanned<PublicKey>>,
@@ -118,6 +121,9 @@ impl Settings {
     /// key that this version does not know changes nothing.
     pub fn load(path: &Path) -> Self {
         let settings = Self::read(path).unwrap_or_else(|unreadable| {
+            #[cfg(target_os = "macos")]
+            eprintln!("ipkvm-os-services: the settings do not count and the real microphone stays off: {unreadable}");
+            #[cfg(not(target_os = "macos"))]
             eprintln!("ipkvm-os-services: the settings do not count: {unreadable}");
             Self::default()
         });
@@ -174,7 +180,7 @@ impl Settings {
             allow_microphone,
             #[cfg(target_os = "macos")]
             low_bandwidth_video,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             audio,
             video,
             viewers,
@@ -189,6 +195,8 @@ impl Settings {
             low_bandwidth_video,
             #[cfg(target_os = "linux")]
             audio,
+            #[cfg(target_os = "macos")]
+            audio: Some(audio),
             video,
             viewers: super::listed(text, viewers)?,
             unknown,
@@ -228,6 +236,21 @@ mod tests {
                 .unwrap()
                 .low_bandwidth_video
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_local_microphone_is_independent_of_the_viewers_permission() {
+        let settings =
+            Settings::parse("allow-microphone = false\n[audio]\nmicrophone = 'desk-input'")
+                .unwrap();
+        assert!(!settings.allow_microphone);
+        #[cfg(target_os = "linux")]
+        let audio = settings.audio;
+        #[cfg(target_os = "macos")]
+        let audio = settings.audio.unwrap();
+        assert_eq!(audio.microphone.as_deref(), Some("desk-input"));
+        assert!(Settings::parse("[audio]\nmicrophone = 1").is_err());
     }
 
     #[test]

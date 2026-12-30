@@ -200,6 +200,8 @@ fn serve_arrivals<'scope>(
             },
             || Microphones {
                 sessions: Some(microphones),
+                #[cfg(target_os = "macos")]
+                worker: std::thread::current(),
                 missing: || Some("Install the driver"),
             },
         ),

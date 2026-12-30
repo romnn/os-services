@@ -30,34 +30,7 @@ fn main() {
         build_pipewire();
     }
     if target_os == "macos" {
-        let sources = [
-            "src/macos/event_loop.m",
-            "src/macos/media_key.m",
-            "src/macos/message.m",
-            "src/macos/pointer.m",
-        ];
-        cc::Build::new().files(sources).compile("macos_helpers");
-        let captures = ["src/macos/screen_capture.m", "src/macos/sound_tap.m"];
-        cc::Build::new()
-            .files(captures)
-            .flag("-fobjc-arc")
-            .compile("macos_captures");
-        let frameworks = [
-            "AppKit",
-            "CoreAudio",
-            "CoreFoundation",
-            "CoreMedia",
-            "CoreVideo",
-            "ScreenCaptureKit",
-            "VideoToolbox",
-        ];
-        for framework in frameworks {
-            println!("cargo:rustc-link-lib=framework={framework}");
-        }
-        for source in sources.iter().chain(&captures) {
-            println!("cargo:rerun-if-changed={source}");
-        }
-        build_microphone_driver(&out, &archive);
+        build_macos_helpers(&out, &archive);
     }
     if target_os == "windows" {
         // The manifest declares per-monitor DPI awareness. Without it Windows
@@ -74,6 +47,41 @@ fn main() {
         println!("cargo:rerun-if-changed=packaging/windows/app.manifest");
     }
     build_ffmpeg_users(&target_os);
+}
+
+fn build_macos_helpers(out: &Path, archive: &Path) {
+    let sources = [
+        "src/macos/event_loop.m",
+        "src/macos/media_key.m",
+        "src/macos/message.m",
+        "src/macos/pointer.m",
+    ];
+    cc::Build::new().files(sources).compile("macos_helpers");
+    let captures = [
+        "src/macos/screen_capture.m",
+        "src/macos/sound_tap.m",
+        "src/direct/microphone/macos/input.m",
+    ];
+    let mut build = cc::Build::new();
+    build.flag("-fobjc-arc");
+    build.files(captures).compile("macos_captures");
+    for framework in [
+        "AppKit",
+        "AudioToolbox",
+        "AVFoundation",
+        "CoreAudio",
+        "CoreFoundation",
+        "CoreMedia",
+        "CoreVideo",
+        "ScreenCaptureKit",
+        "VideoToolbox",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    for source in sources.iter().chain(&captures) {
+        println!("cargo:rerun-if-changed={source}");
+    }
+    build_microphone_driver(out, archive);
 }
 
 fn build_pipewire() {
@@ -152,6 +160,7 @@ fn build_microphone_driver(out: &Path, archive: &Path) {
         .to_command();
     run(compiler
         .arg("-bundle")
+        .arg("-mmacosx-version-min=12.3")
         .arg(sources.join("driver.cpp"))
         .arg(library)
         .args(["-framework", "CoreFoundation", "-o"])

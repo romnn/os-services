@@ -12,6 +12,7 @@
 //! known (`pairing::watch`). On a system where the service can, one more
 //! captures the sound (`sound`), one tracks the pointer (`pointer`), and on
 //! macOS one gives programs the viewer's microphone (`microphone`).
+//! On a Mac, one passes the real microphone on while no viewer uses it.
 //! On Linux, PipeWire has one thread for both directions (`pipewire`).
 //! On Linux one asks the desktop to stay awake (`awake`). When
 //! the viewer asks, a thread measures CPU usage (`load`). Each shell of the

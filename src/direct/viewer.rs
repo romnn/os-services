@@ -140,8 +140,16 @@ pub struct Desktop {
 pub struct Audio {
     sounds: Result<Sounds, NoSound>,
     microphones: Option<Microphones>,
+    #[cfg(target_os = "macos")]
+    allow_microphone: bool,
     #[cfg(target_os = "linux")]
     pub(super) devices: Option<super::pipewire::Devices>,
+    #[cfg(target_os = "macos")]
+    #[expect(
+        dead_code,
+        reason = "keeps room capture running until the desktop shuts down"
+    )]
+    local: Option<microphone::Local>,
 }
 
 pub enum NoSound {
@@ -165,6 +173,14 @@ impl Audio {
             devices: super::pipewire::Devices::start(scope, waker, settings),
             ..audio
         };
+        #[cfg(target_os = "macos")]
+        let audio = Self {
+            local: settings
+                .audio
+                .as_ref()
+                .map(|audio| microphone::Local::start(scope, audio.microphone.clone())),
+            ..audio
+        };
         audio
     }
 
@@ -176,13 +192,25 @@ impl Audio {
         Self {
             #[cfg(target_os = "linux")]
             devices: None,
+            #[cfg(target_os = "macos")]
+            local: None,
             sounds: if settings.allow_sound {
                 sound().ok_or(NoSound::Unsupported)
             } else {
                 Err(NoSound::Denied)
             },
-            microphones: settings.allow_microphone.then(microphone),
+            #[cfg(target_os = "macos")]
+            allow_microphone: settings.allow_microphone,
+            microphones: (cfg!(target_os = "macos") || settings.allow_microphone).then(microphone),
         }
+    }
+
+    fn allowed_microphones(&self) -> Option<&Microphones> {
+        #[cfg(target_os = "macos")]
+        if !self.allow_microphone {
+            return None;
+        }
+        self.microphones.as_ref()
     }
 }
 
@@ -193,7 +221,7 @@ impl Threads {
         let Some(Desktop { audio, .. }) = &self.desktop else {
             return Direction::Inactive;
         };
-        let voice = wanted.is_sending() && audio.microphones.is_some();
+        let voice = wanted.is_sending() && audio.allowed_microphones().is_some();
         let sound = wanted.is_receiving() && audio.sounds.is_ok();
         match (voice, sound) {
             (true, true) => Direction::SendRecv,
@@ -254,6 +282,8 @@ pub struct Viewer<'a> {
     audio: Option<AudioSession>,
     /// What brings the viewer's voice.
     voice_track: Option<VoiceTrack>,
+    #[cfg(target_os = "macos")]
+    offered_microphone: bool,
     bandwidth: Bitrate,
     /// Effective direct video limits combining the viewer's wish and local settings.
     video_limits: video::Limits,
@@ -513,6 +543,8 @@ impl<'a> Viewer<'a> {
             sound_track: None,
             audio: None,
             voice_track: None,
+            #[cfg(target_os = "macos")]
+            offered_microphone: false,
             bandwidth: FIRST_ESTIMATE,
             video_limits,
             max_kbps,
@@ -532,9 +564,16 @@ impl<'a> Viewer<'a> {
 
     /// Makes the answer to its offer, which says all that the viewer wants.
     fn accept(&mut self, offer: Offer) -> Result<(), Box<dyn Error>> {
-        let wanted = self
-            .threads
-            .limit_audio(SdpOffer::from_sdp_string(offer.sdp())?);
+        let wanted = SdpOffer::from_sdp_string(offer.sdp())?;
+        #[cfg(target_os = "macos")]
+        {
+            self.offered_microphone = wanted.media_lines.iter().any(|line| {
+                line.typ.is_media()
+                    && MediaKind::from(line.typ.clone()).is_audio()
+                    && line.direction().is_sending()
+            });
+        }
+        let wanted = self.threads.limit_audio(wanted);
         // str0m takes one change at a time, each followed by a drain.
         let candidate = Candidate::host(self.door.address, "udp")?;
         self.rtc.add_local_candidate(candidate);
@@ -877,7 +916,7 @@ impl<'a> Viewer<'a> {
         #[cfg(target_os = "linux")]
         if let Some(devices) = &audio.devices {
             let hear = audio.sounds.is_ok() && payload.is_some();
-            let speak = audio.microphones.is_some() && self.voice_track.is_some();
+            let speak = audio.allowed_microphones().is_some() && self.voice_track.is_some();
             let (claim, sound, microphone) = devices.open(hear, speak);
             return AudioSession {
                 sound: payload.zip(sound),
@@ -896,15 +935,20 @@ impl<'a> Viewer<'a> {
                 sounds.sessions.send(session).ok()?;
                 Some((payload, packets))
             });
+        let wants_microphone = self.voice_track.is_some();
+        #[cfg(target_os = "macos")]
+        let wants_microphone =
+            wants_microphone || (self.offered_microphone && !audio.allow_microphone);
+        let microphone = audio
+            .microphones
+            .as_ref()
+            .filter(|_| wants_microphone)
+            .and_then(Microphones::open);
         AudioSession {
             sound,
             #[cfg(target_os = "linux")]
             pulse: None,
-            microphone: self
-                .voice_track
-                .as_ref()
-                .and(audio.microphones.as_ref())
-                .and_then(Microphones::open),
+            microphone,
             #[cfg(target_os = "linux")]
             claim: None,
         }
@@ -1031,7 +1075,7 @@ impl<'a> Viewer<'a> {
     }
 
     fn microphone_state(&self, audio: &Audio) -> Result<Value, (i32, &'static str)> {
-        let Some(microphones) = &audio.microphones else {
+        let Some(microphones) = audio.allowed_microphones() else {
             return Ok(json!({"enabled": false}));
         };
         #[cfg(target_os = "linux")]
@@ -1054,7 +1098,7 @@ impl<'a> Viewer<'a> {
         params: &Value,
         id: &Value,
     ) -> Result<(), (i32, &'static str)> {
-        let microphones = audio.microphones.as_ref().ok_or(METHOD_NOT_FOUND)?;
+        let microphones = audio.allowed_microphones().ok_or(METHOD_NOT_FOUND)?;
         let on = params["enabled"].as_bool().ok_or(INVALID_PARAMS)?;
         if let Some(track) = &mut self.voice_track {
             if on {
@@ -1270,7 +1314,7 @@ impl<'a> Viewer<'a> {
                 send: desktop.is_some_and(|shared| shared.workers.copies.is_some()),
             },
             guest_sound_allowed: audio.is_some_and(|a| !matches!(a.sounds, Err(NoSound::Denied))),
-            guest_microphone_allowed: audio.is_some_and(|a| a.microphones.is_some()),
+            guest_microphone_allowed: audio.is_some_and(|a| a.allowed_microphones().is_some()),
             guest_credit_terminal: desktop.is_some_and(|all| all.shells.are_allowed()),
             before_sign_in,
             guest_power: desktop.and_then(|all| all.power.as_ref().map(|power| power.controls)),
@@ -1893,12 +1937,17 @@ mod tests {
     }
 
     #[test]
-    fn denied_audio_never_starts_a_worker() {
+    fn denied_audio_stays_unavailable_to_the_viewer() {
         let mut settings = Settings::default();
-        let microphone = || panic!("started the microphone");
+        let microphone = || Microphones {
+            sessions: None,
+            #[cfg(target_os = "macos")]
+            worker: std::thread::current(),
+            missing: || None,
+        };
         let denied = Audio::new(&settings, || panic!("asked for sound"), microphone);
         assert!(matches!(denied.sounds, Err(NoSound::Denied)));
-        assert!(denied.microphones.is_none());
+        assert!(denied.allowed_microphones().is_none());
 
         // An older system that cannot capture sound still allows it.
         settings.allow_sound = true;
