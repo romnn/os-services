@@ -7,7 +7,6 @@ mod uinput;
 mod x11;
 
 pub use place::Place;
-pub use x11::{watch_input, WATCH_INPUT};
 
 use super::Device;
 use crate::direct::Stage;

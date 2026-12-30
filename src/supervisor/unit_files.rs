@@ -103,12 +103,6 @@ pub fn systemd_unit(
     // systemd expands percent specifiers in the command path. It does not
     // expand dollar variables there, so a dollar sign stands for itself.
     let quoted = executable.replace('%', "%%");
-    // With mixed, systemd kills the X11 watcher as soon as the service
-    // exits. Give it the stop timeout to release the viewer's input.
-    let kill = match service {
-        Service::Kvm => "mixed",
-        Service::Direct => "control-group",
-    };
     let mut arguments = service.arguments().join(" ");
     let (lifetime, restart, target) = match start {
         Start::WithDesktop => (
@@ -133,7 +127,7 @@ Description=IP-KVM OS Services
 [Service]
 ExecStart=\"{quoted}\" {arguments}
 Restart={restart}
-KillMode={kill}
+KillMode=mixed
 TimeoutStopSec=10
 
 [Install]
@@ -354,7 +348,6 @@ mod tests {
         for line in [
             "PartOf=graphical-session.target",
             "Restart=on-failure",
-            "KillMode=control-group",
             "WantedBy=graphical-session.target",
         ] {
             assert!(with_desktop.contains(&format!("\n{line}\n")), "{line}");
@@ -364,7 +357,6 @@ mod tests {
         for line in [
             "ExecStart=\"/x\" --serve --before-sign-in",
             "Restart=always",
-            "KillMode=control-group",
             "WantedBy=default.target",
         ] {
             assert!(before_sign_in.contains(&format!("\n{line}\n")), "{line}");
