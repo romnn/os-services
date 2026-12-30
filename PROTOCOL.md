@@ -919,8 +919,8 @@ For example, a missing microphone driver still gives error -32000 with instructi
 On Linux, until PipeWire loads the [two devices](docs/development.md#pipewire-devices-for-a-direct-connection),
 `getAudioConfig` can still report `{"enabled":true}`. As on Linux without PipeWire, the viewer
 hears the monitor of the default output through the PulseAudio protocol and the speakers
-stay on. Without PipeWire, `getMicrophoneState` and `guestMicrophoneSet` return -32000 saying
-there is no microphone. On PipeWire without the devices loaded, they return -32000 with
+stay on. On Windows and on Linux without PipeWire, `getMicrophoneState` and `guestMicrophoneSet`
+return -32000 saying there is no microphone. With PipeWire, missing devices give -32000 with
 instructions to install the devices or restart sound. Once PipeWire has loaded them, a direct
 connection takes over the directions its SDP carries, even while the viewer is muted.
 
