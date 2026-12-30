@@ -336,6 +336,8 @@ fn serve(
             video::run(
                 wanted,
                 &house.stage,
+                #[cfg(not(target_os = "linux"))]
+                settings.allow_idle_sleep,
                 #[cfg(target_os = "macos")]
                 settings.low_bandwidth_video,
                 &waker,
@@ -399,7 +401,7 @@ impl Desktop {
         scope.spawn(|| copied::run(requests, waker));
         Self {
             #[cfg(target_os = "linux")]
-            awake: awake::start(scope),
+            awake: (!settings.allow_idle_sleep).then(|| awake::start(scope)),
             clipboards,
             copies,
             allow_file_copy: settings.allow_file_copy,

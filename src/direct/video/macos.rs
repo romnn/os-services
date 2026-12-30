@@ -7,7 +7,7 @@ use super::{
     feed::{self, Next, Selection, System},
     Capture, Dark, Failure, Limits, Order, Picture, Target,
 };
-use crate::direct::input::{self, Bounds};
+use crate::direct::input::{self, Activity, Bounds};
 use crate::macos::screen_capture::{self, Frame, Refusal, ScreenCapture};
 use crate::protocol::VideoCodec;
 use crate::video::{
@@ -19,7 +19,7 @@ use core_foundation::{
     base::{CFType, TCFType as _},
     boolean::CFBoolean,
     dictionary::{CFDictionary, CFDictionaryRef},
-    string::{CFString, CFStringRef},
+    string::CFString,
 };
 use core_graphics::display::{CGDirectDisplayID, CGDisplay};
 use dispatch2::DispatchQueue;
@@ -46,21 +46,6 @@ const ANOTHERS: Dark = Dark {
     reason: "another user has the screen, or nobody; the picture comes back with your own desktop",
     takes_input: false,
 };
-
-/// How often to tell macOS that the user is active, for the display to stay on.
-const KEEP_ON: Duration = Duration::from_secs(1);
-/// kIOPMUserActiveRemote
-const USER_ACTIVE_REMOTE: u32 = 1;
-
-#[link(name = "IOKit", kind = "framework")]
-extern "C" {
-    fn IOPMAssertionDeclareUserActivity(
-        name: CFStringRef,
-        user: u32,
-        assertion_id: *mut u32,
-    ) -> i32;
-    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
-}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -308,9 +293,12 @@ impl System for Mac {
 }
 
 impl Mac {
-    pub fn new(refusal: Arc<Refusal>) -> Self {
+    pub fn new(refusal: Arc<Refusal>, allow_idle_sleep: bool) -> Self {
         Self {
-            power: Power::default(),
+            power: Power {
+                allow_idle_sleep,
+                activity: Activity::default(),
+            },
             refusal,
             limits: Limits::default(),
             refresh: None,
@@ -344,45 +332,19 @@ fn has_the_screen() -> bool {
     on.is_some_and(bool::from)
 }
 
-/// Turns the display on and keeps it on while a viewer is there, as the mouse does
-/// for a user at the Mac: a display that sleeps has no picture. It is one activity
-/// for as long, since macOS writes each new one into its log.
-#[derive(Default)]
+/// Turns the display on for a viewer, as the mouse does for a user at the Mac: a
+/// display that sleeps has no picture.
 struct Power {
-    /// What macOS calls this activity; 0 before there is one.
-    assertion_id: u32,
-    /// When to tell macOS again.
-    next: Option<Instant>,
+    /// Whether the display may go off again. The viewer's input turns it on then.
+    allow_idle_sleep: bool,
+    activity: Activity,
 }
 
 impl Power {
-    /// Turns the display on, and puts its sleep off by as long as the user set.
-    /// Any number of calls costs one a second.
     fn keep_on(&mut self) {
-        let now = Instant::now();
-        if self.next.is_some_and(|next| now < next) {
-            return;
+        if !self.allow_idle_sleep || !self.activity.is_declared() {
+            self.activity.declare();
         }
-        self.next = Some(now + KEEP_ON);
-        let name = CFString::from_static_string("IP-KVM OS Services shows the screen");
-        // When it fails, the display sleeps as it does without a viewer.
-        //
-        // SAFETY: the name lives until the call returns, and the ID is the one
-        // of the last call, which this one can write to.
-        unsafe {
-            IOPMAssertionDeclareUserActivity(
-                name.as_concrete_TypeRef(),
-                USER_ACTIVE_REMOTE,
-                &mut self.assertion_id,
-            );
-        }
-    }
-}
-
-impl Drop for Power {
-    fn drop(&mut self) {
-        // SAFETY: the ID is this activity's own, or 0, which macOS refuses.
-        unsafe { IOPMAssertionRelease(self.assertion_id) };
     }
 }
 

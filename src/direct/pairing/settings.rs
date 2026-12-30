@@ -26,6 +26,9 @@ pub struct Settings {
     pub allow_sound: bool,
     /// Whether programs on this computer can hear the viewer.
     pub allow_microphone: bool,
+    /// Whether the computer and its display sleep as usual while a viewer is
+    /// connected, for `keep-awake = false`.
+    pub allow_idle_sleep: bool,
     /// Whether VideoToolbox encodes with its low-latency rate control for viewers.
     #[cfg(target_os = "macos")]
     pub low_bandwidth_video: bool,
@@ -100,6 +103,7 @@ struct Text {
     reachable_from_local_network: bool,
     allow_sound: Option<bool>,
     allow_microphone: Option<bool>,
+    keep_awake: Option<bool>,
     #[cfg(target_os = "macos")]
     low_bandwidth_video: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -182,6 +186,7 @@ impl Settings {
             reachable_from_local_network,
             allow_sound,
             allow_microphone,
+            keep_awake,
             #[cfg(target_os = "macos")]
             low_bandwidth_video,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -195,6 +200,7 @@ impl Settings {
             reachable_from_local_network,
             allow_sound: allow_sound.unwrap_or(true),
             allow_microphone: allow_microphone.unwrap_or(true),
+            allow_idle_sleep: keep_awake == Some(false),
             #[cfg(target_os = "macos")]
             low_bandwidth_video,
             #[cfg(target_os = "linux")]
@@ -229,6 +235,14 @@ mod tests {
             assert!(!settings.reachable_from_local_network);
             assert!(settings.viewers.is_empty());
         }
+    }
+
+    #[test]
+    fn only_the_user_allows_idle_sleep() {
+        assert!(!Settings::default().allow_idle_sleep);
+        assert!(!Settings::parse("").unwrap().allow_idle_sleep);
+        let settings = Settings::parse("keep-awake = false").unwrap();
+        assert!(settings.allow_idle_sleep);
     }
 
     #[cfg(target_os = "macos")]

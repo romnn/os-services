@@ -123,8 +123,9 @@ pub struct Threads {
 /// All that a viewer can use beside the picture, the keyboard and the mouse. It
 /// belongs to the user who is signed in, so what is new belongs here too.
 pub struct Desktop {
+    /// None when the computer may sleep under a viewer.
     #[cfg(target_os = "linux")]
-    pub awake: mpsc::Sender<super::awake::Request>,
+    pub awake: Option<mpsc::Sender<super::awake::Request>>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
     pub copies: mpsc::SyncSender<copied::Request>,
@@ -287,6 +288,9 @@ pub struct Viewer<'a> {
     bandwidth: Bitrate,
     /// Effective direct video limits combining the viewer's wish and local settings.
     video_limits: video::Limits,
+    /// For input that wakes the Mac, wherever it goes.
+    #[cfg(target_os = "macos")]
+    activity: input::Activity,
     max_kbps: i32,
     /// Whether the viewer needs a keyframe to go on.
     keyframe: bool,
@@ -398,7 +402,7 @@ enum Phase<'a> {
 struct Shared<'a> {
     workers: &'a Desktop,
     #[cfg(target_os = "linux")]
-    _awake: super::awake::Awake,
+    _awake: Option<super::awake::Awake>,
     load: Load,
     power: Option<super::power::Power>,
     clipboard: Clipboard,
@@ -543,6 +547,8 @@ impl<'a> Viewer<'a> {
             offered_microphone: false,
             bandwidth: FIRST_ESTIMATE,
             video_limits,
+            #[cfg(target_os = "macos")]
+            activity: input::Activity::default(),
             max_kbps,
             keyframe: false,
             calls: None,
@@ -903,7 +909,7 @@ impl<'a> Viewer<'a> {
                 .terminal
                 .then(|| super::power::Power::new(self.door.place.wake_address())),
             #[cfg(target_os = "linux")]
-            _awake: super::awake::Awake::new(&desktop.awake),
+            _awake: desktop.awake.as_ref().map(super::awake::Awake::new),
         })
     }
 
@@ -1026,6 +1032,8 @@ impl<'a> Viewer<'a> {
             if cfg!(target_os = "macos") && !self.takes_input() {
                 input.observe_buttons(&message.data);
             } else {
+                #[cfg(target_os = "macos")]
+                self.activity.declare();
                 input.enter(message.data);
             }
         }

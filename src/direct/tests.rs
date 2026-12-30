@@ -191,7 +191,7 @@ fn serve_arrivals<'scope>(
     let (displays, choosers) = mpsc::channel();
     let desktop = Desktop {
         #[cfg(target_os = "linux")]
-        awake,
+        awake: Some(awake),
         clipboards,
         copies: std::sync::mpsc::sync_channel(1).0,
         allow_file_copy: false,

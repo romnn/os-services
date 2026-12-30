@@ -81,11 +81,12 @@ pub fn open(
     order: Order,
     limits: Limits,
     target: &super::Target,
+    power: &mut Power,
 ) -> Result<(Display, impl Capture), Failure> {
     if let Some(dark) = screen::hides_the_desktop() {
         return Err(Failure::Dark(dark));
     }
-    let awake = Awake::new();
+    power.turn_display_on();
     let displays = Display::all().map_err(failed)?;
     let display = super::choose(displays, target, Failure::Dark(NONE))?;
     let native = (display.width(), display.height());
@@ -106,7 +107,6 @@ pub fn open(
         redraw: false,
         encoder,
         due: Instant::now(),
-        _awake: awake,
     };
     Ok((display, screen))
 }
@@ -166,7 +166,6 @@ struct Screen {
     encoder: Encoder,
     /// When the next picture is taken at the earliest.
     due: Instant,
-    _awake: Awake,
 }
 
 impl Capture for Screen {
@@ -275,22 +274,42 @@ impl Screen {
     }
 }
 
-/// Turns the display on, and keeps it and the computer on while a viewer is there.
-/// It holds for the thread that made it.
-struct Awake;
+/// Keeps the computer awake for a viewer, and its display on once the viewer may see
+/// it, for as long as this lives. It holds for the thread that made it.
+pub struct Power {
+    /// Whether both may sleep. The viewer's input turns the display on then.
+    allow_idle_sleep: bool,
+    woke: bool,
+}
 
-impl Awake {
-    fn new() -> Self {
-        // SAFETY: this only sets a flag of the thread.
-        unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
-        };
+impl Power {
+    pub fn new(allow_idle_sleep: bool) -> Self {
+        if !allow_idle_sleep {
+            // SAFETY: this only sets a flag of the thread.
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        }
+        Self {
+            allow_idle_sleep,
+            woke: false,
+        }
+    }
+
+    fn turn_display_on(&mut self) {
+        if self.woke && self.allow_idle_sleep {
+            return;
+        }
+        if !self.allow_idle_sleep {
+            // SAFETY: as above.
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+            };
+        }
         input::turn_display_on();
-        Self
+        self.woke = true;
     }
 }
 
-impl Drop for Awake {
+impl Drop for Power {
     fn drop(&mut self) {
         // SAFETY: as above.
         unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
