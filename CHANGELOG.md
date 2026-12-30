@@ -4,6 +4,8 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 ## Unreleased
 
+## 1.1.0
+
 - **On a Mac, leave jetkvm-desktop selected as your microphone.** After you [update the service and driver](docs/development.md#microphone-for-a-direct-connection-on-a-mac), apps hear the viewer’s microphone throughout the connection, or silence when it’s muted. When the viewer leaves or the service restarts, the real microphone returns to ongoing recordings in the active account. Recordings in other accounts can’t turn it on. ([#235](https://github.com/romnn/os-services/pull/235))
 - **An older version can read the settings of a newer one.** It ignores the keys that it does not know and names them when it starts. Until now, nobody from such a file could connect. ([#236](https://github.com/romnn/os-services/pull/236))
 - **After a still screen, the next picture comes without a pause** on a slow line or one with a small buffer. It could take 0.2 seconds, as the service tried for much more bandwidth than the line had. ([#215](https://github.com/romnn/os-services/pull/215))
