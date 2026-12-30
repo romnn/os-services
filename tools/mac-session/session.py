@@ -173,6 +173,14 @@ def see_the_screen():
     service.says(rf"^direct: capturing \S+ at {here['size']} with \w+_videotoolbox$")
 
 
+def see_the_screen_with_less_bandwidth():
+    try:
+        restart_service(low_bandwidth_video=True)
+        see_the_screen()
+    finally:
+        restart_service(low_bandwidth_video=False)
+
+
 def point(viewer, x, y):
     viewer.tell(f"move {x} {y}")
     until(
@@ -425,6 +433,13 @@ def play_on(output):
         lambda: run("SwitchAudioSource", "-c", "-t", "output").strip(),
         lambda current: current == output,
     )
+
+
+def restart_service(low_bandwidth_video):
+    global service
+    service.end()
+    write_settings(low_bandwidth_video)
+    service = start_service()
 
 
 def move_the_sound():
@@ -848,6 +863,7 @@ def come_back_after_a_quit():
 # GitHub takes no comma in these names.
 CHECKS = {
     "a viewer sees the screen": see_the_screen,
+    "it sees the screen in low-bandwidth mode": see_the_screen_with_less_bandwidth,
     "it moves the pointer": move_the_pointer,
     "it clicks and types a text": type_a_text,
     "it draws the pointer itself": draw_the_pointer,
@@ -884,16 +900,24 @@ def make_key(home):
     return run("/usr/bin/env", f"HOME={home}", SERVICE, "--print-key").strip()
 
 
+def write_settings(low_bandwidth_video):
+    settings = HOME / ".config/ipkvm-os-services/config.toml"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(
+        f"allow-terminal = true\nlow-bandwidth-video = {str(low_bandwidth_video).lower()}\n\n"
+        f'[viewers]\nsession = "{VIEWER}"\n'
+    )
+
+
 def introduce():
     """Lets the service and the viewer's client know each other's key."""
+    global VIEWER
     viewer = HOMES / "viewer"
     # The key file of a viewer is like the one of the service.
     os.environ["VIEWER_KEY"] = str(viewer / "Library/Application Support/ipkvm-os-services/key")
-    key = make_key(viewer)
+    VIEWER = make_key(viewer)
     os.environ["COMPUTER_KEY"] = make_key(HOME)
-    settings = HOME / ".config/ipkvm-os-services/config.toml"
-    settings.parent.mkdir(parents=True)
-    settings.write_text(f'allow-terminal = true\n\n[viewers]\nsession = "{key}"\n')
+    write_settings(low_bandwidth_video=False)
 
 
 def start_service():

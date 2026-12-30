@@ -22,6 +22,7 @@ vcpkg_from_github(
         ffmpeg-d3d11-transfer.patch
         ffmpeg-videotoolbox-bitrate.patch
         ffmpeg-videotoolbox-submitted-frames.patch
+        ffmpeg-videotoolbox-rate-limits.patch
         ffmpeg-nvenc-bitrate.patch
         ffmpeg-windows-dll-search.patch
         ffmpeg-vaapi-x2bgr10.patch

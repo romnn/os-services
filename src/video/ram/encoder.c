@@ -29,6 +29,7 @@ typedef struct ipkvm_encoder {
   AVFrame *frame;
   AVPacket *packet;
   int qsv;
+  int videotoolbox_fast;
   // AMF: encode waits for the packet of each frame (see ipkvm_encoder_encode).
   int amf;
   int force_idr;
@@ -51,7 +52,8 @@ static int set(void *options, const char *key, const char *value) {
 // size, which tells it how many bits the frame needs; without that, its small
 // buffer hardly limits a burst. low_power is for Quick Sync (see
 // ipkvm_encoder_open).
-static int set_vendor_options(AVCodecContext *c, const char *name, int low_power) {
+static int set_vendor_options(AVCodecContext *c, const char *name, int low_power,
+                              int videotoolbox_fast) {
   void *options = c->priv_data;
   if (named(name, "nvenc"))
     return set(options, "delay", "0") < 0 || set(options, "zerolatency", "1") < 0 ||
@@ -75,23 +77,25 @@ static int set_vendor_options(AVCodecContext *c, const char *name, int low_power
   }
   if (named(name, "videotoolbox"))
     return set(options, "realtime", "1") < 0 || set(options, "prio_speed", "1") < 0 ||
-                   set(options, "allow_sw", "0") < 0
+                   set(options, "allow_sw", "0") < 0 ||
+                   (videotoolbox_fast && set(options, "low_latency_rate_control", "0") < 0)
                ? -1
                : 0;
   return 0;
 }
 
 // The encoders of FFmpeg's port in vendor/vcpkg apply a new bitrate to the
-// running session. The buffer has to follow it, which only NVENC and AMF's
-// H.264 encoder can: the others take one when they open, and a small one would
-// soon be the wrong one.
+// running session. The buffer follows it on NVENC, AMF's H.264 encoder and
+// VideoToolbox with data rate limits.
 void ipkvm_encoder_set_bitrate(ipkvm_encoder *e, int kbps) {
   AVCodecContext *c = e->codec;
-  if (e->amf || named(c->codec->name, "nvenc"))
+  if (e->videotoolbox_fast || e->amf || named(c->codec->name, "nvenc"))
     set_bit_rate(c, kbps, c->framerate.num);
   else
     c->bit_rate = (int64_t)kbps * 1000;
-  if (e->amf && c->codec_id == AV_CODEC_ID_HEVC)
+  // VideoToolbox drops every second picture of a busy screen in H.265 when it
+  // has to keep to a small one at a low bitrate.
+  if ((e->amf || e->videotoolbox_fast) && c->codec_id == AV_CODEC_ID_HEVC)
     c->rc_buffer_size = 0;
   // Quick Sync takes a maximum just above the target as variable rate.
   if (e->qsv) {
@@ -242,7 +246,7 @@ void ipkvm_encoder_close(ipkvm_encoder *e) {
 }
 
 static ipkvm_encoder *open_encoder(const char *name, int width, int height, int fps, int kbps,
-                                   int preferred) {
+                                   int preferred, int videotoolbox_fast) {
   const AVCodec *codec = avcodec_find_encoder_by_name(name);
   ipkvm_encoder *e = av_mallocz(sizeof *e);
   if (!codec || !e || width % 2 || height % 2)
@@ -252,6 +256,7 @@ static ipkvm_encoder *open_encoder(const char *name, int width, int height, int 
   AVCodecContext *c = e->codec;
   e->qsv = named(name, "qsv");
   e->amf = named(name, "amf");
+  e->videotoolbox_fast = videotoolbox_fast;
   c->width = width;
   c->height = height;
   c->pix_fmt = AV_PIX_FMT_NV12;
@@ -289,7 +294,7 @@ static ipkvm_encoder *open_encoder(const char *name, int width, int height, int 
   c->color_trc = AVCOL_TRC_SMPTE170M;
 #endif
   c->profile = named(name, "h264") ? AV_PROFILE_H264_HIGH : AV_PROFILE_HEVC_MAIN;
-  if (set_vendor_options(c, name, preferred) < 0)
+  if (set_vendor_options(c, name, preferred, videotoolbox_fast) < 0)
     goto fail;
   int ret = avcodec_open2(c, codec, NULL);
   if (ret < 0) {
@@ -324,13 +329,14 @@ fail:
 // in H.264 and 45 ms in H.265, against 13.5 ms and 6.7 ms. Older GPUs lack
 // the first one for some codecs.
 ipkvm_encoder *ipkvm_encoder_open(const char *name, int width, int height, int fps, int kbps,
-                                  int *y_stride, int *uv_offset, int *uv_stride) {
+                                  int videotoolbox_fast, int *y_stride, int *uv_offset,
+                                  int *uv_stride) {
   av_log_set_level(AV_LOG_ERROR);
-  ipkvm_encoder *e = open_encoder(name, width, height, fps, kbps, 1);
+  ipkvm_encoder *e = open_encoder(name, width, height, fps, kbps, 1, videotoolbox_fast);
   // Without render targets NVENC can still upload to plain textures and
   // AMF accepts NV12 in memory.
   if (!e && (named(name, "qsv") || named(name, "nvenc") || named(name, "amf")))
-    e = open_encoder(name, width, height, fps, kbps, 0);
+    e = open_encoder(name, width, height, fps, kbps, 0, videotoolbox_fast);
   if (!e)
     return NULL;
   *y_stride = e->frame->linesize[0];

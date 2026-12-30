@@ -261,11 +261,21 @@ impl Video {
 
 /// Serves the streams one after the other. `waker` tells the network of
 /// what there is for the viewer, and of the end of a stream.
-pub fn run(streams: mpsc::Receiver<Stream>, stage: &Stage, waker: &Waker) {
+pub fn run(
+    streams: mpsc::Receiver<Stream>,
+    stage: &Stage,
+    #[cfg(target_os = "macos")] low_bandwidth_video: bool,
+    waker: &Waker,
+) {
     #[cfg(windows)]
     crate::session::raise_thread_priority();
     for mut stream in streams {
-        if let Err(error) = stream.serve(stage, waker) {
+        if let Err(error) = stream.serve(
+            stage,
+            #[cfg(target_os = "macos")]
+            low_bandwidth_video,
+            waker,
+        ) {
             let _ = stream.output.send(Err(error));
             let _ = waker.wake();
         }
@@ -315,7 +325,12 @@ impl Stream {
     /// Captures the display until the viewer is gone. While none shows a
     /// picture it waits for one, since the viewer can wake it. An error when
     /// there will be no picture.
-    fn serve(&mut self, _stage: &Stage, waker: &Waker) -> Result<(), String> {
+    fn serve(
+        &mut self,
+        _stage: &Stage,
+        #[cfg(target_os = "macos")] low_bandwidth_video: bool,
+        waker: &Waker,
+    ) -> Result<(), String> {
         let Ok(mut order) = self.orders.recv() else {
             return Ok(());
         };
@@ -333,7 +348,7 @@ impl Stream {
             #[cfg(target_os = "macos")]
             let opened = {
                 super::permissions::screen()?;
-                self.open(order, &mut feed)
+                self.open(order, &mut feed, low_bandwidth_video)
             };
             #[cfg(not(target_os = "macos"))]
             let opened = self.open(order, _stage);
@@ -418,13 +433,15 @@ impl Stream {
         &self,
         order: Order,
         feed: &'feed mut platform::Feed,
+        low_bandwidth_video: bool,
     ) -> Result<Option<(impl Capture + 'feed, Began)>, Failure> {
         if self.abandoned() {
             return Ok(None);
         }
         feed.target.clone_from(&self.choice.target);
         let shown = feed.first(order.pointer)?;
-        let opened = self.first_codec(|codec| platform::encoder(codec, shown, order));
+        let opened =
+            self.first_codec(|codec| platform::encoder(codec, shown, order, low_bandwidth_video));
         Ok(opened
             .map_err(|err| feed.not_encoded(err, Instant::now()))?
             .map(|(codec, encoder)| {
