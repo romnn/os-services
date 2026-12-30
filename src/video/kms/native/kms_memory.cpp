@@ -391,7 +391,7 @@ void *kms_memory_open(const char *device, uint32_t connector_id,
 // when it differs from the last read, KMS_PULL_IDLE when it does not, and
 // otherwise why there is no picture. `pixels` gets its XRGB8888 rows of
 // width * 4 bytes, which stay valid until the next read.
-int32_t kms_memory_read(void *handle, const uint8_t **pixels) {
+int32_t kms_memory_read(void *handle, const uint8_t **pixels, KmsCursorFilter filter) {
   auto self = static_cast<KmsMemory *>(handle);
   KmsCapture &capture = self->capture;
   if (capture.lib->displays_changed(capture.ctx) != 0)
@@ -403,8 +403,8 @@ int32_t kms_memory_read(void *handle, const uint8_t **pixels) {
     return grabbed == -ENODEV ? KMS_PULL_SCANOUT_CHANGED : KMS_PULL_GRAB_FAILED;
   int32_t pull = KMS_PULL_SCANOUT_CHANGED;
   if (int(frame.width) == capture.width && int(frame.height) == capture.height)
-    pull = self->picture.update(rows, self->read_cursor()) ? KMS_PULL_ENCODED
-                                                           : KMS_PULL_IDLE;
+    pull = self->picture.update(rows, filter.for_picture(0, self->read_cursor()))
+               ? KMS_PULL_ENCODED : KMS_PULL_IDLE;
   capture.lib->frame_release(capture.ctx, &frame);
   *pixels = self->picture.data();
   return pull;

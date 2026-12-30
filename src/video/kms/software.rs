@@ -4,10 +4,10 @@
 //! A picture costs a good part of the processor here, so what does not change
 //! is not encoded.
 
-use super::capture::{KmsFailure, Pull};
+use super::capture::{KmsFailure, Pull, RawCursorFilter};
 use super::pace::{Pace, REST_AFTER, REST_PERIOD};
 use super::refresh::{Crtc, DisplayWatch};
-use super::target::{AccessUnit, Capture};
+use super::target::{AccessUnit, Capture, CursorFilter, CursorImage};
 use crate::video::{
     clock::now_us,
     display::Area,
@@ -40,7 +40,8 @@ extern "C" {
     ) -> *mut c_void;
     fn kms_memory_crtc(handle: *mut c_void, display: *mut Crtc) -> i32;
     fn kms_memory_changed(handle: *mut c_void) -> i32;
-    fn kms_memory_read(handle: *mut c_void, pixels: *mut *const u8) -> i32;
+    fn kms_memory_read(handle: *mut c_void, pixels: *mut *const u8, filter: RawCursorFilter)
+        -> i32;
     fn kms_memory_snapshot(handle: *mut c_void, out: *mut u8, len: usize, pointer: i32) -> i32;
     fn kms_memory_close(handle: *mut c_void);
 }
@@ -66,6 +67,7 @@ pub(super) trait Pixels {
     }
     /// Asks the source to include or omit the pointer in later reads.
     fn draw_pointer(&mut self, _drawn: bool) {}
+    fn filter_cursor(&mut self, _filter: CursorFilter) {}
     /// Waits until the display changes, from `start` on and until `deadline`
     /// at the latest, and tells whether it did. An error is the pull to report.
     fn change_between(&mut self, start: Instant, deadline: Instant) -> Result<bool, Pull>;
@@ -84,6 +86,8 @@ pub(super) struct Scanout {
     height: usize,
     /// Whether the kernel can tell of a change.
     watched: bool,
+    cursor: Option<CursorFilter>,
+    pointer: bool,
 }
 
 impl Scanout {
@@ -110,6 +114,8 @@ impl Scanout {
             width: width as usize,
             height: height as usize,
             watched: watched != 0,
+            cursor: None,
+            pointer: true,
         })
     }
 
@@ -132,6 +138,14 @@ impl Pixels for Scanout {
     fn watch_display(&self) -> DisplayWatch {
         // SAFETY: the handle is live until drop.
         unsafe { DisplayWatch::watch(self.handle, kms_memory_crtc) }
+    }
+
+    fn pointer(&self) -> bool {
+        self.pointer
+    }
+
+    fn filter_cursor(&mut self, filter: CursorFilter) {
+        self.cursor = Some(filter);
     }
 
     fn change_between(&mut self, start: Instant, deadline: Instant) -> Result<bool, Pull> {
@@ -160,8 +174,23 @@ impl Pixels for Scanout {
 
     fn read(&mut self) -> (Pull, &[u8]) {
         let mut pixels = ptr::null();
-        // SAFETY: the handle is live until drop.
-        let pull = Pull::from_code(unsafe { kms_memory_read(self.handle, &mut pixels) });
+        let mut pointer = true;
+        let mut cursor = self.cursor.as_mut();
+        let filters = cursor.is_some();
+        let mut decide = |_, image: Option<CursorImage<'_>>| {
+            pointer = !cursor.as_deref_mut().is_some_and(|filter| filter(image));
+            !pointer
+        };
+        let code = RawCursorFilter::with(filters.then_some(&mut decide), |filter| {
+            // SAFETY: the handle is live until drop and the filter lasts for this pull.
+            unsafe { kms_memory_read(self.handle, &mut pixels, filter) }
+        });
+        let changed = self.pointer != pointer;
+        self.pointer = pointer;
+        let pull = match Pull::from_code(code) {
+            Pull::Idle if changed => Pull::Encoded,
+            pull => pull,
+        };
         if pull != Pull::Encoded {
             return (pull, &[]);
         }
@@ -260,6 +289,10 @@ impl<P: Pixels> Capture for SoftwareEncoder<P> {
 
     fn draw_pointer(&mut self, drawn: bool) {
         self.picture.draw_pointer(drawn);
+    }
+
+    fn filter_cursor(&mut self, filter: CursorFilter) {
+        self.picture.filter_cursor(filter);
     }
 
     fn next(

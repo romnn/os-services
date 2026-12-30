@@ -155,6 +155,7 @@ evdev = "0.13"
 # The sound that the computer plays: the protocol of PipeWire and PulseAudio.
 # It is Rust alone too.
 pulseaudio = "0.3"
+xcursor = "0.3.12"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.25", features = ["highsierra"] }

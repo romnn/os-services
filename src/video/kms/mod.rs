@@ -18,7 +18,7 @@ mod x11_vaapi;
 
 pub use capture::{h265_enabled, probe, KmsFailure, Probed, Pull};
 pub use refresh::{DisplayWatch, Orientation, PrimaryPlane};
-pub use target::{AccessUnit, Capture};
+pub use target::{AccessUnit, Capture, CursorImage};
 
 use super::{
     annex_b::unit_has_parameter_sets,

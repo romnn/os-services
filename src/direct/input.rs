@@ -480,7 +480,7 @@ pub struct Bounds {
     pub x: (i32, i32),
     pub y: (i32, i32),
     /// The horizontal axis of the picture runs along the device's Y axis.
-    transposed: bool,
+    pub(super) transposed: bool,
     /// The size of the display in the desktop. The numbers of a device do not always
     /// have it: with Wayland, a display that is alone is the whole range in any size.
     pub size: (i32, i32),

@@ -685,7 +685,7 @@ void kms_vaapi_set_slot(void *handle, uint32_t delay_us, uint32_t window_us) {
 
 int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
                        const void *obj, int32_t force_idr,
-                       uint32_t longest_wait_us) {
+                       uint32_t longest_wait_us, KmsCursorFilter filter) {
   auto self = static_cast<KmsEncoder *>(handle);
   if (self->rate_rejected)
     return KMS_PULL_RATE_REJECTED;
@@ -729,7 +729,7 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
   self->stages.mark("cursor");
   if (ret >= 0)
     ret = self->cursor.compose(mapped ? self->vaapi_frame : nullptr, self->prime_frame,
-                               self->composited_frame, cursor);
+                               self->composited_frame, filter.for_picture(pts_us, cursor));
   av_frame_unref(self->prime_frame);
   av_frame_unref(self->vaapi_frame);
   if (ret < 0) {

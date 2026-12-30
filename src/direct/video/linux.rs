@@ -6,7 +6,12 @@ mod layout;
 use super::{frame_interval, Capture, Dark, Failure, Limits, Order, Picture, Target};
 use crate::direct::{
     input::{Bounds, Place},
-    logind, Stage,
+    logind,
+    pointer::{
+        theme::{Axes, Matcher},
+        wayland::Cursor,
+    },
+    Stage,
 };
 use crate::protocol::VideoCodec;
 use crate::video::{
@@ -163,6 +168,7 @@ pub fn open(
     limits: Limits,
     target: &Target,
     stage: Stage,
+    cursor: &Arc<Cursor>,
 ) -> Result<(Display, impl Capture), Failure> {
     let sign_in = if matches!(stage, Stage::SignIn(Some(_))) {
         match Layout::watch() {
@@ -212,6 +218,7 @@ pub fn open(
         || capture.snapshot_size(),
         |_| (display.width(), display.height()),
     );
+    filter_cursor(&mut *capture, cursor, bounds.filter(|_| place.is_some()));
     let screen = Screen {
         place,
         source,
@@ -224,6 +231,25 @@ pub fn open(
         sign_in,
     };
     Ok((display, screen))
+}
+
+fn filter_cursor(capture: &mut dyn kms::Capture, cursor: &Arc<Cursor>, bounds: Option<Bounds>) {
+    let Some(bounds) = bounds else { return };
+    let mut matcher = Matcher::default();
+    let size = capture.size();
+    let native_size = capture.snapshot_size();
+    let cursor = Arc::clone(cursor);
+    let axes = Axes {
+        swap: bounds.transposed,
+        flip_x: bounds.x.0 > bounds.x.1,
+        flip_y: bounds.y.0 > bounds.y.1,
+    };
+    capture.filter_cursor(Box::new(move |image| {
+        if !cursor.enabled() {
+            return false;
+        }
+        cursor.omit(image.and_then(|image| matcher.message(image, axes, native_size, size)))
+    }));
 }
 
 fn open_failure(failure: KmsFailure) -> Failure {

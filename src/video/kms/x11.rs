@@ -1,7 +1,7 @@
 //! The captures under X11: copies of the X screen (`video::x11`), encoded on the
 //! GPU that drew them, or on the CPU.
 
-use super::capture::{Backend, CallbackState, KmsFailure, PointerChange, Pull};
+use super::capture::{Backend, CallbackState, KmsFailure, PointerHistory, Pull};
 use super::pace::{Pace, REST_AFTER, REST_PERIOD};
 use super::refresh::DisplayWatch;
 use super::software::{Pixels, SoftwareEncoder};
@@ -18,7 +18,6 @@ use crate::video::{
     x11::{Cursor, Memory, Pixmap, Screen},
 };
 use std::{
-    collections::VecDeque,
     error::Error,
     mem, ptr,
     time::{Duration, Instant},
@@ -137,7 +136,7 @@ struct X11Encoder {
     /// Strictly increasing timestamp of the last submitted frame.
     last_us: u64,
     /// When the pointer changed hands, until those pictures come back.
-    pointers: VecDeque<PointerChange>,
+    pointers: PointerHistory,
 }
 
 impl X11Encoder {
@@ -171,10 +170,7 @@ impl X11Encoder {
             pace: Pace::new(framerate),
             last_change,
             last_us: 0,
-            pointers: VecDeque::from([PointerChange {
-                pts_us: 0,
-                drawn: true,
-            }]),
+            pointers: PointerHistory::default(),
         })
     }
 }
@@ -256,16 +252,7 @@ impl Capture for X11Encoder {
         self.last_us = captured_us;
         self.screen.clear_redraw();
         let pointer = self.screen.draws_pointer();
-        if self
-            .pointers
-            .back()
-            .is_none_or(|last| last.drawn != pointer)
-        {
-            self.pointers.push_back(PointerChange {
-                pts_us: captured_us,
-                drawn: pointer,
-            });
-        }
+        self.pointers.record(captured_us, pointer);
         let area = self.screen.shown().area;
         let cursor = pointer
             .then(|| self.screen.cursor((area.width, area.height)))
@@ -275,7 +262,7 @@ impl Capture for X11Encoder {
         let mut state = CallbackState {
             callback,
             reach,
-            pointers: Some(&mut self.pointers),
+            pointers: &self.pointers,
         };
         self.encoder
             .encode(cursor.as_ref(), captured_us, force_idr, &mut state)
