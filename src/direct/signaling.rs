@@ -23,6 +23,8 @@ pub enum End {
     /// The computer asks for another password than when the viewer came, or for the
     /// first one.
     NewPassword,
+    /// The computer has another key than when the viewer came.
+    NewKey,
     /// The file `key` does not say whether there is a password.
     KeyUnreadable,
 }
@@ -34,6 +36,7 @@ impl fmt::Display for End {
             Self::NoCode => "the viewer has no valid code",
             Self::TakenOver => "another viewer takes its place",
             Self::NewPassword => "This computer has a new password",
+            Self::NewKey => "This computer has a new key",
             Self::KeyUnreadable => "The key file of OS Services on this computer cannot be read",
         })
     }
@@ -49,7 +52,7 @@ pub fn end(error: &(dyn Error + 'static)) -> CloseFrame {
         End::NotKnown => Some(4401),
         End::NoCode => Some(4403),
         End::TakenOver => Some(4409),
-        End::NewPassword | End::KeyUnreadable => None,
+        End::NewPassword | End::NewKey | End::KeyUnreadable => None,
     });
     if let Some(code) = code {
         return frame(code.into(), "");

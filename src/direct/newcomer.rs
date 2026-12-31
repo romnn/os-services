@@ -1,18 +1,19 @@
 //! A connection that is not a viewer's yet. It becomes one with the signed offer
 //! of a viewer that is known, or that a code has just paired, and that proves to
-//! know the password if this computer has one. Until then nobody else notices it: it has one deadline for all that it sends, however slowly,
-//! and little room for it.
+//! know the password if this computer has one. Until then nobody else notices it:
+//! it has one deadline for all that it sends, however slowly, and little room for
+//! it.
 
 use super::{
     access,
-    pairing::{store::Identity, Guest, Known},
+    pairing::{Guest, Identity, Known},
     signaling::{self, End},
     Door, House,
 };
 use jetkvm_desktop_pairing::{
     service::{
-        self, Checked, Offer, OfferError, PairError, PairRequest, PasswordRegistration,
-        PasswordRequest, PasswordRequired, TooEarly, UncheckedOffer,
+        self, Checked, Offer, OfferError, PairError, PairRequest, PasswordRequest,
+        PasswordRequired, TooEarly, UncheckedOffer,
     },
     Name, PublicKey, Read as Reading,
 };
@@ -58,8 +59,8 @@ pub struct Arrival {
 pub struct Caller {
     pub offer: Offer,
     pub guest: Guest,
-    /// What it proved to know, if this computer has a password.
-    pub password: Option<PasswordRegistration>,
+    /// Who this computer was, and which password it asked for, when the viewer came.
+    pub identity: Arc<Identity>,
 }
 
 /// An offer that a viewer has signed that is known now, and what is still to do for
@@ -91,9 +92,11 @@ impl Connection {
 /// The stream of a connection.
 pub struct Line {
     stream: mio::net::TcpStream,
-    /// Each read and write waits until then at most. None once the network
-    /// thread has it, which never waits.
-    until: Option<Instant>,
+    /// When the time for the whole exchange is over, up to the answer.
+    pub until: Instant,
+    /// Whether each read and write waits, until then at most. The network thread
+    /// never does.
+    waits: bool,
 }
 
 impl Line {
@@ -103,7 +106,8 @@ impl Line {
         stream.set_nonblocking(false)?;
         Ok(Self {
             stream: mio::net::TcpStream::from_std(stream),
-            until: Some(Instant::now() + patience),
+            until: Instant::now() + patience,
+            waits: true,
         })
     }
 
@@ -115,7 +119,7 @@ impl Line {
     /// Leaves the connection to the network thread, whose reads never wait.
     pub fn hand_over(&mut self) -> io::Result<()> {
         SockRef::from(&self.stream).set_nonblocking(true)?;
-        self.until = None;
+        self.waits = false;
         Ok(())
     }
 
@@ -123,11 +127,11 @@ impl Line {
     fn once<T>(&self, mut act: impl FnMut(&mio::net::TcpStream) -> io::Result<T>) -> io::Result<T> {
         use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
         let late = || io::Error::new(TimedOut, "it made no offer in time");
-        let Some(until) = self.until else {
+        if !self.waits {
             return act(&self.stream);
-        };
+        }
         loop {
-            let left = until.saturating_duration_since(Instant::now());
+            let left = self.until.saturating_duration_since(Instant::now());
             // For the systems, no time at all is no limit.
             if left < Duration::from_millis(1) {
                 return Err(late());
@@ -218,9 +222,10 @@ fn hear_offer(
     house: &House,
 ) -> Result<Option<Caller>, Box<dyn Error>> {
     let version = crate::protocol::SENDER_VERSION;
-    let Identity { key, password } = house.store.identity_for_viewer()?;
+    let identity = house.identities.read()?;
+    let Identity { key, password } = &*identity;
     let connection =
-        service::Connection::new(Arc::new(key), house.name.clone(), version, password.clone());
+        service::Connection::new(key.clone(), house.name.clone(), version, password.clone());
     socket.send(Message::text(connection.message()))?;
     let message = hear(socket, connection, |connection, text| {
         Ok(connection.read(text)?)
@@ -229,25 +234,25 @@ fn hear_offer(
         service::Message::Pair(request) => pair(socket, house, request)?,
         service::Message::Offer(offer) => check(house, offer)?,
     };
-    let name = &guest.name;
+    // The connection can have begun before a change of the password or the key.
+    house.identities.read_and_check(&identity)?;
     let offer = match checked {
         Checked::Offer(offer) => offer,
         Checked::PasswordRequired(PasswordRequired { message, .. }) => {
-            eprintln!("direct: {name} is asked for the password");
+            eprintln!("direct: {} is asked for the password", guest.name);
             socket.send(Message::text(message))?;
             return Ok(None);
         }
-        Checked::Password(request) => match prove(socket, house, *request, name)? {
+        Checked::Password(request) => match prove(socket, house, *request, &guest.name, &identity)?
+        {
             Some(offer) => offer,
             None => return Ok(None),
         },
     };
-    // Somebody can have set another password since this connection began.
-    house.store.check_password_is_still(password.as_ref())?;
     Ok(Some(Caller {
         offer,
         guest,
-        password,
+        identity,
     }))
 }
 
@@ -276,6 +281,7 @@ fn prove(
     house: &House,
     request: PasswordRequest,
     name: &Name,
+    identity: &Identity,
 ) -> Result<Option<Offer>, Box<dyn Error>> {
     let tries = || house.tries.lock().unwrap_or_else(PoisonError::into_inner);
     let answered = request.answer(&mut tries(), Instant::now());
@@ -290,6 +296,9 @@ fn prove(
     socket.send(Message::text(exchange.message()))?;
     // One with another password sees that in this message, and leaves.
     let offer = hear(socket, exchange, |exchange, text| {
+        // Comes before the proof is read, which would otherwise end the count of the
+        // tries of a newer password.
+        house.identities.read_and_check(identity)?;
         Ok(exchange.read(&mut tries(), text)?)
     })
     .inspect_err(|_| eprintln!("direct: {name} did not prove that it knows the password"))?;
@@ -390,8 +399,8 @@ fn answer_status(mut line: Line, house: &House) -> io::Result<()> {
     // cannot have the browser ask for an address.
     if !hosts.is_empty() && hosts.iter().all(|host| is_address(host)) {
         // Without its key it names nothing, as for a page.
-        if let Ok(Identity { key, .. }) = house.store.identity() {
-            status["key"] = json!(key.public());
+        if let Ok(identity) = house.identities.read() {
+            status["key"] = json!(identity.key.public());
             status["name"] = json!(house.name);
         }
     }

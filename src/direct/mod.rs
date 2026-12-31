@@ -66,7 +66,7 @@ use mio::{
     Events, Interest, Poll, Registry, Token, Waker,
 };
 use newcomer::{Admission, Arrival, Line};
-use pairing::{watch, Codes, Settings, Store};
+use pairing::{watch, Codes, Identities, Settings, Store};
 use socket2::Type;
 use std::{
     error::Error,
@@ -228,6 +228,7 @@ struct House {
     stage: Stage,
     name: Name,
     store: Store,
+    identities: Arc<Identities>,
     /// The file tells `--pair` that a service can take a code.
     pairing: Option<(Codes, std::fs::File)>,
     /// How often each viewer has tried the password, at whichever door.
@@ -240,17 +241,16 @@ impl House {
         let name = gethostname::gethostname();
         let name = name.to_string_lossy();
         let name = name.split('.').next().unwrap_or_default().trim();
-        // Each connection reads it again. No viewer knows a new key, so none is made at
-        // the sign-in screen. On a Mac that would be root's file in the user's folder.
+        // No viewer knows a new key, so none is made at the sign-in screen. On a Mac that
+        // would be root's file in the user's folder.
         if stage.has_desktop() {
             store.key()?;
-        } else {
-            store.identity()?;
         }
         Ok(Self {
             name: Name::new(name)
                 .map_err(|error| format!("this computer has no usable name: {error}"))?,
             store: store.clone(),
+            identities: Arc::new(Identities::open(store)?),
             pairing: if stage.has_desktop() {
                 Some((Codes::default(), store.say_that_the_service_runs()?))
             } else {
@@ -347,7 +347,7 @@ fn serve(
         scope.spawn(|| input::run(sessions, &house.stage));
         #[cfg(not(target_os = "linux"))]
         scope.spawn(|| input::run(sessions));
-        scope.spawn(|| watch::run(taken, &house.store, &waker));
+        scope.spawn(|| watch::run(taken, &house.store, &house.identities, &waker));
         let threads = Threads {
             streams,
             inputs,
@@ -357,6 +357,7 @@ fn serve(
                 .has_desktop()
                 .then(|| Desktop::start(scope, &waker, settings)),
             video_limit: settings.video.direct,
+            identities: house.identities.clone(),
             waker: waker.clone(),
         };
         #[cfg(target_os = "linux")]

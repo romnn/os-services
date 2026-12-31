@@ -428,22 +428,26 @@ fn forget_viewer(name: &str) -> Result<(), Box<dyn Error>> {
     about_viewers("forget a viewer", || commands::forget_viewer(name))
 }
 
+#[cfg(not(windows))]
 fn set_password() -> Result<(), Box<dyn Error>> {
-    // The shell does not wait for a program without a console, and would read what
-    // the user types.
-    #[cfg(windows)]
-    if console::open_own()? {
-        let said = commands::set_password();
-        // The console closes with the program.
-        let (text, failed) = match &said {
-            Ok(text) => (text, false),
-            Err(error) => (error, true),
-        };
-        platform::tell_user(text, failed);
-        said?;
-        return Ok(());
-    }
     about_viewers("set the password", commands::set_password)
+}
+
+/// Asks in a console of its own. The shell does not wait for a program without a
+/// console, and would read what the user types.
+#[cfg(windows)]
+fn set_password() -> Result<(), Box<dyn Error>> {
+    console::open()
+        .map_err(|error| format!("cannot open a console to ask for the password: {error}"))?;
+    let said = commands::set_password();
+    // The console closes with the program.
+    let (text, failed) = match &said {
+        Ok(text) => (text, false),
+        Err(error) => (error, true),
+    };
+    platform::tell_user(text, failed);
+    said?;
+    Ok(())
 }
 
 /// Runs a command about the viewers of the direct service, and shows its answer.

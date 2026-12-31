@@ -165,6 +165,29 @@ struct Unheard {
     displays: mpsc::Receiver<displays::Session>,
 }
 
+/// The sound and the microphone, whose threads do not run.
+fn unheard_audio(
+    settings: &Settings,
+    sounds: mpsc::Sender<sound::Session>,
+    microphones: mpsc::Sender<microphone::Session>,
+) -> Audio {
+    Audio::new(
+        settings,
+        || {
+            Some(Sounds {
+                sessions: sounds,
+                is_available: || true,
+            })
+        },
+        || Microphones {
+            sessions: Some(microphones),
+            #[cfg(target_os = "macos")]
+            worker: std::thread::current(),
+            missing: || Some("Install the driver"),
+        },
+    )
+}
+
 /// Serves those who arrive until the end, with the look at the lists and the
 /// worker for copies as the only threads behind it.
 /// No test asks that worker for the clipboard or for files.
@@ -197,21 +220,7 @@ fn serve_arrivals<'scope>(
         allow_file_copy: false,
         files,
         displays,
-        audio: Audio::new(
-            &settings,
-            || {
-                Some(Sounds {
-                    sessions: sounds,
-                    is_available: || true,
-                })
-            },
-            || Microphones {
-                sessions: Some(microphones),
-                #[cfg(target_os = "macos")]
-                worker: std::thread::current(),
-                missing: || Some("Install the driver"),
-            },
-        ),
+        audio: unheard_audio(&settings, sounds, microphones),
         pointers: pointer_source(pointers),
         terminal: settings.allow_terminal,
     };
@@ -221,9 +230,10 @@ fn serve_arrivals<'scope>(
         seats,
         desktop: house.stage.has_desktop().then_some(desktop),
         video_limit: settings.video.direct,
+        identities: house.identities.clone(),
         waker: waker.clone(),
     };
-    scope.spawn(move || watch::run(taken, &house.store, waker));
+    scope.spawn(move || watch::run(taken, &house.store, &house.identities, waker));
     scope.spawn(move || serve_viewers(&mut poll, &arrivals, &threads, shutdown));
     Unheard {
         #[cfg(target_os = "linux")]
@@ -332,12 +342,12 @@ fn place(sent: viewer::Offer, message: &str) -> Place {
     }
 }
 
-/// The code and the reason that the service ends this connection with.
+/// The code and the reason that the service ends this connection with, before it
+/// says anything else.
 fn end(socket: &mut WebSocket<Line>) -> (u16, String) {
-    loop {
-        if let Message::Close(Some(frame)) = socket.read().unwrap() {
-            return (frame.code.into(), frame.reason.to_string());
-        }
+    match socket.read().unwrap() {
+        Message::Close(Some(frame)) => (frame.code.into(), frame.reason.to_string()),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -676,6 +686,7 @@ fn a_viewer_gets_its_own_place_back() {
         assert_eq!(end(&mut served.socket).0, TAKEN_OVER);
         // Of two that come at once, the last one gets the place.
         let mut last = Peer::new().arrive(service, &laptop, None);
+        assert_eq!(connects.take_answer(), None);
         assert_eq!(end(&mut connects.socket).0, TAKEN_OVER);
         last.take_seat();
         assert!(last.is_served());
@@ -819,7 +830,71 @@ fn a_viewer_that_was_removed_after_its_offer_is_soon_out() {
                 shutdown,
                 pointer::Source::Watch,
             );
+            // It has the place until the next look.
+            assert!(hear(&mut socket).contains("answer"));
             assert_eq!(end(&mut socket).0, NOT_KNOWN);
+        });
+    });
+}
+
+/// The network thread can be busy when somebody arrives. Neither of these replaces the
+/// viewer that is there, or hears of it.
+#[test]
+fn an_arrival_that_waited_too_long_or_for_another_password_changes_nothing() {
+    with_entrance(Stage::Ordinary, |entrance, end_of_service| {
+        let store = &entrance.house.store;
+        let [laptop, tablet] = ["laptop", "tablet"].map(|name| know(store, name));
+        let address = entrance.door.listener.local_addr().unwrap();
+        let (viewers, arrivals) = mpsc::channel();
+        let shutdown = end_of_service.0;
+        thread::scope(|scope| {
+            let _end = end_of_service;
+            let Entrance {
+                house,
+                poll,
+                waker,
+                arrivals: offered,
+                ..
+            } = entrance;
+            let _threads = serve_arrivals(
+                scope,
+                house,
+                waker,
+                poll,
+                arrivals,
+                shutdown,
+                pointer::Source::Watch,
+            );
+            let arrive = |key: &KeyPair| {
+                let peer = Peer::new();
+                let (socket, introduction) = open(address);
+                let sent = offer(introduction, key, &peer.sdp);
+                let client = peer.send(socket, sent);
+                (client, offered.recv_timeout(PATIENCE).unwrap())
+            };
+            let pass_on = |arrival: Arrival| {
+                viewers.send(arrival).unwrap();
+                waker.wake().unwrap();
+            };
+            let (mut served, arrival) = arrive(&laptop);
+            pass_on(arrival);
+            served.take_seat();
+
+            let (mut late, mut arrival) = arrive(&laptop);
+            arrival.connection.socket.get_mut().until = Instant::now();
+            pass_on(arrival);
+            let reason = "this computer was too slow to answer in time".to_owned();
+            assert_eq!(end(&mut late.socket), (REFUSED, reason));
+            assert!(served.is_served());
+
+            let (mut outdated, arrival) = arrive(&tablet);
+            set_password(store, "open sesame");
+            // The service reads the file for anybody who comes.
+            drop(open(address));
+            pass_on(arrival);
+            let ended = (REFUSED, NEW_PASSWORD.to_owned());
+            assert_eq!(end(&mut outdated.socket), ended);
+            assert_eq!(end(&mut served.socket), ended);
         });
     });
 }
@@ -1097,7 +1172,7 @@ fn a_viewer_that_cannot_be_saved_gets_no_answer() {
 fn set_password(store: &Store, password: &str) {
     let password = Password::new(password).unwrap();
     let registration = PasswordRegistration::new(&password);
-    store.change_password(Some(registration)).unwrap();
+    store.set_password(registration).unwrap();
 }
 
 /// Makes the offer of a viewer that has this password, and leaves the reply for
@@ -1277,7 +1352,7 @@ fn wrong_passwords_slow_down_only_the_viewer_that_tries_them() {
 #[test]
 fn a_new_password_ends_what_began_before_it_and_a_removed_one_nothing() {
     with_service(|service| {
-        let laptop = service.knows("laptop");
+        let [laptop, tablet] = ["laptop", "tablet"].map(|name| service.knows(name));
         let ended = (REFUSED, NEW_PASSWORD.to_owned());
         let mut without = Client::connect(service, &laptop);
         set_password(&service.store, "first");
@@ -1291,19 +1366,25 @@ fn a_new_password_ends_what_began_before_it_and_a_removed_one_nothing() {
         };
         let mut first = connect("first");
         // Its try has begun, and it has not sent its proof.
-        let mut halfway = arrive_with(service, &laptop, "first");
+        let mut halfway = arrive_with(service, &tablet, "first");
         let challenge = hear(&mut halfway.socket);
         set_password(&service.store, "second");
         assert_eq!(end(&mut first.socket), ended);
+        for _ in 0..4 {
+            assert!(!arrive_with(service, &tablet, "wrong").prove());
+        }
         let (sent, _) = halfway.waits.take().unwrap();
         let Reply::Challenge(challenge) = due(sent.read(&challenge).unwrap()) else {
             panic!("it asks for no password");
         };
         say(&mut halfway.socket, challenge.prove().unwrap().message());
         assert_eq!(end(&mut halfway.socket), ended);
+        // The right proof of the earlier password ends no count of the new one.
+        let early = arrive_with(service, &tablet, "second").is_turned_away();
+        assert!(matches!(early, Place::RetryAfter(_)), "{early:?}");
 
         let mut second = connect("second");
-        service.store.change_password(None).unwrap();
+        assert_eq!(service.store.remove_password(), Ok(true));
         // The service looks at least once meanwhile.
         let since = Instant::now();
         second.wait_until(|_| since.elapsed() > Duration::from_secs(2));

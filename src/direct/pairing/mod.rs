@@ -4,11 +4,13 @@
 
 mod codes;
 pub mod commands;
+mod identity;
 mod settings;
 pub mod store;
 pub mod watch;
 
 pub use codes::Codes;
+pub use identity::{Identities, Identity};
 use jetkvm_desktop_pairing::{Name, PublicKey};
 use serde::de::DeserializeOwned;
 pub use settings::{DirectVideo, Settings};

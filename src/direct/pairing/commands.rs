@@ -76,20 +76,31 @@ pub fn set_password() -> Result<String, String> {
 }
 
 fn register(store: &Store, password: &Password) -> Result<String, String> {
-    store.change_password(Some(PasswordRegistration::new(password)))?;
-    let mut said = String::from(
-        "Each viewer now needs this password besides its key, also one that is connected.\n\
-         A JetKVM at this computer is another way in, with settings of its own.",
+    store.set_password(PasswordRegistration::new(password))?;
+    // Goes on about an older version, which on some systems also shows the sign-in
+    // screen.
+    let older = if cfg!(target_os = "macos") {
+        ".\nIf viewers can see the login window, run this again after each update: sudo \
+         ipkvm-os-services --install-mac-sign-in <user>"
+    } else if cfg!(target_os = "linux") {
+        ", also at the sign-in screen."
+    } else {
+        "."
+    };
+    let mut said = format!(
+        "The password is saved. From now on, OS Services asks each viewer for it, also one that is \
+         connected.\n\
+         An older version that still runs does not ask for it until you restart it{older}\n\
+         A JetKVM at this computer is another way in, with settings of its own."
     );
     if store.service_without_passwords_runs() {
-        said += "\nBut the service that runs now is an older version, which asks for no password. \
-                 The password protects this computer only once that service has ended.";
+        said += "\nRestart the service that runs now: it is an older version.";
     }
     Ok(said)
 }
 
 pub fn remove_password() -> Result<String, String> {
-    let had_one = Store::of_user()?.change_password(None)?;
+    let had_one = Store::of_user()?.remove_password()?;
     Ok(if had_one {
         "Viewers no longer need a password, only their key."
     } else {
@@ -231,10 +242,10 @@ mod tests {
         let store = Store::in_folder(folder.path());
         let set = || register(&store, &Password::new("open sesame").unwrap()).unwrap();
         let _newer = store.say_that_the_service_runs().unwrap();
-        assert!(!set().contains("older version"));
+        assert!(!set().contains("Restart the service"));
         let older = fs::File::create(folder.path().join("service.lock")).unwrap();
         older.lock_shared().unwrap();
-        assert!(set().contains("older version"));
+        assert!(set().contains("Restart the service"));
     }
 
     #[test]
