@@ -11,8 +11,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 - **Copy long and formatted text** over a direct connection, with a viewer newer than 1.1.0: up to 4 MiB instead of 64 KiB, and with the formatting of a web page or a table where the program that you paste into takes it. ([#255](https://github.com/romnn/os-services/pull/255))
 - **Copy a picture while an earlier one is still on its way** over a direct connection, and the new one arrives. The service could refuse it until the next paste. ([#256](https://github.com/romnn/os-services/pull/256))
 - **Under Xorg, a viewer does not type into your desktop while another user has the screen.** The viewer said so already, but its keys and clicks still reached the desktop that nobody saw. ([#259](https://github.com/romnn/os-services/pull/259))
-||||||| parent of ccf0d47 (feat(direct): let a computer ask for a password besides the key)
-- **Ask viewers for a password besides their key** over a direct connection: `ipkvm-os-services --set-password` asks for it in the terminal, and from then on each viewer needs it, also one that is already paired. It also protects the sign-in screen. Until you set one, nothing changes, and `--remove-password` takes it back. Wrong passwords make that viewer wait longer and longer. It needs a viewer newer than 1.1.0, and a JetKVM at the computer stays another way in. (PRLINK)
+- **Ask viewers for a password besides their key** over a direct connection: `ipkvm-os-services --set-password` asks for it in the terminal, and from then on each viewer needs it, also one that is already paired. It also protects the sign-in screen. Until you set one, nothing changes, and `--remove-password` takes it back. Wrong passwords make that viewer wait longer and longer. It needs a viewer newer than 1.1.0, and a JetKVM at the computer stays another way in. ([#260](https://github.com/romnn/os-services/pull/260))
 
 ## 1.1.0
 
