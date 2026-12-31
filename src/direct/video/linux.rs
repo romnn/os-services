@@ -142,10 +142,11 @@ fn probe(stage: &Stage, target: &Target) -> Result<(Display, bool), Failure> {
         Display::on_cards(allowed)
     };
     let is_dark = !displays.iter().any(Display::is_online);
+    let is_hidden = || stage.has_desktop() && x11::is_hidden();
     let dark = match () {
         // The sign-in screen can have a terminal of its own, and logind counts it as
         // this user's.
-        () if is_anothers || is_dark && x11::is_hidden() => anothers(stage),
+        () if is_anothers || is_dark && is_hidden() => anothers(stage),
         () if !displays.is_empty() => ASLEEP,
         () if waits => STARTING,
         () => NONE,
