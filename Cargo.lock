@@ -1427,6 +1427,7 @@ dependencies = [
  "png",
  "portable-pty",
  "pulseaudio",
+ "rpassword",
  "rtrb",
  "same-file",
  "security-framework",
@@ -1518,8 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "jetkvm-desktop-pairing"
-version = "1.0.0"
-source = "git+https://github.com/romnn/jetkvm-desktop-rs?rev=15de3b9a89954088b49e87d6b75b0103753c7423#15de3b9a89954088b49e87d6b75b0103753c7423"
+version = "1.1.0"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -2084,6 +2084,7 @@ version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ded22991b43cd15561b62b2e1cf9ace1344a8534eebec96202d5c96a77a6616a"
 dependencies = [
+ "argon2",
  "curve25519-dalek",
  "derive-where",
  "digest 0.10.7",
@@ -2566,6 +2567,27 @@ checksum = "80804dadbfa2851c95fe45ff9ae8f4328d6371fdc0d51b14740d49a8b41d3758"
 dependencies = [
  "cc",
  "wide",
+]
+
+[[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
+dependencies = [
+ "libc",
+ "windows-sys",
 ]
 
 [[package]]

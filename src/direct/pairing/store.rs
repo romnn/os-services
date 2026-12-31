@@ -3,7 +3,8 @@
 //! of the user.
 
 use super::{settings::Settings, Guest, Known, Listed, Mistake, Unreadable};
-use jetkvm_desktop_pairing::{Code, KeyPair, Name, PublicKey};
+use crate::direct::signaling::End;
+use jetkvm_desktop_pairing::{service::PasswordRegistration, Code, KeyPair, Name, PublicKey};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -16,6 +17,10 @@ use tempfile::NamedTempFile;
 use toml::Spanned;
 
 pub(super) const FOLDER: &str = "ipkvm-os-services";
+/// What a running service locks.
+const SERVICE: &str = "direct.lock";
+/// What a service of version 1.1.0 or earlier locks, which knows no password.
+const SERVICE_WITHOUT_PASSWORDS: &str = "service.lock";
 /// How many seconds a code is valid.
 pub const CODE_LASTS: u64 = 120;
 
@@ -38,6 +43,53 @@ struct Paired {
 #[derive(Serialize)]
 struct Pairing<'a> {
     viewers: BTreeMap<&'a str, PublicKey>,
+}
+
+/// What the file `key` has: who this computer is, and what checks the password that
+/// viewers need besides their key, if there is one.
+pub struct Identity {
+    pub key: KeyPair,
+    pub password: Option<PasswordRegistration>,
+}
+
+/// The form of the file `key` with a password. Without one, the file is the key
+/// alone, on one line.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WithPassword {
+    key: String,
+    password: String,
+}
+
+impl Identity {
+    /// The errors have nothing of the text, which is secret.
+    fn parse(text: &str) -> io::Result<Self> {
+        // The other form has a line for each field.
+        if text.trim_end().lines().count() < 2 {
+            let key = text.parse().map_err(io::Error::other)?;
+            return Ok(Self {
+                key,
+                password: None,
+            });
+        }
+        let WithPassword { key, password } =
+            super::parse(text).map_err(|Mistake { line, reason }| {
+                io::Error::other(format!("line {line}: {reason}"))
+            })?;
+        Ok(Self {
+            key: key.parse().map_err(io::Error::other)?,
+            password: Some(password.parse().map_err(io::Error::other)?),
+        })
+    }
+
+    fn to_text(&self) -> io::Result<String> {
+        let key = self.key.to_text().to_string();
+        let Some(password) = &self.password else {
+            return Ok(key);
+        };
+        let password = password.to_text().to_string();
+        toml::to_string(&WithPassword { key, password }).map_err(io::Error::other)
+    }
 }
 
 impl Store {
@@ -87,34 +139,77 @@ impl Store {
         self.folder.join("paired.toml")
     }
 
-    fn service_file(&self) -> PathBuf {
-        self.folder.join("service.lock")
-    }
-
     /// The key pair of this computer, which is made when there is none.
     pub fn key(&self) -> Result<KeyPair, String> {
         let path = self.key_file();
         self.read_or_make_key(&path)
+            .map(|identity| identity.key)
             .map_err(|error| format!("cannot use the key {}: {error}", path.display()))
     }
 
-    /// Reads the key without writing to the account's files as root.
-    #[cfg(any(target_os = "macos", test))]
-    pub fn existing_key(&self) -> Result<KeyPair, String> {
+    /// Reads the file `key` without making one, also as root in the folder of an
+    /// account.
+    pub fn identity(&self) -> Result<Identity, String> {
         let path = self.key_file();
         read_key(&path).map_err(|error| format!("cannot use the key {}: {error}", path.display()))
     }
 
-    fn read_or_make_key(&self, path: &Path) -> io::Result<KeyPair> {
+    /// The same for a viewer. While the file is missing or broken, nobody can tell
+    /// whether there is a password, so nobody gets in.
+    pub fn identity_for_viewer(&self) -> Result<Identity, End> {
+        self.identity().map_err(|error| {
+            eprintln!("direct: {error}");
+            End::KeyUnreadable
+        })
+    }
+
+    /// Fails when a viewer that came while the password was `before` needs another
+    /// one now. Each registration has random numbers of its own, so the same
+    /// password set again is another one too.
+    pub fn check_password_is_still(
+        &self,
+        before: Option<&PasswordRegistration>,
+    ) -> Result<(), End> {
+        match self.identity_for_viewer()?.password {
+            Some(now) if before.is_none_or(|before| before.to_text() != now.to_text()) => {
+                Err(End::NewPassword)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Sets the password or removes it, and keeps the key. Returns whether there was
+    /// one before.
+    pub fn change_password(&self, password: Option<PasswordRegistration>) -> Result<bool, String> {
+        let path = self.key_file();
+        let change = || -> io::Result<bool> {
+            let lock = self.open_lock("key.lock")?;
+            lock.lock()?;
+            let before = self.read_or_make_key(&path)?;
+            let had_one = before.password.is_some();
+            let changed = Identity { password, ..before };
+            self.replace(&path, &changed.to_text()?)?;
+            Ok(had_one)
+        };
+        change().map_err(|error| format!("cannot change {}: {error}", path.display()))
+    }
+
+    fn read_or_make_key(&self, path: &Path) -> io::Result<Identity> {
         match read_key(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             read => return read,
         }
-        let pair = KeyPair::generate();
-        match self.fresh_file(&pair.to_text())?.persist_noclobber(path) {
+        let identity = Identity {
+            key: KeyPair::generate(),
+            password: None,
+        };
+        match self
+            .fresh_file(&identity.to_text()?)?
+            .persist_noclobber(path)
+        {
             Ok(_) => {
                 self.keep_new_names();
-                Ok(pair)
+                Ok(identity)
             }
             // Another process was faster, and its key counts.
             Err(failed) if failed.error.kind() == io::ErrorKind::AlreadyExists => read_key(path),
@@ -180,11 +275,7 @@ impl Store {
     /// that cannot be read is an error, so that nothing replaces it.
     fn lock_paired(&self) -> Result<LockedList<'_>, String> {
         let lock = || -> io::Result<fs::File> {
-            make_private_folder(&self.folder)?;
-            // The list itself is replaced, so it cannot be what is locked.
-            let mut lock = fs::File::options();
-            let lock = lock.create(true).truncate(false).write(true);
-            let lock = lock.open(self.folder.join("paired.lock"))?;
+            let lock = self.open_lock("paired.lock")?;
             lock.lock()?;
             Ok(lock)
         };
@@ -199,19 +290,34 @@ impl Store {
         format!("cannot change {}: {error}", self.paired_file().display())
     }
 
-    /// Lets [`Self::service_runs`] say so for as long as the file is open.
-    pub fn say_that_the_service_runs(&self) -> io::Result<fs::File> {
+    /// A file that is there only to be locked. What it stands for is replaced as a
+    /// whole, so that cannot be what is locked.
+    fn open_lock(&self, name: &str) -> io::Result<fs::File> {
         make_private_folder(&self.folder)?;
         let mut file = fs::File::options();
         let file = file.create(true).truncate(false).write(true);
-        let file = file.open(self.service_file())?;
+        file.open(self.folder.join(name))
+    }
+
+    /// Lets [`Self::service_runs`] say so for as long as the file is open.
+    pub fn say_that_the_service_runs(&self) -> io::Result<fs::File> {
+        let file = self.open_lock(SERVICE)?;
         // Another one can run at another port.
         file.lock_shared()?;
         Ok(file)
     }
 
     pub fn service_runs(&self) -> bool {
-        let file = fs::File::open(self.service_file());
+        self.is_locked(SERVICE) || self.service_without_passwords_runs()
+    }
+
+    /// Whether a service runs that is too old to ask for a password.
+    pub fn service_without_passwords_runs(&self) -> bool {
+        self.is_locked(SERVICE_WITHOUT_PASSWORDS)
+    }
+
+    fn is_locked(&self, name: &str) -> bool {
+        let file = fs::File::open(self.folder.join(name));
         file.is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
     }
 
@@ -320,8 +426,8 @@ fn create_private(path: &Path) -> io::Result<fs::File> {
     fs::File::create_new(path)
 }
 
-/// Reads a key that no other user of this computer can read.
-fn read_key(path: &Path) -> io::Result<KeyPair> {
+/// Reads the key and the password that no other user of this computer can read.
+fn read_key(path: &Path) -> io::Result<Identity> {
     let file = fs::File::open(path)?;
     #[cfg(unix)]
     {
@@ -333,23 +439,24 @@ fn read_key(path: &Path) -> io::Result<KeyPair> {
             ));
         }
     }
-    io::read_to_string(file)?.parse().map_err(io::Error::other)
+    Identity::parse(&io::read_to_string(file)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jetkvm_desktop_pairing::Password;
     use std::thread;
 
     #[test]
     fn reading_the_key_does_not_create_it() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::in_folder(folder.path());
-        assert!(store.existing_key().is_err());
+        assert!(store.identity().is_err());
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
         assert_eq!(
             store.key().unwrap().public(),
-            store.existing_key().unwrap().public()
+            store.identity().unwrap().key.public()
         );
     }
 
@@ -379,6 +486,62 @@ mod tests {
         assert_eq!(fs::read(store.key_file()).unwrap(), b"private_pair_");
     }
 
+    fn registration(password: &str) -> PasswordRegistration {
+        PasswordRegistration::new(&Password::new(password).unwrap())
+    }
+
+    #[test]
+    fn the_key_stays_when_the_password_changes() {
+        let (_folder, store) = in_a_new_folder();
+        let key = store.key().unwrap().to_text();
+        let file = || fs::read_to_string(store.key_file()).unwrap();
+        let alone = file();
+        let current = || store.identity().unwrap().password.map(|now| now.to_text());
+        assert!(current().is_none());
+
+        for (had_one, password) in [(false, "first"), (true, "second")] {
+            let new = registration(password);
+            assert_eq!(store.change_password(Some(new.clone())), Ok(had_one));
+            assert_eq!(current(), Some(new.to_text()));
+            let expected = format!("key = \"{}\"\npassword = \"{}\"\n", *key, *new.to_text());
+            assert_eq!(file(), expected);
+            assert_eq!(store.key().unwrap().to_text(), key);
+        }
+        for had_one in [true, false] {
+            assert_eq!(store.change_password(None), Ok(had_one));
+            assert_eq!(file(), alone);
+        }
+    }
+
+    #[test]
+    fn a_broken_file_with_a_password_is_never_one_without() {
+        let (_folder, store) = in_a_new_folder();
+        store.change_password(Some(registration("first"))).unwrap();
+        let whole = fs::read_to_string(store.key_file()).unwrap();
+        let (key, password) = whole.split_once('\n').unwrap();
+        for broken in [
+            format!("{key}\n"),
+            password.to_owned(),
+            format!("{key}\npassword = \"\"\n"),
+            format!("{whole}later = true\n"),
+            whole.replace("private_", ""),
+            whole[..whole.len() - 9].to_owned(),
+            String::new(),
+        ] {
+            fs::write(store.key_file(), &broken).unwrap();
+            let Err(error) = store.identity() else {
+                panic!("{broken}");
+            };
+            // What is wrong is said without the secrets.
+            assert!(!error.contains(&password[12..40]), "{error}");
+            assert!(!error.contains(&key[20..40]), "{error}");
+            assert!(store.key().is_err());
+            assert!(store.change_password(None).is_err());
+            assert!(store.change_password(Some(registration("new"))).is_err());
+            assert_eq!(fs::read_to_string(store.key_file()).unwrap(), broken);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_files_are_for_their_user_alone() {
@@ -387,7 +550,7 @@ mod tests {
         // As the setup of an earlier version leaves it.
         fs::create_dir(&store.folder).unwrap();
         fs::set_permissions(&store.folder, fs::Permissions::from_mode(0o755)).unwrap();
-        store.key().unwrap();
+        store.change_password(Some(registration("first"))).unwrap();
         store.publish(&Code::random()).unwrap();
         store.add(new_key(), &Name::new("laptop").unwrap()).unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;

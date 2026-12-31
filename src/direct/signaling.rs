@@ -7,9 +7,10 @@ use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 /// The most that the reason in a close frame can have, in bytes.
 const LONGEST_REASON: usize = 123;
 
-/// The ends that a viewer tells apart by their code. After each of them it
-/// connects again only when its user says so. Every other end has the code 1011
-/// and a reason for the user, and the viewer tries again.
+/// The ends that the service knows by name. A viewer tells the first three apart by
+/// their code, and connects again after them only when its user says so. Every
+/// other end has the code 1011 and a reason for the user, and the viewer tries
+/// again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
     /// The viewer is not known, or did not sign its offer. It does not learn
@@ -19,6 +20,11 @@ pub enum End {
     NoCode,
     /// Another viewer took the place.
     TakenOver,
+    /// The computer asks for another password than when the viewer came, or for the
+    /// first one.
+    NewPassword,
+    /// The file `key` does not say whether there is a password.
+    KeyUnreadable,
 }
 
 impl fmt::Display for End {
@@ -27,6 +33,8 @@ impl fmt::Display for End {
             Self::NotKnown => "the viewer is not known",
             Self::NoCode => "the viewer has no valid code",
             Self::TakenOver => "another viewer takes its place",
+            Self::NewPassword => "This computer has a new password",
+            Self::KeyUnreadable => "The key file of OS Services on this computer cannot be read",
         })
     }
 }
@@ -37,10 +45,11 @@ impl Error for End {}
 /// after a semicolon is left out where it does not fit, since half a command
 /// helps nobody. The log has it.
 pub fn end(error: &(dyn Error + 'static)) -> CloseFrame {
-    let code = error.downcast_ref().map(|end| match end {
-        End::NotKnown => 4401,
-        End::NoCode => 4403,
-        End::TakenOver => 4409,
+    let code = error.downcast_ref().and_then(|end| match end {
+        End::NotKnown => Some(4401),
+        End::NoCode => Some(4403),
+        End::TakenOver => Some(4409),
+        End::NewPassword | End::KeyUnreadable => None,
     });
     if let Some(code) = code {
         return frame(code.into(), "");

@@ -1,17 +1,20 @@
 //! A connection that is not a viewer's yet. It becomes one with the signed offer
-//! of a viewer that is known, or that a code has just paired. Until then nobody
-//! else notices it: it has one deadline for all that it sends, however slowly,
+//! of a viewer that is known, or that a code has just paired, and that proves to
+//! know the password if this computer has one. Until then nobody else notices it: it has one deadline for all that it sends, however slowly,
 //! and little room for it.
 
 use super::{
     access,
-    pairing::{Guest, Known},
+    pairing::{store::Identity, Guest, Known},
     signaling::{self, End},
     Door, House,
 };
 use jetkvm_desktop_pairing::{
-    service::{self, Offer, OfferError, PairError, PairRequest},
-    Read as Reading,
+    service::{
+        self, Checked, Offer, OfferError, PairError, PairRequest, PasswordRegistration,
+        PasswordRequest, PasswordRequired, TooEarly, UncheckedOffer,
+    },
+    Name, PublicKey, Read as Reading,
 };
 use serde_json::json;
 use socket2::SockRef;
@@ -19,7 +22,7 @@ use std::{
     error::Error,
     io::{self, BufRead as _, BufReader, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream},
-    sync::{Arc, Weak},
+    sync::{Arc, PoisonError, Weak},
     time::{Duration, Instant},
 };
 use tungstenite::{
@@ -55,6 +58,15 @@ pub struct Arrival {
 pub struct Caller {
     pub offer: Offer,
     pub guest: Guest,
+    /// What it proved to know, if this computer has a password.
+    pub password: Option<PasswordRegistration>,
+}
+
+/// An offer that a viewer has signed that is known now, and what is still to do for
+/// it.
+struct Signed {
+    guest: Guest,
+    checked: Checked,
 }
 
 /// A viewer's open WebSocket.
@@ -173,53 +185,115 @@ pub fn greet(
         .map_err(|error| io::Error::other(error.to_string()))?;
     let mut connection = Connection { socket, peer };
     let caller = hear_offer(&mut connection.socket, house).and_then(|caller| {
-        connection.socket.get_mut().hand_over()?;
+        if caller.is_some() {
+            connection.socket.get_mut().hand_over()?;
+        }
         Ok(caller)
     });
     match caller {
-        Ok(caller) => Ok(Some(Arrival {
-            connection,
-            caller,
-            door,
-            admission,
-        })),
-        Err(error) => {
-            connection.refuse(&*error);
-            // A viewer sends its offer right after what this can be about. A
-            // connection that closes with something unread is reset, and on Windows
-            // the viewer then loses the reason. So the viewer closes first, or its time
-            // is over.
-            while connection.socket.read().is_ok() {}
-            Ok(None)
+        Ok(Some(caller)) => {
+            return Ok(Some(Arrival {
+                connection,
+                caller,
+                door,
+                admission,
+            }))
         }
+        Ok(None) => connection.end(signaling::answered()),
+        Err(error) => connection.refuse(&*error),
     }
+    // A viewer sends its offer right after what this can be about. A connection that
+    // closes with something unread is reset, and on Windows the viewer then loses
+    // the reason. So the viewer closes first, or its time is over.
+    while connection.socket.read().is_ok() {}
+    Ok(None)
 }
 
 /// Says who this is, which can be all that the viewer wants to know: one of
 /// another major version leaves. Otherwise it makes its offer, after it has
-/// paired if it is not known here.
-fn hear_offer(socket: &mut WebSocket<Line>, house: &House) -> Result<Caller, Box<dyn Error>> {
+/// paired if it is not known here. None when it has an answer already, and has to
+/// come back with the password or later.
+fn hear_offer(
+    socket: &mut WebSocket<Line>,
+    house: &House,
+) -> Result<Option<Caller>, Box<dyn Error>> {
     let version = crate::protocol::SENDER_VERSION;
-    let connection = service::Connection::new(house.key.clone(), house.name.clone(), version);
+    let Identity { key, password } = house.store.identity_for_viewer()?;
+    let connection =
+        service::Connection::new(Arc::new(key), house.name.clone(), version, password.clone());
     socket.send(Message::text(connection.message()))?;
-    match hear(socket, connection, |connection, text| {
+    let message = hear(socket, connection, |connection, text| {
         Ok(connection.read(text)?)
-    })? {
-        service::Message::Pair(request) => pair(socket, house, request),
-        service::Message::Offer(offer) => {
-            let known = house.store.known();
-            let checked = offer.check(|key| known.guest(key).is_some());
-            let offer = checked.map_err(|error| match error {
-                OfferError::NotKnown => not_known(&known),
-                other => other.into(),
-            })?;
-            let guest = known.guest(&offer.viewer()).ok_or(End::NotKnown)?;
-            Ok(Caller {
-                guest: guest.clone(),
-                offer,
-            })
+    })?;
+    let Signed { guest, checked } = match message {
+        service::Message::Pair(request) => pair(socket, house, request)?,
+        service::Message::Offer(offer) => check(house, offer)?,
+    };
+    let name = &guest.name;
+    let offer = match checked {
+        Checked::Offer(offer) => offer,
+        Checked::PasswordRequired(PasswordRequired { message, .. }) => {
+            eprintln!("direct: {name} is asked for the password");
+            socket.send(Message::text(message))?;
+            return Ok(None);
         }
-    }
+        Checked::Password(request) => match prove(socket, house, *request, name)? {
+            Some(offer) => offer,
+            None => return Ok(None),
+        },
+    };
+    // Somebody can have set another password since this connection began.
+    house.store.check_password_is_still(password.as_ref())?;
+    Ok(Some(Caller {
+        offer,
+        guest,
+        password,
+    }))
+}
+
+/// Takes the offer of a viewer that is known.
+fn check(house: &House, offer: UncheckedOffer) -> Result<Signed, Box<dyn Error>> {
+    let known = house.store.known();
+    let mut guest = None;
+    let is_known = |key: &PublicKey| {
+        guest = known.guest(key).cloned();
+        guest.is_some()
+    };
+    let checked = offer.check(is_known).map_err(|error| match error {
+        OfferError::NotKnown => not_known(&known),
+        other => other.into(),
+    })?;
+    Ok(Signed {
+        guest: guest.ok_or(End::NotKnown)?,
+        checked,
+    })
+}
+
+/// Has the viewer called `name` prove that it knows the password. None when it has
+/// to wait before it may try again.
+fn prove(
+    socket: &mut WebSocket<Line>,
+    house: &House,
+    request: PasswordRequest,
+    name: &Name,
+) -> Result<Option<Offer>, Box<dyn Error>> {
+    let tries = || house.tries.lock().unwrap_or_else(PoisonError::into_inner);
+    let answered = request.answer(&mut tries(), Instant::now());
+    let exchange = match answered {
+        Ok(exchange) => exchange,
+        Err(TooEarly { message }) => {
+            eprintln!("direct: {name} tries the password too early");
+            socket.send(Message::text(message))?;
+            return Ok(None);
+        }
+    };
+    socket.send(Message::text(exchange.message()))?;
+    // One with another password sees that in this message, and leaves.
+    let offer = hear(socket, exchange, |exchange, text| {
+        Ok(exchange.read(&mut tries(), text)?)
+    })
+    .inspect_err(|_| eprintln!("direct: {name} did not prove that it knows the password"))?;
+    Ok(Some(offer))
 }
 
 /// Lets a viewer in that knows the code, and takes its offer. The viewer is saved
@@ -228,7 +302,7 @@ fn pair(
     socket: &mut WebSocket<Line>,
     house: &House,
     request: PairRequest,
-) -> Result<Caller, Box<dyn Error>> {
+) -> Result<Signed, Box<dyn Error>> {
     let (codes, _) = house.pairing.as_ref().ok_or(End::NoCode)?;
     let store = &house.store;
     let exchange = codes.use_valid(store, |code| code.answer(request));
@@ -240,20 +314,25 @@ fn pair(
             Some(read) => Ok(read?),
         }
     })?;
-    let offer = hear(socket, proven, |proven, text| {
+    let checked = hear(socket, proven, |proven, text| {
         proven.read(text).map_err(|error| match error {
             OfferError::NotKnown => End::NotKnown.into(),
             other => other.into(),
         })
     })?;
-    let paired = offer.paired().ok_or(End::NotKnown)?;
+    let paired = match &checked {
+        Checked::Offer(offer) => offer.paired(),
+        Checked::PasswordRequired(required) => required.paired.as_ref(),
+        Checked::Password(_) => None,
+    };
+    let paired = paired.ok_or(End::NotKnown)?;
     let guest = store.add(paired.key(), paired.name()).map_err(|error| {
         eprintln!("direct: {error}");
         "OS Services on this computer could not save the viewer"
     })?;
     let Guest { name, key, .. } = &guest;
     eprintln!("direct: a code paired the viewer {name}, {key}");
-    Ok(Caller { offer, guest })
+    Ok(Signed { guest, checked })
 }
 
 /// Waits for the message that is due after `step`, over those that this version
@@ -310,8 +389,11 @@ fn answer_status(mut line: Line, house: &House) -> io::Result<()> {
     // A web page can have its own name point here, and then read the answer. It
     // cannot have the browser ask for an address.
     if !hosts.is_empty() && hosts.iter().all(|host| is_address(host)) {
-        status["key"] = json!(house.key.public());
-        status["name"] = json!(house.name);
+        // Without its key it names nothing, as for a page.
+        if let Ok(Identity { key, .. }) = house.store.identity() {
+            status["key"] = json!(key.public());
+            status["name"] = json!(house.name);
+        }
     }
     let status = status.to_string();
     write!(

@@ -8,8 +8,8 @@
 //! enters keyboard and mouse input (`input`), one reads and writes the
 //! clipboard (`clipboard`), one writes the files that the viewer drops
 //! (`files`), one can send what the user copied (`copied`), one lists the displays
-//! for the viewer (`displays`), and one looks whether the viewer is still
-//! known (`pairing::watch`). On a system where the service can, one more
+//! for the viewer (`displays`), and one looks whether the viewer may still
+//! stay (`pairing::watch`). On a system where the service can, one more
 //! captures the sound (`sound`), one tracks the pointer (`pointer`), and on
 //! macOS one gives programs the viewer's microphone (`microphone`).
 //! On a Mac, one passes the real microphone on while no viewer uses it.
@@ -60,7 +60,7 @@ mod viewer;
 #[cfg(windows)]
 use crate::supervisor::Service;
 use access::{Look, Place};
-use jetkvm_desktop_pairing::{KeyPair, Name};
+use jetkvm_desktop_pairing::{service::PasswordTries, Name};
 use mio::{
     net::{TcpListener, UdpSocket},
     Events, Interest, Poll, Registry, Token, Waker,
@@ -74,7 +74,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -223,14 +223,15 @@ fn try_until<T>(
     None
 }
 
-/// What all doors have in common: who this computer is, and whom it lets in.
+/// What all doors have in common: what this computer is called, and whom it lets in.
 struct House {
     stage: Stage,
-    key: Arc<KeyPair>,
     name: Name,
     store: Store,
     /// The file tells `--pair` that a service can take a code.
     pairing: Option<(Codes, std::fs::File)>,
+    /// How often each viewer has tried the password, at whichever door.
+    tries: Mutex<PasswordTries>,
 }
 
 impl House {
@@ -239,16 +240,14 @@ impl House {
         let name = gethostname::gethostname();
         let name = name.to_string_lossy();
         let name = name.split('.').next().unwrap_or_default().trim();
-        #[cfg(not(target_os = "macos"))]
-        let key = store.key()?;
-        #[cfg(target_os = "macos")]
-        let key = if stage == Stage::LoginWindow {
-            store.existing_key()?
+        // Each connection reads it again. No viewer knows a new key, so none is made at
+        // the sign-in screen. On a Mac that would be root's file in the user's folder.
+        if stage.has_desktop() {
+            store.key()?;
         } else {
-            store.key()?
-        };
+            store.identity()?;
+        }
         Ok(Self {
-            key: Arc::new(key),
             name: Name::new(name)
                 .map_err(|error| format!("this computer has no usable name: {error}"))?,
             store: store.clone(),
@@ -257,6 +256,7 @@ impl House {
             } else {
                 None
             },
+            tries: Mutex::default(),
             stage,
         })
     }

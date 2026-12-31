@@ -487,12 +487,17 @@ impl<'a> Viewer<'a> {
     pub fn admit(arrival: Arrival, connected: Option<&Self>, threads: &'a Threads) -> Option<Self> {
         let Arrival {
             mut connection,
-            caller: Caller { offer, guest },
+            caller:
+                Caller {
+                    offer,
+                    guest,
+                    password,
+                },
             door,
             admission: _until_the_offer_is_answered,
         } = arrival;
         let peer = connection.peer;
-        let connected = connected.and_then(|viewer| viewer.seat.guest().clone());
+        let connected = connected.and_then(|viewer| viewer.seat.guest().clone().ok());
         if let Some(other) = connected.filter(|other| !offer.may_replace(&other.key)) {
             let (name, other_name) = (&guest.name, &other.name);
             eprintln!("direct: {name} at {peer} leaves the place to {other_name}");
@@ -507,7 +512,7 @@ impl<'a> Viewer<'a> {
             return None;
         };
         let name = guest.name.clone();
-        let seat = Arc::new(Seat::new(guest));
+        let seat = Arc::new(Seat::new(guest, password));
         let watched = Arc::downgrade(&seat);
         let mut viewer = Self::new(connection, seat, door, threads);
         // The one before is watched until this one has the place. Somebody can have
@@ -625,7 +630,9 @@ impl<'a> Viewer<'a> {
             Err(error) => (None, error),
         };
         eprintln!("direct: {peer} disconnected: {reason}");
-        let by = next.as_ref().and_then(|next| next.seat.guest().clone());
+        let by = next
+            .as_ref()
+            .and_then(|next| next.seat.guest().clone().ok());
         if let Some(by) = by {
             self.say_who_takes_over(&by.name);
         }
@@ -672,8 +679,8 @@ impl<'a> Viewer<'a> {
             }
             // Comes before the arrivals: one that has to go hears this, and not that
             // somebody took over.
-            if self.seat.guest().is_none() {
-                return Err(End::NotKnown.into());
+            if let Err(reason) = *self.seat.guest() {
+                return Err(reason.into());
             }
             let successor = arrivals
                 .try_recv()

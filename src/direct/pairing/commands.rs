@@ -2,7 +2,7 @@
 //! to say to the user.
 
 use super::{Known, Store};
-use jetkvm_desktop_pairing::Code;
+use jetkvm_desktop_pairing::{service::PasswordRegistration, Code, Password};
 
 /// Shows a code that pairs one viewer with the service that runs here.
 pub fn pair() -> Result<String, String> {
@@ -58,6 +58,44 @@ fn first_viewer(store: &Store, runs: bool, pair: &str) -> Result<AfterSetup, Str
 
 pub fn print_key() -> Result<String, String> {
     Ok(Store::of_user()?.key()?.public().to_string())
+}
+
+/// Asks for a password that viewers need from now on besides their key.
+pub fn set_password() -> Result<String, String> {
+    let store = Store::of_user()?;
+    let ask = |prompt| {
+        rpassword::prompt_password(prompt)
+            .map_err(|error| format!("cannot ask for the password in a terminal: {error}"))
+    };
+    let typed = ask("New password for viewers: ")?;
+    let password = Password::new(&typed).map_err(|error| error.to_string())?;
+    if ask("The same again: ")? != typed {
+        return Err("the two passwords are not the same, so nothing has changed".into());
+    }
+    register(&store, &password)
+}
+
+fn register(store: &Store, password: &Password) -> Result<String, String> {
+    store.change_password(Some(PasswordRegistration::new(password)))?;
+    let mut said = String::from(
+        "Each viewer now needs this password besides its key, also one that is connected.\n\
+         A JetKVM at this computer is another way in, with settings of its own.",
+    );
+    if store.service_without_passwords_runs() {
+        said += "\nBut the service that runs now is an older version, which asks for no password. \
+                 The password protects this computer only once that service has ended.";
+    }
+    Ok(said)
+}
+
+pub fn remove_password() -> Result<String, String> {
+    let had_one = Store::of_user()?.change_password(None)?;
+    Ok(if had_one {
+        "Viewers no longer need a password, only their key."
+    } else {
+        "There was no password. Viewers need only their key."
+    }
+    .into())
 }
 
 pub fn list_viewers() -> Result<String, String> {
@@ -184,6 +222,19 @@ mod tests {
         .unwrap();
         assert!(forget(&store, "phone").is_err());
         assert!(list(&store.known()).contains("from the settings and by a code"));
+    }
+
+    /// One from before there were passwords goes on without one.
+    #[test]
+    fn a_new_password_comes_with_a_warning_while_an_older_service_runs() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::in_folder(folder.path());
+        let set = || register(&store, &Password::new("open sesame").unwrap()).unwrap();
+        let _newer = store.say_that_the_service_runs().unwrap();
+        assert!(!set().contains("older version"));
+        let older = fs::File::create(folder.path().join("service.lock")).unwrap();
+        older.lock_shared().unwrap();
+        assert!(set().contains("older version"));
     }
 
     #[test]
