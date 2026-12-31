@@ -418,6 +418,21 @@ pub fn run(sessions: mpsc::Receiver<Session>, #[cfg(target_os = "linux")] stage:
 }
 
 impl Session {
+    /// The HID messages that wait to be entered, which this takes.
+    #[cfg(test)]
+    pub fn entered(&self) -> Vec<Vec<u8>> {
+        let mut waiting = self.orders.lock();
+        let orders = waiting
+            .iter_mut()
+            .flat_map(|waiting| waiting.orders.drain(..));
+        orders
+            .filter_map(|(_, order)| match order {
+                Order::Enter(message) => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn serve(&self, device: &mut dyn Device) {
         if let Err(error) = self.control(Desktop::new(device)) {
             self.report(Err(format!("the desktop takes no more input: {error}")));

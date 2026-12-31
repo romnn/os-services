@@ -1595,6 +1595,35 @@ fn a_viewer_learns_whether_its_input_can_bring_the_picture_back() {
     });
 }
 
+/// An X server would take it for a desktop that nobody sees.
+#[test]
+fn nothing_is_entered_while_another_user_has_the_screen() {
+    const KEYPRESS: u8 = 0x05;
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let capture = service.threads.streams.try_recv().unwrap();
+        let input = service.threads.inputs.try_recv().unwrap();
+        let mut enters = Vec::new();
+        for (key, takes_input) in [(4, false), (5, true)] {
+            let dark = video::Dark {
+                reason: if takes_input {
+                    "asleep"
+                } else {
+                    "another user"
+                },
+                takes_input,
+            };
+            capture.output.send(Ok(video::Output::Dark(dark))).unwrap();
+            client.hear(|message| message["params"]["error"] == dark.reason);
+            client.send("hidrpc", &[KEYPRESS, key, 1]);
+            // The answer comes after what was sent before the question.
+            client.call(key.into(), "getVideoState", &json!({}));
+            enters.extend(input.entered());
+        }
+        assert_eq!(enters, [[KEYPRESS, 5, 1]]);
+    });
+}
+
 /// The whole message, as the viewer has it after RTP, in front of the picture as it
 /// was.
 #[test]
