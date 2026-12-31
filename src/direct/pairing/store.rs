@@ -104,7 +104,7 @@ impl Store {
                 key: key.clone(),
                 password: None,
             };
-            self.replace(&self.key_file(), &identity.to_text())?;
+            self.create_key(&identity)?;
             Ok(key)
         };
         read_or_make().map_err(|error| self.cannot_use_key(&error))
@@ -120,10 +120,12 @@ impl Store {
     pub fn set_password(&self, password: PasswordRegistration) -> Result<(), String> {
         let set = || {
             let LockedKey { _lock, identity } = self.lock_key()?;
-            let identity = Identity {
-                key: identity.map_or_else(|| Arc::new(KeyPair::generate()), |now| now.key),
-                password: Some(password),
+            let password = Some(password);
+            let Some(now) = identity else {
+                let key = Arc::new(KeyPair::generate());
+                return self.create_key(&Identity { key, password });
             };
+            let identity = Identity { password, ..now };
             self.replace(&self.key_file(), &identity.to_text())
         };
         set().map_err(|error| self.cannot_use_key(&error))
@@ -148,6 +150,15 @@ impl Store {
             Ok(true)
         };
         remove().map_err(|error| self.cannot_use_key(&error))
+    }
+
+    /// Writes the first file `key`. One that is there after all stays, as an older
+    /// version does not know the lock.
+    fn create_key(&self, identity: &Identity) -> io::Result<()> {
+        self.fresh_file(&identity.to_text())?
+            .persist_noclobber(self.key_file())?;
+        self.keep_new_names();
+        Ok(())
     }
 
     /// The content of the file `key`, which no other process changes meanwhile. A
@@ -505,6 +516,20 @@ mod tests {
             assert!(store.set_password(registration("new")).is_err());
             assert_eq!(fs::read_to_string(store.key_file()).unwrap(), broken);
         }
+    }
+
+    /// The link looks like a missing file, as one that an older version is about to
+    /// write.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_key_replaces_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::in_folder(folder.path());
+        std::os::unix::fs::symlink("elsewhere", store.key_file()).unwrap();
+        assert!(store.key().is_err());
+        let password = PasswordRegistration::new(&Password::new("secret").unwrap());
+        assert!(store.set_password(password).is_err());
+        assert!(store.key_file().is_symlink());
     }
 
     /// Somebody could otherwise connect between the key and its password.

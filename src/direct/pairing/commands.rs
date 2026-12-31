@@ -83,18 +83,18 @@ fn register(store: &Store, password: &Password) -> Result<String, String> {
         ".\nIf viewers can see the login window, run this again after each update: sudo \
          ipkvm-os-services --install-mac-sign-in <user>"
     } else if cfg!(target_os = "linux") {
-        ", also at the sign-in screen."
+        ", also the one at the sign-in screen."
     } else {
         "."
     };
     let mut said = format!(
         "The password is saved. From now on, OS Services asks each viewer for it, also one that is \
          connected.\n\
-         An older version that still runs does not ask for it until you restart it{older}\n\
+         An older version that still runs does not ask for it. Update and restart it{older}\n\
          A JetKVM at this computer is another way in, with settings of its own."
     );
     if store.service_without_passwords_runs() {
-        said += "\nRestart the service that runs now: it is an older version.";
+        said += "\nThe service that runs now is such an older version.";
     }
     Ok(said)
 }
@@ -242,10 +242,10 @@ mod tests {
         let store = Store::in_folder(folder.path());
         let set = || register(&store, &Password::new("open sesame").unwrap()).unwrap();
         let _newer = store.say_that_the_service_runs().unwrap();
-        assert!(!set().contains("Restart the service"));
+        assert!(!set().contains("such an older version"));
         let older = fs::File::create(folder.path().join("service.lock")).unwrap();
         older.lock_shared().unwrap();
-        assert!(set().contains("Restart the service"));
+        assert!(set().contains("such an older version"));
     }
 
     #[test]
