@@ -193,7 +193,7 @@ fn serve_arrivals<'scope>(
         #[cfg(target_os = "linux")]
         awake: Some(awake),
         clipboards,
-        copies: std::sync::mpsc::sync_channel(1).0,
+        copies: mpsc::channel().0,
         allow_file_copy: false,
         files,
         displays,

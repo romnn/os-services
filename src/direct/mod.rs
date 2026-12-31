@@ -397,7 +397,7 @@ impl Desktop {
         let (files, received) = mpsc::channel();
         scope.spawn(|| clipboard::run(shared, waker));
         scope.spawn(|| files::run(received, waker));
-        let (copies, requests) = mpsc::sync_channel(1);
+        let (copies, requests) = mpsc::channel();
         scope.spawn(|| copied::run(requests, waker));
         Self {
             #[cfg(target_os = "linux")]

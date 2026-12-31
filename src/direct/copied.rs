@@ -51,11 +51,7 @@ pub struct Request {
 }
 
 impl Copy {
-    pub fn start(
-        channel: ChannelId,
-        kind: Kind,
-        worker: &mpsc::SyncSender<Request>,
-    ) -> Option<Self> {
+    pub fn start(channel: ChannelId, kind: Kind, worker: &mpsc::Sender<Request>) -> Self {
         let room = match kind {
             Kind::Files => 8,
             Kind::Whole(..) => WINDOW / CHUNK,
@@ -63,22 +59,21 @@ impl Copy {
         let (replies, incoming) = mpsc::sync_channel(room);
         let (outgoing, messages) = mpsc::sync_channel(4);
         let grant = Arc::new(());
-        worker
-            .try_send(Request {
-                channel,
-                kind,
-                grant: Arc::downgrade(&grant),
-                replies: incoming,
-                messages: outgoing,
-            })
-            .ok()?;
-        Some(Self {
+        // The worker lives as long as the service.
+        let _ = worker.send(Request {
+            channel,
+            kind,
+            grant: Arc::downgrade(&grant),
+            replies: incoming,
+            messages: outgoing,
+        });
+        Self {
             channel,
             kind,
             _grant: grant,
             replies,
             messages,
-        })
+        }
     }
 
     /// Whether one of this `kind` can take the place of this copy, as a viewer
@@ -106,6 +101,10 @@ impl Copy {
 /// thread or open a second set of files.
 pub fn run(requests: mpsc::Receiver<Request>, waker: &Waker) {
     for request in requests {
+        // Its channel closed, or a newer copy took its place.
+        if request.grant.strong_count() == 0 {
+            continue;
+        }
         let result = match request.kind {
             Kind::Files => selection()
                 .and_then(|entries| request.send(entries, waker))
@@ -366,8 +365,8 @@ mod tests {
         fs::write(&path, "xyz").unwrap();
         let mut rtc = str0m::RtcConfig::new().build(Instant::now());
         let id = rtc.sdp_api().add_channel(LABEL.into());
-        let (worker, requests) = mpsc::sync_channel(1);
-        let copy = Copy::start(id, Kind::Files, &worker).unwrap();
+        let (worker, requests) = mpsc::channel();
+        let copy = Copy::start(id, Kind::Files, &worker);
         let request = requests.recv().unwrap();
         let poll = mio::Poll::new().unwrap();
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
@@ -411,9 +410,9 @@ mod tests {
         };
         let poll = mio::Poll::new().unwrap();
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
-        let (worker, requests) = mpsc::sync_channel(1);
+        let (worker, requests) = mpsc::channel();
         for complete in [true, false] {
-            let copy = Copy::start(channel, Kind::Whole(Whole::Picture, allowed), &worker).unwrap();
+            let copy = Copy::start(channel, Kind::Whole(Whole::Picture, allowed), &worker);
             let request = requests.recv().unwrap();
             std::thread::scope(|scope| {
                 let waker = &waker;
@@ -464,10 +463,38 @@ mod tests {
             (Kind::Files, text, false),
             (text, Kind::Files, false),
         ] {
-            let (worker, _requests) = mpsc::sync_channel(1);
-            let copy = Copy::start(channel, earlier, &worker).unwrap();
+            let (worker, _requests) = mpsc::channel();
+            let copy = Copy::start(channel, earlier, &worker);
             assert_eq!(copy.makes_way_for(later), makes_way);
         }
+
+        // Those before it can be many while the worker is busy.
+        let poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let (worker, requests) = mpsc::channel();
+        let mut copies: Vec<_> = (0..3)
+            .map(|_| {
+                let copy = Copy::start(channel, text, &worker);
+                assert!(copy.receive(ChannelData {
+                    id: channel,
+                    binary: false,
+                    data: b"{}".to_vec()
+                }));
+                copy
+            })
+            .collect();
+        let newest = copies.pop().unwrap();
+        let Copy {
+            messages, _grant, ..
+        } = copies.pop().unwrap();
+        drop((_grant, copies));
+        drop(worker);
+        run(requests, &waker);
+        assert!(messages.try_recv().is_err());
+        let Some(Outgoing::Message(answer)) = newest.next() else {
+            panic!("no answer");
+        };
+        assert_eq!(answer.data, br#"{"error":"Invalid clipboard request"}"#);
     }
 
     #[cfg(unix)]
