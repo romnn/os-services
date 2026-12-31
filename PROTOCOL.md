@@ -623,7 +623,7 @@ Each picture transfer uses an ordered `guest-clipboard-png` channel. The viewer 
 
 The receiver grants up to 512 KiB at a time with `{"bytes": credit}`. The sender sends binary chunks with transfer ID 1 as a little-endian `u32`, followed by 1 to 32 KiB of PNG data within that credit. The service ends a read with `{"done": true}`. On a write it checks that the destination count still matches and replies with `{"count": new_count}` after the clipboard accepts the PNG. The primary selection remains available for text.
 
-The service can reply with `{"error": reason}`. Closing the channel or idling for 30 seconds stops the transfer. An incomplete or invalid picture does not replace the clipboard. Clipboard permissions govern the transfer independently of file copy permission.
+The service can reply with `{"error": reason}`. Closing the channel or idling for 30 seconds stops the transfer. A newer transfer of a picture or a text takes the place of the viewer's earlier one, whose channel gets nothing more. While the viewer copies files, the service closes the channel of a picture or a text without an answer. An incomplete or invalid picture does not replace the clipboard. Clipboard permissions govern the transfer independently of file copy permission.
 
 ### Long and formatted texts over a direct connection
 

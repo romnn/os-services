@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use std::{
     io::{self, Read},
     path::PathBuf,
-    sync::{mpsc, Arc, Weak},
+    sync::{mpsc, Arc, Mutex, Weak},
+    thread,
     time::Duration,
 };
 use str0m::channel::{ChannelData, ChannelId};
@@ -42,7 +43,7 @@ pub struct Copy {
     messages: mpsc::Receiver<Outgoing>,
 }
 
-pub struct Request {
+struct Request {
     channel: ChannelId,
     kind: Kind,
     grant: Weak<()>,
@@ -50,12 +51,40 @@ pub struct Request {
     messages: mpsc::SyncSender<Outgoing>,
 }
 
+/// The network's end of the worker.
+///
+/// The worker serves one copy at a time, and one more waits for it.
+/// A copy that still waits when the next one starts has lost its place with the
+/// viewer, of whom there is one at a time, and makes way.
+/// So however many copies a viewer starts and drops, the worker never has more
+/// than these two.
+pub struct Worker {
+    waiting: Arc<Mutex<Option<Request>>>,
+    /// A wake that waits already covers every copy since.
+    wake: mpsc::SyncSender<()>,
+}
+
 impl Copy {
+    /// Starts a copy in the viewer's `place`, and returns whether it got that.
+    ///
+    /// A text or picture makes way for a newer one.
+    /// A viewer has one of them on its way at a time, and that it closed the
+    /// channel of the earlier one shows here only after the next one is open.
+    /// With files on either side the earlier copy stays, so files on their way
+    /// are finished first.
     pub fn start(
+        place: &mut Option<Self>,
         channel: ChannelId,
         kind: Kind,
-        worker: &mpsc::SyncSender<Request>,
-    ) -> Option<Self> {
+        worker: &Worker,
+    ) -> bool {
+        let earlier = place.as_ref().map(|copy| copy.kind);
+        if !matches!(
+            (earlier, kind),
+            (None, _) | (Some(Kind::Whole(..)), Kind::Whole(..))
+        ) {
+            return false;
+        }
         let room = match kind {
             Kind::Files => 8,
             Kind::Whole(..) => WINDOW / CHUNK,
@@ -63,22 +92,22 @@ impl Copy {
         let (replies, incoming) = mpsc::sync_channel(room);
         let (outgoing, messages) = mpsc::sync_channel(4);
         let grant = Arc::new(());
-        worker
-            .try_send(Request {
-                channel,
-                kind,
-                grant: Arc::downgrade(&grant),
-                replies: incoming,
-                messages: outgoing,
-            })
-            .ok()?;
-        Some(Self {
+        *worker.waiting.lock().unwrap() = Some(Request {
+            channel,
+            kind,
+            grant: Arc::downgrade(&grant),
+            replies: incoming,
+            messages: outgoing,
+        });
+        let _ = worker.wake.try_send(());
+        *place = Some(Self {
             channel,
             kind,
             _grant: grant,
             replies,
             messages,
-        })
+        });
+        true
     }
 
     pub fn receive(&self, message: ChannelData) -> bool {
@@ -95,10 +124,22 @@ impl Copy {
     }
 }
 
+pub fn start<'a>(scope: &'a thread::Scope<'a, '_>, waker: &'a Waker) -> Worker {
+    let waiting = Arc::new(Mutex::new(None));
+    let (wake, wakes) = mpsc::sync_channel(1);
+    let worker = Worker {
+        waiting: waiting.clone(),
+        wake,
+    };
+    scope.spawn(move || run(&waiting, &wakes, waker));
+    worker
+}
+
 /// One worker serves all viewers. A repeated request cannot start another
 /// thread or open a second set of files.
-pub fn run(requests: mpsc::Receiver<Request>, waker: &Waker) {
-    for request in requests {
+fn run(waiting: &Mutex<Option<Request>>, wakes: &mpsc::Receiver<()>, waker: &Waker) {
+    // A wake finds nothing when the worker took its copy with the wake before.
+    for request in wakes.iter().filter_map(|()| waiting.lock().unwrap().take()) {
         let result = match request.kind {
             Kind::Files => selection()
                 .and_then(|entries| request.send(entries, waker))
@@ -333,6 +374,31 @@ mod tests {
     use super::*;
     use std::{fs, time::Instant};
 
+    /// A worker that does not run, and its wakes.
+    fn worker() -> (Worker, mpsc::Receiver<()>) {
+        let (wake, wakes) = mpsc::sync_channel(1);
+        let waiting = Arc::default();
+        (Worker { waiting, wake }, wakes)
+    }
+
+    /// A copy that starts in a free place, and the worker's end of it.
+    fn start(channel: ChannelId, kind: Kind) -> (Copy, Request) {
+        let worker = worker().0;
+        let mut place = None;
+        assert!(Copy::start(&mut place, channel, kind, &worker));
+        let request = worker.waiting.lock().unwrap().take();
+        (place.unwrap(), request.unwrap())
+    }
+
+    fn allowed() -> ClipboardCapabilities {
+        ClipboardCapabilities {
+            read: true,
+            write: true,
+            primary: false,
+            os: crate::protocol::GuestOs::Linux,
+        }
+    }
+
     #[test]
     fn only_the_selection_is_announced_and_credit_paces_the_open_file() {
         let root = tempfile::tempdir().unwrap();
@@ -359,9 +425,7 @@ mod tests {
         fs::write(&path, "xyz").unwrap();
         let mut rtc = str0m::RtcConfig::new().build(Instant::now());
         let id = rtc.sdp_api().add_channel(LABEL.into());
-        let (worker, requests) = mpsc::sync_channel(1);
-        let copy = Copy::start(id, Kind::Files, &worker).unwrap();
-        let request = requests.recv().unwrap();
+        let (copy, request) = start(id, Kind::Files);
         let poll = mio::Poll::new().unwrap();
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
         let reply = |value: Value| {
@@ -396,18 +460,10 @@ mod tests {
     fn a_picture_needs_all_its_bytes_before_it_can_be_written() {
         let mut rtc = str0m::RtcConfig::new().build(Instant::now());
         let channel = rtc.sdp_api().add_channel(PICTURE_LABEL.into());
-        let allowed = ClipboardCapabilities {
-            read: true,
-            write: true,
-            primary: false,
-            os: crate::protocol::GuestOs::Linux,
-        };
         let poll = mio::Poll::new().unwrap();
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
-        let (worker, requests) = mpsc::sync_channel(1);
         for complete in [true, false] {
-            let copy = Copy::start(channel, Kind::Whole(Whole::Picture, allowed), &worker).unwrap();
-            let request = requests.recv().unwrap();
+            let (copy, request) = start(channel, Kind::Whole(Whole::Picture, allowed()));
             std::thread::scope(|scope| {
                 let waker = &waker;
                 let upload = scope.spawn(move || request.receive_copy(3, waker));
@@ -436,6 +492,60 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn a_newer_text_or_picture_takes_the_place_of_an_earlier_one_but_not_of_files() {
+        let mut rtc = str0m::RtcConfig::new().build(Instant::now());
+        let channel = rtc.sdp_api().add_channel(TEXT_LABEL.into());
+        let text = Kind::Whole(Whole::Text, allowed());
+        let picture = Kind::Whole(Whole::Picture, allowed());
+        for (earlier, later, makes_way) in [
+            (picture, text, true),
+            (text, picture, true),
+            (text, text, true),
+            (Kind::Files, text, false),
+            (text, Kind::Files, false),
+            (Kind::Files, Kind::Files, false),
+        ] {
+            let worker = worker().0;
+            let mut place = None;
+            assert!(Copy::start(&mut place, channel, earlier, &worker));
+            assert_eq!(Copy::start(&mut place, channel, later, &worker), makes_way);
+        }
+    }
+
+    /// The worker is busy while a viewer starts three texts, each in place of
+    /// the one before.
+    #[test]
+    fn the_worker_serves_the_newest_copy_after_the_one_that_keeps_it_busy() {
+        let mut rtc = str0m::RtcConfig::new().build(Instant::now());
+        let channel = rtc.sdp_api().add_channel(TEXT_LABEL.into());
+        let poll = mio::Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let text = Kind::Whole(Whole::Text, allowed());
+        let (worker, wakes) = worker();
+        let mut place = None;
+        for _ in 0..3 {
+            assert!(Copy::start(&mut place, channel, text, &worker));
+            // A request that is none gets an answer without a look at the clipboard.
+            assert!(place.as_ref().unwrap().receive(ChannelData {
+                id: channel,
+                binary: false,
+                data: b"{}".to_vec()
+            }));
+        }
+
+        // It gets to what waits, and ends as nothing more can come.
+        let Worker { waiting, wake } = worker;
+        drop(wake);
+        run(&waiting, &wakes, &waker);
+
+        // The newest waited, and has its answer.
+        let Some(Outgoing::Message(answer)) = place.unwrap().next() else {
+            panic!("no answer");
+        };
+        assert_eq!(answer.data, br#"{"error":"Invalid clipboard request"}"#);
     }
 
     #[cfg(unix)]

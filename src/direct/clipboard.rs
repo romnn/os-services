@@ -21,7 +21,7 @@ pub struct Clipboard {
 /// The thread's end of a viewer's clipboard.
 pub struct Session {
     calls: mpsc::Receiver<Call>,
-    output: mpsc::Sender<Output>,
+    pub(super) output: mpsc::Sender<Output>,
 }
 
 struct Call {

@@ -9,6 +9,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 - **Under Wayland, the pointer stays smooth when its shape changes,** as between the arrow and the hand in a browser. A shape that the desktop's cursor theme does not have still comes with the picture. ([#253](https://github.com/romnn/os-services/pull/253))
 - **Let the computer sleep under a viewer** with `keep-awake = false` in `config.toml`. By default it stays awake with its screen on while a viewer is connected directly, now also a Windows computer that is locked. ([#254](https://github.com/romnn/os-services/pull/254))
 - **Copy long and formatted text** over a direct connection, with a viewer newer than 1.1.0: up to 4 MiB instead of 64 KiB, and with the formatting of a web page or a table where the program that you paste into takes it. ([#255](https://github.com/romnn/os-services/pull/255))
+- **Copy a picture while an earlier one is still on its way** over a direct connection, and the new one arrives. The service could refuse it until the next paste. ([#256](https://github.com/romnn/os-services/pull/256))
 
 ## 1.1.0
 

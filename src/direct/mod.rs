@@ -397,13 +397,11 @@ impl Desktop {
         let (files, received) = mpsc::channel();
         scope.spawn(|| clipboard::run(shared, waker));
         scope.spawn(|| files::run(received, waker));
-        let (copies, requests) = mpsc::sync_channel(1);
-        scope.spawn(|| copied::run(requests, waker));
         Self {
             #[cfg(target_os = "linux")]
             awake: (!settings.allow_idle_sleep).then(|| awake::start(scope)),
             clipboards,
-            copies,
+            copies: copied::start(scope, waker),
             allow_file_copy: settings.allow_file_copy,
             displays: displays::start(scope, waker),
             files,

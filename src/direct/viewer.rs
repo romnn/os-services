@@ -129,7 +129,7 @@ pub struct Desktop {
     pub awake: Option<mpsc::Sender<super::awake::Request>>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
-    pub copies: mpsc::SyncSender<copied::Request>,
+    pub copies: copied::Worker,
     pub allow_file_copy: bool,
     pub displays: mpsc::Sender<displays::Session>,
     pub audio: Audio,
@@ -409,16 +409,6 @@ struct Shared<'a> {
     clipboard: Clipboard,
     files: Files,
     shells: Shells,
-}
-
-impl Shared<'_> {
-    fn start_copy(&mut self, id: ChannelId, kind: copied::Kind) -> bool {
-        if self.files.copy.is_some() {
-            return false;
-        }
-        self.files.copy = copied::Copy::start(id, kind, &self.workers.copies);
-        self.files.copy.is_some()
-    }
 }
 
 impl<'a> Phase<'a> {
@@ -879,7 +869,8 @@ impl<'a> Viewer<'a> {
                 copied::PICTURE_LABEL => whole(Whole::Picture),
                 _ => whole(Whole::Text),
             };
-            kind.is_some_and(|kind| shared.start_copy(id, kind))
+            let Shared { files, workers, .. } = shared;
+            kind.is_some_and(|kind| copied::Copy::start(&mut files.copy, id, kind, &workers.copies))
         });
         if !started {
             self.outgoing.push_back(Outgoing::Close(id));
