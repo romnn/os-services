@@ -2110,6 +2110,7 @@ fn check_sign_in_viewer(stage: Stage) {
             state["guestClipboard"],
             json!({
                 "read": false, "write": false, "primary": false, "os": std::env::consts::OS,
+                "longText": false,
             })
         );
         assert_eq!(state["guestFile"], json!({"receive": false, "send": false}));

@@ -8,6 +8,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 - **Reach a Mac before anybody has signed in:** after an administrator runs `sudo ipkvm-os-services --install-mac-sign-in <user>` once, viewers that this user has let in see the login window and can sign in. The desktop follows by itself. Run the command again after each update. With FileVault, unlock the disk first after starting the Mac. Tailscale's app for the Mac connects only after somebody has signed in, so before that, only viewers in the local network reach the Mac, or those of a [`tailscaled` that starts with the Mac](https://github.com/tailscale/tailscale/wiki/Tailscaled-on-macOS). ([#243](https://github.com/romnn/os-services/pull/243))
 - **Under Wayland, the pointer stays smooth when its shape changes,** as between the arrow and the hand in a browser. A shape that the desktop's cursor theme does not have still comes with the picture. ([#253](https://github.com/romnn/os-services/pull/253))
 - **Let the computer sleep under a viewer** with `keep-awake = false` in `config.toml`. By default it stays awake with its screen on while a viewer is connected directly, now also a Windows computer that is locked. ([#254](https://github.com/romnn/os-services/pull/254))
+- **Copy long and formatted text** over a direct connection, with a viewer newer than 1.1.0: up to 4 MiB instead of 64 KiB, and with the formatting of a web page or a table where the program that you paste into takes it. ([#255](https://github.com/romnn/os-services/pull/255))
 
 ## 1.1.0
 

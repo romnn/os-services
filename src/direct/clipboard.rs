@@ -117,6 +117,7 @@ fn content(content: GetResult) -> Value {
         nothing,
         count,
         picture,
+        formatted,
     } = content;
     let status = name(status);
     let mut whole = json!({"status": status, "truncated": false, "text": text, "nothing": nothing});
@@ -128,6 +129,7 @@ fn content(content: GetResult) -> Value {
     if let Some(count) = count {
         whole["count"] = json!(count);
         whole["picture"] = json!(picture);
+        whole["formatted"] = json!(formatted);
     }
     whole
 }
@@ -182,7 +184,7 @@ mod tests {
             content(picture),
             json!({
                 "status": "empty", "truncated": false, "text": "", "nothing": false,
-                "count": 12, "picture": true,
+                "count": 12, "picture": true, "formatted": false,
             })
         );
     }

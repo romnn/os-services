@@ -1,11 +1,14 @@
-//! Clipboard file and picture transfers use ordered channels and return credit
+//! Clipboard file, picture and long text transfers use ordered channels and return credit
 //! as they consume data. Closing a channel cancels the copy.
 
 use super::{files, viewer::Outgoing};
-use crate::{protocol::codec::valid_file_name, services::clipboard};
+use crate::{
+    protocol::{codec::valid_file_name, ClipboardCapabilities},
+    services::clipboard,
+};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, OpenOptions};
-use jetkvm_desktop_clipboard::LARGEST_PNG;
+use jetkvm_desktop_clipboard::{Kind as Whole, LARGEST_COPY};
 use mio::Waker;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,6 +22,7 @@ use str0m::channel::{ChannelData, ChannelId};
 
 pub const LABEL: &str = "guest-file-paste";
 pub const PICTURE_LABEL: &str = "guest-clipboard-png";
+pub const TEXT_LABEL: &str = "guest-clipboard-text";
 const WINDOW: usize = 512 * 1024;
 const CHUNK: usize = 32 * 1024;
 const IDLE: Duration = Duration::from_secs(30);
@@ -26,7 +30,8 @@ const IDLE: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy)]
 pub enum Kind {
     Files,
-    Picture(crate::protocol::ClipboardCapabilities),
+    /// A copy of the clipboard that goes over whole.
+    Whole(Whole, ClipboardCapabilities),
 }
 
 pub struct Copy {
@@ -53,7 +58,7 @@ impl Copy {
     ) -> Option<Self> {
         let room = match kind {
             Kind::Files => 8,
-            Kind::Picture(_) => WINDOW / CHUNK,
+            Kind::Whole(..) => WINDOW / CHUNK,
         };
         let (replies, incoming) = mpsc::sync_channel(room);
         let (outgoing, messages) = mpsc::sync_channel(4);
@@ -78,7 +83,7 @@ impl Copy {
 
     pub fn receive(&self, message: ChannelData) -> bool {
         let valid = if message.binary {
-            matches!(self.kind, Kind::Picture(_)) && (5..=4 + CHUNK).contains(&message.data.len())
+            !matches!(self.kind, Kind::Files) && (5..=4 + CHUNK).contains(&message.data.len())
         } else {
             message.data.len() <= 128
         };
@@ -98,7 +103,7 @@ pub fn run(requests: mpsc::Receiver<Request>, waker: &Waker) {
             Kind::Files => selection()
                 .and_then(|entries| request.send(entries, waker))
                 .map(|()| json!({"done": true})),
-            Kind::Picture(allowed) => request.picture(allowed, waker),
+            Kind::Whole(whole, allowed) => request.clipboard(whole, allowed, waker),
         };
         let answer = result.unwrap_or_else(|reason| json!({"error": reason}));
         // The channel may already be closed.
@@ -252,52 +257,54 @@ impl Request {
         serde_json::from_slice(&message.data).map_err(|_| "Invalid transfer control message")
     }
 
-    fn picture(
+    fn clipboard(
         &self,
-        allowed: crate::protocol::ClipboardCapabilities,
+        whole: Whole,
+        allowed: ClipboardCapabilities,
         waker: &Waker,
     ) -> Result<Value, &'static str> {
         #[derive(Deserialize)]
         #[serde(untagged)]
-        enum Picture {
+        enum Wanted {
             Read { read: u64 },
             Write { write: u64, size: usize },
         }
-        match serde_json::from_value(self.control()?).map_err(|_| "Invalid picture request")? {
-            Picture::Read { read } if allowed.read => {
-                let png =
-                    clipboard::read_picture(read).ok_or("The picture is no longer available")?;
-                self.text(json!({"size": png.len()}), waker)?;
-                self.send_bytes(1, png.len() as u64, png.as_slice(), &mut 0, waker)?;
+        match serde_json::from_value(self.control()?).map_err(|_| "Invalid clipboard request")? {
+            Wanted::Read { read } if allowed.read => {
+                let copy = clipboard::read_whole(whole, read);
+                let copy = copy.ok_or("The copy is no longer available")?;
+                self.text(json!({"size": copy.len()}), waker)?;
+                self.send_bytes(1, copy.len() as u64, copy.as_slice(), &mut 0, waker)?;
                 Ok(json!({"done": true}))
             }
-            Picture::Write { write, size }
-                if allowed.write && (1..=LARGEST_PNG).contains(&size) =>
+            Wanted::Write { write, size }
+                if allowed.write && (1..=LARGEST_COPY).contains(&size) =>
             {
-                let png = self.receive_picture(size, waker)?;
-                let count = clipboard::write_picture(write, &png, self.grant.clone())
-                    .ok_or("The clipboard did not take the picture")?;
+                let copy = self.receive_copy(size, waker)?;
+                let grant = self.grant.clone();
+                let count = clipboard::write_whole(whole, write, &copy, allowed.primary, grant)
+                    .ok_or("The clipboard did not take the copy")?;
                 Ok(json!({"count": count}))
             }
-            _ => Err("Picture transfer refused"),
+            _ => Err("Clipboard transfer refused"),
         }
     }
 
-    fn receive_picture(&self, size: usize, waker: &Waker) -> Result<Vec<u8>, &'static str> {
-        let mut png = Vec::with_capacity(size);
-        while png.len() < size {
-            let mut credit = (size - png.len()).min(WINDOW);
+    fn receive_copy(&self, size: usize, waker: &Waker) -> Result<Vec<u8>, &'static str> {
+        let mut copy = Vec::with_capacity(size);
+        while copy.len() < size {
+            let mut credit = (size - copy.len()).min(WINDOW);
             self.text(json!({"bytes": credit}), waker)?;
             while credit > 0 {
                 let message = self.message()?;
                 let data = files::data(1, message.binary, &message.data)
                     .filter(|data| (1..=CHUNK.min(credit)).contains(&data.len()))
-                    .ok_or("Unexpected picture data")?;
-                png.extend_from_slice(data);
+                    .ok_or("Unexpected clipboard data")?;
+                copy.extend_from_slice(data);
                 credit -= data.len();
             }
         }
-        Ok(png)
+        Ok(copy)
     }
 
     fn text(&self, value: Value, waker: &Waker) -> Result<(), &'static str> {
@@ -389,7 +396,7 @@ mod tests {
     fn a_picture_needs_all_its_bytes_before_it_can_be_written() {
         let mut rtc = str0m::RtcConfig::new().build(Instant::now());
         let channel = rtc.sdp_api().add_channel(PICTURE_LABEL.into());
-        let allowed = crate::protocol::ClipboardCapabilities {
+        let allowed = ClipboardCapabilities {
             read: true,
             write: true,
             primary: false,
@@ -399,11 +406,11 @@ mod tests {
         let waker = Waker::new(poll.registry(), mio::Token(0)).unwrap();
         let (worker, requests) = mpsc::sync_channel(1);
         for complete in [true, false] {
-            let copy = Copy::start(channel, Kind::Picture(allowed), &worker).unwrap();
+            let copy = Copy::start(channel, Kind::Whole(Whole::Picture, allowed), &worker).unwrap();
             let request = requests.recv().unwrap();
             std::thread::scope(|scope| {
                 let waker = &waker;
-                let upload = scope.spawn(move || request.receive_picture(3, waker));
+                let upload = scope.spawn(move || request.receive_copy(3, waker));
                 let grant = copy.messages.recv_timeout(Duration::from_secs(5)).unwrap();
                 let Outgoing::Message(grant) = grant else {
                     panic!()
