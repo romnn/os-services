@@ -1520,6 +1520,7 @@ dependencies = [
 [[package]]
 name = "jetkvm-desktop-pairing"
 version = "1.1.0"
+source = "git+https://github.com/romnn/jetkvm-desktop-rs?rev=0fae383eb3c79be41d36a6cf90202e1c9410faf3#0fae383eb3c79be41d36a6cf90202e1c9410faf3"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",

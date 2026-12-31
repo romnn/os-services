@@ -73,7 +73,7 @@ socket2 = { version = "0.6.7", features = ["all"] }
 if-addrs = "0.16"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # How the service and a viewer know each other, with both roles.
-jetkvm-desktop-pairing = { path = "../worktrees/jetkvm-desktop-rs-land/crates/jetkvm-desktop-pairing" }
+jetkvm-desktop-pairing = { git = "https://github.com/romnn/jetkvm-desktop-rs", rev = "0fae383eb3c79be41d36a6cf90202e1c9410faf3" }
 # Asks for the password in the terminal without showing it.
 rpassword = "7.5"
 # The clipboard with the marks of a secret, which the viewer reads the same way.
