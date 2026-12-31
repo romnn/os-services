@@ -1501,7 +1501,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "jetkvm-desktop-clipboard"
 version = "1.1.0"
-source = "git+https://github.com/romnn/jetkvm-desktop-rs?rev=4f9e274dc25b21b959c3c2e27ce4a280e15a45c0#4f9e274dc25b21b959c3c2e27ce4a280e15a45c0"
+source = "git+https://github.com/romnn/jetkvm-desktop-rs?rev=9d4a4c71158f5beee25f573675bee11e8467b9d5#9d4a4c71158f5beee25f573675bee11e8467b9d5"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -1520,7 +1520,7 @@ dependencies = [
 [[package]]
 name = "jetkvm-desktop-pairing"
 version = "1.1.0"
-source = "git+https://github.com/romnn/jetkvm-desktop-rs?rev=0fae383eb3c79be41d36a6cf90202e1c9410faf3#0fae383eb3c79be41d36a6cf90202e1c9410faf3"
+source = "git+https://github.com/romnn/jetkvm-desktop-rs?rev=9d4a4c71158f5beee25f573675bee11e8467b9d5#9d4a4c71158f5beee25f573675bee11e8467b9d5"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
