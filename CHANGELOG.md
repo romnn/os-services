@@ -10,6 +10,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 - **Let the computer sleep under a viewer** with `keep-awake = false` in `config.toml`. By default it stays awake with its screen on while a viewer is connected directly, now also a Windows computer that is locked. ([#254](https://github.com/romnn/os-services/pull/254))
 - **Copy long and formatted text** over a direct connection, with a viewer newer than 1.1.0: up to 4 MiB instead of 64 KiB, and with the formatting of a web page or a table where the program that you paste into takes it. ([#255](https://github.com/romnn/os-services/pull/255))
 - **Copy a picture while an earlier one is still on its way** over a direct connection, and the new one arrives. The service could refuse it until the next paste. ([#256](https://github.com/romnn/os-services/pull/256))
+- **Under Xorg, a viewer does not type into your desktop while another user has the screen.** The viewer said so already, but its keys and clicks still reached the desktop that nobody saw. ([#259](https://github.com/romnn/os-services/pull/259))
 
 ## 1.1.0
 

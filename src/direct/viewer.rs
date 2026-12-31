@@ -1035,8 +1035,8 @@ impl<'a> Viewer<'a> {
             let answer = ChannelData { data, ..message };
             self.outgoing.push_back(Outgoing::Message(answer));
         } else if let Phase::Showing { input, .. } = &self.phase {
-            // On a Mac the event would go to another user's desktop.
-            if cfg!(target_os = "macos") && !self.takes_input() {
+            // The event would act on a desktop that nobody sees, or on another user's.
+            if !self.takes_input() {
                 input.observe_buttons(&message.data);
             } else {
                 #[cfg(target_os = "macos")]
@@ -1658,7 +1658,6 @@ impl<'a> Viewer<'a> {
                 Some(Output::Dark(dark)) => {
                     self.displays.iter().for_each(Displays::look);
                     input.show_nothing();
-                    #[cfg(target_os = "macos")]
                     if !dark.takes_input {
                         input.release_all();
                     }
