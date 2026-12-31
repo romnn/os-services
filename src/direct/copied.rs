@@ -81,6 +81,13 @@ impl Copy {
         })
     }
 
+    /// Whether one of this `kind` can take the place of this copy, as a viewer
+    /// needs only its newest text or picture. That it closed the channel of an
+    /// earlier one shows here only after the new one is open.
+    pub fn makes_way_for(&self, kind: Kind) -> bool {
+        matches!((self.kind, kind), (Kind::Whole(..), Kind::Whole(..)))
+    }
+
     pub fn receive(&self, message: ChannelData) -> bool {
         let valid = if message.binary {
             !matches!(self.kind, Kind::Files) && (5..=4 + CHUNK).contains(&message.data.len())
@@ -435,6 +442,31 @@ mod tests {
                     complete.then(|| b"abc".to_vec())
                 );
             });
+        }
+    }
+
+    #[test]
+    fn a_newer_text_or_picture_replaces_an_earlier_one_but_no_files() {
+        let mut rtc = str0m::RtcConfig::new().build(Instant::now());
+        let channel = rtc.sdp_api().add_channel(TEXT_LABEL.into());
+        let allowed = ClipboardCapabilities {
+            read: true,
+            write: true,
+            primary: false,
+            os: crate::protocol::GuestOs::Linux,
+        };
+        let text = Kind::Whole(Whole::Text, allowed);
+        let picture = Kind::Whole(Whole::Picture, allowed);
+        for (earlier, later, makes_way) in [
+            (picture, text, true),
+            (text, picture, true),
+            (text, text, true),
+            (Kind::Files, text, false),
+            (text, Kind::Files, false),
+        ] {
+            let (worker, _requests) = mpsc::sync_channel(1);
+            let copy = Copy::start(channel, earlier, &worker).unwrap();
+            assert_eq!(copy.makes_way_for(later), makes_way);
         }
     }
 

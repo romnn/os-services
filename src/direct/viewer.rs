@@ -413,7 +413,8 @@ struct Shared<'a> {
 
 impl Shared<'_> {
     fn start_copy(&mut self, id: ChannelId, kind: copied::Kind) -> bool {
-        if self.files.copy.is_some() {
+        let earlier = self.files.copy.as_ref();
+        if earlier.is_some_and(|copy| !copy.makes_way_for(kind)) {
             return false;
         }
         self.files.copy = copied::Copy::start(id, kind, &self.workers.copies);
