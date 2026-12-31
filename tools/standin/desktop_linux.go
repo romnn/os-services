@@ -158,7 +158,7 @@ func takeInput(x *xgb.Conn, window xproto.Window, d display, next uint32) {
 func (t *test) checkEncoders() {}
 
 // The signal of terminate ends the service.
-func (t *test) stopService() {}
+func (t *test) stopService() error { return nil }
 
 func terminate(p *os.Process) error {
 	return p.Signal(syscall.SIGTERM)

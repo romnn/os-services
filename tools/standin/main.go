@@ -129,6 +129,8 @@ func testService(service, folder string) (err error) {
 			// Something on the desktop can be the reason, such as a window over the one
 			// of this test.
 			t.recordDesktop()
+			// The KVM can still be approved.
+			_, _ = run(t.service, "--forget-kvm", fingerprint(t.kvm.key))
 		}
 		if ended := t.end(); err == nil {
 			err = ended
@@ -218,25 +220,24 @@ func (t *test) start(output io.Writer, name string, args ...string) {
 }
 
 // end ends what the test started, and takes back what it changed for the user.
-// It is an error if something had to be killed.
+// It is an error if something did not end by itself, or is left behind.
 func (t *test) end() error {
 	t.log.report("the test ends")
-	t.stopService()
+	err := t.stopService()
 	for _, p := range t.running() {
 		_ = terminate(p.Process)
 	}
 	for deadline := time.Now().Add(limit); len(t.running()) > 0 && time.Now().Before(deadline); {
 		time.Sleep(100 * time.Millisecond)
 	}
-	var err error
 	for _, p := range t.running() {
 		err = errors.Join(err, fmt.Errorf("%s did not end when it was asked to", filepath.Base(p.Path)))
 		_ = p.Process.Kill()
 		<-p.ended
 	}
-	_ = os.Remove(t.settings)
-	// After a failure, the KVM can still be approved.
-	_, _ = run(t.service, "--forget-kvm", fingerprint(t.kvm.key))
+	if left := os.Remove(t.settings); !errors.Is(left, fs.ErrNotExist) {
+		err = errors.Join(err, left)
+	}
 	return err
 }
 

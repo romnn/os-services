@@ -29,7 +29,11 @@ func newJournal(path string) (*journal, error) {
 func (j *journal) report(format string, args ...any) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	line := fmt.Sprintf(format, args...)
+	j.write(fmt.Sprintf(format, args...))
+}
+
+// write needs the lock.
+func (j *journal) write(line string) {
 	j.lines = append(j.lines, line)
 	_, _ = fmt.Fprintln(j.file, line)
 }
@@ -37,9 +41,9 @@ func (j *journal) report(format string, args ...any) {
 // fault reports what fails the test at any time.
 func (j *journal) fault(format string, args ...any) {
 	err := fmt.Errorf(format, args...)
-	j.report("error: %v", err)
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	j.write("error: " + err.Error())
 	if j.err == nil {
 		j.err = err
 	}

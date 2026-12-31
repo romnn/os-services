@@ -89,6 +89,7 @@ func (t *test) session() {
 	t.checkEncoders()
 
 	t.forget()
+	try(t.log.firstFault())
 	fmt.Println("ok: the session ends once its KVM is no longer approved, and does not open again")
 }
 
@@ -140,10 +141,10 @@ func (t *test) checkFile() {
 	t.ask(func() { t.kvm.drop("standin.bin", sent) })
 	path := t.hear(`file status 0 at (.*)`)[1]
 	arrived := must(os.ReadFile(path))
-	try(os.Remove(path))
 	if !bytes.Equal(arrived, sent) {
-		fail("the file is not the one that was sent")
+		fail("the file at %s is not the one that was sent", path)
 	}
+	try(os.Remove(path))
 }
 
 // checkDisplay sees the picture of a display in the video, and uses its window

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"os"
@@ -74,6 +75,9 @@ func (t *test) checkEncoders() {
 	for _, file := range must(filepath.Glob(filepath.Join(logs(), "*"))) {
 		log.Write(must(os.ReadFile(file)))
 	}
+	if !strings.Contains(log.String(), "encoder=") {
+		fail("no log in %s says which encoder ran", logs())
+	}
 	if !strings.Contains(log.String(), "encoder=openh264") {
 		return
 	}
@@ -88,13 +92,9 @@ func (t *test) checkEncoders() {
 
 // stopService asks the service to end, which has no console for a signal, and
 // saves its logs.
-func (t *test) stopService() {
-	if _, err := run(t.service, "--stop"); err != nil {
-		fmt.Println(err)
-	}
-	if err := os.CopyFS(filepath.Join(t.folder, "logs"), os.DirFS(logs())); err != nil {
-		fmt.Println(err)
-	}
+func (t *test) stopService() error {
+	_, err := run(t.service, "--stop")
+	return errors.Join(err, os.CopyFS(filepath.Join(t.folder, "logs"), os.DirFS(logs())))
 }
 
 func terminate(p *os.Process) error {
