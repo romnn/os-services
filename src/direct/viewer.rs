@@ -11,7 +11,7 @@ use super::{
     load::Load,
     microphone::{self, Microphone, Microphones, News},
     newcomer::{Arrival, Caller, Connection},
-    pairing::{watch::Seat, DirectVideo, Settings},
+    pairing::{watch::Seat, DirectVideo, Identities, Settings},
     pointer::{self, Pointer},
     shells::Shells,
     signaling::{self, End},
@@ -97,6 +97,8 @@ const HID_HANDSHAKE: [u8; 2] = [1, 1];
 
 /// Why a viewer goes whose network went.
 const CLOSED: &str = "the service no longer listens here";
+/// The viewer waits for no answer by now.
+const TOO_LATE: &str = "this computer was too slow to answer in time";
 const NO_VIDEO: &str = "the viewer takes no more video";
 
 /// The JSON-RPC errors that a KVM gives too.
@@ -117,6 +119,8 @@ pub struct Threads {
     pub desktop: Option<Desktop>,
     /// Video limits from this computer's settings file.
     pub video_limit: DirectVideo,
+    /// Says whether somebody who arrives may still come in.
+    pub identities: Arc<Identities>,
     /// Wakes the network thread, for the threads of the viewer's shells.
     pub waker: Arc<Waker>,
 }
@@ -487,12 +491,26 @@ impl<'a> Viewer<'a> {
     pub fn admit(arrival: Arrival, connected: Option<&Self>, threads: &'a Threads) -> Option<Self> {
         let Arrival {
             mut connection,
-            caller: Caller { offer, guest },
+            caller:
+                Caller {
+                    offer,
+                    guest,
+                    identity,
+                },
             door,
             admission: _until_the_offer_is_answered,
         } = arrival;
         let peer = connection.peer;
-        let connected = connected.and_then(|viewer| viewer.seat.guest().clone());
+        // Comes first: whoever has to come back learns nothing of who has the place.
+        let counts = match threads.identities.check(&identity) {
+            Ok(()) if Instant::now() >= connection.socket.get_ref().until => Err(TOO_LATE.into()),
+            checked => checked.map_err(Box::<dyn Error>::from),
+        };
+        if let Err(error) = counts {
+            connection.refuse(&*error);
+            return None;
+        }
+        let connected = connected.and_then(|viewer| viewer.seat.guest().clone().ok());
         if let Some(other) = connected.filter(|other| !offer.may_replace(&other.key)) {
             let (name, other_name) = (&guest.name, &other.name);
             eprintln!("direct: {name} at {peer} leaves the place to {other_name}");
@@ -507,7 +525,7 @@ impl<'a> Viewer<'a> {
             return None;
         };
         let name = guest.name.clone();
-        let seat = Arc::new(Seat::new(guest));
+        let seat = Arc::new(Seat::new(guest, identity));
         let watched = Arc::downgrade(&seat);
         let mut viewer = Self::new(connection, seat, door, threads);
         // The one before is watched until this one has the place. Somebody can have
@@ -625,7 +643,9 @@ impl<'a> Viewer<'a> {
             Err(error) => (None, error),
         };
         eprintln!("direct: {peer} disconnected: {reason}");
-        let by = next.as_ref().and_then(|next| next.seat.guest().clone());
+        let by = next
+            .as_ref()
+            .and_then(|next| next.seat.guest().clone().ok());
         if let Some(by) = by {
             self.say_who_takes_over(&by.name);
         }
@@ -672,8 +692,8 @@ impl<'a> Viewer<'a> {
             }
             // Comes before the arrivals: one that has to go hears this, and not that
             // somebody took over.
-            if self.seat.guest().is_none() {
-                return Err(End::NotKnown.into());
+            if let Err(reason) = *self.seat.guest() {
+                return Err(reason.into());
             }
             let successor = arrivals
                 .try_recv()

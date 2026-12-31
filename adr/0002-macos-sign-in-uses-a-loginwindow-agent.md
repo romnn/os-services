@@ -8,8 +8,8 @@ as root, and any administrator can replace an app in `/Applications` without a
 password, so the installation copies the app to `/Library/PrivilegedHelperTools`,
 where only root can write. After an update, the installation is repeated.
 
-The login-window run reads that account's existing key, settings and viewers.
-Only known viewers can connect. They get the screen, keyboard and mouse. The
+The login-window run reads that account's existing key, password, settings and
+viewers. Only known viewers can connect, with the password if there is one. They get the screen, keyboard and mouse. The
 agent serves the same addresses as the desktop service. `launchd` restarts it
 after a failure and stops it at sign-in. The account's `Aqua` agent retries its
 listeners until it can bind.

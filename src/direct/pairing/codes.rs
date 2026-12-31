@@ -103,7 +103,8 @@ mod tests {
     /// Counts a try, and returns whether there was one left. None without a code.
     fn try_code(codes: &Codes, store: &Store) -> Option<bool> {
         let name = Name::new("office").unwrap();
-        let connection = Connection::new(Arc::new(KeyPair::generate()), name.clone(), "1.0.0");
+        let connection =
+            Connection::new(Arc::new(KeyPair::generate()), name.clone(), "1.0.0", None);
         let own = "1.0.0".parse().unwrap();
         let introduction = Introduction::read(connection.message(), &own).unwrap();
         let pairing = introduction.unwrap();

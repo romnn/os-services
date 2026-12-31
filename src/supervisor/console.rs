@@ -38,6 +38,12 @@ pub fn open_own() -> io::Result<bool> {
     if cfg!(debug_assertions) || !(output().is_null() || io::stdout().is_terminal()) {
         return Ok(false);
     }
+    open()?;
+    Ok(true)
+}
+
+/// Opens a console of its own, wherever the output went before.
+pub fn open() -> io::Result<()> {
     // SAFETY: the program leaves the console that it joined, and gets a new one.
     unsafe {
         FreeConsole();
@@ -47,8 +53,7 @@ pub fn open_own() -> io::Result<bool> {
         // A program that turned Ctrl+C off did that for all that it starts too.
         SetConsoleCtrlHandler(None, 0);
     }
-    write_to_console()?;
-    Ok(true)
+    write_to_console()
 }
 
 fn output() -> RawHandle {

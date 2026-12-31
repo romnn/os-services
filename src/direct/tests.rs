@@ -5,8 +5,9 @@ use super::{microphone::Microphones, sound::Sounds, video::Stream, *};
 use crate::video::clock::now_us;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use jetkvm_desktop_pairing::{
-    viewer::{self, Introduction, Occupied, Place, Proof},
-    Code, PublicKey, Read as Reading,
+    service::PasswordRegistration,
+    viewer::{self, Introduction, Occupied, Place, Proof, Reply},
+    Code, KeyPair, Password, PublicKey, Read as Reading,
 };
 use serde_json::{json, Value};
 use std::{
@@ -93,10 +94,8 @@ fn finds(addresses: &[&str]) -> Look {
 fn with_entrance(stage: Stage, test: impl FnOnce(Entrance<'_>, End<'_>)) {
     let folder = tempfile::tempdir().unwrap();
     let store = Store::in_folder(folder.path());
-    #[cfg(target_os = "macos")]
-    if stage == Stage::LoginWindow {
-        store.key().unwrap();
-    }
+    // At the sign-in screen, the service makes none.
+    store.key().unwrap();
     let house = Arc::new(House::open(&store, stage).unwrap());
     let poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), WAKE).unwrap());
@@ -166,6 +165,29 @@ struct Unheard {
     displays: mpsc::Receiver<displays::Session>,
 }
 
+/// The sound and the microphone, whose threads do not run.
+fn unheard_audio(
+    settings: &Settings,
+    sounds: mpsc::Sender<sound::Session>,
+    microphones: mpsc::Sender<microphone::Session>,
+) -> Audio {
+    Audio::new(
+        settings,
+        || {
+            Some(Sounds {
+                sessions: sounds,
+                is_available: || true,
+            })
+        },
+        || Microphones {
+            sessions: Some(microphones),
+            #[cfg(target_os = "macos")]
+            worker: std::thread::current(),
+            missing: || Some("Install the driver"),
+        },
+    )
+}
+
 /// Serves those who arrive until the end, with the look at the lists and the
 /// worker for copies as the only threads behind it.
 /// No test asks that worker for the clipboard or for files.
@@ -198,21 +220,7 @@ fn serve_arrivals<'scope>(
         allow_file_copy: false,
         files,
         displays,
-        audio: Audio::new(
-            &settings,
-            || {
-                Some(Sounds {
-                    sessions: sounds,
-                    is_available: || true,
-                })
-            },
-            || Microphones {
-                sessions: Some(microphones),
-                #[cfg(target_os = "macos")]
-                worker: std::thread::current(),
-                missing: || Some("Install the driver"),
-            },
-        ),
+        audio: unheard_audio(&settings, sounds, microphones),
         pointers: pointer_source(pointers),
         terminal: settings.allow_terminal,
     };
@@ -222,9 +230,10 @@ fn serve_arrivals<'scope>(
         seats,
         desktop: house.stage.has_desktop().then_some(desktop),
         video_limit: settings.video.direct,
+        identities: house.identities.clone(),
         waker: waker.clone(),
     };
-    scope.spawn(move || watch::run(taken, &house.store, waker));
+    scope.spawn(move || watch::run(taken, &house.store, &house.identities, waker));
     scope.spawn(move || serve_viewers(&mut poll, &arrivals, &threads, shutdown));
     Unheard {
         #[cfg(target_os = "linux")]
@@ -279,7 +288,7 @@ fn with_pointer_source(
                     shutdown,
                     pointer_source,
                 ),
-                key: house.key.public(),
+                key: house.store.key().unwrap().public(),
                 store: house.store.clone(),
             });
         });
@@ -320,16 +329,25 @@ fn due<Next, Same>(read: Reading<Next, Same>) -> Next {
 /// A signed offer of this viewer, with this session description.
 fn offer(introduction: Introduction, key: &KeyPair, sdp: &str) -> viewer::Offer {
     let computer = introduction.key();
-    let computer = introduction.recognize(&computer).unwrap();
+    let computer = introduction.recognize(&computer, None).unwrap();
     computer.offer(key, sdp, None)
 }
 
-/// The code and the reason that the service ends this connection with.
+/// What this message says to an offer that is through with the password, if there is
+/// one.
+fn place(sent: viewer::Offer, message: &str) -> Place {
+    match due(sent.read(message).unwrap()) {
+        Reply::Answer(answer) => answer.place,
+        Reply::Challenge(_) => panic!("it asks for the password"),
+    }
+}
+
+/// The code and the reason that the service ends this connection with, before it
+/// says anything else.
 fn end(socket: &mut WebSocket<Line>) -> (u16, String) {
-    loop {
-        if let Message::Close(Some(frame)) = socket.read().unwrap() {
-            return (frame.code.into(), frame.reason.to_string());
-        }
+    match socket.read().unwrap() {
+        Message::Close(Some(frame)) => (frame.code.into(), frame.reason.to_string()),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -395,7 +413,7 @@ impl Peer {
         take_over: Option<&Occupied>,
     ) -> Client {
         let (socket, introduction) = open(address);
-        let computer = introduction.recognize(&service.key).unwrap();
+        let computer = introduction.recognize(&service.key, None).unwrap();
         let sent = computer.offer(key, &self.sdp, take_over);
         self.send(socket, sent)
     }
@@ -442,14 +460,14 @@ impl Client {
     /// Reads the answer. Returns who else has the place, if somebody has.
     fn take_answer(&mut self) -> Option<Occupied> {
         let (sent, pending) = self.waits.take().unwrap();
-        let answer = due(sent.read(&hear(&mut self.socket)).unwrap());
-        match answer.place {
+        match place(sent, &hear(&mut self.socket)) {
             Place::Given { sdp } => {
                 let answer = SdpAnswer::from_sdp_string(&sdp).unwrap();
                 self.rtc.sdp_api().accept_answer(pending, answer).unwrap();
                 None
             }
             Place::Occupied(other) => Some(other),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -668,6 +686,7 @@ fn a_viewer_gets_its_own_place_back() {
         assert_eq!(end(&mut served.socket).0, TAKEN_OVER);
         // Of two that come at once, the last one gets the place.
         let mut last = Peer::new().arrive(service, &laptop, None);
+        assert_eq!(connects.take_answer(), None);
         assert_eq!(end(&mut connects.socket).0, TAKEN_OVER);
         last.take_seat();
         assert!(last.is_served());
@@ -684,7 +703,7 @@ fn who_asks_for_a_free_place_replaces_nobody() {
         let come_back = || {
             let peer = Peer::new();
             let (socket, introduction) = open(service.address);
-            let computer = introduction.recognize(&service.key).unwrap();
+            let computer = introduction.recognize(&service.key, None).unwrap();
             let sent = computer.offer_if_free(&key, &peer.sdp);
             peer.send(socket, sent)
         };
@@ -811,7 +830,71 @@ fn a_viewer_that_was_removed_after_its_offer_is_soon_out() {
                 shutdown,
                 pointer::Source::Watch,
             );
+            // It has the place until the next look.
+            assert!(hear(&mut socket).contains("answer"));
             assert_eq!(end(&mut socket).0, NOT_KNOWN);
+        });
+    });
+}
+
+/// The network thread can be busy when somebody arrives. Neither of these replaces the
+/// viewer that is there, or hears of it.
+#[test]
+fn an_arrival_that_waited_too_long_or_for_another_password_changes_nothing() {
+    with_entrance(Stage::Ordinary, |entrance, end_of_service| {
+        let store = &entrance.house.store;
+        let [laptop, tablet] = ["laptop", "tablet"].map(|name| know(store, name));
+        let address = entrance.door.listener.local_addr().unwrap();
+        let (viewers, arrivals) = mpsc::channel();
+        let shutdown = end_of_service.0;
+        thread::scope(|scope| {
+            let _end = end_of_service;
+            let Entrance {
+                house,
+                poll,
+                waker,
+                arrivals: offered,
+                ..
+            } = entrance;
+            let _threads = serve_arrivals(
+                scope,
+                house,
+                waker,
+                poll,
+                arrivals,
+                shutdown,
+                pointer::Source::Watch,
+            );
+            let arrive = |key: &KeyPair| {
+                let peer = Peer::new();
+                let (socket, introduction) = open(address);
+                let sent = offer(introduction, key, &peer.sdp);
+                let client = peer.send(socket, sent);
+                (client, offered.recv_timeout(PATIENCE).unwrap())
+            };
+            let pass_on = |arrival: Arrival| {
+                viewers.send(arrival).unwrap();
+                waker.wake().unwrap();
+            };
+            let (mut served, arrival) = arrive(&laptop);
+            pass_on(arrival);
+            served.take_seat();
+
+            let (mut late, mut arrival) = arrive(&laptop);
+            arrival.connection.socket.get_mut().until = Instant::now();
+            pass_on(arrival);
+            let reason = "this computer was too slow to answer in time".to_owned();
+            assert_eq!(end(&mut late.socket), (REFUSED, reason));
+            assert!(served.is_served());
+
+            let (mut outdated, arrival) = arrive(&tablet);
+            set_password(store, "open sesame");
+            // The service reads the file for anybody who comes.
+            drop(open(address));
+            pass_on(arrival);
+            let ended = (REFUSED, NEW_PASSWORD.to_owned());
+            assert_eq!(end(&mut outdated.socket), ended);
+            assert_eq!(end(&mut served.socket), ended);
         });
     });
 }
@@ -1086,6 +1169,254 @@ fn a_viewer_that_cannot_be_saved_gets_no_answer() {
     });
 }
 
+fn set_password(store: &Store, password: &str) {
+    let password = Password::new(password).unwrap();
+    let registration = PasswordRegistration::new(&password);
+    store.set_password(registration).unwrap();
+}
+
+/// Makes the offer of a viewer that has this password, and leaves the reply for
+/// later.
+fn arrive_with(service: &Service, key: &KeyPair, password: &str) -> Client {
+    arrive_with_at(service.address, service, key, password)
+}
+
+/// The same at another door of the service.
+fn arrive_with_at(address: SocketAddr, service: &Service, key: &KeyPair, password: &str) -> Client {
+    let peer = Peer::new();
+    let (socket, introduction) = open(address);
+    let password = Password::new(password).unwrap();
+    let computer = introduction.recognize(&service.key, Some(password));
+    let sent = computer.unwrap().offer(key, &peer.sdp, None);
+    peer.send(socket, sent)
+}
+
+impl Client {
+    /// Has the service hear the proof of the password, or returns false when this one
+    /// is wrong.
+    fn prove(&mut self) -> bool {
+        let (sent, pending) = self.waits.take().unwrap();
+        let Reply::Challenge(challenge) = due(sent.read(&hear(&mut self.socket)).unwrap()) else {
+            panic!("it asks for no password");
+        };
+        let Ok(proof) = challenge.prove() else {
+            return false;
+        };
+        say(&mut self.socket, proof.message());
+        self.waits = Some((proof, pending));
+        true
+    }
+
+    /// The answer that ends the connection without a place.
+    fn is_turned_away(&mut self) -> Place {
+        let (sent, _) = self.waits.take().unwrap();
+        let place = place(sent, &hear(&mut self.socket));
+        assert_eq!(end(&mut self.socket), (1000, String::new()));
+        place
+    }
+}
+
+/// The offer of a viewer from before there were passwords, to a computer with this
+/// first message.
+fn older_offer(introduction: &str, key: &KeyPair) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    let bytes = |text: &str, prefix: &str| -> [u8; 32] {
+        let bytes = URL_SAFE_NO_PAD.decode(text.strip_prefix(prefix).unwrap());
+        bytes.unwrap().try_into().unwrap()
+    };
+    let public = bytes(&key.public().to_string(), "pair_");
+    let private = SigningKey::from_bytes(&bytes(&key.to_text(), "private_pair_"));
+    let signed = json!({"sdp": Peer::new().sdp}).to_string();
+    let label = b"os-services-direct/1 offer";
+    let parts = [label, introduction.as_bytes(), &public, signed.as_bytes()];
+    let parts = parts.map(|part: &[u8]| [&(part.len() as u64).to_be_bytes(), part].concat());
+    let signature = STANDARD.encode(private.sign(&parts.concat()).to_bytes());
+    let data = json!({"key": key.public(), "signed": signed, "signature": signature});
+    json!({"type": "offer", "data": data}).to_string()
+}
+
+const UPDATE: &str = "This computer asks for a password. Update jetkvm-desktop to connect";
+const NEW_PASSWORD: &str = "This computer has a new password";
+const KEY_UNREADABLE: &str = "The key file of OS Services on this computer cannot be read";
+
+/// Also at the sign-in screen, where another run of the service reads the same file.
+#[test]
+fn a_known_viewer_gets_in_only_with_the_password() {
+    let stages = [
+        Stage::Ordinary,
+        Stage::SignIn(Some("ACTIVE=c1".into())),
+        #[cfg(target_os = "macos")]
+        Stage::LoginWindow,
+    ];
+    for stage in stages {
+        with_service_at(stage, "", |service| {
+            let [laptop, tablet] = ["laptop", "tablet"].map(|name| service.knows(name));
+            let older = || {
+                let mut socket = upgrade(service.address).unwrap();
+                let introduction = hear(&mut socket);
+                say(&mut socket, &older_offer(&introduction, &tablet));
+                socket
+            };
+            assert!(hear(&mut older()).contains("answer"));
+
+            set_password(&service.store, "open sesame");
+            let mut served = arrive_with(service, &laptop, "open sesame");
+            assert!(served.prove());
+            served.take_seat();
+
+            // None of these hears that the laptop is there.
+            let mut has_none = Peer::new().arrive(service, &tablet, None);
+            assert_eq!(has_none.is_turned_away(), Place::PasswordRequired);
+            assert!(!arrive_with(service, &tablet, "sesame").prove());
+            assert_eq!(end(&mut older()), (REFUSED, UPDATE.into()));
+            // A stranger does not even hear of the password.
+            for stranger in [
+                Peer::new().arrive(service, &KeyPair::generate(), None),
+                arrive_with(service, &KeyPair::generate(), "open sesame"),
+            ] {
+                let mut socket = stranger.socket;
+                assert_eq!(end(&mut socket), (NOT_KNOWN, String::new()));
+            }
+
+            // One that skips the check of the computer proves nothing either.
+            let mut forged = arrive_with(service, &laptop, "sesame");
+            hear(&mut forged.socket);
+            let proof = STANDARD.encode([1; 64]);
+            let proof = json!({"type": "password", "data": {"message": proof}});
+            say(&mut forged.socket, &proof.to_string());
+            assert_eq!(end(&mut forged.socket).0, REFUSED);
+
+            let mut knows_it = arrive_with(service, &tablet, "open sesame");
+            assert!(knows_it.prove());
+            let laptop_is_there = knows_it.take_answer().unwrap();
+            assert_eq!(laptop_is_there.name().as_str(), "laptop");
+            assert!(served.is_served());
+        });
+    }
+}
+
+#[test]
+fn a_code_does_not_spare_a_viewer_the_password() {
+    with_service(|service| {
+        set_password(&service.store, "open sesame");
+        let key = KeyPair::generate();
+        let code = publish(service);
+        let mut paired = pair(service, &code, &key);
+        assert_eq!(paired.is_turned_away(), Place::PasswordRequired);
+        assert_eq!(cannot_begin(service, &code), (NO_CODE, String::new()));
+        let mut client = arrive_with(service, &key, "open sesame");
+        assert!(client.prove());
+        client.take_seat();
+
+        // One that cannot send a password is not even saved.
+        let older = KeyPair::generate();
+        let code = publish(service);
+        let mut socket = upgrade(service.address).unwrap();
+        let text = hear(&mut socket);
+        let own = crate::protocol::SENDER_VERSION.parse().unwrap();
+        let introduction = Introduction::read(&text, &own).unwrap().unwrap();
+        let pairing = introduction.pair(&older, &Name::new("older").unwrap(), &code);
+        say(&mut socket, pairing.message());
+        let proof = due(pairing.read(&hear(&mut socket)).unwrap());
+        say(&mut socket, &proof.message);
+        say(&mut socket, &older_offer(&text, &older));
+        assert_eq!(end(&mut socket), (REFUSED, UPDATE.into()));
+        assert!(service.store.known().guest(&older.public()).is_none());
+        assert_eq!(cannot_begin(service, &code), (NO_CODE, String::new()));
+        assert!(client.is_served());
+    });
+}
+
+/// All networks have one count, which a new password does not end.
+#[test]
+fn wrong_passwords_slow_down_only_the_viewer_that_tries_them() {
+    with_networks(&[HERE, OTHER], |service, _| {
+        set_password(&service.store, "open sesame");
+        let [laptop, tablet] = ["laptop", "tablet"].map(|name| service.knows(name));
+        for _ in 0..4 {
+            assert!(!arrive_with(service, &laptop, "sesame").prove());
+        }
+        set_password(&service.store, "another");
+        assert!(!arrive_with(service, &laptop, "sesame").prove());
+        let elsewhere = SocketAddr::new(OTHER.parse().unwrap(), service.address.port());
+        until(|| is_open(elsewhere));
+        for address in [service.address, elsewhere] {
+            let early = arrive_with_at(address, service, &laptop, "another").is_turned_away();
+            assert!(matches!(early, Place::RetryAfter(_)), "{early:?}");
+        }
+        assert!(arrive_with(service, &tablet, "another").prove());
+    });
+}
+
+#[test]
+fn a_new_password_ends_what_began_before_it_and_a_removed_one_nothing() {
+    with_service(|service| {
+        let [laptop, tablet] = ["laptop", "tablet"].map(|name| service.knows(name));
+        let ended = (REFUSED, NEW_PASSWORD.to_owned());
+        let mut without = Client::connect(service, &laptop);
+        set_password(&service.store, "first");
+        assert_eq!(end(&mut without.socket), ended);
+
+        let connect = |password| {
+            let mut client = arrive_with(service, &laptop, password);
+            assert!(client.prove());
+            client.take_seat();
+            client
+        };
+        let mut first = connect("first");
+        // Its try has begun, and it has not sent its proof.
+        let mut halfway = arrive_with(service, &tablet, "first");
+        let challenge = hear(&mut halfway.socket);
+        set_password(&service.store, "second");
+        assert_eq!(end(&mut first.socket), ended);
+        for _ in 0..4 {
+            assert!(!arrive_with(service, &tablet, "wrong").prove());
+        }
+        let (sent, _) = halfway.waits.take().unwrap();
+        let Reply::Challenge(challenge) = due(sent.read(&challenge).unwrap()) else {
+            panic!("it asks for no password");
+        };
+        say(&mut halfway.socket, challenge.prove().unwrap().message());
+        assert_eq!(end(&mut halfway.socket), ended);
+        // The right proof of the earlier password ends no count of the new one.
+        let early = arrive_with(service, &tablet, "second").is_turned_away();
+        assert!(matches!(early, Place::RetryAfter(_)), "{early:?}");
+
+        let mut second = connect("second");
+        assert_eq!(service.store.remove_password(), Ok(true));
+        // The service looks at least once meanwhile.
+        let since = Instant::now();
+        second.wait_until(|_| since.elapsed() > Duration::from_secs(2));
+        assert!(second.is_served());
+        // The device gets its place back with the key alone.
+        Client::connect(service, &laptop);
+    });
+}
+
+/// Nobody can tell then whether there is a password.
+#[test]
+fn a_key_file_that_cannot_be_read_lets_nobody_in_and_keeps_nobody() {
+    with_service(|service| {
+        let laptop = service.knows("laptop");
+        let refused = (REFUSED, KEY_UNREADABLE.to_owned());
+        let file = service.store.folder.join("key");
+        let aside = service.store.folder.join("aside");
+        let breaks = || fs::write(&file, "broken").unwrap();
+        let removes = || fs::remove_file(&file).unwrap();
+        for spoil in [&breaks as &dyn Fn(), &removes] {
+            let mut served = Client::connect(service, &laptop);
+            fs::copy(&file, &aside).unwrap();
+            spoil();
+            assert_eq!(end(&mut served.socket), refused);
+            let mut socket = upgrade(service.address).unwrap();
+            assert_eq!(end(&mut socket), refused);
+            fs::rename(&aside, &file).unwrap();
+        }
+        assert!(Client::connect(service, &laptop).is_served());
+    });
+}
+
 /// Somebody in between can exchange the certificate, but not what the viewer
 /// signed about its own.
 #[test]
@@ -1200,7 +1531,7 @@ fn with_networks(
                 shutdown,
                 pointer::Source::Watch,
             ),
-            key: house.key.public(),
+            key: house.store.key().unwrap().public(),
             store: house.store.clone(),
         };
         test(&service, &|now| *networks.lock().unwrap() = now);

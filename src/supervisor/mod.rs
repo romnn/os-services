@@ -62,6 +62,7 @@ const USAGE: &str = "usage: ipkvm-os-services [--run | \
                      --install-mac-sign-in <user> | --uninstall-mac-sign-in | \
                      --install-microphone | --uninstall-microphone | \
                      --pair | --print-key | --list-viewers | --forget-viewer <name> | \
+                     --set-password | --remove-password | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 #[cfg(target_os = "linux")]
 const USAGE: &str = "usage: ipkvm-os-services [--run | \
@@ -69,6 +70,7 @@ const USAGE: &str = "usage: ipkvm-os-services [--run | \
                      --install-service [--serve] | \
                      --uninstall-service [--serve] | \
                      --pair | --print-key | --list-viewers | --forget-viewer <name> | \
+                     --set-password | --remove-password | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 #[cfg(windows)]
 const USAGE: &str = "usage: ipkvm-os-services [--run | --stop [--serve] | \
@@ -76,6 +78,7 @@ const USAGE: &str = "usage: ipkvm-os-services [--run | --stop [--serve] | \
                      --install-service [--serve] | \
                      --uninstall-service [--serve] | \
                      --pair | --print-key | --list-viewers | --forget-viewer <name> | \
+                     --set-password | --remove-password | \
                      --approve-kvm <fingerprint> | --forget-kvm <fingerprint> | --version]";
 
 /// Prints the version. An update on Linux and on macOS runs the new program
@@ -134,6 +137,9 @@ pub enum Action {
     ListViewers,
     /// Remove a viewer that a code let in.
     ForgetViewer(String),
+    /// Ask for the password that viewers need besides their key.
+    SetPassword,
+    RemovePassword,
     /// Start this unit for the desktop that the user signed in to. The
     /// autostart entry runs this.
     #[cfg(target_os = "linux")]
@@ -228,6 +234,8 @@ impl Action {
             ["--print-key"] => Ok(Self::PrintKey),
             ["--list-viewers"] => Ok(Self::ListViewers),
             ["--forget-viewer", name] => Ok(Self::ForgetViewer(name.into())),
+            ["--set-password"] => Ok(Self::SetPassword),
+            ["--remove-password"] => Ok(Self::RemovePassword),
             #[cfg(target_os = "linux")]
             ref args => Self::linux(args),
             #[cfg(not(target_os = "linux"))]
@@ -281,9 +289,9 @@ impl Action {
             Self::Pair => about_viewers("pair", commands::pair),
             Self::PrintKey => about_viewers("print the key", commands::print_key),
             Self::ListViewers => about_viewers("list the viewers", commands::list_viewers),
-            Self::ForgetViewer(name) => {
-                about_viewers("forget a viewer", || commands::forget_viewer(&name))
-            }
+            Self::ForgetViewer(name) => forget_viewer(&name),
+            Self::SetPassword => set_password(),
+            Self::RemovePassword => about_viewers("remove the password", commands::remove_password),
             #[cfg(target_os = "linux")]
             Self::StartService(unit) => platform::start_at_sign_in(&unit),
             Self::ApproveKvm(kvm) => approve_kvm(&kvm),
@@ -413,6 +421,32 @@ fn uninstall_direct_service() -> Result<(), Box<dyn Error>> {
     platform::uninstall_direct()?;
     #[cfg(target_os = "linux")]
     crate::direct::pipewire::remove();
+    Ok(())
+}
+
+fn forget_viewer(name: &str) -> Result<(), Box<dyn Error>> {
+    about_viewers("forget a viewer", || commands::forget_viewer(name))
+}
+
+#[cfg(not(windows))]
+fn set_password() -> Result<(), Box<dyn Error>> {
+    about_viewers("set the password", commands::set_password)
+}
+
+/// Asks in a console of its own. The shell does not wait for a program without a
+/// console, and would read what the user types.
+#[cfg(windows)]
+fn set_password() -> Result<(), Box<dyn Error>> {
+    console::open()
+        .map_err(|error| format!("cannot open a console to ask for the password: {error}"))?;
+    let said = commands::set_password();
+    // The console closes with the program.
+    let (text, failed) = match &said {
+        Ok(text) => (text, false),
+        Err(error) => (error, true),
+    };
+    platform::tell_user(text, failed);
+    said?;
     Ok(())
 }
 
@@ -1472,10 +1506,14 @@ mod tests {
                 &["--forget-viewer", "my laptop"],
                 Action::ForgetViewer("my laptop".into()),
             ),
+            (&["--set-password"], Action::SetPassword),
+            (&["--remove-password"], Action::RemovePassword),
         ] {
             assert_eq!(action(args), Ok(expected));
         }
         assert_eq!(action(&["--forget-viewer"]), Err(USAGE.into()));
+        // Others can see the arguments of a program.
+        assert_eq!(action(&["--set-password", "secret"]), Err(USAGE.into()));
         // The settings of the user say whether there is a terminal.
         for flags in [&["--serve"][..], &["--install-service", "--serve"]] {
             let action = action(&[flags, &["--terminal"]].concat());

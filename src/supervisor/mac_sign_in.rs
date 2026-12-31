@@ -37,7 +37,7 @@ impl Action {
 
 fn install(user: &str) -> Result<(), Box<dyn Error>> {
     Store::of_mac_home(&home(user)?)
-        .existing_key()
+        .identity()
         .map_err(|error| {
             format!(
                 "{error}. Sign in as {user}, run ipkvm-os-services --install-service --serve and \
