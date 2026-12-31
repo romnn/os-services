@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs check.sh in a virtual machine with two displays and a small desktop:
+# Runs the stand-in in a virtual machine with two displays and a small desktop:
 #
 #   machine.sh APPIMAGE STANDIN FOLDER
 #
@@ -18,13 +18,12 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/shared" "$work/seed"
 install "$1" "$work/shared/service.AppImage"
 install "$2" "$work/shared/standin"
-cp "$(dirname "$0")/check.sh" "$work/shared"
 
 # What sway starts, as the user of the desktop.
 cat > "$work/shared/sway.conf" <<'SWAY'
 output Virtual-1 mode 1920x1080 position 0 0
 output Virtual-2 mode 1920x1080 position 1920 0
-exec "/shared/check.sh /opt/squashfs-root/AppRun /shared/standin /tmp/session > /tmp/results.txt 2>&1; swaymsg exit"
+exec "/shared/standin /opt/squashfs-root/AppRun /tmp/session > /tmp/results.txt 2>&1; swaymsg exit"
 SWAY
 
 # The image runs this once, as root, at its first start.
@@ -41,7 +40,7 @@ echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/retries
 apt-get -qq update
 install() {
   apt-get -qq install --no-install-recommends dbus-user-session ffmpeg grim libegl1 libgles2 \
-    libva-drm2 libva2 sway usbip wl-clipboard x11-xserver-utils xdotool xterm xwayland
+    libva-drm2 libva2 sway usbip wl-clipboard x11-xserver-utils xwayland
 }
 # The retries of apt did not get over a connection that the server had closed. A new
 # call downloads only what is still missing.

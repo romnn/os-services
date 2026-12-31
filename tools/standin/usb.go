@@ -1,3 +1,5 @@
+//go:build linux || windows
+
 package main
 
 import (
@@ -201,26 +203,27 @@ type (
 
 // plugIn waits until "usbip attach -r 127.0.0.1 -b 1-1" attaches the device to
 // this computer.
-func plugIn(listener net.Listener) (*host, error) {
+func (h *host) plugIn(listener net.Listener) error {
 	socket, err := listener.Accept()
 	if err != nil {
-		return nil, err
+		return err
 	}
+	h.socket = socket
 	_ = listener.Close()
 	const importDevice, answer, highSpeed = 0x8003, 3, 3
 	var request importRequest
 	if err := binary.Read(socket, binary.BigEndian, &request); err != nil {
-		return nil, err
+		return err
 	}
 	if request.Code != importDevice {
-		return nil, fmt.Errorf("usbip asks for %#x and not for the device", request.Code)
+		return fmt.Errorf("usbip asks for %#x and not for the device", request.Code)
 	}
 	reply := importReply{
 		Version: request.Version, Code: answer, BusID: request.BusID,
 		Bus: 1, Number: 1, Speed: highSpeed,
 		Vendor: 0x1209, Product: 1, Device: 0x100, Configurations: 1, Interfaces: 3,
 	}
-	return &host{socket: socket}, binary.Write(socket, binary.BigEndian, reply)
+	return binary.Write(socket, binary.BigEndian, reply)
 }
 
 // serve answers the transfers of the host as this KVM, until the socket closes.
@@ -238,13 +241,13 @@ func (h *host) serve(k *kvm) error {
 				return err
 			}
 		}
-		h.mu.Lock()
 		h.handle(k, u, written)
-		h.mu.Unlock()
 	}
 }
 
 func (h *host) handle(k *kvm, u urb, written []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	switch {
 	case u.Command == unlink:
 		h.unlink(u)

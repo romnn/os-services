@@ -1,50 +1,111 @@
-// Standin is a KVM without the hardware, for tests of the service. It is a USB
-// device that usbip attaches to the computer it runs on, and plays the KVM's
-// side of PROTOCOL.md with a keyboard and a mouse.
+//go:build linux || windows
+
+// Standin runs a whole session of the service in its KVM mode without a KVM,
+// and says whether it passed:
 //
-// It writes the video that it gets to a file, which begins again with each
-// stream, says on its output what it gets, and takes these commands on its
-// input, one on each line:
+//	standin SERVICE FOLDER
 //
-//	show NAME     turn the video on, from the display with this name
-//	move X Y      move the mouse to this point of the picture, in percent
-//	click         press the left button
-//	type TEXT     type small letters, digits and spaces, then Enter
-//	pause         turn the video off, as when no viewer is there
-//	copy TEXT     set the clipboard
-//	paste         get the clipboard
-//	run COMMAND   run it in a shell
-//	send FILE     send a file
-//	forget        let the session end, which is an error otherwise
+// It is the KVM itself: a USB device that usbip attaches to the computer it runs
+// on, which plays the KVM's side of PROTOCOL.md with a keyboard and a mouse.
+// The new FOLDER then has the logs, the last video, and the last picture of each
+// display.
+// CI runs it after each build, on Linux in the virtual machine that machine.sh
+// makes.
 //
-// check.sh runs a whole session with it.
+// Run it only in a virtual machine, as the user of its desktop: it takes the mouse,
+// the keyboard and the clipboard.
+// The displays are not turned, and do not overlap.
+// It needs ffmpeg and usbip.
+//
+//   - On Linux, the desktop is sway with Xwayland.
+//     It has exactly two displays, which are not scaled.
+//     SERVICE needs its --install-linux-access, and the stand-in needs sudo without
+//     a password, xrandr, wl-clipboard and grim.
+//   - On Windows, it runs as an administrator, with the usbip of usbip-win2 and the
+//     program of window.cs in the PATH.
+//     The program of desktop.cs starts it on a desktop of its own, where no window
+//     of the user's covers the test's.
 package main
 
 import (
-	"bufio"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 )
 
+// limit is how long the test waits for anything.
+const limit = time.Minute
+
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "standin:", err)
+	if len(os.Args) != 3 {
+		fmt.Fprintln(os.Stderr, "usage: standin SERVICE FOLDER, a new one for the logs")
+		os.Exit(2)
+	}
+	if err := testService(os.Args[1], os.Args[2]); err != nil {
+		fmt.Printf("FAILED: %v. The logs are in %s.\n", err, os.Args[2])
 		os.Exit(1)
 	}
+	fmt.Println("PASSED")
 }
 
-func run() error {
-	if len(os.Args) != 2 {
-		return fmt.Errorf("usage: standin VIDEO, a file for the H.264 stream")
+// test is one session, and what it needs.
+type test struct {
+	service, folder string
+	// The service's settings, which are the user's on Windows.
+	settings string
+	displays []display
+	kvm      *kvm
+	log      *journal
+	started  []*process
+}
+
+func testService(service, folder string) (err error) {
+	t := &test{}
+	if t.service, err = filepath.Abs(service); err != nil {
+		return err
 	}
-	video, err := os.Create(os.Args[1])
+	if t.folder, err = filepath.Abs(folder); err != nil {
+		return err
+	}
+	if err := os.Mkdir(t.folder, 0o755); err != nil {
+		return err
+	}
+	if err := prepare(t.folder); err != nil {
+		return err
+	}
+	config, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	t.settings = filepath.Join(config, "ipkvm-os-services", "config.toml")
+	if _, err := os.Stat(t.settings); !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s is there already", t.settings)
+	}
+	// The desktop says which displays there are, and where.
+	// The service is tested.
+	if t.displays, err = findDisplays(); err != nil {
+		return err
+	}
+	if len(t.displays) != expectedDisplays {
+		return fmt.Errorf("this needs %d displays, and there are %d", expectedDisplays, len(t.displays))
+	}
+	if t.log, err = newJournal(filepath.Join(t.folder, "standin.log")); err != nil {
+		return err
+	}
+	video, err := os.Create(filepath.Join(t.folder, "video.h264"))
 	if err != nil {
 		return err
 	}
@@ -56,97 +117,145 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	report("fingerprint %s", fingerprint(key))
-	h, err := plugIn(listener)
+	t.kvm = &kvm{host: &host{}, log: t.log, key: key, video: video, reach: everywhere}
+
+	defer func() {
+		if broken := recover(); broken != nil {
+			if failed, ok := broken.(failure); ok {
+				err = failed.error
+			} else {
+				err = fmt.Errorf("the test broke: %v\n%s", broken, debug.Stack())
+			}
+			// Something on the desktop can be the reason, such as a window over the one
+			// of this test.
+			t.recordDesktop()
+		}
+		if ended := t.end(); err == nil {
+			err = ended
+		}
+	}()
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM)
+	go func() { t.log.fault("the test got the signal %v", <-interrupts) }()
+	go t.kvm.play(listener)
+	t.session()
+	return nil
+}
+
+// failure is an error that ends the session.
+type failure struct{ error }
+
+// fail ends the session from wherever it is, as testing.T does. testService
+// recovers from it.
+func fail(format string, args ...any) {
+	panic(failure{fmt.Errorf(format, args...)})
+}
+
+func try(err error) {
 	if err != nil {
-		return err
+		fail("%w", err)
 	}
-	k := &kvm{host: h, key: key, video: video, reach: everywhere}
-	go func() { report("error: unplugged: %v", h.serve(k)) }()
-	commands := bufio.NewScanner(os.Stdin)
-	for commands.Scan() {
-		if err := k.execute(commands.Text()); err != nil {
-			report("error: %v", err)
-		}
-	}
-	return commands.Err()
 }
 
-// report writes a line to the output, for people and for check.sh.
-func report(format string, args ...any) {
-	fmt.Printf(format+"\n", args...)
+func must[T any](value T, err error) T {
+	try(err)
+	return value
 }
 
-func (k *kvm) execute(line string) error {
-	command, argument, _ := strings.Cut(line, " ")
-	if command == "type" {
-		return k.typeLine(argument)
-	}
-	k.host.mu.Lock()
-	defer k.host.mu.Unlock()
-	k.id++
-	switch command {
-	case "show":
-		k.display = argument
-		k.sendSettings()
-		k.turnVideo(true)
-	case "move":
-		var x, y float64
-		if _, err := fmt.Sscan(argument, &x, &y); err != nil {
-			return err
+// await looks again and again until it is done.
+// If that takes too long, the session fails with what it waited for and what it saw
+// instead.
+func (t *test) await(wanted string, look func() (seen string, done bool)) {
+	for deadline := time.Now().Add(limit); ; time.Sleep(100 * time.Millisecond) {
+		// An error counts at any time, such as an end of the session or of the video
+		// that nobody asked for.
+		try(t.log.firstFault())
+		seen, done := look()
+		if done {
+			return
 		}
-		k.x, k.y = k.reach.X.at(x/100), k.reach.Y.at(y/100)
-		k.press(0)
-	case "click":
-		k.press(1)
-		k.press(0)
-	case "pause":
-		k.turnVideo(false)
-	case "copy":
-		k.sendMessage(clipboardSet, k.id, argument)
-	case "paste":
-		k.sendMessage(clipboardGet, k.id)
-	case "run":
-		k.command = argument
-		k.sendMessage(terminalOpen, k.id, []uint16{0, 0})
-	case "send":
-		file, err := os.ReadFile(argument)
-		if err != nil {
-			return err
+		if time.Now().After(deadline) {
+			fail("waited %v for %s, and saw %s", limit, wanted, seen)
 		}
-		k.file = file
-		name := filepath.Base(argument)
-		k.sendMessage(fileDrop, uint32(1), k.id, uint64(len(file)), uint16(len(name)), name)
-	case "forget":
-		k.forgotten = true
-	default:
-		return fmt.Errorf("no command %q", command)
 	}
-	return nil
 }
 
-// press reports the mouse with these buttons down.
-func (k *kvm) press(buttons uint8) {
-	bytes, _ := binary.Append([]byte{buttons}, binary.LittleEndian, []uint16{k.x, k.y})
-	k.host.send(mouse, bytes)
+// run waits until a program ends, and says what it wrote to its output.
+func run(name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	command := exec.CommandContext(ctx, name, args...)
+	// A child of the program can keep the output open.
+	command.WaitDelay = time.Second
+	output, err := command.Output()
+	if err != nil {
+		var complaint []byte
+		if exit := (*exec.ExitError)(nil); errors.As(err, &exit) {
+			complaint = exit.Stderr
+		}
+		err = fmt.Errorf("%s %s: %w %s", filepath.Base(name), strings.Join(args, " "), errors.Join(err, ctx.Err()), complaint)
+	}
+	return string(output), err
 }
 
-// typeLine holds each key for a moment, as a person does. Of a line that came
-// all at once, a busy computer lost keys.
-func (k *kvm) typeLine(text string) error {
-	// The usages of the keys start at 4, in this order.
-	const keys = "abcdefghijklmnopqrstuvwxyz1234567890\n\x1b\b\t "
-	for _, letter := range text + "\n" {
-		key := strings.IndexRune(keys, letter)
-		if key < 0 {
-			return fmt.Errorf("no key for %q", letter)
-		}
-		for _, held := range []byte{byte(4 + key), 0} {
-			k.host.mu.Lock()
-			k.host.send(keyboard, []byte{0, 0, held, 0, 0, 0, 0, 0})
-			k.host.mu.Unlock()
-			time.Sleep(20 * time.Millisecond)
+// process is a program that runs beside the test.
+type process struct {
+	*exec.Cmd
+	ended chan struct{}
+}
+
+// start runs a program until the test ends.
+// Without an output, what it says is lost.
+func (t *test) start(output io.Writer, name string, args ...string) {
+	p := &process{exec.Command(name, args...), make(chan struct{})}
+	p.Stdout, p.Stderr = output, output
+	try(p.Start())
+	t.started = append(t.started, p)
+	go func() {
+		_ = p.Wait()
+		close(p.ended)
+	}()
+}
+
+// end ends what the test started, and takes back what it changed for the user.
+// It is an error if something had to be killed.
+func (t *test) end() error {
+	t.log.report("the test ends")
+	t.stopService()
+	for _, p := range t.running() {
+		_ = terminate(p.Process)
+	}
+	for deadline := time.Now().Add(limit); len(t.running()) > 0 && time.Now().Before(deadline); {
+		time.Sleep(100 * time.Millisecond)
+	}
+	var err error
+	for _, p := range t.running() {
+		err = errors.Join(err, fmt.Errorf("%s did not end when it was asked to", filepath.Base(p.Path)))
+		_ = p.Process.Kill()
+		<-p.ended
+	}
+	_ = os.Remove(t.settings)
+	// After a failure, the KVM can still be approved.
+	_, _ = run(t.service, "--forget-kvm", fingerprint(t.kvm.key))
+	return err
+}
+
+func (t *test) running() (running []*process) {
+	for _, p := range t.started {
+		select {
+		case <-p.ended:
+		default:
+			running = append(running, p)
 		}
 	}
-	return nil
+	return running
+}
+
+// recordDesktop saves a picture of the desktop, and which windows are open.
+func (t *test) recordDesktop() {
+	windows, err := openWindows(filepath.Join(t.folder, "desktop.png"))
+	if err != nil {
+		windows += err.Error() + "\n"
+	}
+	_ = os.WriteFile(filepath.Join(t.folder, "desktop.txt"), []byte(windows), 0o644)
 }
