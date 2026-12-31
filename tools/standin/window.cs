@@ -1,7 +1,9 @@
-// What check.sh needs a program for on Windows:
+// What the stand-in needs a program for on Windows:
 //
 //   window.exe displays   says the name, the size and the place of each display
 //   window.exe pointer    says where the pointer is
+//   window.exe copy TEXT  sets the clipboard
+//   window.exe paste      says the text in the clipboard
 //   window.exe desktop FILE   saves a picture of the desktop, and says which
 //                             windows are open, from the top down
 //   window.exe COLOR NEXT X Y WIDTH HEIGHT FILE
@@ -32,6 +34,8 @@ static class Program {
   [DllImport("user32")] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, IntPtr kind, IntPtr title);
   [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr window, int which, out int value, int size);
 
+  // The clipboard needs such a thread.
+  [STAThread]
   static void Main(string[] args) {
     if (args[0] == "displays") {
       foreach (Screen screen in Screen.AllScreens) {
@@ -42,6 +46,14 @@ static class Program {
     }
     if (args[0] == "pointer") {
       Console.Write("{0} {1}\n", Cursor.Position.X, Cursor.Position.Y);
+      return;
+    }
+    if (args[0] == "copy") {
+      Clipboard.SetText(args[1]);
+      return;
+    }
+    if (args[0] == "paste") {
+      Console.Write(Clipboard.GetText());
       return;
     }
     if (args[0] == "desktop") {

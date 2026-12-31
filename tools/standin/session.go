@@ -1,3 +1,5 @@
+//go:build linux || windows
+
 package main
 
 import (
@@ -8,10 +10,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image"
 	"io"
 	"math"
+	"net"
 	"os"
+	"runtime/debug"
 	"strings"
+	"time"
 )
 
 // messageID is how the envelope in PROTOCOL.md names a message.
@@ -69,6 +75,7 @@ const (
 // kvm is the KVM's side of the protocol.
 type kvm struct {
 	host *host
+	log  *journal
 	key  ed25519.PrivateKey
 	// The current stream, from its first picture on.
 	video *os.File
@@ -101,6 +108,21 @@ type kvm struct {
 	sent, credit uint64
 }
 
+// play is the KVM from when usbip attaches it.
+// The computer has it until the test ends, so an end before that is an error.
+func (k *kvm) play(listener net.Listener) {
+	defer func() {
+		if broken := recover(); broken != nil {
+			k.log.fault("the stand-in broke: %v\n%s", broken, debug.Stack())
+		}
+	}()
+	if err := k.host.plugIn(listener); err != nil {
+		k.log.fault("not plugged in: %v", err)
+		return
+	}
+	k.log.fault("unplugged: %v", k.host.serve(k))
+}
+
 // sendMessage sends the fields one after the other as the payload.
 func (k *kvm) sendMessage(id messageID, fields ...any) {
 	var payload []byte
@@ -128,7 +150,7 @@ func (k *kvm) control(s setup) ([]byte, bool) {
 		return nil, false
 	case s.Request == resetSession:
 		if k.active {
-			report("error: the session began again without an end")
+			k.log.fault("the session began again without an end")
 		}
 		k.open = false
 		_, _ = rand.Read(k.token[:])
@@ -164,26 +186,26 @@ func (k *kvm) handle(id messageID, payload []byte) {
 	switch id {
 	case sessionHello:
 		if len(payload) != helloLength || !bytes.Equal(payload[4:20], k.token[:]) {
-			report("the hello is not for this session")
+			k.log.report("the hello is not for this session")
 			return
 		}
 		k.active = true
 		k.sendMessage(sessionReady, ready(k.key, payload))
 		k.sendSettings()
 	case sessionClose:
-		report("session closed, reason %d", payload[0])
+		k.log.report("session closed, reason %d", payload[0])
 		if k.open && !k.forgotten {
-			report("error: the session ended, which nobody asked for")
+			k.log.fault("the session ended, which nobody asked for")
 		}
 		k.active, k.open, k.forgotten = false, false, false
 	case sessionInfo:
 		k.open = true
-		report("info %s", payload)
+		k.log.report("info %s", payload)
 
 	case videoCapabilities:
-		report("video offered, codecs %d", number(0))
+		k.log.report("video offered, codecs %d", number(0))
 		if number(0) == 0 {
-			report("error: the computer took its video back")
+			k.log.fault("the computer took its video back")
 			return
 		}
 		// The computer ends the session without an answer.
@@ -191,37 +213,37 @@ func (k *kvm) handle(id messageID, payload []byte) {
 	case videoStatus:
 		k.begins = payload[3] == 1
 		on, failure := payload[0] == 1, number(28)
-		report("video on=%t size %dx%d at %d fps", on, number(4), number(8), number(12))
+		k.log.report("video on=%t size %dx%d at %d fps", on, number(4), number(8), number(12))
 		if failure != 0 || k.playing && !on {
-			report("error: the video ended, or did not begin: %d", failure)
+			k.log.fault("the video ended, or did not begin: %d", failure)
 		}
 	case videoFrame:
 		k.picture(number(8), payload[12:])
 
 	case clipboardCapabilities:
-		report("clipboard offered, flags %d", number(0))
+		k.log.report("clipboard offered, flags %d", number(0))
 		k.sendMessage(clipboardConfig, uint8(1))
 	case clipboardStatus:
-		report("clipboard set, status %d", payload[4])
+		k.log.report("clipboard set, status %d", payload[4])
 	case clipboardContent:
-		report("clipboard status %d text %q", payload[4], payload[8:])
+		k.log.report("clipboard status %d text %q", payload[4], payload[8:])
 
 	case terminalCapabilities:
-		report("shell offered, flags %d", number(0))
+		k.log.report("shell offered, flags %d", number(0))
 	case terminalOpened:
-		report("shell opened, status %d", payload[4])
+		k.log.report("shell opened, status %d", payload[4])
 		k.sendMessage(terminalInput, number(0), k.command+"\r")
 		k.output, k.asked = nil, 0
 	case terminalOutput:
 		// A message can end anywhere in the output.
 		k.output = append(k.output, payload[4:]...)
-		report("shell said %q", k.output)
+		k.log.report("shell said %q", k.output)
 		// PowerShell waits until the terminal says where its cursor is.
 		for ; k.asked < bytes.Count(k.output, []byte("\x1b[6n")); k.asked++ {
 			k.sendMessage(terminalInput, number(0), "\x1b[1;1R")
 		}
 	case terminalExited:
-		report("shell ended, reason %d", payload[4])
+		k.log.report("shell ended, reason %d", payload[4])
 
 	case fileReady:
 		k.sent, k.credit = 0, uint64(number(4))
@@ -230,7 +252,7 @@ func (k *kvm) handle(id messageID, payload []byte) {
 		k.credit += uint64(number(4))
 		k.sendFile(number(0))
 	case fileDone:
-		report("file status %d at %s", payload[4], payload[8:])
+		k.log.report("file status %d at %s", payload[4], payload[8:])
 	}
 }
 
@@ -264,22 +286,107 @@ func (k *kvm) turnVideo(on bool) {
 	k.sendMessage(videoConfig, on, extend, h264, uint8(0), []uint32{1920, 1080, 0, 0})
 }
 
+// The next ones are what a user does at the KVM.
+// Each needs the lock of the host, but typeLine, which takes it for each key.
+
+// show turns the video on, from the display with this name.
+func (k *kvm) show(display string) {
+	k.display = display
+	k.sendSettings()
+	k.turnVideo(true)
+}
+
+// pause turns the video off, as when no viewer is there.
+func (k *kvm) pause() {
+	k.turnVideo(false)
+}
+
+// move moves the mouse to this point of the picture, in percent.
+func (k *kvm) move(percent image.Point) {
+	k.x, k.y = k.reach.X.at(float64(percent.X)/100), k.reach.Y.at(float64(percent.Y)/100)
+	k.press(0)
+}
+
+func (k *kvm) click() {
+	k.press(1)
+	k.press(0)
+}
+
+// press reports the mouse with these buttons down.
+func (k *kvm) press(buttons uint8) {
+	bytes, _ := binary.Append([]byte{buttons}, binary.LittleEndian, []uint16{k.x, k.y})
+	k.host.send(mouse, bytes)
+}
+
+// typeLine types small letters, digits and spaces, then Enter.
+// It holds each key for a moment, as a person does.
+// Of a line that came all at once, a busy computer lost keys.
+func (k *kvm) typeLine(text string) error {
+	// The usages of the keys start at 4, in this order.
+	const keys = "abcdefghijklmnopqrstuvwxyz1234567890\n\x1b\b\t "
+	for _, letter := range text + "\n" {
+		key := strings.IndexRune(keys, letter)
+		if key < 0 {
+			return fmt.Errorf("no key for %q", letter)
+		}
+		for _, held := range []byte{byte(4 + key), 0} {
+			k.host.mu.Lock()
+			k.host.send(keyboard, []byte{0, 0, held, 0, 0, 0, 0, 0})
+			k.host.mu.Unlock()
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	return nil
+}
+
+// copy sets the clipboard of the computer.
+func (k *kvm) copy(text string) {
+	k.id++
+	k.sendMessage(clipboardSet, k.id, text)
+}
+
+// paste gets the clipboard of the computer.
+func (k *kvm) paste() {
+	k.id++
+	k.sendMessage(clipboardGet, k.id)
+}
+
+// run runs a command in a shell.
+func (k *kvm) run(command string) {
+	k.id++
+	k.command = command
+	k.sendMessage(terminalOpen, k.id, []uint16{0, 0})
+}
+
+// drop sends a file with this name.
+func (k *kvm) drop(name string, file []byte) {
+	k.id++
+	k.file = file
+	k.sendMessage(fileDrop, uint32(1), k.id, uint64(len(file)), uint16(len(name)), name)
+}
+
+// forget lets the session end, which is an error otherwise.
+func (k *kvm) forget() {
+	k.forgotten = true
+}
+
 func (k *kvm) picture(flags uint32, unit []byte) {
 	if k.begins {
 		k.begins = false
 		_ = k.video.Truncate(0)
 		_, _ = k.video.Seek(0, io.SeekStart)
-		report("stream begins, flags %d", flags)
+		k.log.report("stream begins, flags %d", flags)
 	}
 	if _, err := k.video.Write(unit); err != nil {
-		report("error: %v", err)
+		k.log.fault("%v", err)
 	}
 	if now := reachOf(unit); now != k.reach {
 		k.reach = now
-		report("mouse x %d-%d y %d-%d", now.X.First, now.X.Last, now.Y.First, now.Y.Last)
+		k.log.report("mouse x %d-%d y %d-%d", now.X.First, now.X.Last, now.Y.First, now.Y.Last)
 	}
 }
 
+// sendFile sends as much of the file as the computer takes now.
 func (k *kvm) sendFile(id uint32) {
 	for may := min(k.credit, uint64(len(k.file))); k.sent < may; {
 		end := min(may, k.sent+mostInChunk)

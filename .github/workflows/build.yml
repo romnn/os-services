@@ -144,13 +144,10 @@ jobs:
   windows-session:
     needs: windows
     if: github.ref_type != 'tag'
-    # On ARM, the session runs only when someone starts this workflow by hand.
-    # GitHub's computers with an ARM processor break it in a way that is not the
-    # service's: the Bash of Git ends early without an error.
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["x86_64", "arm64"]' || '["x86_64"]') }}
+        arch: [x86_64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 40
     defaults:
@@ -189,17 +186,22 @@ jobs:
           cygpath -w "$PWD" >> "$GITHUB_PATH"
       - name: Keep the display on
         run: powercfg /change monitor-timeout-ac 0
-      # The session has a desktop of its own, as GitHub's computers show windows on the
-      # one of the user: a page about privacy from before the job, and consoles.
-      # Where Bash ends early, it says 0, so the line PASSED counts too.
-      - name: Run the session
-        timeout-minutes: 15
+      # The manifest makes the window count the same pixels as the service.
+      - name: Build the stand-in
         run: |
           (cd tools && go build -o ../programs/standin.exe ./standin)
-          /c/Windows/Microsoft.NET/Framework/v4.0.30319/csc.exe -nologo -out:programs/desktop.exe 'tools\standin\desktop.cs'
-          programs/desktop.exe "$(cygpath -w /usr/bin/bash.exe)" tools/standin/check.sh \
-            programs/ipkvm-os-services.exe programs/standin.exe "$RUNNER_TEMP/session" | tee results.txt
-          grep -qx PASSED results.txt
+          csc=/c/Windows/Microsoft.NET/Framework/v4.0.30319/csc.exe
+          "$csc" -nologo -out:programs/desktop.exe 'tools\standin\desktop.cs'
+          "$csc" -nologo -out:programs/window.exe '-win32manifest:packaging\windows\app.manifest' \
+            -r:System.Drawing.dll -r:System.Windows.Forms.dll 'tools\standin\window.cs'
+      # The session has a desktop of its own, as GitHub's computers show windows on the
+      # one of the user: a page about privacy from before the job, and consoles.
+      # On ARM, the Bash of Git is an emulated program that can end early without a
+      # word, so cmd starts the session.
+      - name: Run the session
+        timeout-minutes: 15
+        shell: cmd
+        run: programs\desktop.exe standin.exe programs\ipkvm-os-services.exe "%RUNNER_TEMP%\session"
       # On ARM, a start of PowerShell takes 19 seconds, and the setup and the
       # service start it many times.
       - name: Install, update and remove the service with the setup
