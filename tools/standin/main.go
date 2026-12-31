@@ -132,9 +132,7 @@ func testService(service, folder string) (err error) {
 			// The KVM can still be approved.
 			_, _ = run(t.service, "--forget-kvm", fingerprint(t.kvm.key))
 		}
-		if ended := t.end(); err == nil {
-			err = ended
-		}
+		err = errors.Join(err, t.end())
 	}()
 	interrupts := make(chan os.Signal, 1)
 	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM)
