@@ -18,6 +18,7 @@ use crate::video::{
     display::{shown_fps, CaptureTarget, Display},
     fit_size,
     kms::{self, KmsFailure, Pull, GOP_FRAMES},
+    x11,
 };
 use layout::Layout;
 use std::{
@@ -140,8 +141,11 @@ fn probe(stage: &Stage, target: &Target) -> Result<(Display, bool), Failure> {
     } else {
         Display::on_cards(allowed)
     };
+    let is_dark = !displays.iter().any(Display::is_online);
     let dark = match () {
-        () if is_anothers => anothers(stage),
+        // The sign-in screen can have a terminal of its own, and logind counts it as
+        // this user's.
+        () if is_anothers || is_dark && x11::is_hidden() => anothers(stage),
         () if !displays.is_empty() => ASLEEP,
         () if waits => STARTING,
         () => NONE,
@@ -344,7 +348,6 @@ impl Capture for Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::video::x11;
 
     /// Another monitor can be primary when the capture reopens, and the
     /// same RandR output can have lost its connector information.

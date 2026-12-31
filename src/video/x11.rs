@@ -142,6 +142,18 @@ pub fn outputs() -> Result<Option<Outputs>, String> {
     })
 }
 
+/// Whether this is an X11 session whose server does not have the screen. It still
+/// takes input then, for a desktop that nobody sees.
+pub fn is_hidden() -> bool {
+    let is_hidden = || -> Result<bool, Box<dyn Error>> {
+        let (connection, screen) = x11rb::connect(None)?;
+        let root = connection.setup().roots[screen].root;
+        let terminal = connection.intern_atom(false, HAS_TERMINAL)?.reply()?.atom;
+        Ok(!has_screen(&connection, root, terminal)?)
+    };
+    on_x11() && is_hidden().unwrap_or(false)
+}
+
 /// The outputs of the X server that `display` names, or else of the session's.
 fn list_outputs(display: Option<&str>) -> Result<Outputs, Box<dyn Error>> {
     let (connection, screen) = x11rb::connect(display)?;
