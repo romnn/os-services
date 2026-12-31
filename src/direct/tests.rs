@@ -18,7 +18,7 @@ use std::{
 };
 use str0m::{
     change::{SdpAnswer, SdpOffer, SdpPendingOffer},
-    channel::{ChannelConfig, ChannelId},
+    channel::{ChannelConfig, ChannelData, ChannelId},
     crypto::{
         dtls::SrtpProfile, CryptoProvider, SrtpProvider, SupportedAeadAes128Gcm,
         SupportedAeadAes256Gcm, SupportedAes128CmSha1_80,
@@ -158,7 +158,7 @@ struct Unheard {
     awake: mpsc::Receiver<awake::Request>,
     streams: mpsc::Receiver<Stream>,
     inputs: mpsc::Receiver<input::Session>,
-    _clipboards: mpsc::Receiver<clipboard::Session>,
+    clipboards: mpsc::Receiver<clipboard::Session>,
     _files: mpsc::Receiver<files::Session>,
     pointers: mpsc::Receiver<pointer::Session>,
     sounds: mpsc::Receiver<sound::Session>,
@@ -166,8 +166,9 @@ struct Unheard {
     displays: mpsc::Receiver<displays::Session>,
 }
 
-/// Serves those who arrive until the end, with the look at the lists as the only
-/// thread behind it.
+/// Serves those who arrive until the end, with the look at the lists and the
+/// worker for copies as the only threads behind it.
+/// No test asks that worker for the clipboard or for files.
 fn serve_arrivals<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
     house: &'scope House,
@@ -193,7 +194,7 @@ fn serve_arrivals<'scope>(
         #[cfg(target_os = "linux")]
         awake: Some(awake),
         clipboards,
-        copies: mpsc::channel().0,
+        copies: copied::start(scope, waker),
         allow_file_copy: false,
         files,
         displays,
@@ -230,7 +231,7 @@ fn serve_arrivals<'scope>(
         awake: requests,
         streams: wanted,
         inputs: entered,
-        _clipboards: shared,
+        clipboards: shared,
         _files: received,
         pointers: looks,
         sounds: heard,
@@ -408,6 +409,7 @@ impl Peer {
             waits: Some((sent, self.pending)),
             channels: HashMap::new(),
             told: Vec::new(),
+            answers: Vec::new(),
             pictures: Vec::new(),
         }
     }
@@ -424,6 +426,8 @@ struct Client {
     channels: HashMap<String, ChannelId>,
     /// What it was told on the channel for calls.
     told: Vec<Value>,
+    /// What came on its other channels.
+    answers: Vec<ChannelData>,
     pictures: Vec<Vec<u8>>,
 }
 
@@ -470,6 +474,7 @@ impl Client {
                 {
                     self.told.push(serde_json::from_slice(&data.data).unwrap());
                 }
+                Output::Event(Event::ChannelData(data)) => self.answers.push(data),
                 Output::Event(Event::MediaData(media)) => self.pictures.push(media.data.to_vec()),
                 Output::Event(_) => {}
             }
@@ -1390,6 +1395,51 @@ fn a_paired_viewer_cannot_open_a_copy_without_permission() {
         client.wait_until(|client| client.channels.contains_key(copied::LABEL));
         client.wait_until(|client| client.rtc.channel(id).is_none());
         assert!(client.rtc.is_alive());
+    });
+}
+
+/// Somebody copies again while a long text is still on its way, so the viewer
+/// drops that one and starts the next at once.
+/// That it closed the channel shows at the service only after the next one is
+/// open.
+#[test]
+fn a_viewer_that_drops_a_text_for_a_newer_one_gets_that_served() {
+    with_service(|service| {
+        let mut client = Client::connect(service, &service.knows("laptop"));
+        let clipboard = service.threads.clipboards.try_recv().unwrap();
+        let allowed = crate::protocol::ClipboardCapabilities {
+            read: true,
+            write: true,
+            primary: false,
+            os: crate::protocol::GuestOs::Linux,
+        };
+        let opened = clipboard::Output::Opened(allowed);
+        clipboard.output.send(opened).unwrap();
+        client.hear(|message| message["params"]["guestClipboard"]["write"] == true);
+        let text = || ChannelConfig {
+            label: copied::TEXT_LABEL.into(),
+            ..ChannelConfig::default()
+        };
+        let is_open =
+            |client: &mut Client, id| client.channels.get(copied::TEXT_LABEL) == Some(&id);
+
+        // What the viewer sent last is still on its way, and the channel closes
+        // only after that has arrived.
+        let earlier = client.rtc.direct_api().create_data_channel(text());
+        client.wait_until(|client| is_open(client, earlier));
+        client.send(copied::TEXT_LABEL, br#"{"write":0,"size":9}"#);
+        client.rtc.direct_api().close_data_channel(earlier);
+        let later = client.rtc.direct_api().create_data_channel(text());
+        client.wait_until(|client| is_open(client, later));
+
+        // A request that is none gets an answer without a look at the clipboard.
+        client.send(copied::TEXT_LABEL, b"{}");
+        let answer = ChannelData {
+            id: later,
+            binary: false,
+            data: br#"{"error":"Invalid clipboard request"}"#.to_vec(),
+        };
+        client.wait_until(|client| client.answers.contains(&answer));
     });
 }
 

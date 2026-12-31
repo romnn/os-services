@@ -129,7 +129,7 @@ pub struct Desktop {
     pub awake: Option<mpsc::Sender<super::awake::Request>>,
     pub clipboards: mpsc::Sender<clipboard::Session>,
     pub files: mpsc::Sender<files::Session>,
-    pub copies: mpsc::Sender<copied::Request>,
+    pub copies: copied::Worker,
     pub allow_file_copy: bool,
     pub displays: mpsc::Sender<displays::Session>,
     pub audio: Audio,
@@ -409,19 +409,6 @@ struct Shared<'a> {
     clipboard: Clipboard,
     files: Files,
     shells: Shells,
-}
-
-impl Shared<'_> {
-    /// Starts a copy unless an earlier one is not done, and returns the channel
-    /// of the one that loses.
-    fn start_copy(&mut self, id: ChannelId, kind: copied::Kind) -> Option<ChannelId> {
-        let earlier = self.files.copy.as_ref();
-        if earlier.is_some_and(|copy| !copy.makes_way_for(kind)) {
-            return Some(id);
-        }
-        let copy = copied::Copy::start(id, kind, &self.workers.copies);
-        self.files.copy.replace(copy).map(|earlier| earlier.channel)
-    }
 }
 
 impl<'a> Phase<'a> {
@@ -872,7 +859,7 @@ impl<'a> Viewer<'a> {
     /// text, or closes its channel if it is not allowed.
     fn start_copy(&mut self, id: ChannelId, label: &str) {
         let clipboard = self.clipboard;
-        let closes = self.phase.desktop_mut().map_or(Some(id), |shared| {
+        let started = self.phase.desktop_mut().is_some_and(|shared| {
             let whole = |kind| Some(copied::Kind::Whole(kind, clipboard?));
             let kind = match label {
                 copied::LABEL => shared
@@ -882,9 +869,12 @@ impl<'a> Viewer<'a> {
                 copied::PICTURE_LABEL => whole(Whole::Picture),
                 _ => whole(Whole::Text),
             };
-            kind.map_or(Some(id), |kind| shared.start_copy(id, kind))
+            let Shared { files, workers, .. } = shared;
+            kind.is_some_and(|kind| copied::Copy::start(&mut files.copy, id, kind, &workers.copies))
         });
-        self.outgoing.extend(closes.map(Outgoing::Close));
+        if !started {
+            self.outgoing.push_back(Outgoing::Close(id));
+        }
     }
 
     /// Starts to serve the viewer, which is connected.
