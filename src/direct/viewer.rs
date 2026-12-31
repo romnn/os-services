@@ -21,6 +21,7 @@ use super::{
 };
 use crate::protocol::{ClipboardCapabilities, VideoCodec};
 use crate::video::message::{self, Reach};
+use jetkvm_desktop_clipboard::Kind as Whole;
 use jetkvm_desktop_pairing::{service::Offer, Name};
 use mio::{Events, Interest, Poll, Waker};
 use serde::{Deserialize, Serialize};
@@ -436,6 +437,16 @@ impl<'a> Phase<'a> {
     }
 }
 
+/// What a viewer can do with the clipboard.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GuestClipboard {
+    #[serde(flatten)]
+    usual: ClipboardCapabilities,
+    /// Long and formatted texts have a channel of their own.
+    long_text: bool,
+}
+
 /// What the viewer knows of the screen, and of what it can do here. Each of
 /// these replaces the one before, and what is missing in it counts as not
 /// there, so it always has every part.
@@ -458,7 +469,7 @@ struct VideoInputState<'a> {
     guest_input: Option<Control>,
     /// Also signals support for consumer-key reports when the keyboard is available.
     guest_system: &'static str,
-    guest_clipboard: Option<ClipboardCapabilities>,
+    guest_clipboard: Option<GuestClipboard>,
     guest_file: GuestFile,
     guest_sound_allowed: bool,
     guest_microphone_allowed: bool,
@@ -830,7 +841,10 @@ impl<'a> Viewer<'a> {
             }
             Event::ChannelData(data) => self.on_message(data)?,
             Event::ChannelOpen(id, label)
-                if matches!(label.as_str(), copied::LABEL | copied::PICTURE_LABEL) =>
+                if matches!(
+                    label.as_str(),
+                    copied::LABEL | copied::PICTURE_LABEL | copied::TEXT_LABEL
+                ) =>
             {
                 self.start_copy(id, &label);
             }
@@ -851,19 +865,21 @@ impl<'a> Viewer<'a> {
         Ok(())
     }
 
-    /// Starts a copy of files or of a picture, or closes its channel if it is not allowed.
+    /// Starts a copy of files or of what the clipboard has besides a short
+    /// text, or closes its channel if it is not allowed.
     fn start_copy(&mut self, id: ChannelId, label: &str) {
         let clipboard = self.clipboard;
         let started = self.phase.desktop_mut().is_some_and(|shared| {
-            if label == copied::LABEL && shared.workers.allow_file_copy {
-                shared.start_copy(id, copied::Kind::Files)
-            } else if label == copied::PICTURE_LABEL {
-                clipboard
-                    .filter(|c| c.read || c.write)
-                    .is_some_and(|allowed| shared.start_copy(id, copied::Kind::Picture(allowed)))
-            } else {
-                false
-            }
+            let whole = |kind| Some(copied::Kind::Whole(kind, clipboard?));
+            let kind = match label {
+                copied::LABEL => shared
+                    .workers
+                    .allow_file_copy
+                    .then_some(copied::Kind::Files),
+                copied::PICTURE_LABEL => whole(Whole::Picture),
+                _ => whole(Whole::Text),
+            };
+            kind.is_some_and(|kind| shared.start_copy(id, kind))
         });
         if !started {
             self.outgoing.push_back(Outgoing::Close(id));
@@ -1351,7 +1367,10 @@ impl<'a> Viewer<'a> {
                 Some(Control::NONE)
             },
             guest_system: std::env::consts::OS,
-            guest_clipboard: clipboard,
+            guest_clipboard: clipboard.map(|usual| GuestClipboard {
+                usual,
+                long_text: usual.read || usual.write,
+            }),
             guest_file: GuestFile {
                 receive: desktop.is_some(),
                 send: desktop.is_some_and(|shared| shared.workers.allow_file_copy),

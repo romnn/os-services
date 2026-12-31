@@ -605,11 +605,11 @@ The clipboard service copies plain text between the browser and the target. The 
 The viewer uses the same requests through a KVM and on a direct connection.
 `guestClipboardGet` asks for the text. Its result has `status`, `text` and `truncated`. A direct connection also sets `nothing` when the clipboard is empty, so the viewer can tell an empty clipboard from a picture or files.
 `guestClipboardSet` takes `text` and returns `status`. It types no keys. The status names are the ones above, in lower case.
-In `videoInputState`, `guestClipboard` reports `read` and `write`. It can include `os` (`linux`, `windows` or `macos`) and `primary` (false if absent). A direct connection leaves `guestClipboard` null until the clipboard has opened or failed to open.
+In `videoInputState`, `guestClipboard` reports `read` and `write`. It can include `os` (`linux`, `windows` or `macos`) and `primary` (false if absent). On a direct connection, `longText` says that long and formatted texts [go over whole](#long-and-formatted-texts-over-a-direct-connection). A direct connection leaves `guestClipboard` null until the clipboard has opened or failed to open.
 
 On GNOME without Xwayland, the service has no focused window to receive Wayland clipboard offers. GNOME does not remember portal consent for a clipboard-only session, and the portal has no way to request the contents of the exact offer whose secret marks were checked. [GNOME portal backend](https://gitlab.gnome.org/GNOME/xdg-desktop-portal-gnome/-/blob/main/src/remotedesktop.c#L487), [Clipboard portal API](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Clipboard.html).
 
-- The last copy counts. The viewer silently sends new text when it gains focus and as soon as it sees a copy while focused. When it loses focus it takes changed text from the target unless a newer local copy supersedes it. It ignores truncated replies. Neither side automatically sends marked secrets.
+- The last copy counts. The viewer silently sends new text when it gains focus and as soon as it sees a copy while focused. When it loses focus it takes changed text from the target unless a newer local copy supersedes it. Without that channel, it ignores truncated replies. Neither side automatically sends marked secrets.
 - Regaining focus with the same clipboard leaves the target alone. On a new connection, `nothing: true` lets the viewer replace text lost in a restart.
 - The viewer captures the copy when the mapped shortcut is Cmd+V for a Mac target or Ctrl+V or Shift+Insert for other targets, without extra modifiers. It waits for clipboard permissions and, for new text, an OK for that copy before sending the key. On Linux and unknown targets, a shared Shift+Insert requires `primary: true`. If either clipboard is unavailable, the viewer forwards the keys without sharing. Sending a marked password requires password sharing and a paste shortcut for a known `os`.
 - If the viewer cannot establish which copy the shortcut belongs to, on failure or after two seconds, it drops the paste and subsequent key presses queued behind it. Key releases still go through. Other keys need no clipboard round trip.
@@ -624,6 +624,12 @@ Each picture transfer uses an ordered `guest-clipboard-png` channel. The viewer 
 The receiver grants up to 512 KiB at a time with `{"bytes": credit}`. The sender sends binary chunks with transfer ID 1 as a little-endian `u32`, followed by 1 to 32 KiB of PNG data within that credit. The service ends a read with `{"done": true}`. On a write it checks that the destination count still matches and replies with `{"count": new_count}` after the clipboard accepts the PNG. The primary selection remains available for text.
 
 The service can reply with `{"error": reason}`. Closing the channel or idling for 30 seconds stops the transfer. An incomplete or invalid picture does not replace the clipboard. Clipboard permissions govern the transfer independently of file copy permission.
+
+### Long and formatted texts over a direct connection
+
+The two calls carry plain text that fits one message. With `longText`, a `guestClipboardGet` with a `count` also says `formatted: true` if the text has formatting too. A text that is `truncated` or `formatted` then goes over whole in an ordered `guest-clipboard-text` channel. The channel is that of a picture, with the same counts and credit. Its bytes are the length of the plain text as a little-endian `u32`, the plain text, and the formatting as HTML, both in UTF-8. Without formatting the HTML is empty, as when the program that copied the text does not hand it over. Each of the two has at most 4 MiB.
+
+A write sets the plain text on the primary selection first if `primary` says so. A newer copy on the target makes it fail, as with a picture, and stays.
 
 ## Terminal service
 

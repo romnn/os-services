@@ -2,10 +2,11 @@
 //! and writes it for its paste action, while clipboard sharing is on in
 //! its settings. Only text crosses to a KVM, and content a password manager
 //! marks as concealed is never read. A direct viewer can also request the
-//! file list and exchange pictures when the computer allows it.
+//! file list, and exchange pictures and long and formatted texts when the
+//! computer allows it.
 
 use crate::protocol::{ClipboardCapabilities, ClipboardStatus, GuestOs, CLIPBOARD_MAX_TEXT};
-use jetkvm_desktop_clipboard::{Changes, Clipboard, DecodedPicture, Error, Held};
+use jetkvm_desktop_clipboard::{Changes, Clipboard, Error, Held, Kind, Received};
 #[cfg(not(windows))]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -24,6 +25,9 @@ use std::{
 /// the abandoned thread so the next request starts clean.
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// Longer than any reader waits for an owner that hands its copy over in parts.
+const WHOLE_PATIENCE: Duration = Duration::from_secs(10);
+
 /// Clipboard handles are not Send on every platform, and arboard serves
 /// the X11 selection while a clipboard handle is open. One thread owns
 /// all writes until a call hangs and the thread is replaced.
@@ -36,10 +40,11 @@ enum Request {
     Files(mpsc::Sender<Option<Vec<PathBuf>>>),
     ReadText(mpsc::Sender<Contents>),
     Snapshot(mpsc::Sender<Contents>),
-    Picture {
-        picture: DecodedPicture,
+    Whole {
+        copy: Received,
         expected: u64,
         access: Access,
+        primary: bool,
         reply: mpsc::Sender<Option<()>>,
     },
     Set {
@@ -59,6 +64,8 @@ pub struct GetResult {
     pub nothing: bool,
     pub count: Option<u64>,
     pub picture: bool,
+    /// The text has formatting too.
+    pub formatted: bool,
 }
 
 type Contents = Result<(Held, Option<u64>), ClipboardStatus>;
@@ -234,17 +241,21 @@ fn put<C>(
 fn write_primary(clipboard: &mut Clipboard, text: &str, access: &Access) -> Result<(), Error> {
     static PRIMARY: LazyLock<Comparison> =
         LazyLock::new(|| Comparison::new(|| Clipboard::open()?.read_primary()));
-    put(
-        clipboard,
-        text,
-        access,
-        |_| PRIMARY.current(),
-        Clipboard::copy_primary,
-    )
+    put(clipboard, text, access, |_| PRIMARY.current(), set_primary)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn set_primary(clipboard: &mut Clipboard, text: &str) -> Result<(), Error> {
+    clipboard.copy_primary(text)
 }
 
 #[cfg(any(target_os = "macos", windows))]
 fn write_primary(_: &mut Clipboard, _: &str, _: &Access) -> Result<(), Error> {
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn set_primary(_: &mut Clipboard, _: &str) -> Result<(), Error> {
     Ok(())
 }
 
@@ -333,31 +344,49 @@ impl Access {
     }
 }
 
-/// The transfer worker reads and encodes pictures with its own clipboard
-/// handle so that a slow owner can't hold up text requests.
-pub fn read_picture(expected: u64) -> Option<Vec<u8>> {
+/// The transfer worker reads and encodes a whole copy with its own clipboard
+/// handle so that a slow owner can't hold up text requests. An owner that
+/// never hands the copy over keeps only a thread of its own.
+pub fn read_whole(kind: Kind, expected: u64) -> Option<Vec<u8>> {
     let changes = CHANGES.get()?;
-    let picture = Clipboard::open()
-        .ok()?
-        .capture_picture(changes, expected)
-        .ok()??;
-    let png = picture.into_png().ok()?;
-    (changes.count() == expected).then_some(png)
+    let read = move || {
+        let copy = Clipboard::open()
+            .ok()?
+            .capture(kind, changes, expected)
+            .ok()??;
+        let bytes = copy.into_bytes().ok()?;
+        (changes.count() == expected).then_some(bytes)
+    };
+    let (send, bytes) = mpsc::channel();
+    thread::Builder::new()
+        .name("clipboard copy".into())
+        .spawn(move || send.send(read()))
+        .ok()?;
+    bytes.recv_timeout(WHOLE_PATIENCE).ok()?
 }
 
-pub fn write_picture(expected: u64, png: &[u8], grant: Weak<()>) -> Option<u64> {
-    let picture = DecodedPicture::from_png(png).ok()?;
+/// Puts a whole copy on the clipboard, and a text on the primary selection
+/// too if the session offered that.
+pub fn write_whole(
+    kind: Kind,
+    expected: u64,
+    bytes: &[u8],
+    primary: bool,
+    grant: Weak<()>,
+) -> Option<u64> {
+    let copy = Received::from_bytes(kind, bytes).ok()?;
     let changes = CHANGES.get()?;
     let until = deadline();
     call(
         until,
-        |reply| Request::Picture {
-            picture,
+        |reply| Request::Whole {
+            copy,
             expected,
             access: Access {
                 sharing: Some(grant),
                 deadline: until,
             },
+            primary,
             reply,
         },
         None,
@@ -428,19 +457,34 @@ fn spawn() -> mpsc::Sender<Request> {
     tx
 }
 
+fn open(quiet: bool) -> Option<Clipboard> {
+    let clipboard = Clipboard::open().inspect_err(|err| {
+        if !quiet {
+            eprintln!("ipkvm-os-services: clipboard unavailable: {}", reason(err));
+        }
+    });
+    clipboard.ok()
+}
+
+/// Counts the changes of the clipboard from the first request on. The watcher
+/// first counts what is there already, which must not look like a copy during
+/// a read.
+fn watch(clipboard: &Clipboard) {
+    if CHANGES.get().is_none() {
+        if let Ok(changes) = clipboard.watch() {
+            let _ = CHANGES.set(changes);
+        }
+    }
+}
+
 fn serve(requests: mpsc::Receiver<Request>) {
     let mut clipboard = None;
     for request in requests {
         if clipboard.is_none() {
-            clipboard = match Clipboard::open() {
-                Ok(handle) => Some(handle),
-                Err(err) => {
-                    if !matches!(request, Request::Recheck(_)) {
-                        eprintln!("ipkvm-os-services: clipboard unavailable: {}", reason(&err));
-                    }
-                    None
-                }
-            };
+            clipboard = open(matches!(request, Request::Recheck(_)));
+        }
+        if let Some(clipboard) = &clipboard {
+            watch(clipboard);
         }
         match request {
             Request::Probe(reply) | Request::Recheck(reply) => {
@@ -454,24 +498,22 @@ fn serve(requests: mpsc::Receiver<Request>) {
                 let _ = reply.send(read(clipboard.as_mut(), None));
             }
             Request::Snapshot(reply) => {
-                let changes = clipboard.as_ref().and_then(changes);
-                let _ = reply.send(read(clipboard.as_mut(), changes));
+                let _ = reply.send(read(clipboard.as_mut(), CHANGES.get()));
             }
             Request::Files(reply) => {
                 let paths = clipboard.as_ref().and_then(|_| file_list());
                 let _ = reply.send(paths);
             }
-            Request::Picture {
-                picture,
+            Request::Whole {
+                copy,
                 expected,
                 access,
+                primary,
                 reply,
             } => {
-                let written = clipboard.as_mut().and_then(|handle| {
-                    publish_picture(expected, &access, CHANGES.get()?.count(), || {
-                        handle.copy_picture(picture)
-                    })
-                });
+                let written = clipboard
+                    .as_mut()
+                    .and_then(|handle| replace(handle, copy, expected, primary, &access));
                 let _ = reply.send(written);
             }
             Request::Set {
@@ -490,7 +532,27 @@ fn serve(requests: mpsc::Receiver<Request>) {
     }
 }
 
-fn publish_picture(
+/// Replaces the copy at `expected`. The primary selection comes first, so
+/// that Shift+Insert never pastes an older text than the regular one has.
+fn replace(
+    clipboard: &mut Clipboard,
+    copy: Received,
+    expected: u64,
+    primary: bool,
+    access: &Access,
+) -> Option<()> {
+    let changes = CHANGES.get()?;
+    if let (true, Received::Text(copy)) = (primary, &copy) {
+        publish(expected, access, changes.count(), || {
+            set_primary(clipboard, &copy.text)
+        })?;
+    }
+    publish(expected, access, changes.count(), || {
+        clipboard.copy_whole(copy)
+    })
+}
+
+fn publish(
     expected: u64,
     access: &Access,
     count: u64,
@@ -500,13 +562,6 @@ fn publish_picture(
         return None;
     }
     publish().ok()
-}
-
-fn changes(handle: &Clipboard) -> Option<&'static Changes> {
-    if CHANGES.get().is_none() {
-        let _ = CHANGES.set(handle.watch().ok()?);
-    }
-    CHANGES.get()
 }
 
 fn read(handle: Option<&mut Clipboard>, changes: Option<&Changes>) -> Contents {
@@ -528,16 +583,18 @@ fn reason(error: &Error) -> String {
 
 /// What the clipboard gives, or why it gives nothing.
 fn content(held: Held) -> GetResult {
+    let formatted = matches!(held, Held::Formatted(_));
     match held {
         Held::Nothing => GetResult {
             nothing: true,
             ..without_text(ClipboardStatus::Empty)
         },
-        Held::Text(plain) | Held::TooLarge(plain) => {
+        Held::Text(plain) | Held::Formatted(plain) | Held::TooLarge(plain) => {
             let (text, truncated) = truncate(plain);
             GetResult {
                 truncated,
                 text,
+                formatted,
                 ..without_text(ClipboardStatus::Ok)
             }
         }
@@ -558,6 +615,7 @@ pub fn without_text(status: ClipboardStatus) -> GetResult {
         nothing: false,
         count: None,
         picture: false,
+        formatted: false,
     }
 }
 
@@ -769,19 +827,19 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_picture_yields_to_newer_text_or_a_revoked_grant() {
+    fn a_queued_copy_yields_to_newer_text_or_a_revoked_grant() {
         let grant = Arc::new(());
         let access = Access::shared(&grant);
-        assert!(publish_picture(1, &access, 1, || Ok(())).is_some());
-        assert!(publish_picture(1, &access, 2, || panic!("newer text must stay")).is_none());
+        assert!(publish(1, &access, 1, || Ok(())).is_some());
+        assert!(publish(1, &access, 2, || panic!("newer text must stay")).is_none());
         drop(grant);
-        assert!(publish_picture(1, &access, 1, || panic!("the viewer left")).is_none());
+        assert!(publish(1, &access, 1, || panic!("the viewer left")).is_none());
     }
 
     #[test]
-    fn a_damaged_picture_never_reaches_the_clipboard_worker() {
+    fn a_damaged_copy_never_reaches_the_clipboard_worker() {
         let grant = Arc::new(());
-        assert!(write_picture(1, b"invalid", Arc::downgrade(&grant)).is_none());
+        assert!(write_whole(Kind::Picture, 1, b"invalid", false, Arc::downgrade(&grant)).is_none());
     }
 
     #[test]
