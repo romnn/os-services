@@ -85,10 +85,10 @@ def run(*command, text=""):
 
 
 class Program:
-    """A program that runs beside the checks, and the lines that it says."""
+    """A program that runs beside the checks, the lines that it says, and when each of them came."""
 
     def __init__(self, name, *command):
-        self.name, self.lines = name, []
+        self.name, self.lines, self.times = name, [], []
         self.process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
         )
@@ -98,11 +98,12 @@ class Program:
     def read(self):
         with open(FOLDER / f"{self.name}.log", "a", buffering=1) as log:
             for line in self.process.stdout:
+                self.times.append(time.time())
                 log.write(line)
                 self.lines.append(line.rstrip("\n"))
 
     def says(self, pattern, since=0):
-        """Waits for a line with this pattern, from number `since` on."""
+        """Waits for a line with this pattern, from number `since` on, and returns when it came."""
 
         def look():
             if self.process.poll() is not None:
@@ -110,11 +111,12 @@ class Program:
                 raise Failed(f"{self.name} ended: {self.lines[-5:]}")
             return self.lines[since:]
 
-        until(
+        lines = until(
             f"{self.name} should say {pattern!r}",
             look,
             lambda lines: any(re.search(pattern, line) for line in lines),
         )
+        return self.times[since + next(at for at, line in enumerate(lines) if re.search(pattern, line))]
 
     def tell(self, line):
         self.process.stdin.write(line + "\n")
@@ -122,7 +124,7 @@ class Program:
     def command(self, line, answer):
         since = len(self.lines)
         self.tell(line)
-        self.says(answer, since)
+        return self.says(answer, since)
 
     def wait(self):
         try:
@@ -367,7 +369,7 @@ def listener():
 
 
 def turn(viewer, state):
-    viewer.command(state, f"^{state}$")
+    return viewer.command(state, f"^{state}$")
 
 
 def save(viewer):
@@ -544,17 +546,21 @@ def heard(finish, turns):
     try:
         lines = microphone_tone.check(microphone_tone.Recording(parts), turns)
     except microphone_tone.Wrong as wrong:
-        raise Failed(f"{wrong} (on and off at {turns})") from wrong
+        raise Failed(f"{wrong} (asked, on and off at {turns})") from wrong
     for line in lines:
         print(f"programs hear the viewer {line}", flush=True)
 
 
 def speak(viewer):
-    """Turns the microphone on for a while, and returns when that was."""
-    began = time.time()
-    turn(viewer, "on")
+    """Turns the microphone on for a while.
+
+    Returns when the viewer asked for that, when it learned that the microphone is on, which is from when on it
+    speaks, and the end of the while."""
+    asked = time.time()
+    on = turn(viewer, "on")
+    print(f"the microphone was on after {1000 * (on - asked):.0f} ms", flush=True)
     time.sleep(6.5)
-    return began
+    return asked, on, time.time()
 
 
 def microphones():
@@ -679,12 +685,10 @@ def hear_a_viewer_come_and_go():
         time.sleep(2)
         turns = []
         for _ in range(2):
-            began = speak(viewer)
-            turns.append((began, time.time()))
+            turns.append(speak(viewer))
             turn(viewer, "off")
             time.sleep(2)
-        began = speak(viewer)
-        turns.append((began, time.time()))
+        turns.append(speak(viewer))
         # It is gone without a word.
         viewer.crash()
         heard(finish, turns)
@@ -693,10 +697,9 @@ def hear_a_viewer_come_and_go():
 def hear_a_viewer():
     with speaker() as viewer, program_that_records() as finish:
         time.sleep(1)
-        began = speak(viewer)
-        off = time.time()
+        spoke = speak(viewer)
         turn(viewer, "off")
-        heard(finish, [(began, off)])
+        heard(finish, [spoke])
 
 
 def kill_the_service():
@@ -704,10 +707,9 @@ def kill_the_service():
     global service
     with speaker() as viewer, program_that_records() as finish:
         time.sleep(1)
-        began = speak(viewer)
-        off = time.time()
+        spoke = speak(viewer)
         service.crash()
-        heard(finish, [(began, off)])
+        heard(finish, [spoke])
     service = start_service()
 
 
