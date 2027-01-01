@@ -1384,7 +1384,7 @@ checksum = "b28156deaa5fb6c0f06c23351eefb194a4bc8e3a0e934c3cb13ff8496aa30481"
 
 [[package]]
 name = "ipkvm-os-services"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "arboard",
  "base64 0.22.1",
