@@ -1,0 +1,161 @@
+diff --git a/crates/jetkvm-desktop-client/examples/microphone.rs b/crates/jetkvm-desktop-client/examples/microphone.rs
+index df096ba..721ad6a 100644
+--- a/crates/jetkvm-desktop-client/examples/microphone.rs
++++ b/crates/jetkvm-desktop-client/examples/microphone.rs
+@@ -7,7 +7,8 @@
+ //! Usage: `cargo run --example microphone -- <address>`
+ //!
+ //! The standard input says `on` or `off`.
+-//! It prints `ready`, then `on` or `off` once that is done, or `refused` with the reason.
++//! It prints `ready`, then `off` once that is done, `on` with the time from which it speaks, in seconds
++//! since 1970, or `refused` with the reason.
+ //! It prints `ended` with the reason when the computer ends it.
+ //!
+ //! It records nothing here.
+@@ -18,7 +19,7 @@ use std::f32::consts::TAU;
+ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ 
+ use color_eyre::eyre::{self, OptionExt as _};
+-use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoicePacket};
++use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoicePacket, trial};
+ use jetkvm_desktop_client::session::{
+     Audio, Cipher, Destination, Session, SessionOptions, VideoCodecs,
+ };
+@@ -71,14 +72,15 @@ async fn main() -> eyre::Result<()> {
+         match line.as_deref() {
+             None => break,
+             Some("on") => match turn_on(&session).await {
+-                Ok(voice) => {
++                Ok((voice, since)) => {
+                     speaking = Some(voice);
+-                    println!("on");
++                    println!("on {:.6}", since.as_secs_f64());
+                 }
+                 Err(err) => println!("refused: {err:#}"),
+             },
+             Some("off") => {
+                 microphone::switch(&session, false).await?;
++                trial::print();
+                 println!("off");
+             }
+             Some(line) => eyre::bail!("no such line: {line}"),
+@@ -89,13 +91,21 @@ async fn main() -> eyre::Result<()> {
+     Ok(())
+ }
+ 
+-async fn turn_on(session: &Session) -> eyre::Result<Voice> {
++/// Returns the voice and the time from which it speaks, since 1970.
++async fn turn_on(session: &Session) -> eyre::Result<(Voice, Duration)> {
++    trial::note("asks".into());
+     let offer = microphone::offer(session).await?;
++    trial::note("offered".into());
+     eyre::ensure!(offer == Offer::Takes, "it has no microphone: {offer:?}");
+     let voice = session.open_voice().ok_or_eyre("it takes no voice")?;
+     microphone::switch(session, true).await?;
+-    tokio::spawn(speak(voice.clone()));
+-    Ok(voice)
++    // Taken before the task runs, as a user may speak as soon as the computer has answered.
++    let start = Instant::now();
++    let since = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default();
++    tokio::spawn(speak(voice.clone(), start, since));
++    Ok((voice, since))
+ }
+ 
+ /// Waits until the computer ends the voice, and returns why.
+@@ -109,15 +119,13 @@ async fn lost(voice: Option<&Voice>) -> String {
+     std::future::pending().await
+ }
+ 
+-/// Sends each packet once its last sample would have been recorded, until the `voice` ends.
+-async fn speak(voice: Voice) {
++/// Sends each packet once its last sample would have been recorded, from `start` on, which is `since`
++/// 1970, until the `voice` ends.
++async fn speak(voice: Voice, start: Instant, since: Duration) {
+     let codec = voice.codec();
+     let samples = codec.samples(codec.packet_time());
+-    let start = Instant::now();
+-    let since = SystemTime::now()
+-        .duration_since(UNIX_EPOCH)
+-        .unwrap_or_default();
+     let mut elapsed = Duration::ZERO;
++    trial::note("speaks".into());
+     while voice.is_open() {
+         let samples = (0..samples)
+             .map(|sample| {
+@@ -131,6 +139,7 @@ async fn speak(voice: Voice) {
+         let recorded = start + elapsed;
+         elapsed += codec.packet_time();
+         tokio::time::sleep_until((start + elapsed).into()).await;
++        trial::note("made".into());
+         voice.send(VoicePacket { samples, recorded });
+     }
+ }
+diff --git a/crates/jetkvm-desktop-client/src/microphone/mod.rs b/crates/jetkvm-desktop-client/src/microphone/mod.rs
+index f7e78ff..c549569 100644
+--- a/crates/jetkvm-desktop-client/src/microphone/mod.rs
++++ b/crates/jetkvm-desktop-client/src/microphone/mod.rs
+@@ -6,6 +6,7 @@
+ //! client asks for that.
+ 
+ mod encoder;
++pub mod trial;
+ 
+ use std::collections::VecDeque;
+ use std::sync::{Arc, OnceLock};
+@@ -174,7 +175,10 @@ impl Voice {
+         if let Some(waiting) = self.0.waiting.lock().as_mut() {
+             forget_old(waiting);
+             if let Some(packet) = waiting.pop_front() {
++                let (age, began) = (packet.recorded.elapsed(), Instant::now());
+                 transport(packet);
++                let took = began.elapsed().as_micros();
++                trial::note(format!("handed {} {took}", age.as_micros()));
+             }
+         }
+     }
+@@ -185,6 +189,7 @@ fn forget_old(waiting: &mut VecDeque<VoicePacket>) {
+         .front()
+         .is_some_and(|packet| packet.recorded.elapsed() > MOST_AGE)
+     {
++        trial::note("dropped".into());
+         waiting.pop_front();
+     }
+ }
+diff --git a/crates/jetkvm-desktop-client/src/microphone/trial.rs b/crates/jetkvm-desktop-client/src/microphone/trial.rs
+new file mode 100644
+index 0000000..0d92fe4
+--- /dev/null
++++ b/crates/jetkvm-desktop-client/src/microphone/trial.rs
+@@ -0,0 +1,30 @@
++//! Notes when each step of a voice happens, to find the one that loses its beginning.
++//!
++//! It keeps them until the microphone is off, as printing takes time.
++
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use parking_lot::Mutex;
++
++/// Far more than the first second of a voice has.
++const MOST: usize = 2_000;
++
++static NOTES: Mutex<Vec<(f64, String)>> = Mutex::new(Vec::new());
++
++/// Notes what happens now.
++pub fn note(what: String) {
++    let at = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default();
++    let mut notes = NOTES.lock();
++    if notes.len() < MOST {
++        notes.push((at.as_secs_f64(), what));
++    }
++}
++
++/// Prints the notes, and begins anew.
++pub fn print() {
++    for (at, what) in std::mem::take(&mut *NOTES.lock()) {
++        println!("trial {at:.6} {what}");
++    }
++}

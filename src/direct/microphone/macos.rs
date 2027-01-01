@@ -4,7 +4,7 @@
 pub mod driver;
 pub mod local;
 
-use super::{News, Packet, Request, Session, Speech, Voice, BLOCK, PATIENCE, REOPEN_DELAY};
+use super::{trial, News, Packet, Request, Session, Speech, Voice, BLOCK, PATIENCE, REOPEN_DELAY};
 use crate::macos::sound_tap::SoundTap;
 use core_foundation::{
     base::TCFType,
@@ -182,6 +182,7 @@ struct Feed {
 
 impl Feed {
     fn fill(&mut self, samples: &mut [f32]) {
+        trial::CALLBACKS.fetch_add(1, Ordering::Relaxed);
         if self.flush.load(Ordering::Acquire) {
             let available = self.voice.slots();
             if let Ok(chunk) = self.voice.read_chunk(available) {
@@ -267,10 +268,23 @@ impl Output {
         blocks: usize,
         packets: VecDeque<Packet>,
     ) {
-        speech.prepare(now, blocks, packets);
+        let count = packets.len();
+        let skipped = speech.prepare(now, blocks, packets);
+        let prepared = now.elapsed().as_micros();
+        let mut loudest = 0;
         for _ in 0..blocks {
-            self.write(speech.next_block());
+            let block = speech.next_block();
+            loudest = block
+                .iter()
+                .fold(loudest, |most, sample| most.max(sample.unsigned_abs()));
+            self.write(block);
         }
+        trial::note(format!(
+            "played {blocks} {count} {skipped} {} {prepared} {} {} {loudest}",
+            speech.discarded(),
+            now.elapsed().as_micros(),
+            trial::callbacks(),
+        ));
     }
 
     fn write(&mut self, block: &[i16]) {
@@ -409,6 +423,7 @@ fn handle_requests(
             Some(voice) => output.as_ref().map(|_| Some(voice)).map_err(Clone::clone),
         };
         *voice = result.as_ref().ok().and_then(Clone::clone);
+        trial::note("answered".into());
         tell(News::Answer {
             call,
             result: result.map(|_| ()),
@@ -445,7 +460,11 @@ fn play(
     }
     if let Some(packets) = voice.and_then(Voice::take) {
         opened.play_pcm(
-            speech.get_or_insert_with(|| Speech::new(now)),
+            speech.get_or_insert_with(|| {
+                let speech = Speech::new(now);
+                trial::note(format!("built {}", now.elapsed().as_micros()));
+                speech
+            }),
             now,
             blocks,
             packets,

@@ -1165,6 +1165,9 @@ impl<'a> Viewer<'a> {
         if let Some(track) = &mut self.voice_track {
             if on {
                 track.start(Instant::now());
+                microphone::trial::begin();
+            } else {
+                microphone::trial::print();
             }
         } else {
             return Err(if on {
@@ -1508,6 +1511,7 @@ impl<'a> Viewer<'a> {
                         Err(reason) => Err((NO_MICROPHONE, reason.as_str())),
                     };
                     self.tell(&answer(&call, result));
+                    microphone::trial::note("told".into());
                 }
                 News::Ended { reason, .. } => {
                     self.notify("guestMicrophoneEnded", &json!({"reason": reason}));
@@ -1615,6 +1619,7 @@ impl<'a> Viewer<'a> {
         }
         let position = voice.time.rebase(Frequency::FORTY_EIGHT_KHZ).numer();
         if !track.accepts(position, voice.network_time) {
+            microphone::trial::note(format!("rejected {}", **voice.seq_range.start()));
             return;
         }
         if let Some(microphone) = self.audio.as_ref().and_then(|a| a.microphone.as_ref()) {

@@ -10,6 +10,7 @@ mod macos;
 pub(super) mod pipewire;
 #[cfg(unix)]
 mod speech;
+pub mod trial;
 
 #[cfg(target_os = "macos")]
 pub use macos::{driver, local::Local};
@@ -224,6 +225,7 @@ impl Microphone {
     pub fn play(&self, packet: Packet) {
         if let Some(active) = &self.waiting {
             let mut waiting = active.packets.lock().unwrap();
+            trial::note(format!("arrived {} {}", packet.number, waiting.len()));
             if waiting.len() == MOST_WAITING {
                 waiting.pop_front();
             }

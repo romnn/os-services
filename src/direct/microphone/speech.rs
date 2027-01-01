@@ -78,14 +78,15 @@ impl Speech {
     /// NetEq measures time in blocks read. A slow output or a missed wakeup
     /// would leave speech waiting even after the output is back at full speed.
     /// Read past the missed blocks, keeping this batch and one block in reserve.
-    pub fn prepare(&mut self, now: Instant, blocks: usize, packets: VecDeque<Packet>) {
+    /// Returns how many blocks it read past.
+    pub fn prepare(&mut self, now: Instant, blocks: usize, packets: VecDeque<Packet>) -> usize {
         for packet in packets {
             self.add(&packet);
         }
         self.through = now.min(self.through + TICK * blocks as u32);
         let missed = ((now - self.through).as_millis() / TICK.as_millis()) as usize;
         if missed == 0 {
-            return;
+            return 0;
         }
         self.through += TICK * missed as u32;
         let queued = self
@@ -97,6 +98,13 @@ impl Speech {
         for _ in 0..extra.min(missed) {
             self.next_block();
         }
+        extra.min(missed)
+    }
+
+    /// How many packets NetEq threw away.
+    #[cfg(target_os = "macos")]
+    pub fn discarded(&self) -> u64 {
+        self.neteq.lifetime_statistics().packets_discarded
     }
 
     /// The next 10 ms, which are silent as long as there is no voice.

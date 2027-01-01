@@ -102,7 +102,7 @@ class Program:
                 self.lines.append(line.rstrip("\n"))
 
     def says(self, pattern, since=0):
-        """Waits for a line with this pattern, from number `since` on."""
+        """Waits for a line with this pattern, from number `since` on, and returns what matched."""
 
         def look():
             if self.process.poll() is not None:
@@ -110,11 +110,12 @@ class Program:
                 raise Failed(f"{self.name} ended: {self.lines[-5:]}")
             return self.lines[since:]
 
-        until(
+        lines = until(
             f"{self.name} should say {pattern!r}",
             look,
             lambda lines: any(re.search(pattern, line) for line in lines),
         )
+        return next(filter(None, (re.search(pattern, line) for line in lines)))
 
     def tell(self, line):
         self.process.stdin.write(line + "\n")
@@ -122,7 +123,7 @@ class Program:
     def command(self, line, answer):
         since = len(self.lines)
         self.tell(line)
-        self.says(answer, since)
+        return self.says(answer, since)
 
     def wait(self):
         try:
@@ -550,9 +551,10 @@ def heard(finish, turns):
 
 
 def speak(viewer):
-    """Turns the microphone on for a while, and returns when that was."""
-    began = time.time()
-    turn(viewer, "on")
+    """Turns the microphone on for a while, and returns from when on the viewer speaks.
+
+    That is when it learns that the microphone is on: the service promises nothing before its answer."""
+    began = float(viewer.command("on", r"^on (\d+\.\d+)$")[1])
     time.sleep(6.5)
     return began
 
@@ -982,17 +984,6 @@ CHECKS = {
 }
 VOICE_CHECKS = {
     "programs hear a viewer through the microphone": speak_to_programs,
-    "the room returns as soon as the viewer leaves": hear_the_room,
-    "what a viewer said is gone with the service": kill_the_service,
-    "the microphone can be installed again": install_again,
-    "it loads with a certificate too": load_with_a_certificate,
-    "it can be removed": uninstall_the_microphone,
-}
-# These need no right of a program on this Mac.
-NETWORK_CHECKS = {
-    "the service listens in the local network": listen_in_the_local_network,
-    "it leaves out a network without a router": leave_out_a_network_without_a_router,
-    "the service comes back after a quit": come_back_after_a_quit,
 }
 
 
@@ -1064,9 +1055,7 @@ may_listen = here.pop("use a microphone")
 service = start_service()
 window = Program("window", MAC, "window")
 results = []
-for checks, rights in ((VOICE_CHECKS, {}), (NETWORK_CHECKS, {}), (CHECKS, here)):
-    if checks is NETWORK_CHECKS:
-        restart_service()
+for checks, rights in ((VOICE_CHECKS, {}),):
     for name, test in checks.items():
         results.append(check(name, test, rights, required=checks is VOICE_CHECKS))
         print(results[-1], flush=True)

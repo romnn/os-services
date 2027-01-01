@@ -44,23 +44,16 @@ class Recording:
     16 bits on one channel."""
 
     def __init__(self, parts):
+        self.parts = parts
         self.samples = array("h", b"".join(samples for _, samples in parts))
         self.times = [end for end, _ in parts]
         self.ends = list(accumulate(len(samples) // 2 for _, samples in parts))
         self.sounds = self.listen()
 
-    @classmethod
-    def from_pipe(cls, parts):
-        """A read tells us only the latest time its samples could have been recorded.
-        When the reader falls behind, several parts arrive at once.
-        Each must have ended by the start of the next, but can have ended earlier."""
-        recorded = []
-        end = float("inf")
-        for read, samples in reversed(parts):
-            end = min(read, end)
-            recorded.append((end, samples))
-            end -= len(samples) / (2 * RATE)
-        return cls(recorded[::-1])
+    def missed(self, begin, end):
+        """How long the recorder got no samples between these times, by the times of its own parts."""
+        begins = [time - len(samples) / (2 * RATE) for time, samples in self.parts]
+        return sum(next_begin - time for time, next_begin in zip(self.times, begins[1:]) if begin < next_begin <= end)
 
     def time(self, sample):
         """Use the time of this part because the clock of a virtual device can drift."""
@@ -113,12 +106,12 @@ def check(recording, turns):
     if early := [sound for sound in sounds if sound.begin < turns[0][0]]:
         raise Wrong(f"something was there before the viewer turned its microphone on: {early}")
     return [
-        check_turn([sound for sound in sounds if on <= sound.begin < end], on, off)
+        check_turn(recording, [sound for sound in sounds if on <= sound.begin < end], on, off)
         for (on, off), end in zip(turns, ends)
     ]
 
 
-def check_turn(sounds, on, off):
+def check_turn(recording, sounds, on, off):
     tones = [sound for sound in sounds if sound.kind != NOISE and sound.end - sound.begin > SHORT]
     # A look across a change can hear both pitches. Time the change halfway between the two.
     late = [
@@ -143,12 +136,16 @@ def check_turn(sounds, on, off):
         end = min(off, second + 1, sound.end - delay)
         # A gap between arrivals adds time but no samples.
         whole += min(sound.steps * STEP / RATE, max(0, end - begin))
-    if whole < (1 - MOST_MISSING) * (off - on):
-        raise Wrong(f"programs heard only {whole:.1f} s of {off - on:.1f} s: {sounds}")
+    # On a busy computer the recorder can miss its turn, which says nothing of the microphone.
+    missed = recording.missed(on + delay, off + delay)
+    if missed > MOST_MISSING * (off - on):
+        raise Wrong(f"the recorder missed {missed:.2f} s of {off - on:.1f} s")
+    if whole < (1 - MOST_MISSING) * (off - on - missed):
+        raise Wrong(f"programs heard only {whole:.2f} s of {off - on - missed:.2f} s: {sounds}")
     after = round(1000 * (sounds[-1].end - off))
     if after > max(late) + 1000 * TAIL:
         raise Wrong(
             f"programs heard sound {after} ms after the end, and the viewer {late} ms late before. "
             f"The last sounds were {sounds[-3:]}"
         )
-    return f"{late} ms late, and for {after} ms after the end"
+    return f"{late} ms late, for {after} ms after the end, and the recorder missed {1000 * missed:.0f} ms"
