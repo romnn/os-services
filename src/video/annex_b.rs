@@ -64,6 +64,67 @@ pub fn before_picture(codec: VideoCodec, data: &[u8]) -> Option<usize> {
     }
 }
 
+/// Corrects which picture a Mac's H.265 picture refers to where the picture number
+/// starts again, every 2048 pictures.
+///
+/// Each picture names the one before it, with which a decoder drops all others. There,
+/// VideoToolbox takes set 0 of the sequence instead, which names the four before, and no
+/// decoder can show that picture. Set 1 names only the one before.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Default)]
+pub struct References {
+    /// The sequence has these sets.
+    has_sets: bool,
+    /// The last picture named the one before it, and no other.
+    only_one: bool,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl References {
+    /// Every picture of the encoder has to come through here, in order.
+    pub fn correct(&mut self, unit: &mut [u8]) {
+        const ONLY_THE_ONE_BEFORE: u8 = 0b0001_0111;
+        let Some(start) = before_picture(VideoCodec::H265, unit) else {
+            return;
+        };
+        let (head, picture) = unit.split_at_mut(start);
+        let sequence = annex_b_nals(head).find(|nal| nal_type(VideoCodec::H265, nal[0]) == 33);
+        if let Some(sequence) = sequence {
+            self.has_sets = has_sets_of_four_and_one(sequence);
+        }
+        let header = if picture[2] == 1 { 3 } else { 4 };
+        let Some([kind, _, slice, number, references, ..]) = picture.get_mut(header..) else {
+            return;
+        };
+        // The first slice of a picture that refers to others. Before the references, its
+        // header has only the 11 bits of the number, so they start with a byte.
+        let refers = nal_type(VideoCodec::H265, *kind) < 16 && *slice >> 3 == 0b11010;
+        let starts_again = *slice & 0b111 == 0 && *number == 0;
+        // One bit for a set of the sequence, and two for which of the four.
+        let is_set_0 = *references >> 5 == 0b100;
+        if refers && starts_again && is_set_0 && self.has_sets && self.only_one {
+            *references |= 0b001 << 5;
+        }
+        self.only_one = refers && *references == ONLY_THE_ONE_BEFORE;
+    }
+}
+
+/// Whether the parameters of a sequence have four sets of references, of which the first
+/// names the four pictures before and the second only one.
+#[cfg(any(test, target_os = "macos"))]
+fn has_sets_of_four_and_one(sequence: &[u8]) -> bool {
+    // The number of sets, and the first two of them.
+    const SETS: u32 = 0b00_1010_0101_1111_1111_1001_0111;
+    let mut last = 0;
+    let mut bits = sequence
+        .iter()
+        .flat_map(|byte| (0..8).rev().map(move |bit| u32::from(byte >> bit & 1)));
+    bits.any(|bit| {
+        last = (last << 1 | bit) & ((1 << 26) - 1);
+        last == SETS
+    })
+}
+
 pub fn extract_parameter_sets(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
     let mut output = Vec::new();
     for nal in annex_b_nals(data) {
@@ -127,6 +188,46 @@ mod tests {
         assert!(!unit_has_idr(VideoCodec::H264, &hevc));
         let hevc_cra = [0, 0, 0, 1, 0x2a, 1, 2];
         assert!(unit_has_idr(VideoCodec::H265, &hevc_cra));
+    }
+
+    /// Passes a keyframe, whose sequence has `sets`, and then pictures with these numbers
+    /// and references. Returns the references that come out.
+    fn corrected(sets: [u8; 4], pictures: &[(u16, u8)]) -> Vec<u8> {
+        let mut references = References::default();
+        let [a, b, c, d] = sets;
+        let mut keyframe = [0, 0, 0, 1, 0x42, 1, a, b, c, d, 0, 0, 0, 1, 0x28, 1, 0xaf];
+        let sent = keyframe;
+        references.correct(&mut keyframe);
+        assert_eq!(keyframe, sent);
+        let correct = |&(number, named): &(u16, u8)| {
+            let [high, low] = number.to_be_bytes();
+            let mut unit = [0, 0, 0, 1, 0x02, 1, 0xd0 | high, low, named, 0x5a];
+            references.correct(&mut unit);
+            unit[8]
+        };
+        pictures.iter().map(correct).collect()
+    }
+
+    /// As a Mac has them: the four pictures before, and the one before.
+    const FOUR_AND_ONE: [u8; 4] = [0x45, 0x2f, 0xfc, 0xb8];
+    const ONE_AND_FOUR: [u8; 4] = [0x45, 0x5c, 0x5f, 0xf8];
+    /// A picture's own reference to the one before, and set 0 in its place.
+    const OWN: u8 = 0x17;
+    const SET_0: u8 = 0x8c;
+
+    #[test]
+    fn a_mac_refers_to_the_one_picture_that_is_left() {
+        let pictures = [(2046, OWN), (2047, OWN), (0, SET_0), (1, OWN)];
+        let named = corrected(FOUR_AND_ONE, &pictures);
+        assert_eq!(named, [OWN, OWN, 0xac, OWN]);
+    }
+
+    #[test]
+    fn references_that_a_decoder_has_stay() {
+        let all_four = [(2046, SET_0), (2047, SET_0), (0, SET_0), (1, SET_0)];
+        assert_eq!(corrected(FOUR_AND_ONE, &all_four), [SET_0; 4]);
+        let right_set = [(2047, OWN), (0, SET_0)];
+        assert_eq!(corrected(ONE_AND_FOUR, &right_set), [OWN, SET_0]);
     }
 
     #[test]
