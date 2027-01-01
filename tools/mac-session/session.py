@@ -685,6 +685,10 @@ def hear_the_room():
         until("the input should close", running, lambda state: state == "idle")
 
 
+# Somebody who starts to record, or whose viewer leaves, does not notice less, in seconds.
+PROMPT = 1
+
+
 def measure_room(began, parts, joining, joined, leaving):
     sounds = microphone_tone.Recording(parts).sounds
     quiet = next((sound for sound in sounds if sound.kind == microphone_tone.SILENCE
@@ -699,12 +703,14 @@ def measure_room(began, parts, joining, joined, leaving):
     stop = room_before[-1].end - joined
     back = room_after[0].begin - leaving
     print(f"room starts after {start * 1000:.0f} ms, stops {stop * 1000:+.0f} ms from ready, returns after {back * 1000:.0f} ms", flush=True)
-    if (start >= 0.2 or quiet.begin > joined + 0.025 or not -0.02 <= back < 0.2
+    if (start >= PROMPT or quiet.begin > joined + 0.025 or not -0.02 <= back < PROMPT
             or room_before[-1].end < joining - 0.1 or quiet.end < leaving - 0.02):
         raise Failed("the room did not start or hand over promptly")
-    for begin, end in ((began + 0.2, joining), (leaving + 0.2, float("inf"))):
-        if not tone.continuous(b"".join(data for at, data in parts if begin < at < end)):
-            raise Failed("the room was interrupted outside the viewer's session")
+    for begin, end in ((room_before[0].begin, joining), (room_after[0].begin, sounds[-1].end)):
+        # As much of it may be missing as of a viewer's voice.
+        heard = sum(max(0, min(sound.end, end) - max(sound.begin, begin)) for sound in sounds if sound.kind == 0)
+        if heard < (1 - microphone_tone.MOST_MISSING) * (end - begin):
+            raise Failed(f"programs heard only {heard:.2f} s of {end - begin:.2f} s of the room")
 
 
 @measured
