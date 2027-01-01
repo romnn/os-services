@@ -1,7 +1,6 @@
 //! Encodes the sound with Opus, in its mode with the least delay.
 
 use super::{Packet, CHANNELS, RATE};
-use crate::video::clock::now_us;
 use opus_rs::{Application, OpusEncoder};
 
 /// The samples of a packet for each channel, 10 ms. Half of it saves 3 ms, but
@@ -50,10 +49,14 @@ impl Encoder {
         self.silent = 0;
     }
 
-    /// Takes all whole packets out of `samples`, the last of which was just
-    /// played, and encodes them unless the sound has paused.
-    pub fn encode(&mut self, samples: &mut Vec<f32>) -> Result<Vec<Packet>, &'static str> {
-        let now = now_us() * u64::from(RATE) / 1_000_000;
+    /// Takes all whole packets out of `samples`, the last of which was played
+    /// at `now_us`, and encodes them unless the sound has paused.
+    pub fn encode(
+        &mut self,
+        samples: &mut Vec<f32>,
+        now_us: u64,
+    ) -> Result<Vec<Packet>, &'static str> {
+        let now = now_us * u64::from(RATE) / 1_000_000;
         let mut waiting = (samples.len() / CHANNELS) as u64;
         let mut packets = Vec::new();
         let whole = samples.chunks_exact(PACKET_FRAMES * CHANNELS);
@@ -86,25 +89,27 @@ impl Encoder {
 mod tests {
     use super::*;
     use opus_rs::OpusDecoder;
-    use std::{thread, time::Duration};
 
     /// Encodes `packets` times 10 ms of a tone on the left and silence on the
-    /// right.
-    fn play(encoder: &mut Encoder, level: f32, packets: usize) -> Vec<Packet> {
+    /// right, which end at the frame `now`.
+    fn play(encoder: &mut Encoder, level: f32, packets: usize, now: u64) -> Vec<Packet> {
         let mut samples: Vec<_> = (0..packets * PACKET_FRAMES)
             .map(|frame| frame as f32 / RATE as f32 * 1_000.0 * std::f32::consts::TAU)
             .flat_map(|angle| [level * angle.sin(), 0.0])
             .collect();
         // Part of a packet waits for the rest of it.
         samples.extend([0.0; 10]);
-        let packets = encoder.encode(&mut samples).unwrap();
+        let now_us = now * 1_000_000 / u64::from(RATE);
+        let packets = encoder.encode(&mut samples, now_us).unwrap();
         assert_eq!(samples.len(), 10);
         packets
     }
 
+    const SECOND: u64 = RATE as u64;
+
     #[test]
     fn left_stays_left() {
-        let packets = play(&mut Encoder::new().unwrap(), 0.5, 50);
+        let packets = play(&mut Encoder::new().unwrap(), 0.5, 50, SECOND);
         let mut decoder = OpusDecoder::new(RATE as i32, CHANNELS).unwrap();
         let mut heard = Vec::new();
         for Packet { data, .. } in &packets {
@@ -125,29 +130,25 @@ mod tests {
     #[test]
     fn silence_pauses_the_packets() {
         let mut encoder = Encoder::new().unwrap();
-        let first = play(&mut encoder, 0.0, 50);
+        let first = play(&mut encoder, 0.0, 50, SECOND);
         assert_eq!(first.len(), SILENT_PACKETS as usize);
-        assert!(play(&mut encoder, 0.0, 50).is_empty());
+        assert!(play(&mut encoder, 0.0, 50, 2 * SECOND).is_empty());
 
-        let before = now_us() * 48 / 1_000 - 20 * PACKET_FRAMES as u64 - 5;
-        let resumed = play(&mut encoder, 0.5, 20);
-        let mut positions = resumed.iter().map(|packet| packet.position);
         // The pause shows in the position, and the samples count from there.
-        let start = positions.next().unwrap();
-        assert!((before..before + 48_000).contains(&start));
-        for (count, position) in (1..20).zip(positions) {
-            assert_eq!(position, start + count * PACKET_FRAMES as u64);
-        }
+        let resumed = play(&mut encoder, 0.5, 20, 9 * SECOND);
+        let length = PACKET_FRAMES as u64;
+        let waiting = 5;
+        let positions = (0..20).map(|count| 9 * SECOND - waiting - (20 - count) * length);
+        assert!(resumed.iter().map(|packet| packet.position).eq(positions));
 
         // What a capture that starts over hears comes from now on, and shows
         // that it is there even if it is silent.
-        thread::sleep(Duration::from_millis(20));
         encoder.restart();
-        let packets = play(&mut encoder, 0.5, 1);
-        assert!(packets[0].position > start + 20 * PACKET_FRAMES as u64);
+        let packets = play(&mut encoder, 0.5, 1, 10 * SECOND);
+        assert_eq!(packets[0].position, 10 * SECOND - waiting - length);
         for _ in 0..2 {
             encoder.restart();
-            let silence = play(&mut encoder, 0.0, 50);
+            let silence = play(&mut encoder, 0.0, 50, 11 * SECOND);
             assert_eq!(silence.len(), SILENT_PACKETS as usize);
         }
     }

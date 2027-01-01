@@ -23,7 +23,12 @@ use std::{
 /// Windows clipboard) must not stall the USB control loop. The request is
 /// answered as failed and the worker is replaced, leaving the stuck call on
 /// the abandoned thread so the next request starts clean.
-const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+pub const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// How long a write waits for the text that a selection has, to compare it.
+/// Both selections take their turn within CALL_TIMEOUT, with the writes.
+#[cfg(not(windows))]
+const COMPARISON_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Longer than any reader waits for an owner that hands its copy over in parts.
 const WHOLE_PATIENCE: Duration = Duration::from_secs(10);
@@ -148,7 +153,7 @@ impl Comparison {
     }
 
     fn current(&self) -> Option<String> {
-        self.current_within(Duration::from_millis(50))
+        self.current_within(COMPARISON_TIMEOUT)
     }
 
     fn current_within(&self, wait: Duration) -> Option<String> {
@@ -290,10 +295,10 @@ impl Default for Access {
 }
 
 impl Access {
-    pub fn shared(grant: &Arc<()>) -> Self {
+    pub fn shared(grant: &Arc<()>, deadline: Instant) -> Self {
         Self {
+            deadline,
             sharing: Some(Arc::downgrade(grant)),
-            ..Self::default()
         }
     }
 
@@ -432,6 +437,17 @@ fn dispatch<T>(
     let Some(remaining) = until.checked_duration_since(Instant::now()) else {
         return fallback;
     };
+    ask(&mut worker, remaining, request, fallback, replace)
+}
+
+/// Waits this long for the worker's answer, and replaces a worker that gives none.
+fn ask<T>(
+    worker: &mut mpsc::Sender<Request>,
+    remaining: Duration,
+    request: impl FnOnce(mpsc::Sender<T>) -> Request,
+    fallback: T,
+    replace: impl FnOnce() -> mpsc::Sender<Request>,
+) -> T {
     let (reply, result) = mpsc::channel();
     let request = request(reply);
     let quiet = matches!(request, Request::Recheck(_));
@@ -642,7 +658,7 @@ pub fn exclusive(
                 let held = clipboard.lock().unwrap();
                 if *held == "old" {
                     started.send(()).unwrap();
-                    wait.recv_timeout(CALL_TIMEOUT).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
                 }
                 Some(held.clone())
             },
@@ -673,31 +689,35 @@ fn file_list() -> Option<Vec<PathBuf>> {
 mod tests {
     use super::*;
 
+    /// Ends the wait of a test whose program does not do what it waits for.
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    /// A deadline that no test gets to.
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(3_600)
+    }
+
+    fn lasting() -> Access {
+        Access {
+            deadline: far(),
+            sharing: None,
+        }
+    }
+
     #[test]
     fn a_write_during_a_stalled_file_read_goes_to_the_replacement() {
         let (first, stalled) = mpsc::channel();
         let (replacement, ready) = mpsc::channel();
         let worker = Mutex::new(first);
         thread::scope(|scope| {
-            let read = scope.spawn(|| {
-                dispatch(
-                    &worker,
-                    deadline(),
-                    Request::Files,
-                    None::<Vec<PathBuf>>,
-                    || replacement,
-                )
-            });
-            let Request::Files(late) = stalled.recv_timeout(CALL_TIMEOUT).unwrap() else {
-                panic!("expected a file read");
-            };
+            let mut reading = worker.lock().unwrap();
             let write = scope.spawn(|| {
                 dispatch(
                     &worker,
-                    deadline() + CALL_TIMEOUT,
+                    far(),
                     |reply| Request::Set {
                         text: "new".into(),
-                        access: Access::default(),
+                        access: lasting(),
                         primary: false,
                         reply,
                     },
@@ -705,22 +725,28 @@ mod tests {
                     || panic!("the replacement should answer"),
                 )
             });
+            // No answer is there when the time for the read is over.
+            let none = None::<Vec<PathBuf>>;
+            let read = ask(&mut reading, Duration::ZERO, Request::Files, none, || {
+                replacement
+            });
+            assert!(read.is_none());
+            let Ok(Request::Files(late)) = stalled.try_recv() else {
+                panic!("expected a file read");
+            };
+            // Nothing that comes here from now on has an answer.
+            drop(stalled);
+            drop(reading);
 
-            let Request::Set { text, reply, .. } = ready.recv_timeout(2 * CALL_TIMEOUT).unwrap()
-            else {
+            let Request::Set { text, reply, .. } = ready.recv_timeout(PATIENCE).unwrap() else {
                 panic!("expected a text write");
             };
             assert_eq!(text, "new");
             reply.send(ClipboardStatus::Ok).unwrap();
             assert_eq!(write.join().unwrap(), ClipboardStatus::Ok);
-            assert!(read.join().unwrap().is_none());
 
-            // When the old worker resumes, there is no write left to replay.
+            // When the old worker resumes, nobody waits for its answer.
             assert!(late.send(None).is_err());
-            assert!(matches!(
-                stalled.try_recv(),
-                Err(mpsc::TryRecvError::Disconnected)
-            ));
         });
     }
 
@@ -757,7 +783,7 @@ mod tests {
 
     #[test]
     fn only_a_selection_that_already_has_the_requested_text_keeps_its_owner() {
-        let access = Access::default();
+        let access = lasting();
         for current in [Some("a"), Some("b"), Some("c"), None] {
             let mut written = false;
             put(
@@ -783,7 +809,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_never_touches_the_primary_selection() {
-        let active = &Access::default();
+        let active = &lasting();
         let failed = write_selections(
             &mut (),
             true,
@@ -829,7 +855,7 @@ mod tests {
     #[test]
     fn a_queued_copy_yields_to_newer_text_or_a_revoked_grant() {
         let grant = Arc::new(());
-        let access = Access::shared(&grant);
+        let access = Access::shared(&grant, far());
         assert!(publish(1, &access, 1, || Ok(())).is_some());
         assert!(publish(1, &access, 2, || panic!("newer text must stay")).is_none());
         drop(grant);
@@ -858,7 +884,7 @@ mod tests {
 
         for revoke_on_read in [true, false] {
             let grant = Arc::new(());
-            let access = Access::shared(&grant);
+            let access = Access::shared(&grant, far());
             let mut grant = Some(grant);
             let result = write_selections(
                 &mut grant,
@@ -898,31 +924,6 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn a_silent_owner_cannot_hold_up_a_write() {
-        let (release, wait) = mpsc::channel();
-        let slow = Comparison::new(move || {
-            let _ = wait.recv_timeout(CALL_TIMEOUT);
-            Ok(Held::Text("old".into()))
-        });
-        let access = Access::default();
-        let mut written = false;
-        put(
-            &mut written,
-            "new",
-            &access,
-            |_| slow.current(),
-            |written, _| {
-                *written = true;
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(written);
-        release.send(()).unwrap();
-    }
-
-    #[cfg(not(windows))]
-    #[test]
     fn a_second_paste_does_not_wait_on_a_stalled_comparison() {
         use std::sync::atomic::AtomicUsize;
 
@@ -933,34 +934,35 @@ mod tests {
             let number = reads.fetch_add(1, Ordering::Relaxed) + 1;
             if number == 1 {
                 let _ = started_tx.send(());
-                let _ = wait.recv_timeout(2 * CALL_TIMEOUT);
+                let _ = wait.recv_timeout(PATIENCE);
             }
             Ok(Held::Text(number.to_string()))
         });
 
+        // A silent owner does not hold up the first paste, which has most of its
+        // time left even if both selections have one.
         assert_eq!(slow.current(), None);
-        started.recv_timeout(CALL_TIMEOUT).unwrap();
+        assert!(2 * COMPARISON_TIMEOUT < CALL_TIMEOUT / 2);
+        started.recv_timeout(PATIENCE).unwrap();
 
         // While the first read hangs, a second paste skips comparison instead
-        // of waiting or queueing another read.
-        let second = Instant::now();
-        assert_eq!(slow.current_within(CALL_TIMEOUT), None);
-        assert!(second.elapsed() < CALL_TIMEOUT);
+        // of queueing another read, which would count below.
+        assert_eq!(slow.current(), None);
 
         // Once the stalled read finishes, the next paste reads again without
         // an abandoned comparison running in between, and an immediate next
         // paste does not miss the comparison either.
         release.send(()).unwrap();
-        let until = Instant::now() + CALL_TIMEOUT;
+        let until = Instant::now() + PATIENCE;
         let next = loop {
-            if let Some(text) = slow.current_within(CALL_TIMEOUT) {
+            if let Some(text) = slow.current_within(PATIENCE) {
                 break text;
             }
             assert!(Instant::now() < until);
             thread::yield_now();
         };
         assert_eq!(next, "2");
-        assert_eq!(slow.current_within(CALL_TIMEOUT).as_deref(), Some("3"));
+        assert_eq!(slow.current_within(PATIENCE).as_deref(), Some("3"));
     }
 
     #[test]

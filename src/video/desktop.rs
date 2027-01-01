@@ -746,15 +746,23 @@ mod tests {
         assert_eq!(asked(), []);
     }
 
+    /// Checks that DXGI, which failed after `before`, gets its next try
+    /// DXGI_RETRY later.
+    fn retries_later(desktop: &Desktop<Display>, before: Instant) {
+        let early = before + DXGI_RETRY - Duration::from_millis(1);
+        assert!(!desktop.dxgi_due(early));
+        assert!(desktop.dxgi_due(Instant::now() + DXGI_RETRY));
+    }
+
     /// A capture on GDI, after DXGI did not open for its display.
     fn on_gdi() -> Desktop<Display> {
         let mut desktop = open(&first());
         assert!(!desktop.dxgi_due(Instant::now()));
         assert_eq!(pass(&mut desktop, [Answer::Picture(1)], []), Got::Fresh(1));
         assert!(desktop.dxgi_due(Instant::now()));
+        let before = Instant::now();
         assert!(desktop.try_dxgi(&without_dxgi(), ()));
-        assert!(!desktop.dxgi_due(Instant::now()));
-        assert!(desktop.dxgi_due(Instant::now() + DXGI_RETRY));
+        retries_later(&desktop, before);
         asked();
         desktop
     }
@@ -773,10 +781,10 @@ mod tests {
             assert_eq!(ways(), [Way::Dxgi, Way::Gdi]);
             assert!(!desktop.dxgi_due(Instant::now() + DXGI_RETRY));
             // What the failed read left behind is not the picture.
+            let before = Instant::now();
             let got = pass(&mut desktop, [Answer::Unchanged], [failure]);
             assert_eq!(got, kept());
-            assert!(!desktop.dxgi_due(Instant::now()));
-            assert!(desktop.dxgi_due(Instant::now() + DXGI_RETRY));
+            retries_later(&desktop, before);
             asked();
         }
         assert_eq!(pass(&mut desktop, [Answer::Picture(2)], []), Got::Fresh(2));
@@ -794,11 +802,11 @@ mod tests {
         assert!(desktop.try_dxgi(&first(), ()));
         assert_eq!(pass(&mut desktop, [], [Answer::Picture(2)]), Got::Fresh(2));
         asked();
+        let before = Instant::now();
         let got = pass(&mut desktop, [Answer::Picture(3)], [Answer::Failed]);
         assert_eq!(got, Got::Fresh(3));
         assert_eq!(ways(), [Way::Dxgi, Way::Gdi]);
-        assert!(!desktop.dxgi_due(Instant::now()));
-        assert!(desktop.dxgi_due(Instant::now() + DXGI_RETRY));
+        retries_later(&desktop, before);
     }
 
     /// One pass for a viewer that draws its own pointer.
@@ -900,7 +908,8 @@ mod tests {
         pointer: Cached,
     ) {
         SCRIPT.with_borrow_mut(|script| script.dxgi.push_back(Answer::Unchanged));
-        let deadline = Instant::now() + Duration::from_secs(1);
+        // It is still to come at the read, however late that is.
+        let deadline = Instant::now() + Duration::from_secs(3_600);
         let Pass::Unchanged(Some(frame)) = desktop.next(deadline, with_pointer).unwrap() else {
             panic!("expected the cached picture");
         };

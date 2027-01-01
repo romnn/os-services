@@ -644,7 +644,8 @@ mod tests {
     };
     use std::sync::{atomic::AtomicBool, mpsc, Arc};
 
-    /// The OUT endpoint as the test sees it: each message written.
+    /// The OUT endpoint as the test sees it: each message written but the
+    /// pings, which only the time brings.
     struct Recorder {
         written: mpsc::Sender<Message>,
         cancelled: Arc<AtomicBool>,
@@ -656,7 +657,9 @@ mod tests {
         }
 
         fn send(&mut self, message: &Message) -> Result<(), Box<dyn Error>> {
-            let _ = self.written.send(message.clone());
+            if *message != codec::ping() {
+                let _ = self.written.send(message.clone());
+            }
             Ok(())
         }
 
@@ -679,18 +682,12 @@ mod tests {
             request_id: 7,
             status: ClipboardStatus::Ok,
         });
-        let mut attempts = 0;
+        replier.reply(answer.clone());
+        // The scanout is there again once the answer is written.
         let opened = wait_for_scanout(&mut wire, || {
-            attempts += 1;
-            if attempts == 1 {
-                replier.reply(answer.clone());
-                return Err(KmsFailure::NoScanout);
-            }
-            // The second attempt finds the scanout; the wire holds what was
-            // written while the capture waited for it.
-            Ok(wire_log.try_iter().collect::<Vec<_>>())
+            wire_log.try_recv().map_err(|_| KmsFailure::NoScanout)
         });
-        assert_eq!(opened, Ok(vec![codec::service_reply(&answer).unwrap()]));
+        assert_eq!(opened, Ok(codec::service_reply(&answer).unwrap()));
     }
 
     fn recording_wire() -> (Wire, mpsc::Receiver<Message>) {

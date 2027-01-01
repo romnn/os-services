@@ -2014,8 +2014,10 @@ fn a_viewer_learns_when_a_picture_changed_and_how_long_it_took() {
                 let lower = changed_us & ((1 << 45) - 1);
                 assert_eq!(high << 30 | middle << 15 | low, lower);
                 let start = if is_repeat { captured_us } else { changed_us };
-                let waited_us = captured_us - start;
-                assert!((waited_us..=now_us() - start + 100).contains(&(took * 100)));
+                // The time is rounded to a tenth of a millisecond, either way.
+                let (waited_us, took_us) = (captured_us - start, took * 100);
+                assert!(took_us + 50 >= waited_us, "{took_us} of {waited_us}");
+                assert!(took_us <= now_us() - start + 50, "{took_us}");
             }
         }
     });

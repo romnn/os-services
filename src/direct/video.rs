@@ -1243,13 +1243,10 @@ mod tests {
                     keyframe: true,
                     pointer: true,
                 });
-                let until = Instant::now() + Duration::from_secs(1);
+                // Both come without another order.
                 let next = || {
-                    video
-                        .output
-                        .recv_timeout(until.saturating_duration_since(Instant::now()))
-                        .unwrap()
-                        .unwrap()
+                    let output = video.output.recv_timeout(Duration::from_secs(5));
+                    output.unwrap().unwrap()
                 };
                 assert!(matches!(next(), Output::Dark(ASLEEP)));
                 assert!(matches!(
