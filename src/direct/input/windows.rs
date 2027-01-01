@@ -934,15 +934,17 @@ mod tests {
         let mut viewer = viewer(&mut windows);
         viewer.key(SHIFT, true).unwrap();
         assert_eq!(viewer.repeat_key().unwrap(), None);
+        let pressed = Instant::now();
         viewer.key(A, true).unwrap();
-        let wait = viewer.repeat_key().unwrap().unwrap();
-        assert!(wait > Duration::from_millis(200) && wait <= Duration::from_millis(250));
-        thread::sleep(wait);
+        let delay = Duration::from_millis(250);
+        let repeat = viewer.repeat.as_mut().unwrap();
+        assert!((pressed + delay..=Instant::now() + delay).contains(&repeat.due));
+        repeat.due = pressed;
         let wait = viewer.repeat_key().unwrap().unwrap();
         assert!(wait <= Duration::from_millis(34));
         // Another key that comes up leaves it down.
         viewer.key(SHIFT, false).unwrap();
-        assert!(viewer.repeat_key().unwrap().is_some());
+        assert!(viewer.repeat.is_some());
         viewer.key(A, false).unwrap();
         assert_eq!(viewer.repeat_key().unwrap(), None);
         assert_eq!(fake.took(), "+shift +a +a -shift -a");

@@ -537,12 +537,15 @@ mod tests {
     /// run its full FRAME_WAIT then.
     #[test]
     fn a_wake_before_the_wait_ends_it_at_once() {
+        // Longer than FRAME_WAIT, so that a busy computer does not look like a
+        // wait that ran its course.
+        const WAIT: Duration = Duration::from_secs(20);
         let frames = FrameMailbox::default();
         frames.wake();
         let started = Instant::now();
-        assert!(frames.pop_timeout(FRAME_WAIT).is_none());
+        assert!(frames.pop_timeout(WAIT).is_none());
         let waited = started.elapsed();
-        assert!(waited < FRAME_WAIT / 10, "waited {waited:?}");
+        assert!(waited < WAIT, "waited {waited:?}");
         // The wake is used up: the next wait runs its course.
         let started = Instant::now();
         assert!(frames.pop_timeout(Duration::from_millis(20)).is_none());

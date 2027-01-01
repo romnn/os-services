@@ -284,14 +284,20 @@ mod tests {
                 .unwrap();
             u16::from_be_bytes(time) & MOST
         };
-        let now = now_us();
-        let first = Some(now - 2 * SECOND);
-        assert!((20_000..30_000).contains(&tenths(first, now)));
-        assert!(tenths(first, now) < 10_000);
-        assert!((10_000..20_000).contains(&tenths(Some(now - SECOND), now)));
+        let changed = now_us();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let found = now_us();
+        // The time is rounded to a tenth of a millisecond.
+        let counts_from = |start, tenths| {
+            let took = u64::from(tenths) * 100;
+            took + 50 >= found - start && took <= now_us() - start + 50
+        };
+        assert!(counts_from(changed, tenths(Some(changed), found)));
+        assert!(counts_from(found, tenths(Some(changed), found)));
+        assert!(counts_from(changed + 1, tenths(Some(changed + 1), found)));
         // Nobody knows when it changed, or the system says that it did not yet.
-        assert_eq!(tenths(None, now), MOST);
-        assert_eq!(tenths(Some(now + 3_600 * SECOND), now), MOST);
+        assert_eq!(tenths(None, found), MOST);
+        assert_eq!(tenths(Some(found + 3_600 * SECOND), found), MOST);
     }
 
     /// The units that OpenH264 writes, with the message where a decoder takes it.

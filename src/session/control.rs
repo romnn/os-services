@@ -911,13 +911,16 @@ mod tests {
     /// for a frame while replies are left.
     #[test]
     fn queued_replies_are_written_without_waiting_for_frames() {
+        // They take 100 passes, and a wait of 250 ms for a frame after each would
+        // add up to 25 seconds, far more than a busy computer needs for them.
+        const REPLIES: u32 = 800;
         let (written, wire) = mpsc::channel();
         let worker = Worker::spawn(Recorder {
             written,
             cancelled: Arc::default(),
         });
         let started = Instant::now();
-        for request_id in 1..=ROUND_TRIPS {
+        for request_id in 1..=REPLIES {
             let reply = ClipboardReply::Content {
                 request_id,
                 status: ClipboardStatus::Unsupported,
@@ -926,12 +929,12 @@ mod tests {
             };
             worker.reply(ServiceReply::Clipboard(reply));
         }
-        for request_id in 1..=ROUND_TRIPS {
+        for request_id in 1..=REPLIES {
             let message = wire.recv_timeout(Duration::from_secs(5)).expect("a write");
             assert_eq!(message, unsupported(request_id));
         }
         let elapsed = started.elapsed();
-        assert!(elapsed < Duration::from_millis(100), "took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
     }
 
     /// Output that a shell prints right after a forward collects for its
@@ -1057,6 +1060,9 @@ mod tests {
         store.approve(&other).unwrap();
         let shutdown = AtomicBool::new(false);
         let settings = SessionSettings::default();
+        // Each pass waits for CONTROL_POLL, so these last longer than the second
+        // after which the list is read, however late each one comes.
+        let passes = 30;
         let serve = |approved: Fingerprint| {
             let (kvm, inputs) = mpsc::channel();
             let reader = ControlReader {
@@ -1078,10 +1084,11 @@ mod tests {
                 approval,
                 &mut stop,
             );
-            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut served = 0;
             let ended = link
                 .serve_until(&worker, |_| {
-                    Ok((Instant::now() >= deadline).then_some("still open"))
+                    served += 1;
+                    Ok((served == passes).then_some("still open"))
                 })
                 .map_err(|err| err.to_string());
             let refused = link
@@ -1106,7 +1113,7 @@ mod tests {
     fn a_session_closed_at_once_writes_no_reply_that_waits() {
         struct Gated {
             written: mpsc::Sender<Message>,
-            open: mpsc::Receiver<()>,
+            closing: mpsc::Receiver<Arc<AtomicBool>>,
             cancelled: Arc<AtomicBool>,
         }
 
@@ -1115,9 +1122,13 @@ mod tests {
                 &self.cancelled
             }
 
-            /// Waits until the test drops its end of the gate.
+            /// Waits until the close is asked for.
             fn send(&mut self, message: &Message) -> Result<(), Box<dyn Error>> {
-                let _ = self.open.recv();
+                if let Ok(closing) = self.closing.recv() {
+                    while !closing.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                }
                 let _ = self.written.send(message.clone());
                 Ok(())
             }
@@ -1134,10 +1145,10 @@ mod tests {
         }
 
         let (written, wire) = mpsc::channel();
-        let (gate, open) = mpsc::channel();
+        let (gate, closing) = mpsc::channel();
         let mut worker = Worker::spawn(Gated {
             written,
-            open,
+            closing,
             cancelled: Arc::default(),
         });
         for request_id in 1..=ROUND_TRIPS {
@@ -1149,12 +1160,9 @@ mod tests {
             };
             worker.reply(ServiceReply::Clipboard(reply));
         }
-        thread::scope(|scope| {
-            let closed = scope.spawn(|| worker.stop_now());
-            thread::sleep(Duration::from_millis(100));
-            drop(gate);
-            closed.join().unwrap();
-        });
+        gate.send(Arc::clone(&worker.closing)).unwrap();
+        drop(gate);
+        worker.stop_now();
         let written: Vec<Message> = wire.try_iter().collect();
         let close = crate::protocol::codec::close(crate::protocol::CloseReason::Shutdown);
         assert_eq!(written.last(), Some(&close));

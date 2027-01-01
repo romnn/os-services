@@ -441,7 +441,7 @@ pub struct Worker {
     /// probes pass.
     fault: FailureSlot,
     cancelled: Arc<AtomicBool>,
-    closing: Arc<AtomicBool>,
+    pub(super) closing: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
