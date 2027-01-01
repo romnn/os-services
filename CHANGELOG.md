@@ -4,6 +4,8 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 ## Unreleased
 
+- **A rare crash is gone** on computers whose processor encodes the picture, as without a hardware encoder. It could come when a new encoder took the place of the one before, as after a change of the size, and was a mistake in OpenH264. ([#264](https://github.com/romnn/os-services/pull/264))
+
 ## 1.1.1
 
 - **Under Wayland, the mouse works beside a program that remaps keys,** such as xremap. It took over the one device that had the keyboard and the mouse of a viewer, and lost where the mouse is. It still remaps the keys that a viewer sends. ([#251](https://github.com/romnn/os-services/pull/251))

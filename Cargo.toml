@@ -202,9 +202,9 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 nusb = { path = "vendor/nusb" }
 # The fork of str0m needs the matching one of its DTLS crate.
 dimpl = { git = "https://github.com/romnn/dimpl", rev = "8527a98032b76c3ccc6f455bc5256162b44d32a0" }
-# OpenH264 with its NEON assembly on Windows too, which takes clang-cl
-# (.cargo/config.toml).
-openh264-sys2 = { git = "https://github.com/romnn/openh264-rs", rev = "670b38154c2292654f224cf18a5d6ab9ef3c5b6a" }
+# OpenH264 after 2.7.0, whose threads can touch an encoder that is already gone
+# (cisco/openh264#4046).
+openh264-sys2 = { git = "https://github.com/romnn/openh264-rs", rev = "64dced82084cac9397fe1dbb414f4d1db641dca0" }
 
 # Stretching a password goes over 64 MiB three times.
 [profile.dev.package.argon2]
