@@ -24,7 +24,7 @@ use super::{
     annex_b::unit_has_parameter_sets,
     bitrate::default_kbps,
     display::{CaptureTarget, Display},
-    message::{self, Reach},
+    message::{Marker, Reach},
     schedule::Schedule,
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
@@ -99,6 +99,7 @@ pub struct KmsPipeline {
     snapshots: Snapshots,
     samples: Samples,
     schedule: Schedule,
+    marker: Marker,
 }
 
 impl KmsPipeline {
@@ -119,6 +120,7 @@ impl KmsPipeline {
             snapshots: Snapshots::new(),
             samples: Samples::default(),
             schedule: Schedule::default(),
+            marker: Marker::default(),
         }
     }
 
@@ -276,7 +278,7 @@ impl KmsPipeline {
             live.capture.set_slot(slot);
         }
         let codec = self.codec;
-        let place = &mut self.place;
+        let (place, marker) = (&mut self.place, &mut self.marker);
         let mut written = Written::default();
         let pull = live.capture.next(self.force_idr, PULL_WAIT, &mut |unit| {
             let started = Instant::now();
@@ -285,17 +287,12 @@ impl KmsPipeline {
                 keyframe,
                 captured_us,
                 reach,
-                pointer,
+                scene,
             } = unit;
-            let reach = reach.or_else(|| place.as_mut()?.reach());
-            let marked = message::mark(
-                codec,
-                data,
-                reach.unwrap_or(Reach::ALL),
-                Some(captured_us),
-                None,
-                pointer,
-            );
+            let reach = reach
+                .or_else(|| place.as_mut()?.reach())
+                .unwrap_or(Reach::ALL);
+            let marked = marker.mark(codec, data, reach, scene, captured_us, None);
             let data = marked.as_deref().unwrap_or(data);
             let parameter_sets = unit_has_parameter_sets(codec, data);
             match wire.write_access_unit(data, captured_us, keyframe, parameter_sets) {

@@ -438,7 +438,19 @@ KmsCapture::unchanged_wait(std::chrono::steady_clock::time_point now) const {
   return now - last_flip < seconds(1) ? milliseconds(100) : milliseconds(16);
 }
 
-bool KmsCapture::wait_for_slot(KmsCursor *cursor) {
+void KmsCapture::note_change(KmsCursor &cursor,
+                             std::optional<std::chrono::steady_clock::time_point> flipped,
+                             std::chrono::steady_clock::time_point now) {
+  // A move of only the cursor is not a flip.
+  if (flipped || !cursor.same_desktop(last_fb)) {
+    last_flip = now;
+    changes.desktop_us = micros(flipped.value_or(now));
+  } else {
+    changes.cursor_us = micros(now);
+  }
+}
+
+bool KmsCapture::wait_for_slot(KmsCursor *cursor, bool forced) {
   using namespace std::chrono;
   const Slot wanted = *slot;
   slot.reset();
@@ -449,20 +461,20 @@ bool KmsCapture::wait_for_slot(KmsCursor *cursor) {
   std::this_thread::sleep_until(wanted.at);
   auto now = steady_clock::now();
   if (cursor && last_fb) {
-    const bool flipped = cursor->flipped();
-    bool changed = flipped;
-    while (!changed && !(changed = !cursor->same_planes(last_fb)) &&
-           now < wanted.at + wanted.window) {
-      std::this_thread::sleep_until(
-          std::min<steady_clock::time_point>(wanted.at + wanted.window, now + PLANE_POLL));
+    const auto flipped = cursor->flipped();
+    const steady_clock::time_point until =
+        forced ? now : wanted.at + wanted.window;
+    bool changed = flipped.has_value();
+    while (!changed && !(changed = !cursor->same_planes(last_fb)) && now < until) {
+      std::this_thread::sleep_until(std::min(until, now + PLANE_POLL));
       now = steady_clock::now();
     }
-    if (!changed && now - slot_grab < unchanged_wait(now)) {
+    if (!changed && !forced && now - slot_grab < unchanged_wait(now)) {
       cursor->watch(last_fb);
       return false;
     }
-    if (flipped || (changed && !cursor->same_desktop(last_fb)))
-      last_flip = now;
+    if (changed)
+      note_change(*cursor, flipped, now);
   }
   slot_grab = now;
   next_frame = std::max(next_frame + period, wanted.at);
@@ -470,10 +482,10 @@ bool KmsCapture::wait_for_slot(KmsCursor *cursor) {
 }
 
 bool KmsCapture::wait_for_frame(KmsCursor *cursor,
-                                std::chrono::microseconds longest) {
+                                std::chrono::microseconds longest, bool forced) {
   using namespace std::chrono;
   if (slot)
-    return wait_for_slot(cursor);
+    return wait_for_slot(cursor, forced);
   // The shortest time between grabs is a little under the frame period. With
   // the full period, a display at the capture's own rate would drift through
   // the schedule, and frames would wait up to a period for their grab.
@@ -487,10 +499,10 @@ bool KmsCapture::wait_for_frame(KmsCursor *cursor,
   }
   if (last_fb) {
     const auto idle = std::max(period, unchanged_wait(now));
-    const auto due = next_frame - spacing + idle;
+    const auto due = forced ? now : next_frame - spacing + idle;
     const auto until = std::min(due, started + longest);
-    const bool flipped = cursor->flipped();
-    bool changed = flipped;
+    const auto flipped = cursor->flipped();
+    bool changed = flipped.has_value();
     while (!changed && !(changed = !cursor->same_planes(last_fb)) && now < until) {
       std::this_thread::sleep_until(std::min(until, now + PLANE_POLL));
       now = steady_clock::now();
@@ -500,9 +512,8 @@ bool KmsCapture::wait_for_frame(KmsCursor *cursor,
       cursor->watch(last_fb);
       return false;
     }
-    // A move of only the cursor is not a flip.
-    if (flipped || (changed && !cursor->same_desktop(last_fb)))
-      last_flip = now;
+    if (changed)
+      note_change(*cursor, flipped, now);
   }
   // The grabs keep a schedule, so after a late flip the next one can come
   // sooner. Its step is two refreshes at 225 Hz, the fastest display that the
@@ -541,6 +552,9 @@ int32_t KmsCapture::grab(KmsFrame &frame, Formats formats) {
   // carries its own into the encoder's import. An import that fails while the
   // modifier is not the one the pipeline was built with rebuilds the pipeline.
   modifier = frame.desc.modifier;
+  // The first grab, and a flip that came after the wait.
+  if (frame.desc.fb_id != last_fb && !changes.desktop_us)
+    changes.desktop_us = micros(std::chrono::steady_clock::now());
   last_fb = frame.desc.fb_id;
   return KMS_PULL_ENCODED;
 }
@@ -792,12 +806,12 @@ void KmsCursor::watch(uint32_t desktop_fb) {
   {
     std::lock_guard<std::mutex> lock(watch_mutex);
     watched_fb = desktop_fb;
-    flip_seen = false;
+    flip_seen.reset();
   }
   watch_changed.notify_one();
 }
 
-bool KmsCursor::flipped() {
+std::optional<std::chrono::steady_clock::time_point> KmsCursor::flipped() {
   std::lock_guard<std::mutex> lock(watch_mutex);
   watched_fb = 0;
   return flip_seen;
@@ -810,8 +824,9 @@ void KmsCursor::run_watch() {
       watch_changed.wait(lock);
       continue;
     }
-    flip_seen = !same_desktop(watched_fb);
-    if (!flip_seen)
+    if (!same_desktop(watched_fb))
+      flip_seen = std::chrono::steady_clock::now();
+    else
       watch_changed.wait_for(lock, PLANE_POLL);
   }
 }

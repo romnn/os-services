@@ -171,6 +171,15 @@ IPKVM_TEST_DISPLAY=:7 cargo test a_copy_is_always_of_the_chosen_monitor -- --ign
 
 Repeat with `-extension MIT-SHM` on the Xorg command line to check copies sent in the server's reply.
 
+### The time of a change
+
+This test draws on an X server and moves its pointer, and checks that each copy of the screen has the time of the first change that it shows. A server without a screen, such as Xvfb, is enough.
+
+```sh
+Xvfb :7 -screen 0 1280x720x24 &
+IPKVM_TEST_DISPLAY=:7 cargo test a_copy_has_the_time_of_the_change_that_it_shows -- --ignored
+```
+
 ### On a real AMD or Intel card
 
 A virtual machine has no VAAPI encoder, so nobody has seen what one makes of an X11 screen. If you have such a computer, sign in to an X11 session with two monitors, and tell us what you find in an issue. `NAME` is a display such as `card0-DP-1`, as `ls /sys/class/drm` shows it.

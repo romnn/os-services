@@ -20,7 +20,10 @@ use super::{
     Door, SHUTDOWN_POLL, SIGNALS,
 };
 use crate::protocol::{ClipboardCapabilities, VideoCodec};
-use crate::video::message::{self, Reach};
+use crate::video::{
+    clock::now_us,
+    message::{Marker, Reach, NO_CHOICE},
+};
 use jetkvm_desktop_clipboard::Kind as Whole;
 use jetkvm_desktop_pairing::{service::Offer, Name};
 use mio::{Events, Interest, Poll, Waker};
@@ -45,6 +48,7 @@ use str0m::{
     format::{Codec, PayloadParams},
     media::{Direction, Frequency, MediaData, MediaKind, MediaTime, Mid, Pt},
     net::{Protocol, Receive},
+    rtp::{Extension, ExtensionSerializer, ExtensionValues},
     Candidate, Event, IceConnectionState, Rtc,
 };
 use tungstenite::Message;
@@ -314,6 +318,7 @@ pub struct Viewer<'a> {
     dark: Option<Dark>,
     /// What the current capture sends, from its first picture onward.
     picture: Option<PictureFormat>,
+    marker: Marker,
     /// The displays that it can choose from, once it has asked for one.
     displays: Option<Displays>,
     /// What it can control, once that is known.
@@ -577,6 +582,7 @@ impl<'a> Viewer<'a> {
             heard: None,
             dark: None,
             picture: None,
+            marker: Marker::default(),
             displays: None,
             control: None,
             clipboard: None,
@@ -1340,7 +1346,7 @@ impl<'a> Viewer<'a> {
             .map_err(|_| INVALID_PARAMS)?;
         let number = params["choice"]
             .as_u64()
-            .filter(|&n| n < 1 << 30 && (n != 0 || id.is_none()))
+            .filter(|&n| n < u64::from(NO_CHOICE) && (n != 0 || id.is_none()))
             .ok_or(INVALID_PARAMS)? as u32;
         if self.displays.is_none() {
             self.displays = Displays::open(&desktop.displays);
@@ -1727,13 +1733,13 @@ impl<'a> Viewer<'a> {
         let time = MediaTime::from_micros(picture.captured_us);
         let writer = self.track.and_then(|track| self.rtc.writer(track));
         let (writer, format) = writer.zip(self.picture.as_ref()).ok_or(NO_VIDEO)?;
-        let marked = message::mark(
+        let marked = self.marker.mark(
             format.codec,
             &picture.data,
             format.reach,
-            picture.shown_us,
+            picture.scene,
+            picture.captured_us,
             format.choice,
-            picture.pointer,
         );
         writer.write(
             format.payload,
@@ -1778,6 +1784,40 @@ impl<'a> Viewer<'a> {
     }
 }
 
+/// Says in the header of each packet of video when its turn to be sent came, which
+/// str0m's pacer decides, also when it is sent again.
+/// PROTOCOL.md describes the extension, which goes only to a viewer that offers it.
+#[derive(Debug)]
+struct SentAt;
+
+impl SentAt {
+    const URI: &str = "https://github.com/romnn/os-services#sent-at";
+    /// One that no other extension of str0m has.
+    /// The viewer's number counts.
+    const ID: u8 = 14;
+}
+
+impl ExtensionSerializer for SentAt {
+    fn write_to(&self, header: &mut [u8], _: &ExtensionValues) -> usize {
+        let [_, _, lower @ ..] = now_us().to_be_bytes();
+        header[..lower.len()].copy_from_slice(&lower);
+        lower.len()
+    }
+
+    fn parse_value(&self, _: &[u8], _: &mut ExtensionValues) -> bool {
+        // No viewer sends video.
+        false
+    }
+
+    fn is_video(&self) -> bool {
+        true
+    }
+
+    fn is_audio(&self) -> bool {
+        false
+    }
+}
+
 /// The service's end of the WebRTC connection, with Opus for either direction.
 fn peer(audio: bool, now: Instant) -> Rtc {
     let mut config = Rtc::builder()
@@ -1794,6 +1834,7 @@ fn peer(audio: bool, now: Instant) -> Rtc {
         .enable_opus(audio, true)
         // The microphone puts the viewer's voice in order itself.
         .set_reordering_size_audio(0)
+        .set_extension(SentAt::ID, Extension::with_serializer(SentAt::URI, SentAt))
         .enable_bwe(Some(FIRST_ESTIMATE))
         // The mean of three seconds is too old to follow a network that got
         // slower.
@@ -1866,7 +1907,7 @@ fn encoder_kbps(bandwidth: Bitrate, max_kbps: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
+    use std::{net::SocketAddr, sync::Mutex};
     use str0m::change::SdpAnswer;
     #[cfg(target_os = "linux")]
     use {
@@ -1966,58 +2007,161 @@ mod tests {
         assert_eq!(level, most);
     }
 
+    /// A viewer's end of `SentAt`, which notes the time of each packet.
+    #[derive(Clone, Debug, Default)]
+    struct Heard(Arc<Mutex<Vec<u64>>>);
+
+    impl ExtensionSerializer for Heard {
+        fn write_to(&self, _: &mut [u8], _: &ExtensionValues) -> usize {
+            unreachable!("the viewer sends no video")
+        }
+
+        fn parse_value(&self, value: &[u8], _: &mut ExtensionValues) -> bool {
+            let [a, b, c, d, e, f] = *value else {
+                panic!("{value:?}");
+            };
+            let at = u64::from_be_bytes([0, 0, a, b, c, d, e, f]);
+            self.0.lock().unwrap().push(at);
+            true
+        }
+
+        fn is_video(&self) -> bool {
+            true
+        }
+
+        fn is_audio(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn each_packet_of_video_says_when_it_left_to_a_viewer_that_asks() {
+        for offers in [true, false] {
+            let heard = Heard::default();
+            let mut viewer = Rtc::builder();
+            if offers {
+                let extension = Extension::with_serializer(SentAt::URI, heard.clone());
+                // The viewer's number counts, which another extension has here.
+                viewer = viewer.set_extension(SentAt::ID - 1, extension);
+            }
+            let before = now_us();
+            let mut link = Link::new(viewer, &[MediaKind::Video, MediaKind::Audio]);
+            let lines: Vec<_> = link.answer.split("m=").collect();
+            let has_it = |kind: &str| {
+                let line = lines.iter().find(|line| line.starts_with(kind)).unwrap();
+                line.contains(SentAt::URI)
+            };
+            assert_eq!((has_it("video"), has_it("audio")), (offers, false));
+
+            link.run(Duration::from_secs(1));
+            // More than one packet, which the pacer spreads.
+            let writer = link.service.writer(link.video).unwrap();
+            let payload = writer.payload_params().next().unwrap().pt();
+            let mut picture = vec![0x55; 100_000];
+            picture[..5].copy_from_slice(&[0, 0, 0, 1, 0x26]);
+            let time = MediaTime::from_micros(1);
+            writer.write(payload, link.now, time, picture).unwrap();
+            link.run(Duration::from_secs(1));
+
+            let heard = heard.0.lock().unwrap();
+            assert_eq!(heard.len() > 50, offers, "{}", heard.len());
+            assert!(heard.is_sorted());
+            let lower = |at| at & ((1 << 48) - 1);
+            for end in [heard.first(), heard.last()].into_iter().flatten() {
+                assert!((lower(before)..=lower(now_us())).contains(end));
+            }
+            assert!(!offers || heard.first() < heard.last());
+        }
+    }
+
+    /// The service and a viewer, on a clock that nobody waits for.
+    struct Link {
+        now: Instant,
+        service: Rtc,
+        viewer: Rtc,
+        video: Mid,
+        answer: String,
+        /// When a packet last reached the viewer, and the longest time without one.
+        heard: Instant,
+        longest: Duration,
+    }
+
+    impl Link {
+        const ENDS: [u16; 2] = [1, 2];
+
+        fn new(viewer: str0m::RtcConfig, wants: &[MediaKind]) -> Self {
+            let now = Instant::now();
+            let mut service = peer(true, now);
+            let mut viewer = viewer.build(now);
+            for (rtc, port) in [&mut service, &mut viewer].into_iter().zip(Self::ENDS) {
+                let address = SocketAddr::from(([127, 0, 0, 1], port));
+                rtc.add_local_candidate(Candidate::host(address, "udp").unwrap());
+            }
+            let mut wanted = viewer.sdp_api();
+            let lines = wants
+                .iter()
+                .map(|&kind| wanted.add_media(kind, Direction::RecvOnly, None, None, None));
+            let video = lines.collect::<Vec<_>>()[0];
+            let (offer, pending) = wanted.apply().unwrap();
+            let answer = service.sdp_api().accept_offer(offer).unwrap();
+            let text = answer.to_sdp_string();
+            viewer.sdp_api().accept_answer(pending, answer).unwrap();
+            Self {
+                now,
+                service,
+                viewer,
+                video,
+                answer: text,
+                heard: now,
+                longest: Duration::ZERO,
+            }
+        }
+
+        fn run(&mut self, time: Duration) {
+            let end = self.now + time;
+            while self.now < end {
+                let mut due = self.now + Duration::from_secs(1);
+                let [here, there] = Self::ENDS.map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+                for to_viewer in [true, false] {
+                    let (from, to, source, destination) = if to_viewer {
+                        (&mut self.service, &mut self.viewer, here, there)
+                    } else {
+                        (&mut self.viewer, &mut self.service, there, here)
+                    };
+                    loop {
+                        match from.poll_output().unwrap() {
+                            str0m::Output::Timeout(at) => break due = due.min(at),
+                            str0m::Output::Event(_) => {}
+                            str0m::Output::Transmit(packet) => {
+                                if to_viewer {
+                                    self.longest = self.longest.max(self.now - self.heard);
+                                    self.heard = self.now;
+                                }
+                                let proto = Protocol::Udp;
+                                let packet =
+                                    Receive::new(proto, source, destination, &packet.contents);
+                                let input = str0m::Input::Receive(self.now, packet.unwrap());
+                                to.handle_input(input).unwrap();
+                            }
+                        }
+                    }
+                }
+                self.now = due.max(self.now + Duration::from_millis(1));
+                for rtc in [&mut self.service, &mut self.viewer] {
+                    rtc.handle_input(str0m::Input::Timeout(self.now)).unwrap();
+                }
+            }
+        }
+    }
+
     /// A viewer that also has a KVM goes over to it when it hears nothing for
     /// two seconds.
     #[test]
     fn a_viewer_hears_of_a_screen_that_stands_still() {
-        let start = Instant::now();
-        let mut now = start;
-        let [here, there] = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
-        let mut service = peer(false, now);
-        let mut viewer = Rtc::builder().build(now);
-        for (rtc, address) in [(&mut service, here), (&mut viewer, there)] {
-            rtc.add_local_candidate(Candidate::host(address, "udp").unwrap());
-        }
-        let mut wanted = viewer.sdp_api();
-        wanted.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        let (offer, pending) = wanted.apply().unwrap();
-        let answer = service.sdp_api().accept_offer(offer).unwrap();
-        viewer.sdp_api().accept_answer(pending, answer).unwrap();
-
-        // The clock of the test, which nobody waits for.
-        let (mut heard, mut longest) = (now, Duration::ZERO);
-        while now < start + Duration::from_secs(60) {
-            let mut due = now + Duration::from_secs(1);
-            for to_viewer in [true, false] {
-                let (from, to, source, destination) = if to_viewer {
-                    (&mut service, &mut viewer, here, there)
-                } else {
-                    (&mut viewer, &mut service, there, here)
-                };
-                loop {
-                    match from.poll_output().unwrap() {
-                        str0m::Output::Timeout(at) => break due = due.min(at),
-                        str0m::Output::Event(_) => {}
-                        str0m::Output::Transmit(packet) => {
-                            if to_viewer {
-                                longest = longest.max(now - heard);
-                                heard = now;
-                            }
-                            let proto = Protocol::Udp;
-                            let packet = Receive::new(proto, source, destination, &packet.contents);
-                            let input = str0m::Input::Receive(now, packet.unwrap());
-                            to.handle_input(input).unwrap();
-                        }
-                    }
-                }
-            }
-            now = due.max(now + Duration::from_millis(1));
-            for rtc in [&mut service, &mut viewer] {
-                rtc.handle_input(str0m::Input::Timeout(now)).unwrap();
-            }
-        }
-        assert!(service.is_connected() && viewer.is_connected());
-        assert!(longest < Duration::from_secs(1), "{longest:?}");
+        let mut link = Link::new(Rtc::builder(), &[MediaKind::Video]);
+        link.run(Duration::from_secs(60));
+        assert!(link.service.is_connected() && link.viewer.is_connected());
+        assert!(link.longest < Duration::from_secs(1), "{:?}", link.longest);
     }
 
     #[test]

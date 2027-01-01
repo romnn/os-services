@@ -439,7 +439,8 @@ void kms_nvenc_set_slot(void *handle, uint32_t delay_us, uint32_t window_us) {
   static_cast<KmsNvenc *>(handle)->capture.set_slot(delay_us, window_us);
 }
 
-// NVENC never waits for a change: the capture keeps its own clock.
+// NVENC never waits for a change: the capture keeps its own clock, and each
+// picture counts as a change at its grab.
 int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
                        const void *obj, int32_t force_idr, uint32_t,
                        KmsCursorFilter filter) {
@@ -448,10 +449,7 @@ int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
   if (!self->capture.wait_for_frame())
     return KMS_PULL_IDLE;
   self->stages.mark("pace");
-  const uint64_t pts_us =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count();
+  const uint64_t pts_us = micros(std::chrono::steady_clock::now());
   KmsFrame grabbed;
   int32_t pull = self->capture.grab(grabbed);
   if (pull != KMS_PULL_ENCODED)
@@ -474,7 +472,8 @@ int32_t kms_nvenc_next(void *handle, KmsPacketCallback callback,
   self->cursor_missing = !drawable;
   CursorGL::Drawn drawn = self->gl.draw_scanout(
       grabbed.desc, self->target, self->width, self->height,
-      filter.for_picture(pts_us, drawable ? cursor : drmtap_cursor_info{}));
+      filter.for_picture(pts_us, {pts_us, 0},
+                         drawable ? cursor : drmtap_cursor_info{}));
   self->capture.release(grabbed);
   self->stages.mark("draw");
   if (drawn != CursorGL::Drawn::Ok) {

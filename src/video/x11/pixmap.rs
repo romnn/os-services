@@ -59,6 +59,7 @@ impl Pixmap {
     /// has finished, or orders whoever reads the pixmap's `Buffer` after it.
     /// False as `Screen::finish_copy` says.
     pub fn copy(&self, screen: &mut Screen) -> Result<bool, Box<dyn Error>> {
+        screen.start_copy()?;
         let (connection, root) = (&screen.connection, screen.root.root);
         let area = screen.shown.area;
         let (x, y) = (area.x as i16, area.y as i16);

@@ -9,7 +9,8 @@ use crate::protocol::VideoSchedule;
 use crate::session::worker::Worker;
 pub use crate::video::desktop::Image;
 use crate::video::{
-    desktop::Pass, display::Display, schedule::Schedule, Captured, Configured, FRAME_INTERVAL,
+    desktop::Pass, display::Display, scene::Scene, schedule::Schedule, Captured, Configured,
+    FRAME_INTERVAL,
 };
 use std::{
     error::Error,
@@ -149,18 +150,14 @@ impl Source {
         let (capture_us, capture_wait) = frames.clock.pass(started);
         let mut job = FrameJob::idle(capture_us, capture_wait);
         let mailbox = worker.frames();
-        let keep = |picture: &Image, _| mailbox.keep(picture);
+        let keep = |picture: &Image, scene: Scene| (mailbox.keep(picture), scene.changed_us);
         let captured = match pass {
-            Pass::Fresh {
-                mut frame,
-                shown_us,
-                convert,
-            } => {
-                let nv12 = frame
+            Pass::Fresh { mut frame, convert } => {
+                let (nv12, changed_us) = frame
                     .draw(&mut frames.cursor, true, keep)
                     .ok_or("the pointer overlay did not accept a fresh frame")?;
                 job.nv12 = Some(nv12);
-                job.shown_us = Some(shown_us);
+                job.changed_us = changed_us;
                 job.capture_wait = capture_wait.saturating_sub(convert);
                 job.convert = convert;
                 job.fresh = true;
@@ -171,14 +168,16 @@ impl Source {
             Pass::Unchanged(frame) => {
                 frames.clock.check_first_frame(frame.is_some())?;
                 let due = frames.keyframe_pending || frames.clock.repeat_due();
-                job.nv12 = frame.and_then(|mut frame| frame.draw(&mut frames.cursor, due, keep));
-                if job.nv12.is_none() {
+                let drawn = frame.and_then(|mut frame| frame.draw(&mut frames.cursor, due, keep));
+                let Some((nv12, changed_us)) = drawn else {
                     worker.note_idle();
                     if frames.takes_idle {
                         worker.submit(job);
                     }
                     return Ok(Captured::Idle);
-                }
+                };
+                job.nv12 = Some(nv12);
+                job.changed_us = changed_us;
                 job.keyframe_resend =
                     frames.keyframe_pending && frames.last_fresh_capture.elapsed() >= IDLE_DESKTOP;
                 Captured::Idle

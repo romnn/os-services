@@ -23,8 +23,7 @@ use windows as platform;
 
 use super::Stage;
 use crate::protocol::VideoCodec;
-use crate::video::display::Display;
-use crate::video::FIRST_FRAME_TIMEOUT;
+use crate::video::{display::Display, scene::Scene, FIRST_FRAME_TIMEOUT};
 use mio::Waker;
 pub use platform::Source;
 use std::{
@@ -113,13 +112,10 @@ pub struct Began {
 pub struct Picture {
     pub data: Vec<u8>,
     pub keyframe: bool,
+    /// When it was captured, or when the screen was found to stand still, on the
+    /// clock of `video::clock`.
     pub captured_us: u64,
-    /// Whether this capture included the pointer, even if it was hidden.
-    pub pointer: bool,
-    /// When the screen showed it, on the clock of `video::clock`: as the system
-    /// tells where it hands pictures over, and otherwise when the capture began to
-    /// read the screen. None for a picture that the system leaves out.
-    pub shown_us: Option<u64>,
+    pub scene: Scene,
 }
 
 /// An open capture of one display, and its encoder.
@@ -766,8 +762,10 @@ mod tests {
             data: vec![0],
             keyframe,
             captured_us: 0,
-            pointer: true,
-            shown_us: None,
+            scene: Scene {
+                changed_us: None,
+                pointer: true,
+            },
         }
     }
 

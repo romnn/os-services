@@ -17,6 +17,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 
 extern "C" {
 #include <drm_fourcc.h>
@@ -691,14 +692,12 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
     return KMS_PULL_RATE_REJECTED;
 
   self->stages.begin_frame();
-  if (!self->capture.wait_for_frame(force_idr ? nullptr : &self->hw_cursor,
-                                    std::chrono::microseconds(longest_wait_us)))
+  if (!self->capture.wait_for_frame(&self->hw_cursor,
+                                    std::chrono::microseconds(longest_wait_us),
+                                    force_idr != 0))
     return KMS_PULL_IDLE;
   self->stages.mark("pace");
-  const uint64_t pts_us =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count();
+  const uint64_t pts_us = micros(std::chrono::steady_clock::now());
   KmsFrame grabbed;
   int32_t pull = self->capture.grab(grabbed, KmsCapture::Formats::PackedRgb);
   if (pull != KMS_PULL_ENCODED)
@@ -727,9 +726,12 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
   drmtap_cursor_info cursor = {};
   ret = self->hw_cursor.read(self->capture, cursor);
   self->stages.mark("cursor");
-  if (ret >= 0)
+  if (ret >= 0) {
+    const KmsChanges changes = std::exchange(self->capture.changes, {});
     ret = self->cursor.compose(mapped ? self->vaapi_frame : nullptr, self->prime_frame,
-                               self->composited_frame, filter.for_picture(pts_us, cursor));
+                               self->composited_frame,
+                               filter.for_picture(pts_us, changes, cursor));
+  }
   av_frame_unref(self->prime_frame);
   av_frame_unref(self->vaapi_frame);
   if (ret < 0) {

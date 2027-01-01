@@ -11,7 +11,6 @@ use crate::direct::{
 };
 use crate::protocol::VideoCodec;
 use crate::video::{
-    clock::now_us,
     desktop::{Monitor, Pass, Target},
     display::{shown_fps, Display},
     fit_size,
@@ -211,12 +210,10 @@ impl Capture for Screen {
         self.desktop.frame_due();
         // Longer, and the order for a keyframe would wait too.
         let deadline = deadline.min(Instant::now() + self.encoder.due_in(keyframe));
-        let (fresh, shown_us, frame) = match self.desktop.next(deadline, self.draws_pointer) {
-            Ok(Pass::Fresh {
-                frame, shown_us, ..
-            }) => (true, shown_us, Some(frame)),
+        let (fresh, frame) = match self.desktop.next(deadline, self.draws_pointer) {
+            Ok(Pass::Fresh { frame, .. }) => (true, Some(frame)),
             // The screen shows the last one still.
-            Ok(Pass::Unchanged(frame)) => (false, now_us(), frame),
+            Ok(Pass::Unchanged(frame)) => (false, frame),
             Ok(Pass::Changed) => return Err(changed()),
             Err(err) => return Err(unreadable(err, self.desktop.target())),
         };
@@ -233,14 +230,13 @@ impl Capture for Screen {
         let from_pixels = fresh || self.redraw || (still_due && !self.encoder.keeps_picture());
         // A move alone needs a picture only when we draw the pointer.
         let encoder = &mut self.encoder;
-        let drawn = frame.draw(&mut self.cursor, from_pixels, |picture, pointer| {
-            encoder.encode(Some((picture, pointer)), Some(shown_us), keyframe, pictures)
+        let drawn = frame.draw(&mut self.cursor, from_pixels, |picture, scene| {
+            encoder.encode(Some((picture, scene)), keyframe, pictures)
         });
         let mut encoded = drawn.transpose()?.is_some();
         self.redraw = false;
         if !encoded && still_due {
-            self.encoder
-                .encode(None, Some(shown_us), keyframe, pictures)?;
+            self.encoder.encode(None, keyframe, pictures)?;
             encoded = true;
         }
         if encoded {

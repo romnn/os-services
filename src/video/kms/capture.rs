@@ -11,37 +11,56 @@ use crate::usb_access::capture_command;
 use crate::video::{
     display::{Area, CaptureTarget},
     message::Reach,
+    scene::{Scene, Scenes},
     schedule::Slot,
 };
+use std::cell::RefCell;
 use std::ffi::{c_void, CStr, CString};
 use std::fmt;
 use std::os::raw::c_char;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use std::{cell::RefCell, collections::VecDeque};
 
 pub(super) type PacketCallback = extern "C" fn(*const u8, i32, i32, u64, *const c_void);
 
+/// `KmsChanges` in the native pipeline: when it noticed the changes that a picture
+/// shows, on CLOCK_MONOTONIC, or 0 without one.
+#[repr(C)]
+pub(super) struct Changes {
+    desktop_us: u64,
+    /// Of the cursor alone.
+    cursor_us: u64,
+}
+
+impl Changes {
+    /// The one that the picture shows, which is none for a cursor that it leaves out.
+    fn shown(&self, pointer: bool) -> Option<u64> {
+        let cursor_us = if pointer { self.cursor_us } else { 0 };
+        [self.desktop_us, cursor_us].into_iter().find(|&at| at > 0)
+    }
+}
+
 #[repr(C)]
 pub(super) struct RawCursorFilter {
-    omit: Option<extern "C" fn(*mut c_void, u64, i32, i32, *const u32) -> bool>,
+    omit: Option<extern "C" fn(*mut c_void, u64, Changes, i32, i32, *const u32) -> bool>,
     context: *mut c_void,
 }
 
 impl RawCursorFilter {
     pub(super) fn with<F>(decide: Option<&mut F>, read: impl FnOnce(Self) -> i32) -> i32
     where
-        F: FnMut(u64, Option<CursorImage<'_>>) -> bool,
+        F: FnMut(u64, Changes, Option<CursorImage<'_>>) -> bool,
     {
         extern "C" fn omit<F>(
             context: *mut c_void,
             pts: u64,
+            changes: Changes,
             width: i32,
             height: i32,
             pixels: *const u32,
         ) -> bool
         where
-            F: FnMut(u64, Option<CursorImage<'_>>) -> bool,
+            F: FnMut(u64, Changes, Option<CursorImage<'_>>) -> bool,
         {
             // SAFETY: the native call borrows `decide` only for this pull.
             let decide = unsafe { &mut *context.cast::<F>() };
@@ -51,7 +70,7 @@ impl RawCursorFilter {
                 // for this callback only.
                 pixels: unsafe { std::slice::from_raw_parts(pixels, (width * height) as usize) },
             });
-            decide(pts, image)
+            decide(pts, changes, image)
         }
 
         let context: *mut c_void = decide.map_or(std::ptr::null_mut(), |decide| {
@@ -364,47 +383,16 @@ pub struct KmsEncoder {
     pub width: u32,
     pub height: u32,
     cursor: Option<CursorFilter>,
-    pointers: PointerHistory,
+    scenes: RefCell<Scenes>,
 }
 
 // The handle is used only from the worker thread that owns the pipeline.
 unsafe impl Send for KmsEncoder {}
 
-/// When the pointer setting changed in the stream's `pts_us` timeline.
-#[derive(Clone, Copy)]
-struct PointerChange {
-    pts_us: u64,
-    drawn: bool,
-}
-
-#[derive(Default)]
-pub(super) struct PointerHistory(RefCell<VecDeque<PointerChange>>);
-
-impl PointerHistory {
-    pub(super) fn record(&self, pts_us: u64, drawn: bool) {
-        let mut changes = self.0.borrow_mut();
-        if changes.back().map_or(!drawn, |last| last.drawn != drawn) {
-            changes.push_back(PointerChange { pts_us, drawn });
-        }
-    }
-
-    /// Without B frames packets come in order, even when the encoder holds one
-    /// back or drops the first picture after a change.
-    fn at(&self, pts_us: u64) -> bool {
-        let mut changes = self.0.borrow_mut();
-        while changes.get(1).is_some_and(|next| next.pts_us <= pts_us) {
-            changes.pop_front();
-        }
-        changes
-            .front()
-            .is_none_or(|change| change.pts_us > pts_us || change.drawn)
-    }
-}
-
 pub(super) struct CallbackState<'a> {
     pub(super) callback: &'a mut dyn FnMut(AccessUnit<'_>),
     pub(super) reach: Option<Reach>,
-    pub(super) pointers: &'a PointerHistory,
+    pub(super) scenes: &'a RefCell<Scenes>,
 }
 
 pub(super) extern "C" fn trampoline(
@@ -416,13 +404,13 @@ pub(super) extern "C" fn trampoline(
 ) {
     let state = unsafe { &mut *(obj as *mut CallbackState) };
     let data = unsafe { std::slice::from_raw_parts(data, len as usize) };
-    let pointer = state.pointers.at(pts_us);
+    let scene = state.scenes.borrow_mut().at(pts_us);
     (state.callback)(AccessUnit {
         data,
         keyframe: key != 0,
         captured_us: pts_us,
         reach: state.reach,
-        pointer,
+        scene,
     });
 }
 
@@ -464,7 +452,7 @@ impl KmsEncoder {
             width: width as u32,
             height: height as u32,
             cursor: None,
-            pointers: PointerHistory::default(),
+            scenes: RefCell::default(),
         })
     }
 }
@@ -515,20 +503,28 @@ impl Capture for KmsEncoder {
         longest_wait: Duration,
         callback: &mut dyn FnMut(AccessUnit<'_>),
     ) -> Pull {
-        let pointers = &self.pointers;
+        let scenes = &self.scenes;
         let mut state = CallbackState {
             callback,
             reach: None,
-            pointers,
+            scenes,
         };
         let mut filter = self.cursor.as_mut();
-        let filtering = filter.is_some();
-        let mut decide = |pts_us, image: Option<CursorImage<'_>>| {
+        let mut decide = |pts_us, changes: Changes, image: Option<CursorImage<'_>>| {
             let omit = filter.as_deref_mut().is_some_and(|filter| filter(image));
-            pointers.record(pts_us, !omit);
+            let mut scenes = scenes.borrow_mut();
+            let changed_us = changes.shown(!omit).or(scenes.last().changed_us);
+            let pointer = !omit;
+            scenes.record(
+                pts_us,
+                Scene {
+                    changed_us,
+                    pointer,
+                },
+            );
             omit
         };
-        let code = RawCursorFilter::with(filtering.then_some(&mut decide), |filter| unsafe {
+        let code = RawCursorFilter::with(Some(&mut decide), |filter| unsafe {
             (self.functions.next)(
                 self.handle,
                 trampoline,
@@ -625,18 +621,23 @@ pub fn h265_enabled(target: &CaptureTarget) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{probe_order, PointerHistory};
+    use super::{probe_order, Changes};
 
     #[test]
-    fn a_late_packet_keeps_its_pointer_even_across_a_dropped_frame() {
-        let pointers = PointerHistory::default();
-        pointers.record(10, true);
-        pointers.record(20, false);
-        pointers.record(30, false);
-        pointers.record(40, true);
-        assert!(pointers.at(10));
-        assert!(!pointers.at(30));
-        assert!(pointers.at(40));
+    fn a_cursor_that_the_picture_leaves_out_changes_nothing_in_it() {
+        for (desktop_us, cursor_us, with_cursor, without) in [
+            (0, 0, None, None),
+            (0, 7, Some(7), None),
+            (5, 0, Some(5), Some(5)),
+            (5, 7, Some(5), Some(5)),
+        ] {
+            let changes = Changes {
+                desktop_us,
+                cursor_us,
+            };
+            assert_eq!(changes.shown(true), with_cursor);
+            assert_eq!(changes.shown(false), without);
+        }
     }
 
     #[test]

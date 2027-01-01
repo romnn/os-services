@@ -148,10 +148,8 @@ impl Source {
         worker.submit(FrameJob {
             nv12: self.last.clone(),
             capture_us,
-            shown_us: match sent {
-                Sent::Fresh => self.last.as_ref().and_then(|frame| frame.shown_us),
-                Sent::Again { .. } => Some(now_us()),
-            },
+            found_us: now_us(),
+            changed_us: self.last.as_ref().and_then(|frame| frame.shown_us),
             capture_wait,
             convert: Duration::ZERO,
             fresh: sent == Sent::Fresh,

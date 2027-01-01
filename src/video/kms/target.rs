@@ -10,6 +10,7 @@ use crate::protocol::VideoCodec;
 use crate::supervisor::linux::{helper, Helper};
 use crate::video::display::{find_online, Area, CaptureTarget, Display, DisplaySelector};
 use crate::video::message::Reach;
+use crate::video::scene::Scene;
 use crate::video::schedule::Slot;
 use std::{error::Error, fmt, path::Path, time::Duration};
 
@@ -23,8 +24,7 @@ pub struct AccessUnit<'a> {
     /// None when they all do, and when the capture does not know them, as a
     /// scanout does not.
     pub reach: Option<Reach>,
-    /// Whether this picture was captured with the pointer, even if hidden.
-    pub pointer: bool,
+    pub scene: Scene,
 }
 
 /// A separate cursor plane in the pixels of the captured framebuffer.

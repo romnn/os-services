@@ -15,9 +15,10 @@ use crate::video::{
 };
 use crate::video::{
     bitrate,
-    message::{self, Reach},
+    message::{Marker, Reach},
     nv12::Nv12Layout,
     openh264,
+    scene::{Scene, Scenes},
 };
 use std::{
     error::Error,
@@ -70,6 +71,7 @@ pub struct AccessUnit {
     pub data: Vec<u8>,
     pub idr: bool,
     pub has_parameter_sets: bool,
+    pub scene: Scene,
 }
 
 pub struct VideoEncoder {
@@ -83,6 +85,8 @@ pub struct VideoEncoder {
     /// The viewer still needs the first keyframe, even after a successful probe.
     first: bool,
     parameter_sets: Vec<u8>,
+    /// What the pictures show that did not come back yet.
+    scenes: Scenes,
     /// The picture that the CPU encodes, which it reads from memory.
     #[cfg(target_os = "macos")]
     nv12: Vec<u8>,
@@ -181,6 +185,7 @@ impl VideoEncoder {
             default_kbps,
             first: true,
             parameter_sets: Vec::new(),
+            scenes: Scenes::default(),
             #[cfg(target_os = "macos")]
             nv12: Vec::new(),
             last_encode: Duration::ZERO,
@@ -262,12 +267,15 @@ impl VideoEncoder {
     /// After an error, the next one to open is another one.
     pub fn encode(
         &mut self,
-        picture: Option<&Image>,
+        picture: Option<(&Image, Scene)>,
         pts_ms: i64,
     ) -> Result<Vec<Packet>, Box<dyn Error>> {
         let started = Instant::now();
+        if let Some((_, scene)) = picture {
+            self.scenes.record(pts_ms as u64, scene);
+        }
         let mut packets = match (&mut self.inner, picture) {
-            (Inner::Hardware(codec), Some(picture)) => match codec.encode(picture, pts_ms) {
+            (Inner::Hardware(codec), Some((pixels, _))) => match codec.encode(pixels, pts_ms) {
                 Ok(packets) => packets,
                 #[cfg(target_os = "macos")]
                 Err(code)
@@ -284,14 +292,14 @@ impl VideoEncoder {
             (Inner::Hardware(_), None) => Vec::new(),
             (Inner::Software(codec), picture) => {
                 #[cfg(windows)]
-                let picture = match picture {
+                let picture = match picture.map(|(pixels, _)| pixels) {
                     Some(Image::Memory(bytes)) => Some(bytes.as_slice()),
                     Some(Image::Texture(_)) => return Err("OpenH264 needs pixels in memory".into()),
                     None => None,
                 };
                 #[cfg(target_os = "macos")]
                 let picture = match picture {
-                    Some(frame) => {
+                    Some((frame, _)) => {
                         let Nv12Layout { width, height, .. } = codec.layout;
                         frame.copy_into(&mut self.nv12, (width, height))?;
                         Some(&self.nv12[..])
@@ -316,7 +324,7 @@ impl VideoEncoder {
     #[cfg(target_os = "macos")]
     fn fallback_encode(
         &mut self,
-        picture: &Image,
+        picture: Option<(&Image, Scene)>,
         pts_ms: i64,
         code: i32,
     ) -> Result<Vec<Packet>, Box<dyn Error>> {
@@ -337,7 +345,7 @@ impl VideoEncoder {
             }
         };
         replacement.set_bitrate(self.bitrate);
-        let packets = replacement.encode(Some(picture), pts_ms)?;
+        let packets = replacement.encode(picture, pts_ms)?;
         *self = replacement;
         Ok(packets)
     }
@@ -360,7 +368,8 @@ impl VideoEncoder {
     /// Writes the encoded packets as access units and returns the byte count
     /// and whether one was a keyframe. Every IDR carries its parameter sets so
     /// a decoder can join at any keyframe. Each picture says where the mouse
-    /// goes and how long it took since the screen showed it at `shown_us`.
+    /// goes, when the screen showed its change and how long it took: for one that
+    /// shows a still screen again, since that was found at `found_us`.
     /// A failure here ends the session, as a wire failure does.
     pub fn write(
         &mut self,
@@ -368,12 +377,13 @@ impl VideoEncoder {
         wire: &mut Wire,
         reach: Reach,
         capture_us: u64,
-        shown_us: Option<u64>,
+        found_us: u64,
+        marker: &mut Marker,
     ) -> Result<(usize, bool), WorkerFailure> {
         let (mut bytes, mut keyframe) = (0, false);
         for packet in packets {
             let unit = self.unit(packet).map_err(|reason| wire.fail(reason))?;
-            let marked = message::mark(self.codec, &unit.data, reach, shown_us, None, true);
+            let marked = marker.mark(self.codec, &unit.data, reach, unit.scene, found_us, None);
             let data = marked.unwrap_or(unit.data);
             wire.write_access_unit(&data, capture_us, unit.idr, unit.has_parameter_sets)?;
             bytes += data.len();
@@ -385,6 +395,7 @@ impl VideoEncoder {
     /// The unit to send for a packet: the first one must be an IDR with parameter
     /// sets, which are kept and prepended to every later IDR that lacks them.
     pub fn unit(&mut self, packet: Packet) -> Result<AccessUnit, &'static str> {
+        let scene = self.scenes.at(packet.pts_ms as u64);
         let mut data = packet.data;
         if !is_annex_b(&data) {
             return Err("the encoder wrote a packet without start codes");
@@ -403,6 +414,7 @@ impl VideoEncoder {
             data,
             idr,
             has_parameter_sets: has_parameter_sets || idr,
+            scene,
         })
     }
 }
@@ -410,6 +422,11 @@ impl VideoEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SCENE: Scene = Scene {
+        changed_us: Some(1),
+        pointer: true,
+    };
 
     /// The first hardware encoder of this computer for each codec.
     fn probed() -> Vec<(&'static str, VideoCodec)> {
@@ -428,7 +445,8 @@ mod tests {
         let pixels = &Image::new((1280, 720), Some(pixels)).expect("a frame");
         #[cfg(windows)]
         let pixels = &Image::Memory(pixels.to_vec());
-        encoder.encode(Some(pixels), pts_ms).expect("frame encodes")
+        let encoded = encoder.encode(Some((pixels, SCENE)), pts_ms);
+        encoded.expect("frame encodes")
     }
 
     #[test]
@@ -458,6 +476,40 @@ mod tests {
         let unit = encoder.unit(packets.pop().unwrap()).unwrap();
         assert!(unit.idr && unit_has_parameter_sets(codec, &unit.data));
         assert!(!encoder.first);
+    }
+
+    #[test]
+    fn a_repeat_keeps_its_scene_and_a_change_has_its_own() {
+        let size = (320, 240);
+        let quality = QualityTarget::default();
+        let mut encoder =
+            VideoEncoder::with(openh264::NAME, VideoCodec::H264, size, quality).unwrap();
+        let length = encoder.nv12_layout().buffer_len();
+        let changed = Scene {
+            changed_us: Some(2),
+            ..SCENE
+        };
+        for (shade, scene, pts_ms) in [
+            (Some(0), SCENE, 17),
+            (None, SCENE, 34),
+            (Some(200), changed, 51),
+            (None, changed, 68),
+        ] {
+            let picture = shade.map(|shade| {
+                let nv12 = vec![shade; length];
+                #[cfg(target_os = "macos")]
+                let picture = Image::new(size, Some(&nv12)).unwrap();
+                #[cfg(windows)]
+                let picture = Image::Memory(nv12);
+                picture
+            });
+            let picture = picture.as_ref().map(|picture| (picture, scene));
+            // The encoder declines most repeats, but not for a keyframe.
+            encoder.request_keyframe();
+            let mut packets = encoder.encode(picture, pts_ms).unwrap();
+            let unit = encoder.unit(packets.pop().unwrap()).unwrap();
+            assert_eq!(unit.scene, scene, "{pts_ms}");
+        }
     }
 
     /// Without a hardware encoder it is the one on the CPU.
@@ -720,6 +772,10 @@ mod videotoolbox {
     }
 
     fn measure(encoder: &mut VideoEncoder, scenes: &[Image], first: u64) -> Vec<(Duration, usize)> {
+        let shown = Scene {
+            changed_us: None,
+            pointer: true,
+        };
         let start = Instant::now();
         (0..FPS * 2)
             .map(|i| {
@@ -738,7 +794,7 @@ mod videotoolbox {
                     i as usize % scenes.len()
                 };
                 let pts = ((first + i + 1) * 1_000 / FPS) as i64;
-                let packets = encoder.encode(Some(&scenes[scene]), pts).unwrap();
+                let packets = encoder.encode(Some((&scenes[scene], shown)), pts).unwrap();
                 let mut bytes = 0;
                 let mut idr = false;
                 for packet in packets {
