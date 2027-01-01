@@ -18,21 +18,16 @@ const QUEUE_SIZE: usize = 2;
 /// Space out the probes and stop after about six minutes.
 const RETRY_WAITS: [u64; 10] = [2, 4, 8, 16, 32, 60, 60, 60, 60, 60];
 
+#[derive(Default)]
 pub(super) struct Clipboard {
-    calls: Option<mpsc::SyncSender<Call>>,
+    queue: Option<Queue>,
     sharing: Option<Arc<()>>,
-    /// How long a request can take from its arrival on.
-    timeout: Duration,
 }
 
-impl Default for Clipboard {
-    fn default() -> Self {
-        Self {
-            calls: None,
-            sharing: None,
-            timeout: CALL_TIMEOUT,
-        }
-    }
+struct Queue {
+    calls: mpsc::SyncSender<Call>,
+    /// How long a request can take from its arrival on.
+    timeout: Duration,
 }
 
 pub(super) enum Operation {
@@ -50,6 +45,7 @@ impl Clipboard {
     pub(super) fn register(&mut self, takes_primary: bool, wire: ServiceReplier) {
         self.start(
             wire,
+            CALL_TIMEOUT,
             move |calls, wire| open(takes_primary, calls, wire),
             Access::set,
         );
@@ -58,6 +54,7 @@ impl Clipboard {
     fn start(
         &mut self,
         wire: ServiceReplier,
+        timeout: Duration,
         open: impl FnOnce(&mpsc::Receiver<Call>, &ServiceReplier) -> Option<bool> + Send + 'static,
         mut set: impl FnMut(Access, String, bool) -> ClipboardStatus + Send + 'static,
     ) {
@@ -71,7 +68,10 @@ impl Clipboard {
                 }
             })
             .expect("spawn USB clipboard thread");
-        self.calls = Some(send);
+        self.queue = Some(Queue {
+            calls: send,
+            timeout,
+        });
     }
 
     pub(super) fn enable(&mut self, enabled: bool) {
@@ -83,12 +83,12 @@ impl Clipboard {
     }
 
     pub(super) fn request(&self, request_id: u32, operation: Operation, worker: &Worker) {
-        let failure = match (&self.sharing, &self.calls) {
-            (Some(grant), Some(calls)) => {
+        let failure = match (&self.sharing, &self.queue) {
+            (Some(grant), Some(Queue { calls, timeout })) => {
                 let call = Call {
                     request_id,
                     operation,
-                    access: Access::shared(grant, Instant::now() + self.timeout),
+                    access: Access::shared(grant, Instant::now() + *timeout),
                 };
                 match calls.try_send(call) {
                     Ok(()) => return,
@@ -195,9 +195,9 @@ impl Clipboard {
     ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (started, reading) = mpsc::channel();
         let (release, wait) = mpsc::channel();
-        self.timeout = Duration::from_secs(3_600);
         self.start(
             wire,
+            Duration::from_secs(3_600),
             |_, _| Some(false),
             crate::services::clipboard::exclusive(started, wait),
         );

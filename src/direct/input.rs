@@ -1779,13 +1779,13 @@ mod tests {
     #[test]
     fn a_key_goes_up_although_the_desktop_does_not_answer() {
         let (mut desktop, lines) = desktop_that_answers(false);
-        desktop.show(Some(first(Source::numbered(1)))).unwrap();
-        // Its time to answer is not over before the test.
+        // Its time to answer is not over at any look of the test.
+        desktop.shown = Some(first(Source::numbered(1)));
         desktop.since += Duration::from_secs(3_600);
         desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
         let heard = Instant::now() - KEY_TIMEOUT;
         assert!(desktop.do_what_is_due(heard).unwrap() <= ANSWER_LOOK);
-        assert_eq!(read(&lines), "display +4 -4");
+        assert_eq!(read(&lines), "+4 -4");
         assert_eq!(desktop.control(), None);
     }
 

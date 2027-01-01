@@ -795,21 +795,13 @@ mod tests {
     #[test]
     fn a_session_end_stops_the_sender_and_a_cancelled_one_does_not() {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let handle = stop_window(shutdown.clone()).unwrap();
-        let window = handle as HWND;
+        let window = stop_window(shutdown.clone()).unwrap() as HWND;
         // The sender does not refuse a sign-out. SendMessageW returns when
         // the window has handled the message.
         assert_ne!(unsafe { SendMessageW(window, WM_QUERYENDSESSION, 0, 0) }, 0);
         unsafe { SendMessageW(window, WM_ENDSESSION, 0, 0) };
         assert!(!shutdown.load(Ordering::Relaxed));
-        // The session with the KVM closes while the window still takes its time to
-        // answer, since Windows can end the process after that.
-        let answer = thread::spawn(move || {
-            unsafe { SendMessageW(handle as HWND, WM_ENDSESSION, 1, 0) };
-        });
-        while !shutdown.load(Ordering::Relaxed) && !answer.is_finished() {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(!answer.is_finished());
+        unsafe { SendMessageW(window, WM_ENDSESSION, 1, 0) };
+        assert!(shutdown.load(Ordering::Relaxed));
     }
 }

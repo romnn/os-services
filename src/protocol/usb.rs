@@ -303,6 +303,10 @@ pub trait BulkEndpoint: Send {
     fn pending(&self) -> usize;
     fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion>;
     fn cancel_all(&mut self);
+    /// The time by which `wait_next_complete` waits.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 impl<Dir: EndpointDirection> BulkEndpoint for Endpoint<Bulk, Dir> {
@@ -510,20 +514,16 @@ impl<E: BulkEndpoint> Drop for UsbRx<E> {
 /// when nusb reaps it.
 fn cancel_and_reap(endpoint: &mut impl BulkEndpoint) {
     endpoint.cancel_all();
-    let mut left = REAP_TIMEOUT;
+    let deadline = endpoint.now() + REAP_TIMEOUT;
     while endpoint.pending() != 0 {
-        if left.is_zero() {
+        if endpoint.now() >= deadline {
             eprintln!(
                 "ipkvm-os-services: {} cancelled USB transfers did not complete",
                 endpoint.pending()
             );
             return;
         }
-        // Only the waits count: a transfer does not get less time where the
-        // computer stood still meanwhile.
-        if endpoint.wait_next_complete(CANCEL_POLL).is_none() {
-            left = left.saturating_sub(CANCEL_POLL);
-        }
+        let _ = endpoint.wait_next_complete(CANCEL_POLL);
     }
 }
 
@@ -537,10 +537,11 @@ mod tests {
 
     /// An endpoint that completes no transfer, also after a cancel. On
     /// Linux, the reads of a KVM that disconnects can stay like this.
-    /// It counts the time that it is waited for instead of letting it pass.
+    /// Only a wait for it takes time.
     struct NeverCompletes {
         pending: usize,
-        waited: Duration,
+        start: Instant,
+        now: Instant,
         /// Set at the next submit: the session is cancelled while that
         /// transfer is in flight.
         cancel_at_submit: Option<Arc<AtomicBool>>,
@@ -563,9 +564,16 @@ mod tests {
         }
 
         fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
-            self.waited += timeout;
-            assert!(self.waited <= REAP_TIMEOUT, "the wait has no end");
+            self.now += timeout;
+            assert!(
+                self.now <= self.start + REAP_TIMEOUT,
+                "it goes on for too long"
+            );
             None
+        }
+
+        fn now(&self) -> Instant {
+            self.now
         }
 
         fn cancel_all(&mut self) {}
@@ -575,7 +583,9 @@ mod tests {
     /// as the endpoint of an attached KVM does: nothing completes at the
     /// first polls after the cancel, then one transfer completes at each
     /// poll.
+    /// Only a poll in vain takes time.
     struct CompletesAfterCancel {
+        now: Instant,
         /// The transfers in flight. The test keeps a clone.
         pending: Arc<AtomicUsize>,
         /// The polls that are left before the cancelled transfers complete;
@@ -600,7 +610,7 @@ mod tests {
             self.pending.load(Ordering::Acquire)
         }
 
-        fn wait_next_complete(&mut self, _: Duration) -> Option<Completion> {
+        fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
             if self.polls_before_completion == Some(0) && self.pending() != 0 {
                 self.pending.fetch_sub(1, Ordering::AcqRel);
                 return Some(Completion {
@@ -612,7 +622,12 @@ mod tests {
             if let Some(polls) = &mut self.polls_before_completion {
                 *polls = polls.saturating_sub(1);
             }
+            self.now += timeout;
             None
+        }
+
+        fn now(&self) -> Instant {
+            self.now
         }
 
         fn cancel_all(&mut self) {
@@ -624,10 +639,12 @@ mod tests {
     /// session thread joins the reader before it looks for the KVM again.
     #[test]
     fn the_read_half_closes_when_its_cancelled_reads_never_complete() {
+        let now = Instant::now();
         let mut rx = UsbRx {
             endpoint: NeverCompletes {
                 pending: 0,
-                waited: Duration::ZERO,
+                start: now,
+                now,
                 cancel_at_submit: None,
             },
             buffer: Vec::new(),
@@ -645,6 +662,7 @@ mod tests {
         let pending = Arc::new(AtomicUsize::new(0));
         let mut rx = UsbRx {
             endpoint: CompletesAfterCancel {
+                now: Instant::now(),
                 pending: pending.clone(),
                 polls_before_completion: None,
                 cancel_at_submit: None,
@@ -662,11 +680,13 @@ mod tests {
     /// the writer before it looks for the KVM again.
     #[test]
     fn a_cancelled_write_fails_when_its_transfer_never_completes() {
+        let now = Instant::now();
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut tx = UsbTx {
             endpoint: NeverCompletes {
                 pending: 0,
-                waited: Duration::ZERO,
+                start: now,
+                now,
                 cancel_at_submit: Some(cancelled.clone()),
             },
             cancelled,
@@ -681,6 +701,7 @@ mod tests {
         let pending = Arc::new(AtomicUsize::new(0));
         let mut tx = UsbTx {
             endpoint: CompletesAfterCancel {
+                now: Instant::now(),
                 pending: pending.clone(),
                 polls_before_completion: None,
                 cancel_at_submit: Some(cancelled.clone()),

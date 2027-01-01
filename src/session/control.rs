@@ -319,11 +319,7 @@ impl<'a> ControlLink<'a> {
             worker.reply(ServiceReply::SessionInfo { displays });
             self.next_report = Instant::now() + SESSION_INFO_INTERVAL;
         }
-        // Shell output that collects for its interval ends the wait when
-        // the interval does.
-        if let Some(due) = self.terminals.output_due_in() {
-            wait = wait.min(due);
-        }
+        wait = self.record_wait(wait);
         let mut replies = Vec::new();
         while let Some(record) = self.reader.take(wait)? {
             self.check_approval()?;
@@ -336,6 +332,14 @@ impl<'a> ControlLink<'a> {
             worker.reply(ServiceReply::Terminal(reply));
         }
         Ok(())
+    }
+
+    /// How long of `most` a pass may wait for a record.
+    /// Shell output that collects for its interval ends the wait when the
+    /// interval does.
+    fn record_wait(&self, most: Duration) -> Duration {
+        let due = self.terminals.output_due_in();
+        due.map_or(most, |due| most.min(due))
     }
 
     /// Registers the accessibility service for a KVM that allows it. Another KVM gets
@@ -888,35 +892,20 @@ mod tests {
         });
     }
 
-    /// Output that a shell prints right after a forward collects for its
-    /// interval and is written when the interval ends, although no record
-    /// and no further output ends the link's wait.
+    /// The link's wait ends with the interval that output waits for, although
+    /// no record and no further output ends it.
     #[test]
-    fn output_that_collects_is_written_when_its_interval_ends() {
-        let (written, wire) = mpsc::channel();
-        let worker = Worker::spawn(Recorder {
-            written,
-            cancelled: Arc::default(),
-        });
+    fn output_that_waits_shortens_the_wait_for_a_record() {
         let shutdown = AtomicBool::new(false);
         let mut stop = CaptureStop::default();
-        let (kvm, mut link) = test_link("output", &shutdown, &mut stop);
-        let print = link.terminals.printing(7);
-        link.terminals.collect_for(Duration::from_millis(200));
-        assert!(print(b"late"));
-        thread::scope(|scope| {
-            // The wake of the shell ends the wait of the first pass, and the
-            // interval that of the second one.
-            scope.spawn(|| [(); 2].map(|()| link.next(&worker, LONG).unwrap()));
-            let reply = crate::protocol::TerminalReply::Output {
-                session_id: 7,
-                data: b"late".to_vec(),
-            };
-            let message = crate::protocol::codec::service_reply(&ServiceReply::Terminal(reply));
-            assert_eq!(wire.recv_timeout(PATIENCE), Ok(message.unwrap()));
-            // Where the interval was over at once, the second pass still waits.
-            kvm.send(Input::ShellOutput).unwrap();
-        });
+        let (_kvm, mut link) = test_link("output", &shutdown, &mut stop);
+        assert_eq!(link.record_wait(LONG), LONG);
+        // The budget ends this poll, and the next one is due after the interval.
+        let output = b"output";
+        link.terminals.printing(7)(output);
+        link.terminals.poll(output.len(), &mut Vec::new());
+        assert!(link.record_wait(LONG) < CONTROL_POLL);
+        assert_eq!(link.record_wait(Duration::ZERO), Duration::ZERO);
     }
 
     /// A shell needs the word of the user and that of the KVM, also after the

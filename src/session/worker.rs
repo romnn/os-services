@@ -145,9 +145,12 @@ enum Command {
 
 /// Whether the worker goes on after a command pass.
 enum Pass {
-    Continue,
-    /// It served its share of replies and more commands are queued.
-    Yield,
+    /// Video gets its turn.
+    /// With `commands_left`, the pass ended after its share of replies, and
+    /// more commands can be queued.
+    Continue {
+        commands_left: bool,
+    },
     Exit,
 }
 
@@ -314,7 +317,11 @@ impl Wire {
             }
             let command = match self.next_command(wait) {
                 Ok(command) => command,
-                Err(mpsc::RecvTimeoutError::Timeout) => return Pass::Continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Pass::Continue {
+                        commands_left: false,
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Pass::Exit,
             };
             wait = Duration::ZERO;
@@ -330,7 +337,9 @@ impl Wire {
                     self.write_reply(&reply);
                     replies += 1;
                     if replies == SERVICE_REPLIES_PER_PASS {
-                        return Pass::Yield;
+                        return Pass::Continue {
+                            commands_left: true,
+                        };
                     }
                 }
                 Command::Video(command) => self.handle_video(command, video),
@@ -481,10 +490,8 @@ impl Worker {
                 #[cfg(not(target_os = "linux"))]
                 let mut video = PlatformPipeline::new(pipeline_frames, pipeline_fault);
                 loop {
-                    let commands_left = match wire.serve_commands(&mut video) {
-                        Pass::Continue => false,
-                        Pass::Yield => true,
-                        Pass::Exit => break,
+                    let Pass::Continue { commands_left } = wire.serve_commands(&mut video) else {
+                        break;
                     };
                     // A pass that yields to video has not looked at the
                     // commands that wait, and no frame may go out after
@@ -764,9 +771,21 @@ mod tests {
         for request_id in 1..=first + 1 {
             replier.reply(reply(request_id));
         }
-        assert!(matches!(wire.serve_commands(&mut video), Pass::Yield));
+        let pass = wire.serve_commands(&mut video);
+        assert!(matches!(
+            pass,
+            Pass::Continue {
+                commands_left: true
+            }
+        ));
         assert!(messages.try_iter().eq((1..=first).map(written)));
-        assert!(matches!(wire.serve_commands(&mut video), Pass::Continue));
+        let pass = wire.serve_commands(&mut video);
+        assert!(matches!(
+            pass,
+            Pass::Continue {
+                commands_left: false
+            }
+        ));
         assert!(messages.try_iter().eq([written(first + 1)]));
     }
 

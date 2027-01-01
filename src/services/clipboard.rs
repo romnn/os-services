@@ -25,6 +25,11 @@ use std::{
 /// the abandoned thread so the next request starts clean.
 pub const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// How long a write waits for the text that a selection has, to compare it.
+/// Both selections take their turn within CALL_TIMEOUT, with the writes.
+#[cfg(not(windows))]
+const COMPARISON_TIMEOUT: Duration = Duration::from_millis(50);
+
 /// Longer than any reader waits for an owner that hands its copy over in parts.
 const WHOLE_PATIENCE: Duration = Duration::from_secs(10);
 
@@ -148,7 +153,7 @@ impl Comparison {
     }
 
     fn current(&self) -> Option<String> {
-        self.current_within(Duration::from_millis(50))
+        self.current_within(COMPARISON_TIMEOUT)
     }
 
     fn current_within(&self, wait: Duration) -> Option<String> {
@@ -934,8 +939,10 @@ mod tests {
             Ok(Held::Text(number.to_string()))
         });
 
-        // A silent owner does not hold up the first paste.
+        // A silent owner does not hold up the first paste, which has most of its
+        // time left even if both selections have one.
         assert_eq!(slow.current(), None);
+        assert!(2 * COMPARISON_TIMEOUT < CALL_TIMEOUT / 2);
         started.recv_timeout(PATIENCE).unwrap();
 
         // While the first read hangs, a second paste skips comparison instead
