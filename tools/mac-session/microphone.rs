@@ -79,9 +79,9 @@ async fn main() -> eyre::Result<()> {
         match line.as_deref() {
             None => break,
             Some("on") => match turn_on(&session).await {
-                Ok((voice, since)) => {
+                Ok((voice, start, since)) => {
                     println!("on {:.6}", since.as_secs_f64());
-                    let tone = tokio::spawn(speak(voice.clone(), since));
+                    let tone = tokio::spawn(speak(voice.clone(), start, since));
                     speaking = Some((voice, tone));
                 }
                 Err(err) => println!("refused: {err:#}"),
@@ -98,13 +98,14 @@ async fn main() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Returns the voice and the time since 1970 at which the computer had turned its microphone on.
-async fn turn_on(session: &Session) -> eyre::Result<(Voice, Duration)> {
+/// Returns the voice and when the computer had turned its microphone on, also as the time since 1970.
+async fn turn_on(session: &Session) -> eyre::Result<(Voice, Instant, Duration)> {
     let offer = microphone::offer(session).await?;
     eyre::ensure!(offer == Offer::Takes, "it has no microphone: {offer:?}");
     let voice = session.open_voice().ok_or_eyre("it takes no voice")?;
     microphone::switch(session, true).await?;
-    Ok((voice, SystemTime::now().duration_since(UNIX_EPOCH)?))
+    let since = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    Ok((voice, Instant::now(), since))
 }
 
 /// Waits until the computer ends the voice, and returns why.
@@ -118,15 +119,11 @@ async fn lost(voice: Option<&Voice>) -> String {
     std::future::pending().await
 }
 
-/// Sends each packet once its last sample would have been recorded, from `since` 1970 on until the `voice`
-/// ends, and returns when that was.
-async fn speak(voice: Voice, since: Duration) -> Duration {
+/// Sends each packet once its last sample would have been recorded, from `start` on, which is `since` 1970,
+/// until the `voice` ends, and returns when that was.
+async fn speak(voice: Voice, start: Instant, since: Duration) -> Duration {
     let codec = voice.codec();
     let samples = codec.samples(codec.packet_time());
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let start = Instant::now() - now.saturating_sub(since);
     let mut elapsed = Duration::ZERO;
     while voice.is_open() {
         let samples = (0..samples)
