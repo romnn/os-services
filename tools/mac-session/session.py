@@ -673,7 +673,7 @@ def hear_the_room():
                     time.sleep(4)
                     ended = time.time()
                     _, parts = finish()
-                hear_all_of_the_room(microphone_tone.Recording(parts), restarted, ended)
+                hear_all_of_the_room(microphone_tone.Recording(parts, tone.LEVEL), restarted, ended)
             finally:
                 room.end()
                 restart_service(allow_sound=False)
@@ -689,10 +689,11 @@ def hear_the_room():
 
 def hear_all_of_the_room(recording, since, until):
     """Raises unless programs hear the room soon after `since`, and from then on until `until`. Returns how soon."""
-    if (unheard := recording.unheard()) > microphone_tone.MOST_UNHEARD or recording.sounds[-1].end < until - 0.1:
-        raise NotMeasured(f"the recorder missed {1000 * unheard:.0f} ms, or ended too early")
-    room = [sound for sound in recording.sounds if sound.kind == 0 and abs(sound.peak - tone.LEVEL) <= tone.LEVEL / 4]
-    heard = [(max(sound.begin, since), min(sound.end, until)) for sound in room]
+    if not recording.sounds or recording.sounds[-1].end < until - 0.1:
+        raise NotMeasured("the recorder ended too early")
+    if (unheard := recording.unheard()) > microphone_tone.MOST_UNHEARD:
+        raise NotMeasured(f"the recorder missed {1000 * unheard:.0f} ms")
+    heard = [(max(sound.begin, since), min(sound.end, until)) for sound in recording.sounds if sound.kind == 0]
     heard = [(begin, end) for begin, end in heard if begin < end]
     # Somebody who starts to record, or whose viewer leaves, does not notice a second.
     if not heard or heard[0][0] - since > 1:
@@ -705,7 +706,7 @@ def hear_all_of_the_room(recording, since, until):
 
 
 def measure_room(began, parts, joining, joined, leaving, ended):
-    recording = microphone_tone.Recording(parts)
+    recording = microphone_tone.Recording(parts, tone.LEVEL)
     start = hear_all_of_the_room(recording, began, joining)
     back = hear_all_of_the_room(recording, leaving, ended)
     quiet = next((sound for sound in recording.sounds if sound.kind == microphone_tone.SILENCE

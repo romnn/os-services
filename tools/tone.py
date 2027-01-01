@@ -46,9 +46,10 @@ class Sound:
 
 class Recording:
     """Each part has the time of its last sample in seconds since 1970 and the samples,
-    16 bits on one channel."""
+    16 bits on one channel. With a `level`, a tone is one only while its loudest samples are near that."""
 
-    def __init__(self, parts):
+    def __init__(self, parts, level=None):
+        self.level = level
         self.samples = array("h", b"".join(samples for _, samples in parts))
         self.times = [end for end, _ in parts]
         self.ends = list(accumulate(len(samples) // 2 for _, samples in parts))
@@ -80,7 +81,10 @@ class Recording:
             pitch = (waves[at + LOOK] - waves[at]) * RATE // LOOK
             digit = (pitch - 900) // 200
             is_tone = 0 <= digit <= 9 and abs(pitch - 1_000 - 200 * digit) <= 50
-            return digit if is_tone and loud[at + LOOK] - loud[at] > 0.8 * LOOK else NOISE
+            if not is_tone or loud[at + LOOK] - loud[at] <= 0.8 * LOOK:
+                return NOISE
+            peak = max(map(abs, self.samples[at : at + LOOK]))
+            return digit if self.level is None or abs(peak - self.level) <= self.level / 4 else NOISE
 
         sounds = []
         # Each look identifies just the middle step. Its neighbours cover the rest.
