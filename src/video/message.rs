@@ -70,15 +70,18 @@ impl Marker {
         found_us: u64,
         choice: Option<u32>,
     ) -> Option<Vec<u8>> {
-        let is_repeat = scene.changed_us == self.changed_us;
-        let start = scene
-            .changed_us
-            .map(|at| if is_repeat { found_us } else { at });
-        // For a moment that lies ahead, the time is unknown, and not zero.
-        let took_us = start.and_then(|start| now_us().checked_sub(start));
+        let took_us = self.took_us(scene.changed_us, found_us, now_us());
         let marked = insert(codec, unit, reach, scene, took_us, choice)?;
         self.changed_us = scene.changed_us;
         Some(marked)
+    }
+
+    /// The time that `mark` writes for a picture that is sent at `now_us`.
+    fn took_us(&self, changed_us: Option<u64>, found_us: u64, now_us: u64) -> Option<u64> {
+        let is_repeat = changed_us == self.changed_us;
+        let start = changed_us.map(|at| if is_repeat { found_us } else { at });
+        // For a moment that lies ahead, the time is unknown, and not zero.
+        now_us.checked_sub(start?)
     }
 }
 
@@ -269,35 +272,20 @@ mod tests {
     /// A change that waited for its picture counts with the wait, and only once.
     #[test]
     fn the_time_counts_from_the_change_for_its_first_picture_alone() {
-        const SECOND: u64 = 1_000_000;
         let slice = [0, 0, 1, 0x65, 0x88];
         let mut marker = Marker::default();
-        let mut tenths = |changed_us, found_us| {
-            let scene = Scene {
-                changed_us,
-                pointer: true,
-            };
-            let codec = VideoCodec::H264;
-            let marked = marker.mark(codec, &slice, Reach::ALL, scene, found_us, None);
-            let time = marked.unwrap()[7 + UUID.len() + 8..][..2]
-                .try_into()
-                .unwrap();
-            u16::from_be_bytes(time) & MOST
+        let (changed, found, now) = (1_000, 5_000, 7_000);
+        assert_eq!(marker.took_us(Some(changed), found, now), Some(6_000));
+        let scene = Scene {
+            changed_us: Some(changed),
+            pointer: true,
         };
-        let changed = now_us();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let found = now_us();
-        // The time is rounded to a tenth of a millisecond.
-        let counts_from = |start, tenths| {
-            let took = u64::from(tenths) * 100;
-            took + 50 >= found - start && took <= now_us() - start + 50
-        };
-        assert!(counts_from(changed, tenths(Some(changed), found)));
-        assert!(counts_from(found, tenths(Some(changed), found)));
-        assert!(counts_from(changed + 1, tenths(Some(changed + 1), found)));
+        marker.mark(VideoCodec::H264, &slice, Reach::ALL, scene, found, None);
+        assert_eq!(marker.took_us(Some(changed), found, now), Some(2_000));
+        assert_eq!(marker.took_us(Some(changed + 1), found, now), Some(5_999));
         // Nobody knows when it changed, or the system says that it did not yet.
-        assert_eq!(tenths(None, found), MOST);
-        assert_eq!(tenths(Some(found + 3_600 * SECOND), found), MOST);
+        assert_eq!(marker.took_us(None, found, now), None);
+        assert_eq!(marker.took_us(Some(now + 1), found, now), None);
     }
 
     /// The units that OpenH264 writes, with the message where a decoder takes it.

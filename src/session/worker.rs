@@ -441,7 +441,7 @@ pub struct Worker {
     /// probes pass.
     fault: FailureSlot,
     cancelled: Arc<AtomicBool>,
-    pub(super) closing: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -706,9 +706,94 @@ impl Wire {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{ClipboardReply, ClipboardStatus};
+
+    /// The OUT endpoint of a KVM that reads slowly: a write begins, and ends
+    /// once the test lets it or has dropped its end.
+    /// It leaves out the pings, which only the time brings.
+    struct Gated {
+        begun: mpsc::Sender<codec::Message>,
+        go_on: mpsc::Receiver<()>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl Transmit for Gated {
+        fn cancellation(&self) -> &Arc<AtomicBool> {
+            &self.cancelled
+        }
+
+        fn send(&mut self, message: &codec::Message) -> Result<(), Box<dyn Error>> {
+            if *message != codec::ping() {
+                self.begun.send(message.clone())?;
+                let _ = self.go_on.recv();
+            }
+            Ok(())
+        }
+
+        fn send_frame(&mut self, _: &[u8], _: u64, _: bool, _: bool) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+    }
+
+    fn reply(request_id: u32) -> ServiceReply {
+        let status = ClipboardStatus::Ok;
+        ServiceReply::Clipboard(ClipboardReply::Status { request_id, status })
+    }
+
+    fn written(request_id: u32) -> codec::Message {
+        codec::service_reply(&reply(request_id)).unwrap()
+    }
+
+    /// The worker gives video its turn while replies are left, and the
+    /// pipeline knows then that it must not wait for a frame.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pass_yields_to_video_while_replies_are_left() {
+        let (begun, messages) = mpsc::channel();
+        let (_, go_on) = mpsc::channel();
+        let (mut wire, replier) = Wire::with_replier(Gated {
+            begun,
+            go_on,
+            cancelled: Arc::default(),
+        });
+        let mut video = PlatformPipeline::new(FailureSlot::default());
+        let first = SERVICE_REPLIES_PER_PASS as u32;
+        for request_id in 1..=first + 1 {
+            replier.reply(reply(request_id));
+        }
+        assert!(matches!(wire.serve_commands(&mut video), Pass::Yield));
+        assert!(messages.try_iter().eq((1..=first).map(written)));
+        assert!(matches!(wire.serve_commands(&mut video), Pass::Continue));
+        assert!(messages.try_iter().eq([written(first + 1)]));
+    }
+
+    /// A session that closes at once, as for a forgotten KVM, writes
+    /// session.close ahead of the replies that wait.
+    #[test]
+    fn a_session_closed_at_once_writes_no_reply_that_waits() {
+        let (begun, messages) = mpsc::channel();
+        let (gate, go_on) = mpsc::channel();
+        let mut worker = Worker::spawn(Gated {
+            begun,
+            go_on,
+            cancelled: Arc::default(),
+        });
+        for request_id in 1..=3 {
+            worker.reply(reply(request_id));
+        }
+        // The writer is in its first write when the close is asked for.
+        let first = messages.recv_timeout(Duration::from_secs(5));
+        let writer = worker.handle.take().unwrap();
+        worker.stop_now();
+        drop(gate);
+        writer.join().unwrap();
+        assert_eq!(first, Ok(written(1)));
+        let close = codec::close(CloseReason::Shutdown);
+        assert!(messages.try_iter().eq([close]));
+    }
 
     /// The OUT endpoint as the test sees it: the capture time of each frame.
     struct Frames {

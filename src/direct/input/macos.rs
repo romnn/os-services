@@ -408,7 +408,8 @@ impl Device for Quartz {
         self.buttons = hold(self.buttons, 1 << bit, down);
         if down {
             let interval = self.settings.double_click;
-            self.click = Some(Click::after(self.click, bit, self.at, interval));
+            let (at, now) = (self.at, Instant::now());
+            self.click = Some(Click::after(self.click, bit, at, now, interval));
         }
         let kind = match (bit, down) {
             (0, true) => CGEventType::LeftMouseDown,
@@ -456,18 +457,18 @@ fn hold(held: u8, bit: u8, down: bool) -> u8 {
 }
 
 impl Click {
-    /// A press of `button`, which is one more of a row when it comes within
-    /// `interval` seconds of the `last` one, at the same place.
-    fn after(last: Option<Self>, button: usize, at: CGPoint, interval: f64) -> Self {
+    /// A press of `button` at `time`, which is one more of a row when it comes
+    /// within `interval` seconds of the `last` one, at the same place.
+    fn after(last: Option<Self>, button: usize, at: CGPoint, time: Instant, interval: f64) -> Self {
         let follows = |last: &Self| {
             let far = (at.x - last.at.x).abs().max((at.y - last.at.y).abs());
-            let late = last.time.elapsed().as_secs_f64();
+            let late = time.duration_since(last.time).as_secs_f64();
             button == last.button && far <= SAME_PLACE && late <= interval
         };
         Self {
             button,
             at,
-            time: Instant::now(),
+            time,
             count: last.filter(follows).map_or(1, |last| last.count + 1),
         }
     }
@@ -558,7 +559,8 @@ mod tests {
             caps_lock,
             repeat_delay: 0.5,
             repeat_interval: 0.1,
-            double_click: 0.5,
+            // However long a test takes between two clicks, they are one.
+            double_click: 3_600.0,
         };
         (Quartz::new(settings, Box::new(post)).unwrap(), lines)
     }
@@ -757,18 +759,20 @@ mod tests {
 
     #[test]
     fn clicks_count_when_they_are_close() {
-        let at = CGPoint::new(100.0, 50.0);
-        let first = Click::after(None, 0, at, 0.5);
-        let count = |last, button, x| {
-            let at = CGPoint::new(x, 50.0);
-            Click::after(Some(last), button, at, 0.5).count
+        let start = Instant::now();
+        let first = Click::after(None, 0, CGPoint::new(100.0, 50.0), start, 0.5);
+        let count = |button, x, after_ms| {
+            let (at, time) = (
+                CGPoint::new(x, 50.0),
+                start + Duration::from_millis(after_ms),
+            );
+            Click::after(Some(first), button, at, time, 0.5).count
         };
         assert_eq!(first.count, 1);
-        assert_eq!(count(first, 0, 104.0), 2);
-        assert_eq!(count(first, 0, 105.0), 1);
-        assert_eq!(count(first, 1, 100.0), 1);
-        let time = first.time - Duration::from_secs(1);
-        assert_eq!(count(Click { time, ..first }, 0, 100.0), 1);
+        assert_eq!(count(0, 104.0, 500), 2);
+        assert_eq!(count(0, 105.0, 500), 1);
+        assert_eq!(count(1, 100.0, 500), 1);
+        assert_eq!(count(0, 100.0, 501), 1);
     }
 
     #[test]

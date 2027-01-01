@@ -39,7 +39,7 @@ use capture::OwnedImage;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, MutexGuard, WaitTimeoutResult,
     },
     time::{Duration, Instant},
 };
@@ -191,17 +191,23 @@ impl FrameMailbox {
     /// The next frame, or None when none arrives within `timeout` or a
     /// command was queued.
     fn pop_timeout(&self, timeout: Duration) -> Option<FrameJob> {
+        let (mut slot, _) = self.wait(timeout);
+        slot.take()
+    }
+
+    /// Waits for a frame or a wake, which this uses up.
+    fn wait(&self, timeout: Duration) -> (MutexGuard<'_, Option<FrameJob>>, WaitTimeoutResult) {
         let slot = self.slot.lock().unwrap();
         // A condition variable can wake before the timeout with nothing to
         // report; only a frame or a wake ends the wait early.
-        let (mut slot, _) = self
+        let waited = self
             .available
             .wait_timeout_while(slot, timeout, |slot| {
                 slot.is_none() && !self.woken.load(Ordering::Relaxed)
             })
             .unwrap();
         self.woken.store(false, Ordering::Relaxed);
-        slot.take()
+        waited
     }
 
     /// On macOS, the buffer is the capture's, which has it back once it is dropped.
@@ -311,7 +317,8 @@ impl RamPipeline {
         self.encoder = Some(encoder);
     }
 
-    fn encode(&mut self, job: &FrameJob, wire: &mut Wire) {
+    /// Encodes and writes the frame, whose turn in the frame rate is `now`.
+    fn encode(&mut self, job: &FrameJob, now: Instant, wire: &mut Wire) {
         let Some(active) = self.encoder.as_mut().filter(|_| !wire.failed()) else {
             return;
         };
@@ -320,7 +327,6 @@ impl RamPipeline {
         if job.keyframe_resend && !within_idr_holdoff(self.last_idr) {
             active.request_keyframe();
         }
-        let started = Instant::now();
         let pts_ms = (job.capture_us / 1_000) as i64;
         #[cfg(windows)]
         let picture = job.nv12.as_ref();
@@ -350,7 +356,7 @@ impl RamPipeline {
         if bytes == 0 {
             return;
         }
-        self.rate.sent(started);
+        self.rate.sent(now);
         if keyframe {
             self.last_idr = Some(Instant::now());
         }
@@ -369,11 +375,11 @@ impl RamPipeline {
 impl RamPipeline {
     /// Keeps the frame as the newest picture of the stream, in place of
     /// the one before.
-    fn keep(&mut self, job: FrameJob) {
+    fn keep(&mut self, job: FrameJob, now: Instant) {
         if job.fresh {
             self.snapshots.picture_changed();
         }
-        let due = self.rate.deadline(Instant::now());
+        let due = self.rate.deadline(now);
         let capped = std::mem::replace(&mut self.due, due).is_some();
         if let Some(replaced) = self.newest.replace(job) {
             if capped {
@@ -383,10 +389,40 @@ impl RamPipeline {
         }
     }
 
-    fn encode_newest(&mut self, wire: &mut Wire) {
+    fn encode_newest(&mut self, now: Instant, wire: &mut Wire) {
         if let Some(job) = self.newest.take() {
-            self.encode(&job, wire);
+            self.encode(&job, now, wire);
             self.newest = Some(job);
+        }
+    }
+
+    /// How long a step at `now` may wait for a frame.
+    fn frame_wait(&self, now: Instant, commands_left: bool) -> Duration {
+        if commands_left {
+            return Duration::ZERO;
+        }
+        let due = self.due.map(|due| due.saturating_duration_since(now));
+        let ends = [due, self.snapshots.due_in()].into_iter().flatten();
+        ends.fold(FRAME_WAIT, Duration::min)
+    }
+
+    /// Takes what the wait for a frame gave, and sends what has its turn.
+    fn take(&mut self, job: Option<FrameJob>, now: Instant, wire: &mut Wire) {
+        match job {
+            Some(job) if job.nv12.is_some() => {
+                self.keep(job, now);
+                if self.due.is_none() {
+                    self.encode_newest(now, wire);
+                }
+            }
+            Some(idle) if self.due.is_none() && self.rate.deadline(now).is_none() => {
+                self.encode(&idle, now, wire)
+            }
+            _ => {}
+        }
+        if self.due.is_some_and(|due| due <= now) {
+            self.due = None;
+            self.encode_newest(now, wire);
         }
     }
 
@@ -492,30 +528,9 @@ impl Pipeline for RamPipeline {
     }
 
     fn step(&mut self, wire: &mut Wire, commands_left: bool) {
-        let wait = if commands_left {
-            Duration::ZERO
-        } else {
-            let now = Instant::now();
-            let due = self.due.map(|due| due.saturating_duration_since(now));
-            let ends = [due, self.snapshots.due_in()].into_iter().flatten();
-            ends.fold(FRAME_WAIT, Duration::min)
-        };
-        match self.frames.pop_timeout(wait) {
-            Some(job) if job.nv12.is_some() => {
-                self.keep(job);
-                if self.due.is_none() {
-                    self.encode_newest(wire);
-                }
-            }
-            Some(idle) if self.due.is_none() && self.rate.deadline(Instant::now()).is_none() => {
-                self.encode(&idle, wire)
-            }
-            _ => {}
-        }
-        if self.due.is_some_and(|due| due <= Instant::now()) {
-            self.due = None;
-            self.encode_newest(wire);
-        }
+        let wait = self.frame_wait(Instant::now(), commands_left);
+        let job = self.frames.pop_timeout(wait);
+        self.take(job, Instant::now(), wire);
         wire.ping_if_due();
         self.serve_snapshot();
         let (idle, late) = self.frames.take_counts();
@@ -530,26 +545,30 @@ mod tests {
     use super::*;
     use crate::protocol::{codec::Message, DisplayLayout, Transmit};
     use crate::video::openh264;
-    use std::{error::Error, sync::mpsc, thread};
+    use std::{error::Error, sync::mpsc};
 
     /// A command queued while the worker serves the ones before it wakes
     /// the worker before it starts to wait for a frame; the wait must not
     /// run its full FRAME_WAIT then.
     #[test]
     fn a_wake_before_the_wait_ends_it_at_once() {
-        // Longer than FRAME_WAIT, so that a busy computer does not look like a
-        // wait that ran its course.
-        const WAIT: Duration = Duration::from_secs(20);
         let frames = FrameMailbox::default();
+        let runs_its_course = || {
+            let (_slot, waited) = frames.wait(Duration::ZERO);
+            waited.timed_out()
+        };
         frames.wake();
-        let started = Instant::now();
-        assert!(frames.pop_timeout(WAIT).is_none());
-        let waited = started.elapsed();
-        assert!(waited < WAIT, "waited {waited:?}");
-        // The wake is used up: the next wait runs its course.
-        let started = Instant::now();
-        assert!(frames.pop_timeout(Duration::from_millis(20)).is_none());
-        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(!runs_its_course());
+        // The wake is used up.
+        assert!(runs_its_course());
+    }
+
+    #[test]
+    fn no_step_waits_for_a_frame_while_commands_are_left() {
+        let pipeline = RamPipeline::new(Arc::default(), FailureSlot::default());
+        let now = Instant::now();
+        assert_eq!(pipeline.frame_wait(now, true), Duration::ZERO);
+        assert_eq!(pipeline.frame_wait(now, false), FRAME_WAIT);
     }
 
     fn frame(capture_us: u64) -> FrameJob {
@@ -624,7 +643,7 @@ mod tests {
         )
         .unwrap();
         pipeline.start(encoder);
-        pipeline.keep(frame(1));
+        pipeline.keep(frame(1), Instant::now());
 
         // The CPU already limits this display to 60 FPS. Only the bitrate changes.
         for limit in [60, 120, 0] {
@@ -660,36 +679,35 @@ mod tests {
         let encoder = VideoEncoder::with(openh264::NAME, codec, pipeline.dims, quality).unwrap();
         pipeline.start(encoder);
         let interval = Duration::from_millis(500);
-        let frames = Arc::clone(&pipeline.frames);
-        let mut take = |job| {
-            frames.push(job);
-            pipeline.step(&mut wire, true);
+        let mut take = |pipeline: &mut RamPipeline, job, now| {
+            pipeline.take(job, now, &mut wire);
             on_the_wire.try_recv().ok()
         };
+        let idle = |capture_us| Some(FrameJob::idle(capture_us, Duration::ZERO));
 
         // The capture takes its time until the first frame. A pass that the
         // encoder declines uses up no turn.
-        thread::sleep(interval / 2);
-        assert_eq!(take(FrameJob::idle(0, Duration::ZERO)), None);
+        let start = Instant::now() + interval / 2;
+        assert_eq!(take(&mut pipeline, idle(0), start), None);
 
         // Two pictures arrive while the worker is busy. Only the newest
         // can take the available turn.
-        frames.push(frame(1));
-        assert_eq!(take(frame(2)), Some(2));
-        assert_eq!(take(frame(3)), None);
-        let stopped = Instant::now();
-        assert_eq!(take(frame(4)), None);
-        assert_eq!(take(FrameJob::idle(5, Duration::ZERO)), None);
-        while stopped.elapsed() < 2 * interval {
-            pipeline.step(&mut wire, false);
-            if let Ok(last) = on_the_wire.try_recv() {
-                assert_eq!(last, 4);
-                assert!(stopped.elapsed() >= interval);
-                // That it was late does not make the ones after it wait.
-                assert!(pipeline.rate.deadline(stopped + 2 * interval).is_none());
-                return;
-            }
-        }
-        panic!("the last frame was lost");
+        pipeline.frames.push(frame(1));
+        pipeline.frames.push(frame(2));
+        let newest = pipeline.frames.pop_timeout(Duration::ZERO);
+        assert_eq!(take(&mut pipeline, newest, start), Some(2));
+        assert_eq!(take(&mut pipeline, Some(frame(3)), start), None);
+        let moment = Duration::from_millis(10);
+        let stopped = start + moment;
+        assert_eq!(take(&mut pipeline, Some(frame(4)), stopped), None);
+        assert_eq!(take(&mut pipeline, idle(5), stopped), None);
+
+        // The worker waits for the turn and no longer.
+        let turn = stopped + interval;
+        assert_eq!(pipeline.frame_wait(turn - moment, false), moment);
+        assert_eq!(take(&mut pipeline, None, turn - moment), None);
+        assert_eq!(take(&mut pipeline, None, turn), Some(4));
+        // That it was late does not make the ones after it wait.
+        assert!(pipeline.rate.deadline(turn + interval).is_none());
     }
 }

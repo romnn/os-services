@@ -48,6 +48,10 @@ pub trait System {
     fn monitor_id(shown: Self::Shown) -> Option<String>;
     /// Starts a stream, which can take its time.
     fn start(&mut self, shown: Self::Shown, pointer: bool) -> Self::Stream;
+    /// The time by which `next` waits.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
     /// Waits for what the stream has next.
     fn next(&mut self, stream: &mut Self::Stream, wait: Duration) -> Next<Self::Frame>;
 }
@@ -84,7 +88,7 @@ impl<S: System> Active<S> {
     fn next(&mut self, system: &mut S, wait: Duration) -> Next<S::Frame> {
         // Starting a stream can take seconds. Keep reading the live one,
         // but a still desktop won't wake us when the replacement is ready.
-        let deadline = Instant::now() + wait;
+        let deadline = system.now() + wait;
         while let Replacement::Starting(stream) = &mut self.replacement {
             match system.next(stream, Duration::ZERO) {
                 Next::Frame(frame) => {
@@ -99,7 +103,7 @@ impl<S: System> Active<S> {
                     break;
                 }
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(system.now());
             // ScreenCaptureKit waits in whole milliseconds.
             if left.as_millis() == 0 {
                 break;
@@ -109,10 +113,8 @@ impl<S: System> Active<S> {
                 next => return next,
             }
         }
-        system.next(
-            &mut self.stream,
-            deadline.saturating_duration_since(Instant::now()),
-        )
+        let left = deadline.saturating_duration_since(system.now());
+        system.next(&mut self.stream, left)
     }
 }
 
@@ -333,6 +335,8 @@ mod tests {
         next: VecDeque<(Next<char>, Result<u32, Dark>)>,
         starts: Vec<(u32, bool)>,
         waits: Vec<Duration>,
+        /// Only a wait in vain takes time.
+        now: Instant,
         refusal: Option<String>,
     }
 
@@ -360,9 +364,16 @@ mod tests {
             self.starts.push((shown, pointer));
         }
 
+        fn now(&self) -> Instant {
+            self.now
+        }
+
         fn next(&mut self, _stream: &mut Self::Stream, wait: Duration) -> Next<char> {
             self.waits.push(wait);
             let (next, shown) = self.next.pop_front().unwrap_or((Next::Nothing, self.shown));
+            if matches!(next, Next::Nothing) {
+                self.now += wait;
+            }
             self.shown = shown;
             next
         }
@@ -375,6 +386,7 @@ mod tests {
             next: next.into(),
             starts: Vec::new(),
             waits: Vec::new(),
+            now: Instant::now(),
             refusal: None,
         })
     }

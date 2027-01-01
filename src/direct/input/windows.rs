@@ -937,11 +937,17 @@ mod tests {
         let pressed = Instant::now();
         viewer.key(A, true).unwrap();
         let delay = Duration::from_millis(250);
-        let repeat = viewer.repeat.as_mut().unwrap();
-        assert!((pressed + delay..=Instant::now() + delay).contains(&repeat.due));
-        repeat.due = pressed;
+        let due = viewer.repeat.unwrap().due;
+        assert!((pressed + delay..=Instant::now() + delay).contains(&due));
+        // Before its time
+        viewer.repeat.as_mut().unwrap().due += Duration::from_secs(3_600);
+        assert!(viewer.repeat_key().unwrap() > Some(delay));
+        assert_eq!(fake.took(), "+shift +a");
+        // At its time
+        viewer.repeat.as_mut().unwrap().due = Instant::now();
         let wait = viewer.repeat_key().unwrap().unwrap();
         assert!(wait <= Duration::from_millis(34));
+        assert_eq!(fake.took(), "+shift +a +a");
         // Another key that comes up leaves it down.
         viewer.key(SHIFT, false).unwrap();
         assert!(viewer.repeat.is_some());

@@ -281,7 +281,7 @@ fn wide(text: &str) -> Vec<u16> {
 /// other still takes its requests.
 pub fn watch_stop_requests(service: Service, shutdown: &Arc<AtomicBool>) {
     match stop_event_name(service).and_then(|name| create_event(&name)) {
-        Ok(event) => watch_stop_event(event, shutdown.clone()),
+        Ok(event) => drop(watch_stop_event(event, shutdown.clone())),
         Err(error) => eprintln!("ipkvm-os-services: --stop cannot reach this service: {error}"),
     }
     match stop_window(shutdown.clone()) {
@@ -427,7 +427,7 @@ fn open_event(name: &[u16], access: u32) -> io::Result<Option<Handle>> {
 }
 
 /// Sets `shutdown` when the event is set.
-fn watch_stop_event(event: Handle, shutdown: Arc<AtomicBool>) {
+fn watch_stop_event(event: Handle, shutdown: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         if unsafe { WaitForSingleObject(event.0, INFINITE) } == WAIT_OBJECT_0 {
             shutdown.store(true, Ordering::Relaxed);
@@ -435,7 +435,7 @@ fn watch_stop_event(event: Handle, shutdown: Arc<AtomicBool>) {
         // The event lasts until the process exits: `--stop` takes the end
         // of the event as the exit of the sender.
         std::mem::forget(event);
-    });
+    })
 }
 
 /// Sets the stop event; false when no sender holds one.
@@ -607,15 +607,7 @@ unsafe extern "system" fn window_procedure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winapi::um::winuser::{PostMessageW, SendMessageW, WM_QUERYENDSESSION};
-
-    fn set_soon(flag: &AtomicBool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !flag.load(Ordering::Relaxed) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        flag.load(Ordering::Relaxed)
-    }
+    use winapi::um::winuser::{SendMessageW, WM_QUERYENDSESSION};
 
     /// A name of this test process only, so that the test does not stop a
     /// sender that runs on the same computer.
@@ -715,10 +707,11 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let event = create_event(&name).unwrap();
         let owner = event.0 as usize;
-        watch_stop_event(event, shutdown.clone());
+        let watch = watch_stop_event(event, shutdown.clone());
         assert!(!shutdown.load(Ordering::Relaxed));
         assert!(request_stop(&name).unwrap());
-        assert!(set_soon(&shutdown));
+        watch.join().unwrap();
+        assert!(shutdown.load(Ordering::Relaxed));
 
         // The request is over only when the sender's handle is gone, which
         // Windows closes when the process exits.
@@ -794,20 +787,29 @@ mod tests {
     fn task_scheduler_closing_the_window_stops_the_sender() {
         let shutdown = Arc::new(AtomicBool::new(false));
         let window = stop_window(shutdown.clone()).unwrap() as HWND;
-        assert_ne!(unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }, 0);
-        assert!(set_soon(&shutdown));
+        // This returns when the window has handled the message.
+        unsafe { SendMessageW(window, WM_CLOSE, 0, 0) };
+        assert!(shutdown.load(Ordering::Relaxed));
     }
 
     #[test]
     fn a_session_end_stops_the_sender_and_a_cancelled_one_does_not() {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let window = stop_window(shutdown.clone()).unwrap() as HWND;
+        let handle = stop_window(shutdown.clone()).unwrap();
+        let window = handle as HWND;
         // The sender does not refuse a sign-out. SendMessageW returns when
         // the window has handled the message.
         assert_ne!(unsafe { SendMessageW(window, WM_QUERYENDSESSION, 0, 0) }, 0);
         unsafe { SendMessageW(window, WM_ENDSESSION, 0, 0) };
         assert!(!shutdown.load(Ordering::Relaxed));
-        assert_ne!(unsafe { PostMessageW(window, WM_ENDSESSION, 1, 0) }, 0);
-        assert!(set_soon(&shutdown));
+        // The session with the KVM closes while the window still takes its time to
+        // answer, since Windows can end the process after that.
+        let answer = thread::spawn(move || {
+            unsafe { SendMessageW(handle as HWND, WM_ENDSESSION, 1, 0) };
+        });
+        while !shutdown.load(Ordering::Relaxed) && !answer.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!answer.is_finished());
     }
 }

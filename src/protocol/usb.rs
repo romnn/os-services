@@ -510,16 +510,20 @@ impl<E: BulkEndpoint> Drop for UsbRx<E> {
 /// when nusb reaps it.
 fn cancel_and_reap(endpoint: &mut impl BulkEndpoint) {
     endpoint.cancel_all();
-    let deadline = Instant::now() + REAP_TIMEOUT;
+    let mut left = REAP_TIMEOUT;
     while endpoint.pending() != 0 {
-        if Instant::now() >= deadline {
+        if left.is_zero() {
             eprintln!(
                 "ipkvm-os-services: {} cancelled USB transfers did not complete",
                 endpoint.pending()
             );
             return;
         }
-        let _ = endpoint.wait_next_complete(CANCEL_POLL);
+        // Only the waits count: a transfer does not get less time where the
+        // computer stood still meanwhile.
+        if endpoint.wait_next_complete(CANCEL_POLL).is_none() {
+            left = left.saturating_sub(CANCEL_POLL);
+        }
     }
 }
 
@@ -533,8 +537,10 @@ mod tests {
 
     /// An endpoint that completes no transfer, also after a cancel. On
     /// Linux, the reads of a KVM that disconnects can stay like this.
+    /// It counts the time that it is waited for instead of letting it pass.
     struct NeverCompletes {
         pending: usize,
+        waited: Duration,
         /// Set at the next submit: the session is cancelled while that
         /// transfer is in flight.
         cancel_at_submit: Option<Arc<AtomicBool>>,
@@ -557,7 +563,8 @@ mod tests {
         }
 
         fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
-            thread::sleep(timeout);
+            self.waited += timeout;
+            assert!(self.waited <= REAP_TIMEOUT, "the wait has no end");
             None
         }
 
@@ -593,7 +600,7 @@ mod tests {
             self.pending.load(Ordering::Acquire)
         }
 
-        fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
+        fn wait_next_complete(&mut self, _: Duration) -> Option<Completion> {
             if self.polls_before_completion == Some(0) && self.pending() != 0 {
                 self.pending.fetch_sub(1, Ordering::AcqRel);
                 return Some(Completion {
@@ -605,26 +612,12 @@ mod tests {
             if let Some(polls) = &mut self.polls_before_completion {
                 *polls = polls.saturating_sub(1);
             }
-            thread::sleep(timeout);
             None
         }
 
         fn cancel_all(&mut self) {
             self.polls_before_completion = Some(3);
         }
-    }
-
-    /// What `teardown` returns if it ends within `limit`. If it does not,
-    /// the test leaves its thread behind.
-    fn result_within<T: Send + 'static>(
-        limit: Duration,
-        teardown: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<T> {
-        let (ended, end) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let _ = ended.send(teardown());
-        });
-        end.recv_timeout(limit).ok()
     }
 
     /// The reader thread drops its half when the session ends, and the
@@ -634,6 +627,7 @@ mod tests {
         let mut rx = UsbRx {
             endpoint: NeverCompletes {
                 pending: 0,
+                waited: Duration::ZERO,
                 cancel_at_submit: None,
             },
             buffer: Vec::new(),
@@ -641,7 +635,7 @@ mod tests {
         };
         rx.arm();
         assert_eq!(rx.endpoint.pending(), READ_QUEUE_DEPTH);
-        assert!(result_within(REAP_TIMEOUT * 2, move || drop(rx)).is_some());
+        drop(rx);
     }
 
     /// A session that follows on the same KVM must not overlap the reads of
@@ -672,12 +666,12 @@ mod tests {
         let mut tx = UsbTx {
             endpoint: NeverCompletes {
                 pending: 0,
+                waited: Duration::ZERO,
                 cancel_at_submit: Some(cancelled.clone()),
             },
             cancelled,
         };
-        let failed = result_within(REAP_TIMEOUT * 2, move || tx.send(&codec::ping()).is_err());
-        assert_eq!(failed, Some(true));
+        assert!(tx.send(&codec::ping()).is_err());
     }
 
     /// The write returns only when its cancelled transfer has completed.

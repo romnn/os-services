@@ -515,11 +515,14 @@ mod tests {
     use crate::approval::PinStore;
     use crate::protocol::{codec::Message, ClipboardReply, ClipboardStatus, Fingerprint, Transmit};
 
-    /// Requests answered one after another, as the KVM's web UI sends them.
-    const ROUND_TRIPS: u32 = 20;
+    /// Ends the wait of a test whose session does not do what it waits for.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    /// A wait that something else has to end for a test to go on.
+    const LONG: Duration = Duration::from_secs(20);
 
     /// The OUT endpoint as the test sees it: each message the worker
     /// writes, as it is written.
+    /// It leaves out the pings, which only the time brings.
     struct Recorder {
         written: mpsc::Sender<Message>,
         cancelled: Arc<AtomicBool>,
@@ -531,7 +534,9 @@ mod tests {
         }
 
         fn send(&mut self, message: &Message) -> Result<(), Box<dyn Error>> {
-            let _ = self.written.send(message.clone());
+            if *message != crate::protocol::codec::ping() {
+                let _ = self.written.send(message.clone());
+            }
             Ok(())
         }
 
@@ -570,6 +575,15 @@ mod tests {
         shutdown: &'a AtomicBool,
         capture_stop: &'a mut CaptureStop,
     ) -> (mpsc::Sender<Input>, ControlLink<'a>) {
+        approved_link(approval(name), shutdown, capture_stop)
+    }
+
+    /// A link that reports no displays before the test ends.
+    fn approved_link<'a>(
+        approval: Approval,
+        shutdown: &'a AtomicBool,
+        capture_stop: &'a mut CaptureStop,
+    ) -> (mpsc::Sender<Input>, ControlLink<'a>) {
         let (kvm, inputs) = mpsc::channel();
         let reader = ControlReader {
             inputs,
@@ -580,15 +594,16 @@ mod tests {
             thread: None,
         };
         let settings = SessionSettings::default();
-        let link = ControlLink::new(
+        let mut link = ControlLink::new(
             reader,
             &settings,
             true,
             shutdown,
             Default::default(),
-            approval(name),
+            approval,
             capture_stop,
         );
+        link.next_report = Instant::now() + Duration::from_secs(3_600);
         (kvm, link)
     }
 
@@ -602,7 +617,6 @@ mod tests {
         let shutdown = AtomicBool::new(false);
         let mut stop = CaptureStop::default();
         let (kvm, mut link) = test_link("clipboard", &shutdown, &mut stop);
-        link.next_report = Instant::now() + SESSION_INFO_INTERVAL;
         let (reading, release) = link.clipboard.hold_first_read(worker.replier());
         let send = |record| kvm.send(Input::Record(Ok(record))).unwrap();
         let copy = |request_id: u32| {
@@ -655,7 +669,6 @@ mod tests {
         let shutdown = AtomicBool::new(false);
         let mut stop = CaptureStop::default();
         let (kvm, mut link) = test_link("sharing", &shutdown, &mut stop);
-        link.next_report = Instant::now() + SESSION_INFO_INTERVAL;
         let (reading, release) = link.clipboard.hold_first_read(worker.replier());
         let send = |record| kvm.send(Input::Record(Ok(record))).unwrap();
         send(ControlRecord::ClipboardConfig { enabled: true });
@@ -856,11 +869,9 @@ mod tests {
             .any(|msg| (msg.service, msg.kind) == (VIDEO_SERVICE, VIDEO_STATUS)));
     }
 
-    /// The time from each request reaching the link to its reply leaving on
-    /// the wire, for requests sent one after another while the session waits
-    /// for a video.config that does not come, as it does while the KVM keeps
-    /// video off.
-    fn round_trips() -> Vec<Duration> {
+    /// A request ends the wait for one, and the pass that it ends answers it.
+    #[test]
+    fn a_request_is_answered_without_waiting_out_the_poll() {
         let (written, wire) = mpsc::channel();
         let worker = Worker::spawn(Recorder {
             written,
@@ -868,73 +879,13 @@ mod tests {
         });
         let shutdown = AtomicBool::new(false);
         let mut stop = CaptureStop::default();
-        let (kvm, mut link) = test_link("round-trips", &shutdown, &mut stop);
-        let receive = || wire.recv_timeout(Duration::from_secs(5)).expect("a write");
+        let (kvm, mut link) = test_link("request", &shutdown, &mut stop);
         thread::scope(|scope| {
-            let session = scope.spawn(|| {
-                link.serve_until(&worker, |_| Ok(None::<()>))
-                    .map_err(|err| err.to_string())
-            });
-            // The first pass reports the displays: the loop is serving.
-            receive();
-            let round_trips = (1..=ROUND_TRIPS)
-                .map(|request_id| {
-                    let reply = unsupported(request_id);
-                    let sent = Instant::now();
-                    kvm.send(Input::Record(Ok(ControlRecord::ClipboardGet {
-                        request_id,
-                    })))
-                    .unwrap();
-                    while receive() != reply {}
-                    sent.elapsed()
-                })
-                .collect();
-            shutdown.store(true, Ordering::Relaxed);
-            assert_eq!(session.join().unwrap(), Ok(None));
-            round_trips
-        })
-    }
-
-    #[test]
-    fn a_request_is_answered_without_waiting_out_the_poll() {
-        let mut round_trips = round_trips();
-        round_trips.sort();
-        let median = round_trips[round_trips.len() / 2];
-        assert!(
-            median < CONTROL_POLL / 2,
-            "median {median:?}; round trips {round_trips:?}"
-        );
-    }
-
-    /// More replies than a worker pass serves, queued at once while no frame
-    /// comes: the worker yields to video between passes but does not wait
-    /// for a frame while replies are left.
-    #[test]
-    fn queued_replies_are_written_without_waiting_for_frames() {
-        // They take 100 passes, and a wait of 250 ms for a frame after each would
-        // add up to 25 seconds, far more than a busy computer needs for them.
-        const REPLIES: u32 = 800;
-        let (written, wire) = mpsc::channel();
-        let worker = Worker::spawn(Recorder {
-            written,
-            cancelled: Arc::default(),
+            scope.spawn(|| link.next(&worker, LONG).unwrap());
+            let request = ControlRecord::ClipboardGet { request_id: 1 };
+            kvm.send(Input::Record(Ok(request))).unwrap();
+            assert_eq!(wire.recv_timeout(PATIENCE), Ok(unsupported(1)));
         });
-        let started = Instant::now();
-        for request_id in 1..=REPLIES {
-            let reply = ClipboardReply::Content {
-                request_id,
-                status: ClipboardStatus::Unsupported,
-                truncated: false,
-                text: String::new(),
-            };
-            worker.reply(ServiceReply::Clipboard(reply));
-        }
-        for request_id in 1..=REPLIES {
-            let message = wire.recv_timeout(Duration::from_secs(5)).expect("a write");
-            assert_eq!(message, unsupported(request_id));
-        }
-        let elapsed = started.elapsed();
-        assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
     }
 
     /// Output that a shell prints right after a forward collects for its
@@ -947,59 +898,24 @@ mod tests {
             written,
             cancelled: Arc::default(),
         });
-        let (kvm, inputs) = mpsc::channel();
-        let reader = ControlReader {
-            inputs,
-            wakes: kvm,
-            wake_queued: Arc::default(),
-            stop: Arc::default(),
-            refused: Arc::default(),
-            thread: None,
-        };
         let shutdown = AtomicBool::new(false);
-        let settings = SessionSettings::default();
         let mut stop = CaptureStop::default();
-        let mut link = ControlLink::new(
-            reader,
-            &settings,
-            true,
-            &shutdown,
-            Default::default(),
-            approval("output"),
-            &mut stop,
-        );
+        let (kvm, mut link) = test_link("output", &shutdown, &mut stop);
         let print = link.terminals.printing(7);
-        let print_and_wait = |data: &[u8]| {
+        link.terminals.collect_for(Duration::from_millis(200));
+        assert!(print(b"late"));
+        thread::scope(|scope| {
+            // The wake of the shell ends the wait of the first pass, and the
+            // interval that of the second one.
+            scope.spawn(|| [(); 2].map(|()| link.next(&worker, LONG).unwrap()));
             let reply = crate::protocol::TerminalReply::Output {
                 session_id: 7,
-                data: data.to_vec(),
+                data: b"late".to_vec(),
             };
-            let message =
-                crate::protocol::codec::service_reply(&ServiceReply::Terminal(reply)).unwrap();
-            assert!(print(data));
-            while wire.recv_timeout(Duration::from_secs(5)).expect("a write") != message {}
-        };
-        thread::scope(|scope| {
-            let session = scope.spawn(|| {
-                link.serve_until(&worker, |_| Ok(None::<()>))
-                    .map_err(|err| err.to_string())
-            });
-            let mut waits: Vec<Duration> = (0..ROUND_TRIPS)
-                .map(|_| {
-                    print_and_wait(b"first");
-                    let printed = Instant::now();
-                    print_and_wait(b"second");
-                    printed.elapsed()
-                })
-                .collect();
-            shutdown.store(true, Ordering::Relaxed);
-            assert_eq!(session.join().unwrap(), Ok(None));
-            waits.sort();
-            let median = waits[waits.len() / 2];
-            assert!(
-                median < CONTROL_POLL / 2,
-                "median {median:?}; waits {waits:?}"
-            );
+            let message = crate::protocol::codec::service_reply(&ServiceReply::Terminal(reply));
+            assert_eq!(wire.recv_timeout(PATIENCE), Ok(message.unwrap()));
+            // Where the interval was over at once, the second pass still waits.
+            kvm.send(Input::ShellOutput).unwrap();
         });
     }
 
@@ -1059,186 +975,71 @@ mod tests {
         let other = Fingerprint::parse("00:75:0F:98:BD:59:FC:FC").unwrap();
         store.approve(&other).unwrap();
         let shutdown = AtomicBool::new(false);
-        let settings = SessionSettings::default();
-        // Each pass waits for CONTROL_POLL, so these last longer than the second
-        // after which the list is read, however late each one comes.
-        let passes = 30;
-        let serve = |approved: Fingerprint| {
-            let (kvm, inputs) = mpsc::channel();
-            let reader = ControlReader {
-                inputs,
-                wakes: kvm,
-                wake_queued: Arc::default(),
-                stop: Arc::default(),
-                refused: Arc::default(),
-                thread: None,
-            };
-            let approval = Approval::of(store.clone(), approved);
-            let mut stop = CaptureStop::default();
-            let mut link = ControlLink::new(
-                reader,
-                &settings,
-                true,
-                &shutdown,
-                Default::default(),
-                approval,
-                &mut stop,
-            );
-            let mut served = 0;
-            let ended = link
-                .serve_until(&worker, |_| {
-                    served += 1;
-                    Ok((served == passes).then_some("still open"))
-                })
-                .map_err(|err| err.to_string());
-            let refused = link
-                .serve(&worker)
-                .is_err_and(|err| err.is::<NotApproved>());
-            (ended, refused)
+        let mut stops = [(); 2].map(|()| CaptureStop::default());
+        let [stop, other_stop] = &mut stops;
+        // Each look at the approval reads the list.
+        let approval = |kvm| Approval::read_every(Duration::ZERO, store.clone(), kvm);
+        let (_kvm, mut forgotten) = approved_link(approval(kvm), &shutdown, stop);
+        let (_other, mut kept) = approved_link(approval(other), &shutdown, other_stop);
+        let serve = |link: &mut ControlLink| {
+            link.serve_until(&worker, |_| Ok(Some("still open")))
+                .map_err(|err| err.to_string())
         };
+        assert_eq!(serve(&mut forgotten), Ok(Some("still open")));
         assert!(store.forget(&kvm).unwrap());
-        thread::scope(|scope| {
-            let forgotten = scope.spawn(|| serve(kvm));
-            let kept = scope.spawn(|| serve(other));
-            assert_eq!(forgotten.join().unwrap(), (Ok(None), true));
-            assert_eq!(kept.join().unwrap(), (Ok(Some("still open")), false));
-        });
-    }
-
-    /// A session that closes at once, as for a forgotten KVM, writes
-    /// session.close ahead of the replies that wait. The writer is in its
-    /// first write when the close is asked for, as with a KVM that reads
-    /// slowly.
-    #[test]
-    fn a_session_closed_at_once_writes_no_reply_that_waits() {
-        struct Gated {
-            written: mpsc::Sender<Message>,
-            closing: mpsc::Receiver<Arc<AtomicBool>>,
-            cancelled: Arc<AtomicBool>,
-        }
-
-        impl Transmit for Gated {
-            fn cancellation(&self) -> &Arc<AtomicBool> {
-                &self.cancelled
-            }
-
-            /// Waits until the close is asked for.
-            fn send(&mut self, message: &Message) -> Result<(), Box<dyn Error>> {
-                if let Ok(closing) = self.closing.recv() {
-                    while !closing.load(Ordering::Acquire) {
-                        thread::yield_now();
-                    }
-                }
-                let _ = self.written.send(message.clone());
-                Ok(())
-            }
-
-            fn send_frame(
-                &mut self,
-                _: &[u8],
-                _: u64,
-                _: bool,
-                _: bool,
-            ) -> Result<(), Box<dyn Error>> {
-                Ok(())
-            }
-        }
-
-        let (written, wire) = mpsc::channel();
-        let (gate, closing) = mpsc::channel();
-        let mut worker = Worker::spawn(Gated {
-            written,
-            closing,
-            cancelled: Arc::default(),
-        });
-        for request_id in 1..=ROUND_TRIPS {
-            let reply = ClipboardReply::Content {
-                request_id,
-                status: ClipboardStatus::Unsupported,
-                truncated: false,
-                text: String::new(),
-            };
-            worker.reply(ServiceReply::Clipboard(reply));
-        }
-        gate.send(Arc::clone(&worker.closing)).unwrap();
-        drop(gate);
-        worker.stop_now();
-        let written: Vec<Message> = wire.try_iter().collect();
-        let close = crate::protocol::codec::close(crate::protocol::CloseReason::Shutdown);
-        assert_eq!(written.last(), Some(&close));
-        // At most the reply that was in its write when the close was asked.
-        assert!(written.len() <= 2, "wrote {} messages", written.len());
+        assert_eq!(serve(&mut forgotten), Ok(None));
+        let refused = forgotten.serve(&worker);
+        assert!(refused.is_err_and(|err| err.is::<NotApproved>()));
+        assert_eq!(serve(&mut kept), Ok(Some("still open")));
     }
 
     /// A KVM that sends records faster than the link serves them keeps a
-    /// pass from its end. The pass refuses a forgotten KVM all the same,
-    /// with records still to serve: here, more records than a pass serves
-    /// between two reads of the list.
+    /// pass from its end.
+    /// The pass refuses a forgotten KVM all the same: it asks for the
+    /// approval again before it serves a record.
     #[test]
     fn a_pass_refuses_a_forgotten_kvm_while_records_are_left() {
-        const BACKLOG: u32 = 200_000;
-        const READ_INTERVAL: Duration = Duration::from_millis(5);
-        // The receiver is gone, so the replies do not collect.
-        let (written, _) = mpsc::channel();
+        let (written, wire) = mpsc::channel();
         let worker = Worker::spawn(Recorder {
             written,
             cancelled: Arc::default(),
         });
-        let (kvm, inputs) = mpsc::channel();
-        for request_id in 1..=BACKLOG {
-            let record = ControlRecord::ClipboardGet { request_id };
-            kvm.send(Input::Record(Ok(record))).unwrap();
-        }
-        let reader = ControlReader {
-            inputs,
-            wakes: kvm,
-            wake_queued: Arc::default(),
-            stop: Arc::default(),
-            refused: Arc::default(),
-            thread: None,
-        };
         let (store, fingerprint) = approved_kvm("backlog");
-        assert!(store.forget(&fingerprint).unwrap());
+        let approval = Approval::read_every(Duration::ZERO, store.clone(), fingerprint);
         let shutdown = AtomicBool::new(false);
-        let settings = SessionSettings::default();
-        // The first read of the list comes after the pass has started.
-        let approval = Approval::read_every(READ_INTERVAL, store, fingerprint);
         let mut stop = CaptureStop::default();
-        let mut link = ControlLink::new(
-            reader,
-            &settings,
-            true,
-            &shutdown,
-            Default::default(),
-            approval,
-            &mut stop,
-        );
-        let served = link.serve(&worker);
-        assert!(served.is_err_and(|err| err.is::<NotApproved>()));
+        let (kvm, mut link) = approved_link(approval, &shutdown, &mut stop);
+        link.next_report = Instant::now();
+        thread::scope(|scope| {
+            let pass = scope.spawn(|| {
+                link.pass(&worker, LONG)
+                    .is_err_and(|err| err.is::<NotApproved>())
+            });
+            // The report of the displays comes after the first look at the
+            // approval, and the pass waits for a record then.
+            wire.recv_timeout(PATIENCE).expect("a report");
+            assert!(store.forget(&fingerprint).unwrap());
+            let request = ControlRecord::ClipboardGet { request_id: 1 };
+            kvm.send(Input::Record(Ok(request))).unwrap();
+            assert!(pass.join().unwrap());
+        });
     }
 
     /// A shell's output ends the link's wait for the KVM's next record at
     /// once, so its output does not wait out CONTROL_POLL.
     #[test]
     fn a_shell_wake_ends_the_wait_for_a_record() {
-        let (kvm, inputs) = mpsc::channel();
-        let mut reader = ControlReader {
-            inputs,
-            wakes: kvm,
-            wake_queued: Arc::default(),
-            stop: Arc::default(),
-            refused: Arc::default(),
-            thread: None,
-        };
-        let wake = reader.shell_wake();
-        let shell = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
+        let shutdown = AtomicBool::new(false);
+        let mut stop = CaptureStop::default();
+        let (kvm, mut link) = test_link("wake", &shutdown, &mut stop);
+        let wake = link.reader.shell_wake();
+        // The second wake comes as the first one did, after the link took that.
+        for _ in 0..2 {
             wake();
-        });
-        let started = Instant::now();
-        assert!(reader.take(Duration::from_secs(5)).unwrap().is_none());
-        let waited = started.elapsed();
-        shell.join().unwrap();
-        assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+            let record = || ControlRecord::KeyframeRequest;
+            kvm.send(Input::Record(Ok(record()))).unwrap();
+            assert_eq!(link.reader.take(Duration::ZERO).unwrap(), None);
+            assert_eq!(link.reader.take(Duration::ZERO).unwrap(), Some(record()));
+        }
     }
 }

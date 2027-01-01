@@ -432,6 +432,11 @@ impl Terminals {
             })
         }
     }
+
+    /// Leaves what is printed to collect for this long, as after a forward.
+    pub fn collect_for(&mut self, interval: Duration) {
+        self.output_due = Instant::now() + interval;
+    }
 }
 
 impl Drop for Terminals {

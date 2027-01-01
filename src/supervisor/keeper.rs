@@ -415,7 +415,7 @@ fn record_lock(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{ffi::CString, os::unix::fs::PermissionsExt};
+    use std::{ffi::CString, io::Read as _, os::unix::fs::PermissionsExt};
 
     /// A temporary folder that is removed however the test ends.
     struct Root(PathBuf);
@@ -476,12 +476,15 @@ mod tests {
     /// the place of the keeper that runs the service as soon as that place
     /// is free, and holds it until it gets SIGTERM. With `later`, it takes
     /// the place that time after it became free, as a keeper that looks at
-    /// the lock at intervals. After the fork, the child makes only system
-    /// calls. It ends with the thread of its test, so a test that fails
-    /// leaves no process that keeps the output of the test run open.
+    /// the lock at intervals.
+    /// This returns once it stated that it is a keeper.
+    /// After the fork, the child makes only system calls.
+    /// It ends with the thread of its test, so a test that fails leaves no
+    /// process that keeps the output of the test run open.
     fn other_keeper(path: &Path, later: Option<Duration>) -> i32 {
         let name = CString::new(path.to_str().unwrap()).unwrap();
         let later = later.map(|later| later.as_micros() as libc::c_uint);
+        let (mut stated, states) = io::pipe().unwrap();
         let child = unsafe { libc::fork() };
         assert!(child >= 0);
         if child == 0 {
@@ -499,6 +502,7 @@ mod tests {
                 if file < 0 || lock(libc::F_SETLK, libc::F_RDLCK, PRESENT).0 < 0 {
                     libc::_exit(1);
                 }
+                libc::write(states.as_raw_fd(), [1_u8].as_ptr().cast(), 1);
                 let mut command = libc::F_SETLKW;
                 if let Some(later) = later {
                     while lock(libc::F_GETLK, libc::F_WRLCK, RUNS).1
@@ -516,6 +520,9 @@ mod tests {
                 libc::_exit(0);
             }
         }
+        // A child that ends without a word closes its end.
+        drop(states);
+        stated.read_exact(&mut [0]).unwrap();
         child
     }
 
@@ -570,14 +577,11 @@ mod tests {
         let locks = Locks::open(&lock).unwrap();
         let keeper = other_keeper(&lock, None);
         wait_for_runner(&locks, keeper);
-        // The second keeper gets the place when the first one ends, so the
-        // place is never free.
+        // The second keeper takes the place as soon as the first one ends, so
+        // the wait must not be for a free place.
         let next = other_keeper(&lock, None);
-        thread::sleep(Duration::from_millis(100));
 
-        let started = Instant::now();
         stop_runner(&locks).unwrap();
-        assert!(started.elapsed() < STOP_TIMEOUT);
         wait_for_runner(&locks, next);
 
         assert!(ended_by_sigterm(keeper));
@@ -594,7 +598,6 @@ mod tests {
         wait_for_runner(&locks, keeper);
         // The place is free for 400 ms before the waiting keeper takes it.
         let waiting = other_keeper(&lock, Some(POLL * 4));
-        thread::sleep(Duration::from_millis(100));
 
         stop_keepers(&locks).unwrap();
         assert_eq!(locks.keeper().unwrap(), None);

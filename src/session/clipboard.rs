@@ -3,7 +3,7 @@
 
 use super::worker::{ServiceReplier, Worker};
 use crate::protocol::{ClipboardReply, ClipboardStatus, Registration, ServiceReply};
-use crate::services::clipboard::{capabilities, recheck, Access};
+use crate::services::clipboard::{capabilities, recheck, Access, CALL_TIMEOUT};
 use std::{
     sync::{mpsc, Arc},
     thread,
@@ -18,10 +18,21 @@ const QUEUE_SIZE: usize = 2;
 /// Space out the probes and stop after about six minutes.
 const RETRY_WAITS: [u64; 10] = [2, 4, 8, 16, 32, 60, 60, 60, 60, 60];
 
-#[derive(Default)]
 pub(super) struct Clipboard {
     calls: Option<mpsc::SyncSender<Call>>,
     sharing: Option<Arc<()>>,
+    /// How long a request can take from its arrival on.
+    timeout: Duration,
+}
+
+impl Default for Clipboard {
+    fn default() -> Self {
+        Self {
+            calls: None,
+            sharing: None,
+            timeout: CALL_TIMEOUT,
+        }
+    }
 }
 
 pub(super) enum Operation {
@@ -77,7 +88,7 @@ impl Clipboard {
                 let call = Call {
                     request_id,
                     operation,
-                    access: Access::shared(grant),
+                    access: Access::shared(grant, Instant::now() + self.timeout),
                 };
                 match calls.try_send(call) {
                     Ok(()) => return,
@@ -177,12 +188,14 @@ impl Operation {
 impl Clipboard {
     /// Hold the clipboard open on the first read, as Windows does
     /// while the previous owner supplies its text.
+    /// No request expires before the test ends.
     pub(super) fn hold_first_read(
         &mut self,
         wire: ServiceReplier,
     ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (started, reading) = mpsc::channel();
         let (release, wait) = mpsc::channel();
+        self.timeout = Duration::from_secs(3_600);
         self.start(
             wire,
             |_, _| Some(false),

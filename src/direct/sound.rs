@@ -22,6 +22,7 @@ use macos as platform;
 #[cfg(windows)]
 use windows as platform;
 
+use crate::video::clock::now_us;
 pub(super) use encoder::Encoder;
 use mio::Waker;
 use platform::Capture;
@@ -200,7 +201,7 @@ impl Session {
         samples: &mut Vec<f32>,
         waker: &Waker,
     ) -> Result<(), &'static str> {
-        let packets = encoder.encode(samples)?;
+        let packets = encoder.encode(samples, now_us())?;
         if !packets.is_empty() {
             self.queue(packets);
             let _ = waker.wake();

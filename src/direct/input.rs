@@ -1661,7 +1661,9 @@ mod tests {
     /// The desktop stood still meanwhile, so the older ones still wait.
     #[test]
     fn a_key_stays_down_until_the_signs_of_life_stop() {
-        for (goes_on, entered) in [(true, "+4 display -4"), (false, "+4 -4 display")] {
+        for (goes_on, entered, at_the_end) in
+            [(true, "+4 display", "-4"), (false, "+4 -4 display", "")]
+        {
             let (sender, lines) = mpsc::channel();
             let (_poll, waker) = waker();
             let (mut input, session) = Input::new(waker);
@@ -1670,13 +1672,17 @@ mod tests {
             input.show(Source::numbered(1));
             pass(KEY_TIMEOUT, &input);
             if goes_on {
-                input.enter(vec![KEYPRESS_KEEP_ALIVE]);
+                // The signs of life go on for an hour.
+                let mut waiting = input.orders.lock();
+                waiting.as_mut().unwrap().keyboard_heard += Duration::from_secs(3_600);
             }
             thread::scope(|scope| {
                 scope.spawn(move || session.control(desktop_on(sender, true)).unwrap());
-                assert_eq!(wait_for(3, &lines), entered);
+                let count = entered.split(' ').count();
+                assert_eq!(wait_for(count, &lines), entered);
                 drop(input);
             });
+            assert_eq!(read(&lines), at_the_end);
         }
     }
 
@@ -1763,16 +1769,19 @@ mod tests {
         desktop.enter(&[KEYPRESS_KEEP_ALIVE]).unwrap();
         desktop.do_what_is_due(Instant::now()).unwrap();
         assert!(desktop.next_look > first);
-        let second = desktop.next_look;
+        let later = first + Duration::from_secs(3_600);
+        desktop.next_look = later;
         desktop.enter(&[KEYPRESS_KEEP_ALIVE]).unwrap();
         desktop.do_what_is_due(Instant::now()).unwrap();
-        assert_eq!(desktop.next_look, second);
+        assert_eq!(desktop.next_look, later);
     }
 
     #[test]
     fn a_key_goes_up_although_the_desktop_does_not_answer() {
         let (mut desktop, lines) = desktop_that_answers(false);
         desktop.show(Some(first(Source::numbered(1)))).unwrap();
+        // Its time to answer is not over before the test.
+        desktop.since += Duration::from_secs(3_600);
         desktop.enter(&[KEYPRESS_REPORT, A, 1]).unwrap();
         let heard = Instant::now() - KEY_TIMEOUT;
         assert!(desktop.do_what_is_due(heard).unwrap() <= ANSWER_LOOK);
