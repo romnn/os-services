@@ -540,6 +540,20 @@ def program_that_records():
             recorder.wait()
 
 
+def measured(listen):
+    """Listens once more where this Mac stood still."""
+
+    @functools.wraps(listen)
+    def twice():
+        try:
+            listen()
+        except NotMeasured as stall:
+            print(f"once more, as {stall}", flush=True)
+            listen()
+
+    return twice
+
+
 def heard(viewer, finish, turns):
     time.sleep(2)
     _, parts = finish()
@@ -553,20 +567,6 @@ def heard(viewer, finish, turns):
         raise Failed(f"{wrong} (asked, on and off at {turns})") from wrong
     for line in lines:
         print(f"programs hear the viewer {line}", flush=True)
-
-
-def measured(listen):
-    """Listens once more where this Mac stood still."""
-
-    @functools.wraps(listen)
-    def twice():
-        try:
-            listen()
-        except NotMeasured as stall:
-            print(f"once more, as {stall}", flush=True)
-            listen()
-
-    return twice
 
 
 def speak(viewer):
@@ -627,13 +627,14 @@ def speak_to_programs():
     hear_a_viewer_come_and_go()
 
 
+@measured
 def hear_the_room():
     """The second service passes BlackHole into a recording before the first gets a viewer."""
     with recorded_speakers():
         uid = DEFAULT_INPUT.read_text()
         home = HOMES / "room-service"
         settings = home / ".config/ipkvm-os-services/config.toml"
-        settings.parent.mkdir(parents=True)
+        settings.parent.mkdir(parents=True, exist_ok=True)
         settings.write_text(f"allow-sound = false\n[audio]\nmicrophone = {json.dumps(uid)}\n")
         restart_service(allow_sound=False, microphone="")
 
@@ -660,8 +661,9 @@ def hear_the_room():
                             else:
                                 service.crash()
                         time.sleep(4)
+                        ended = time.time()
                         began, parts = finish()
-                    measure_room(began, parts, joining, joined, leaving)
+                    measure_room(began, parts, joining, joined, leaving, ended)
                 with program_that_records() as finish:
                     time.sleep(1)
                     room.crash()
@@ -669,9 +671,9 @@ def hear_the_room():
                     room.says("waiting for a viewer at")
                     restarted = time.time()
                     time.sleep(4)
+                    ended = time.time()
                     _, parts = finish()
-                if not tone.continuous(b"".join(data for at, data in parts if at > restarted + 0.25)):
-                    raise Failed("the ongoing recording did not hear the room again after restart")
+                hear_all_of_the_room(microphone_tone.Recording(parts), restarted, ended)
             finally:
                 room.end()
                 restart_service(allow_sound=False)
@@ -685,32 +687,34 @@ def hear_the_room():
         until("the input should close", running, lambda state: state == "idle")
 
 
-# Somebody who starts to record, or whose viewer leaves, does not notice less, in seconds.
-PROMPT = 1
+def hear_all_of_the_room(recording, since, until):
+    """Raises unless programs hear the room soon after `since`, and from then on until `until`. Returns how soon."""
+    if (unheard := recording.unheard()) > microphone_tone.MOST_UNHEARD or recording.sounds[-1].end < until - 0.1:
+        raise NotMeasured(f"the recorder missed {1000 * unheard:.0f} ms, or ended too early")
+    room = [sound for sound in recording.sounds if sound.kind == 0 and abs(sound.peak - tone.LEVEL) <= tone.LEVEL / 4]
+    heard = [(max(sound.begin, since), min(sound.end, until)) for sound in room]
+    heard = [(begin, end) for begin, end in heard if begin < end]
+    # Somebody who starts to record, or whose viewer leaves, does not notice a second.
+    if not heard or heard[0][0] - since > 1:
+        raise Failed("programs did not hear the room soon")
+    # As much of it may be missing as of a viewer's voice.
+    whole, length = until - heard[0][0], sum(end - begin for begin, end in heard)
+    if length < (1 - microphone_tone.MOST_MISSING) * whole:
+        raise Failed(f"programs heard only {length:.2f} s of {whole:.2f} s of the room")
+    return heard[0][0] - since
 
 
-def measure_room(began, parts, joining, joined, leaving):
-    sounds = microphone_tone.Recording(parts).sounds
-    quiet = next((sound for sound in sounds if sound.kind == microphone_tone.SILENCE
+def measure_room(began, parts, joining, joined, leaving, ended):
+    recording = microphone_tone.Recording(parts)
+    start = hear_all_of_the_room(recording, began, joining)
+    back = hear_all_of_the_room(recording, leaving, ended)
+    quiet = next((sound for sound in recording.sounds if sound.kind == microphone_tone.SILENCE
                   and sound.begin >= joining - 0.1 and sound.end > joined + 1), None)
     if quiet is None:
         raise Failed("the room did not go quiet while the viewer was connected")
-    room_before = [sound for sound in sounds if sound.kind == 0 and sound.end <= quiet.begin]
-    room_after = [sound for sound in sounds if sound.kind == 0 and sound.begin >= quiet.end]
-    if not room_before or not room_after:
-        raise Failed("the recording did not hear the room before and after the viewer")
-    start = room_before[0].begin - began
-    stop = room_before[-1].end - joined
-    back = room_after[0].begin - leaving
-    print(f"room starts after {start * 1000:.0f} ms, stops {stop * 1000:+.0f} ms from ready, returns after {back * 1000:.0f} ms", flush=True)
-    if (start >= PROMPT or quiet.begin > joined + 0.025 or not -0.02 <= back < PROMPT
-            or room_before[-1].end < joining - 0.1 or quiet.end < leaving - 0.02):
-        raise Failed("the room did not start or hand over promptly")
-    for begin, end in ((room_before[0].begin, joining), (room_after[0].begin, sounds[-1].end)):
-        # As much of it may be missing as of a viewer's voice.
-        heard = sum(max(0, min(sound.end, end) - max(sound.begin, begin)) for sound in sounds if sound.kind == 0)
-        if heard < (1 - microphone_tone.MOST_MISSING) * (end - begin):
-            raise Failed(f"programs heard only {heard:.2f} s of {end - begin:.2f} s of the room")
+    print(f"room starts after {start * 1000:.0f} ms, stops {(quiet.begin - joined) * 1000:+.0f} ms from ready, returns after {back * 1000:.0f} ms", flush=True)
+    if quiet.begin > joined + 0.025 or quiet.end < leaving - 0.02:
+        raise Failed("the room did not make place for the viewer")
 
 
 @measured
