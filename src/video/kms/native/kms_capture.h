@@ -69,18 +69,34 @@ typedef void (*KmsPacketCallback)(const uint8_t *data, int32_t len,
                                   int32_t key, uint64_t pts_us,
                                   const void *obj);
 
-// Lets the direct capture omit this frame's cursor plane. An empty sample
-// leaves ownership with the picture, where the compositor may draw it.
+// The clock of the captures, CLOCK_MONOTONIC, in microseconds.
+inline uint64_t micros(std::chrono::steady_clock::time_point at) {
+  return std::chrono::duration_cast<std::chrono::microseconds>(at.time_since_epoch()).count();
+}
+
+// When the changes were noticed that a picture shows, or 0 without one: of the
+// desktop, and of the cursor alone.
+// The Rust side mirrors it (Changes in capture.rs).
+struct KmsChanges {
+  uint64_t desktop_us = 0;
+  uint64_t cursor_us = 0;
+};
+
+// Tells of each picture before it is encoded, and lets the direct capture omit its
+// cursor plane.
+// An empty sample leaves ownership with the picture, where the compositor may draw
+// it.
 struct KmsCursorFilter {
-  bool (*omit)(void *, uint64_t, int32_t, int32_t, const uint32_t *);
+  bool (*omit)(void *, uint64_t, KmsChanges, int32_t, int32_t, const uint32_t *);
   void *context;
 
-  drmtap_cursor_info for_picture(uint64_t pts, drmtap_cursor_info cursor) const {
+  drmtap_cursor_info for_picture(uint64_t pts, KmsChanges changes,
+                                 drmtap_cursor_info cursor) const {
     if (!omit)
       return cursor;
     const bool readable = cursor.visible && cursor.pixels && cursor.width &&
                           cursor.height && cursor.width <= 1024 && cursor.height <= 1024;
-    const bool omitted = omit(context, pts, cursor.width, cursor.height,
+    const bool omitted = omit(context, pts, changes, cursor.width, cursor.height,
                               readable ? cursor.pixels : nullptr);
     return omitted ? drmtap_cursor_info{} : cursor;
   }
@@ -302,14 +318,21 @@ class KmsCursor {
   // fast display the ID of the last grab can be on screen again, with a new
   // picture, by the end of an encode.
   void watch(uint32_t desktop_fb);
-  // Ends the watch, and tells if the display flipped during it.
+  // Ends the watch, and tells if the display flipped during it, or can have.
   bool flipped();
+  // When the last watch saw the display flip, or 0 if it saw no flip.
+  uint64_t flipped_us();
+  // Whether the cursor just read, which a picture shows, differs from the one of the
+  // picture before.
+  bool differs(const drmtap_cursor_info &next);
 
  private:
   void run_watch();
   bool bound(uint64_t plane_crtc) const;
   bool load_planes(Crtc &display);
   bool same_cursor();
+  // The framebuffer on the display. None when the kernel does not tell.
+  std::optional<uint32_t> shown_desktop();
   // False on a query failure. A successful read with fb == 0 means hidden.
   bool cursor_state(uint64_t &fb, int32_t &x, int32_t &y);
   // The framebuffer, CRTC and position of `plane`.
@@ -323,11 +346,15 @@ class KmsCursor {
   // The framebuffer under watch, or 0 for none.
   uint32_t watched_fb = 0;
   bool flip_seen = false;
+  uint64_t flip_us = 0;
   bool closing = false;
 
   // Borrowed from the capture, which has to live longer: the thread reads it
-  // too. Without the plane queries it is -1.
+  // too.
   int fd = -1;
+  // Whether the planes tell of the cursor. The desktop's framebuffer is known
+  // without that.
+  bool cursor_readable = false;
   uint32_t crtc = 0;
   // Every cursor plane of the device; the one last bound to the CRTC first.
   std::vector<uint32_t> planes;
@@ -338,6 +365,9 @@ class KmsCursor {
   uint32_t image_rotation = 0;
   std::chrono::steady_clock::time_point image_at;
   drmtap_cursor_info image = {};
+  // The cursor of the last picture, for differs().
+  uint64_t pictured_fb = 0;
+  drmtap_cursor_info pictured = {};
   std::vector<uint32_t> pixels;
 };
 

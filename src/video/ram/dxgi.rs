@@ -129,7 +129,7 @@ fn created<T: Interface>(call: impl FnOnce(*mut *mut T) -> HRESULT) -> io::Resul
 }
 
 struct Presentation {
-    shown_us: u64,
+    changed_us: u64,
     pointer: Cached,
 }
 
@@ -262,7 +262,7 @@ impl Duplicator for Duplication {
             match acquired {
                 DXGI_ERROR_WAIT_TIMEOUT => {
                     let Some(presentation) = self.pending.take() else {
-                        return Ok(Some(Grab::Unchanged));
+                        return Ok(Some(Grab::Unchanged { moved_us: None }));
                     };
                     let early = self.early.clone().expect("an early image waits");
                     return Pool::with_lock(pool.as_deref(), || {
@@ -318,16 +318,15 @@ impl Duplication {
         } else if mouse != 0 && with_pointer && self.redraws_pointer(layout) {
             mouse
         } else {
-            return Ok(Some(Grab::Unchanged));
+            let moved_us = (mouse != 0).then(|| self.time_of(mouse));
+            return Ok(Some(Grab::Unchanged { moved_us }));
         };
         self.pending = None;
         let Some(pointer) = accept(self.pointer) else {
             return Ok(None);
         };
-        // The first image can be of a screen that has stood still for long, and
-        // counts from the start.
         let presentation = Presentation {
-            shown_us: us_of(presented).max(self.opened_us),
+            changed_us: self.time_of(presented),
             pointer,
         };
         let texture: Com<ID3D11Texture2D> = resource
@@ -340,6 +339,13 @@ impl Duplication {
         }
         self.deliver(&texture, presentation, layout, nv12, with_pointer)
             .map(Some)
+    }
+
+    /// The time of a value of the performance counter.
+    /// The first image can be of a screen that has stood still for long, and counts
+    /// from the start.
+    fn time_of(&self, counter: i64) -> u64 {
+        us_of(counter).max(self.opened_us)
     }
 
     /// A texture needs a new conversion on a mouse move. An inverted
@@ -405,8 +411,8 @@ impl Duplication {
             pixels: Pixels {
                 nv12,
                 dxgi: Some(pointer),
+                changed_us: presentation.changed_us,
             },
-            shown_us: presentation.shown_us,
             convert: started.elapsed(),
         })
     }
@@ -1144,7 +1150,7 @@ impl Bitmap for Gdi {
         nv12: &mut Vec<u8>,
     ) -> io::Result<Grab> {
         let started = Instant::now();
-        let shown_us = now_us();
+        let changed_us = now_us();
         let (width, height) = self.size;
         let scaled = (layout.width, layout.height) != (width & !1, height & !1);
         let (dw, dh) = if scaled {
@@ -1171,7 +1177,7 @@ impl Bitmap for Gdi {
         let bgra = self.surface.pixels();
         if self.last == *bgra {
             std::thread::sleep(timeout.saturating_sub(started.elapsed()));
-            return Ok(Grab::Unchanged);
+            return Ok(Grab::Unchanged { moved_us: None });
         }
         self.last.clear();
         self.last.extend_from_slice(bgra);
@@ -1182,8 +1188,8 @@ impl Bitmap for Gdi {
             pixels: Pixels {
                 nv12: Image::Memory(mem::take(nv12)),
                 dxgi: None,
+                changed_us,
             },
-            shown_us,
             convert: converted.elapsed(),
         })
     }
@@ -1199,7 +1205,7 @@ impl Drop for Gdi {
 mod hardware {
     use super::*;
     use crate::protocol::VideoCodec;
-    use crate::video::{ram::VideoEncoder, QualityTarget};
+    use crate::video::{ram::VideoEncoder, scene::Scene, QualityTarget};
 
     #[test]
     #[ignore = "requires NVENC and a D3D11 video processor"]
@@ -1245,9 +1251,13 @@ mod hardware {
             .unwrap();
         let first = Arc::new(first);
         let picture = Image::Texture(Arc::clone(&first));
+        let scene = Scene {
+            changed_us: None,
+            pointer: true,
+        };
         // The viewer never saw the probe. Its first texture needs an IDR too.
         let keyframe = |encoder: &mut VideoEncoder, pts| {
-            let mut packets = encoder.encode(Some(&picture), pts).unwrap();
+            let mut packets = encoder.encode(Some((&picture, scene)), pts).unwrap();
             assert_eq!(packets.len(), 1);
             let unit = encoder.unit(packets.pop().unwrap()).unwrap();
             assert!(unit.idr && unit.has_parameter_sets);
@@ -1270,7 +1280,7 @@ mod hardware {
         // A memory picture uses the same encoder after the GPU repeat.
         assert_eq!(
             encoder
-                .encode(Some(&Image::Memory(background)), 34)
+                .encode(Some((&Image::Memory(background), scene)), 34)
                 .unwrap()
                 .len(),
             1

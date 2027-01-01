@@ -156,6 +156,7 @@ impl Memory {
     /// Copies what the output shows into the memory, and notes the pointer and
     /// cursor when `pointer` is true. False as `Screen::finish_copy` says.
     pub fn copy(&mut self, screen: &mut Screen, pointer: bool) -> Result<bool, Box<dyn Error>> {
+        screen.start_copy()?;
         let connection = &screen.connection;
         let (width, height) = (self.size.0 as u16, self.size.1 as u16);
         let (from, x, y) = match &self.converted {

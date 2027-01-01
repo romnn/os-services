@@ -13,6 +13,7 @@ use crate::video::{
     display::Area,
     message::Reach,
     openh264::{self, OpenH264, MOST_FPS},
+    scene::Scene,
     schedule::Slot,
 };
 use std::{
@@ -75,6 +76,11 @@ pub(super) trait Pixels {
     /// that is not the last one, or has another reach, in XRGB8888 rows without a
     /// gap, and `Pull::Idle` when nothing changed.
     fn read(&mut self) -> (Pull, &[u8]);
+    /// When the first change was seen that the last read took in, on the clock of
+    /// `video::clock`.
+    /// None when none was seen since the last call.
+    /// The read alone tells whether the picture differs.
+    fn take_change(&mut self) -> Option<u64>;
     /// `Capture::snapshot`.
     fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>>;
 }
@@ -86,6 +92,8 @@ pub(super) struct Scanout {
     height: usize,
     /// Whether the kernel can tell of a change.
     watched: bool,
+    /// When the kernel first told of a change since the last `take_change`.
+    noticed_us: Option<u64>,
     cursor: Option<CursorFilter>,
     pointer: bool,
 }
@@ -114,6 +122,7 @@ impl Scanout {
             width: width as usize,
             height: height as usize,
             watched: watched != 0,
+            noticed_us: None,
             cursor: None,
             pointer: true,
         })
@@ -122,7 +131,11 @@ impl Scanout {
     /// Whether the kernel tells of a change since the last call.
     fn changed(&mut self) -> bool {
         // SAFETY: the handle is live until drop.
-        unsafe { kms_memory_changed(self.handle) != 0 }
+        let changed = unsafe { kms_memory_changed(self.handle) != 0 };
+        if changed {
+            self.noticed_us.get_or_insert_with(now_us);
+        }
+        changed
     }
 }
 
@@ -177,7 +190,7 @@ impl Pixels for Scanout {
         let mut pointer = true;
         let mut cursor = self.cursor.as_mut();
         let filters = cursor.is_some();
-        let mut decide = |_, image: Option<CursorImage<'_>>| {
+        let mut decide = |_, _, image: Option<CursorImage<'_>>| {
             pointer = !cursor.as_deref_mut().is_some_and(|filter| filter(image));
             !pointer
         };
@@ -200,6 +213,10 @@ impl Pixels for Scanout {
         (pull, picture)
     }
 
+    fn take_change(&mut self) -> Option<u64> {
+        self.noticed_us.take()
+    }
+
     fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
         let mut out = vec![0; self.width * self.height * 4];
         // SAFETY: the handle is live until drop, and writes no more than the
@@ -220,13 +237,15 @@ impl Drop for Scanout {
 
 /// An open capture that reads `picture`, and its encoder.
 pub(super) struct SoftwareEncoder<P> {
-    picture: P,
+    pub(super) picture: P,
     /// The last picture, as the encoder takes it.
     planes: YuvPlanarImageMut<'static, u8>,
     encoder: OpenH264,
     pace: Pace,
-    /// When the screen last changed.
+    /// When a read last found that the screen changed.
     changed: Instant,
+    /// `Scene::changed_us` of the last picture.
+    changed_us: Option<u64>,
 }
 
 impl<P: Pixels> SoftwareEncoder<P> {
@@ -243,6 +262,7 @@ impl<P: Pixels> SoftwareEncoder<P> {
             picture,
             pace: Pace::new(framerate),
             changed: Instant::now(),
+            changed_us: None,
         })
     }
 }
@@ -334,6 +354,10 @@ impl<P: Pixels> Capture for SoftwareEncoder<P> {
                 return Pull::Failed(-2);
             }
         }
+        let seen_us = self.picture.take_change();
+        if changed {
+            self.changed_us = seen_us.or(Some(captured_us));
+        }
         let planes = self.planes.to_fixed();
         let picture = match self.encoder.encode(&planes, !changed, force_idr, now) {
             Ok(Some(picture)) => picture,
@@ -348,7 +372,10 @@ impl<P: Pixels> Capture for SoftwareEncoder<P> {
             keyframe: picture.keyframe,
             captured_us,
             reach: self.picture.reach(),
-            pointer: self.picture.pointer(),
+            scene: Scene {
+                changed_us: self.changed_us,
+                pointer: self.picture.pointer(),
+            },
         });
         Pull::Encoded
     }

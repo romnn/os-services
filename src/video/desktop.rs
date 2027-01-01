@@ -14,7 +14,7 @@
 //! a UAC prompt or Ctrl+Alt+Del, GDI takes its place at once, and DXGI gets
 //! another try once a second.
 
-use crate::video::nv12::Nv12Layout;
+use crate::video::{clock::now_us, nv12::Nv12Layout, scene::Scene};
 use std::{
     io,
     time::{Duration, Instant},
@@ -43,15 +43,12 @@ pub enum Image {
 
 /// What one read of a display got.
 pub enum Grab {
-    /// The screen showed this picture at `shown_us` on the clock of
-    /// `video::clock`, and converting it took `convert`.
-    Frame {
-        pixels: Pixels,
-        shown_us: u64,
-        convert: Duration,
-    },
+    /// Converting this picture took `convert`.
+    Frame { pixels: Pixels, convert: Duration },
     /// The desktop did not change.
-    Unchanged,
+    /// `moved_us` is when its pointer last moved, on the clock of `video::clock`,
+    /// where that is what ended the wait.
+    Unchanged { moved_us: Option<u64> },
     /// The desktop no longer has the size of the display.
     Resized,
 }
@@ -131,6 +128,55 @@ pub struct Pixels {
     /// What the open duplication can reuse while the desktop is still.
     /// None while GDI has to check for changes.
     pub dxgi: Option<Cached>,
+    /// When the screen showed the last change in them, on the clock of
+    /// `video::clock`.
+    /// A pointer that is drawn on them counts too.
+    pub changed_us: u64,
+}
+
+impl Pixels {
+    fn frame<'a>(
+        &'a mut self,
+        target: &'a Target,
+        layout: Nv12Layout,
+        with_pointer: bool,
+        moved_us: Option<u64>,
+    ) -> Frame<'a> {
+        Frame {
+            target,
+            layout,
+            nv12: &mut self.nv12,
+            pointer: match self.dxgi.unwrap_or(Cached::Clean) {
+                Cached::Clean if !with_pointer => Cached::Fixed(false),
+                pointer => pointer,
+            },
+            since: Since {
+                changed_us: &mut self.changed_us,
+                moved_us,
+            },
+        }
+    }
+}
+
+/// When a picture changed that the pointer is still to be drawn on.
+struct Since<'a> {
+    changed_us: &'a mut u64,
+    /// When the pointer got to where it is, if only that can have changed.
+    moved_us: Option<u64>,
+}
+
+impl Since<'_> {
+    /// The scene once the picture is drawn.
+    /// `moved` says whether the pointer differs from the one of the last picture.
+    fn scene(&mut self, pointer: bool, moved: bool) -> Scene {
+        if let Some(moved_us) = self.moved_us.filter(|_| moved) {
+            *self.changed_us = moved_us;
+        }
+        Scene {
+            changed_us: Some(*self.changed_us),
+            pointer,
+        }
+    }
 }
 
 /// The last picture of a capture, with what it takes to read it.
@@ -140,6 +186,7 @@ pub struct Frame<'a> {
     nv12: &'a mut Image,
     /// Only a clean background still needs the compositor.
     pointer: Cached,
+    since: Since<'a>,
 }
 
 impl Frame<'_> {
@@ -154,30 +201,28 @@ impl Frame<'_> {
         self.target
     }
 
-    /// Hands the picture and who drew the pointer to `use_pixels`. Unless
-    /// a picture is due, only a change to the overlay needs another frame.
+    /// Hands the picture and its scene to `use_pixels`.
+    /// Unless a picture is due, only a change to the overlay needs another frame.
     pub fn draw<R>(
         &mut self,
         cursor: &mut crate::video::ram::cursor::CursorCompositor,
         due: bool,
-        use_pixels: impl FnOnce(&Image, bool) -> R,
+        use_pixels: impl FnOnce(&Image, Scene) -> R,
     ) -> Option<R> {
-        if let Cached::Fixed(included) = self.pointer {
-            return due.then(|| use_pixels(self.nv12, included));
-        }
         let (layout, origin, size) = (self.layout(), self.target.origin, self.target.size);
-        cursor.draw(due, layout, origin, size, self.nv12, use_pixels)
+        let since = &mut self.since;
+        if let Cached::Fixed(included) = self.pointer {
+            return due.then(|| use_pixels(self.nv12, since.scene(included, false)));
+        }
+        let draw = |pixels: &Image, pointer, moved| use_pixels(pixels, since.scene(pointer, moved));
+        cursor.draw(due, layout, origin, size, self.nv12, draw)
     }
 }
 
 /// What one pass of a capture got.
 pub enum Pass<'a> {
-    /// A new picture of the desktop, with the times of its `Grab::Frame`.
-    Fresh {
-        frame: Frame<'a>,
-        shown_us: u64,
-        convert: Duration,
-    },
+    /// A new picture of the desktop, with the time of its `Grab::Frame`.
+    Fresh { frame: Frame<'a>, convert: Duration },
     /// The desktop did not change.
     /// None before the first picture.
     Unchanged(Option<Frame<'a>>),
@@ -286,21 +331,9 @@ impl<M: Monitor> Desktop<M> {
             )));
         }
         let grab = self.read(deadline, with_pointer)?;
-        let frame = |nv12, dxgi: Option<Cached>| Frame {
-            target: &self.target,
-            layout: self.layout,
-            nv12,
-            pointer: match dxgi.unwrap_or(Cached::Clean) {
-                Cached::Clean if !with_pointer => Cached::Fixed(false),
-                pointer => pointer,
-            },
-        };
+        let (target, layout) = (&self.target, self.layout);
         match grab {
-            Grab::Frame {
-                pixels,
-                shown_us,
-                convert,
-            } => {
+            Grab::Frame { pixels, convert } => {
                 if let Some(Pixels {
                     nv12: Image::Memory(bytes),
                     ..
@@ -315,16 +348,17 @@ impl<M: Monitor> Desktop<M> {
                 }
                 let pixels = self.last.insert(pixels);
                 Ok(Pass::Fresh {
-                    frame: frame(&mut pixels.nv12, pixels.dxgi),
-                    shown_us,
+                    frame: pixels.frame(target, layout, with_pointer, None),
                     convert,
                 })
             }
-            Grab::Unchanged => Ok(Pass::Unchanged(
-                self.last
-                    .as_mut()
-                    .map(|pixels| frame(&mut pixels.nv12, pixels.dxgi)),
-            )),
+            Grab::Unchanged { moved_us } => {
+                // Without a time for the pointer, it is found to have moved now.
+                let moved_us = moved_us.or_else(|| Some(now_us()));
+                Ok(Pass::Unchanged(self.last.as_mut().map(|pixels| {
+                    pixels.frame(target, layout, with_pointer, moved_us)
+                })))
+            }
             Grab::Resized => Ok(Pass::Changed),
         }
     }
@@ -351,7 +385,7 @@ impl<M: Monitor> Desktop<M> {
             });
             match grab {
                 Ok(Some(grab @ Grab::Frame { .. })) => return Ok(grab),
-                Ok(Some(Grab::Unchanged)) => match cached {
+                Ok(Some(grab @ Grab::Unchanged { .. })) => match cached {
                     Some(Cached::Fixed(drawn)) if drawn != with_pointer => {
                         // Only the pointer changed hands. GDI supplies a clean
                         // background once and DXGI keeps watching for changes.
@@ -361,7 +395,7 @@ impl<M: Monitor> Desktop<M> {
                         }
                         return Ok(clean);
                     }
-                    Some(_) => return Ok(Grab::Unchanged),
+                    Some(_) => return Ok(grab),
                     None => {}
                 },
                 Ok(Some(Grab::Resized)) if cached.is_some() => return Ok(Grab::Resized),
@@ -475,12 +509,12 @@ mod tests {
                         pixels: Pixels {
                             nv12: Image::Memory(mem::take(nv12)),
                             dxgi,
+                            changed_us: shade.into(),
                         },
-                        shown_us: shade.into(),
                         convert: Duration::ZERO,
                     })
                 }
-                Answer::Unchanged => Ok(Grab::Unchanged),
+                Answer::Unchanged => Ok(Grab::Unchanged { moved_us: None }),
                 Answer::Resized => Ok(Grab::Resized),
                 Answer::Failed => Err(io::Error::other("no picture")),
             }
@@ -501,7 +535,7 @@ mod tests {
             let answer = Way::Gdi.answer(wait);
             if let Answer::Picture(shade) = answer {
                 if self.last.replace(shade) == Some(shade) {
-                    return Ok(Grab::Unchanged);
+                    return Ok(Grab::Unchanged { moved_us: None });
                 }
             }
             answer.write(layout, nv12, None)
@@ -609,12 +643,13 @@ mod tests {
     }
 
     /// The shade of a picture, which carries the display and the layout that it
-    /// is read by.
+    /// is read by, and the moment of its change however often it is used.
     fn shade(frame: &Frame, target: &Target) -> u8 {
         assert_eq!(frame.target, target);
         match &*frame.nv12 {
             Image::Memory(bytes) => {
                 assert_eq!(bytes.len(), frame.layout().buffer_len());
+                assert_eq!(*frame.since.changed_us, u64::from(bytes[0]));
                 bytes[0]
             }
             #[cfg(windows)]
@@ -635,15 +670,9 @@ mod tests {
         });
         let target = desktop.target.clone();
         let got = match desktop.next(deadline, true)? {
-            Pass::Fresh {
-                frame,
-                shown_us,
-                convert,
-            } => {
+            Pass::Fresh { frame, convert } => {
                 assert_eq!(convert, Duration::ZERO);
-                let shade = shade(&frame, &target);
-                assert_eq!(shown_us, u64::from(shade));
-                Got::Fresh(shade)
+                Got::Fresh(shade(&frame, &target))
             }
             Pass::Unchanged(frame) => Got::Unchanged(frame.map(|frame| shade(&frame, &target))),
             Pass::Changed => Got::Changed,
@@ -937,6 +966,26 @@ mod tests {
         assert_eq!(ways(), [Way::Dxgi, Way::Gdi]);
         still_on_dxgi(&mut desktop, true, 3, Cached::Clean);
         assert!(!desktop.dxgi_due(Instant::now() + DXGI_RETRY));
+    }
+
+    /// The pointer is drawn on a picture after it is read.
+    #[test]
+    fn only_a_move_of_the_pointer_is_a_change_of_a_still_desktop() {
+        let mut changed_us = 10;
+        let mut scene = |moved_us, moved| {
+            let changed_us = &mut changed_us;
+            let scene = Since {
+                changed_us,
+                moved_us,
+            }
+            .scene(true, moved);
+            scene.changed_us
+        };
+        // A new picture has its own moment, wherever the pointer is.
+        assert_eq!(scene(None, true), Some(10));
+        assert_eq!(scene(Some(20), false), Some(10));
+        assert_eq!(scene(Some(30), true), Some(30));
+        assert_eq!(scene(Some(40), false), Some(30));
     }
 
     #[test]

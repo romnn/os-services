@@ -19,6 +19,7 @@ mod pixmap;
 pub use memory::Memory;
 pub use pixmap::{Buffer, Pixmap};
 
+use super::clock::now_us;
 use super::display::{Area, EDID_BASE_BLOCK};
 use super::message::Reach;
 use crate::services::accessibility::on_x11;
@@ -29,10 +30,10 @@ use std::{
     ptr,
     sync::{Mutex, PoisonError},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use x11rb::{
-    connection::Connection,
+    connection::{Connection, SequenceNumber},
     protocol::{
         damage::{self, ConnectionExt as _, ReportLevel},
         randr::{
@@ -43,7 +44,7 @@ use x11rb::{
         xinput::{self, ConnectionExt as _, Device, XIEventMask},
         xproto::{
             Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask,
-            Screen as RootScreen,
+            Screen as RootScreen, Timestamp,
         },
         Event,
     },
@@ -60,6 +61,9 @@ const NVIDIA_PROVIDER: &[u8] = b"NVIDIA";
 const HAS_TERMINAL: &[u8] = b"XFree86_has_VT";
 /// The largest cursor that the encoders draw.
 const MOST_CURSOR_SIDE: u32 = 1024;
+/// An event that seems to have waited longer for this process has the time of
+/// another clock than ours.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// An output of the X screen with a monitor.
 pub struct Output {
@@ -383,6 +387,51 @@ pub struct Cursor<'a> {
     pub pixels: &'a [u32],
 }
 
+/// The time of an event of the server, in microseconds on the clock of
+/// `video::clock`, where it is `now_us`.
+///
+/// Xorg stamps its events with the milliseconds of the same clock, in 32 bits that
+/// wrap after 49 days.
+/// An event of a server with another clock counts from now, when we learn of it.
+fn time_of(event: Timestamp, now_us: u64) -> u64 {
+    let age_ms = ((now_us / 1_000) as u32).wrapping_sub(event);
+    let age = Duration::from_millis(age_ms.into());
+    if age < LONGEST_WAIT {
+        now_us - age.as_micros() as u64
+    } else {
+        now_us
+    }
+}
+
+/// When the screen first changed, for the copies that show the change and for those
+/// still to come.
+/// This is apart from `Screen::changed`, which only says when to make a copy: one
+/// can also be made without waiting for a change, and shows the changes until then.
+#[derive(Default)]
+struct Changes {
+    /// The first one that a copy shows, since `Screen::take_change`.
+    copied_us: Option<u64>,
+    /// The first one that no copy shows.
+    waiting_us: Option<u64>,
+}
+
+impl Changes {
+    /// Notes a change, and whether it came before the last copy.
+    fn note(&mut self, at_us: u64, is_copied: bool) {
+        let first = if is_copied {
+            &mut self.copied_us
+        } else {
+            &mut self.waiting_us
+        };
+        first.get_or_insert(at_us);
+    }
+
+    /// The next copy shows every change noted so far.
+    fn start_copy(&mut self) {
+        self.copied_us = self.copied_us.or(self.waiting_us.take());
+    }
+}
+
 /// What one output shows, for as long as that stays the same: the part of the X
 /// screen, its changes, and the cursor. A `Pixmap` or a `Memory` gets the copies.
 pub struct Screen {
@@ -402,6 +451,11 @@ pub struct Screen {
     damage: Option<damage::Damage>,
     /// The server told of a change, which has ended no wait yet.
     changed: bool,
+    changes: Changes,
+    /// The requests that the last copy and the last look at the pointer came after.
+    /// An event names the last request that the server did before it.
+    copied_after: SequenceNumber,
+    pointer_after: SequenceNumber,
     /// The output shows something else, somewhere else or nothing, or the X
     /// server gave the screen away.
     ended: bool,
@@ -450,6 +504,14 @@ impl Screen {
             terminal,
             damage,
             changed: false,
+            // The first copy can be of a screen that has stood still for long, and
+            // counts from here.
+            changes: Changes {
+                waiting_us: Some(now_us()),
+                ..Changes::default()
+            },
+            copied_after: 0,
+            pointer_after: 0,
             ended: false,
             draws_pointer: true,
             follows_pointer: false,
@@ -581,21 +643,50 @@ impl Screen {
         Ok(changed || self.redraw || self.ended)
     }
 
+    /// Goes right before the request for a copy.
+    /// The server tells only of the first change after this, so that is the first one
+    /// that the copy does not show.
+    fn start_copy(&mut self) -> Result<(), Box<dyn Error>> {
+        if let Some(damage) = self.damage {
+            let connection = &self.connection;
+            let asked = connection.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?;
+            self.copied_after = asked.sequence_number();
+        }
+        self.changes.start_copy();
+        Ok(())
+    }
+
+    /// When the first change was made that the copies since the last call show, on the
+    /// clock of `video::clock`.
+    /// None when they show none.
+    pub fn take_change(&mut self) -> Option<u64> {
+        self.changes.copied_us.take()
+    }
+
     /// Waits for the copy that was requested last, and notes the pointer and the
     /// cursor when `need_cursor` is true. With `sync` true, performs a round trip
     /// so every change of the output and every error up to the copy arrive first.
     /// False when the output no longer shows its area: the copy is then no
     /// picture of it, and this capture never has one again.
     fn finish_copy(&mut self, sync: bool, need_cursor: bool) -> Result<bool, Box<dyn Error>> {
+        let before = self.pointer;
         if need_cursor {
             // Every change of the output and every error up to the copy arrive
             // before the answer.
-            let pointer = self.connection.query_pointer(self.root.root)?.reply()?;
+            let asked = self.connection.query_pointer(self.root.root)?;
+            self.pointer_after = asked.sequence_number();
+            let pointer = asked.reply()?;
             self.pointer = (pointer.root_x.into(), pointer.root_y.into());
         } else if sync {
             self.connection.sync()?;
         }
         self.take_events()?;
+        // Without DAMAGE, each copy can show a change.
+        // The pointer can also move without an event, and NVENC asks for none.
+        let moved = self.draws_pointer && self.pointer != before;
+        if moved || self.damage.is_none() {
+            self.changes.note(now_us(), true);
+        }
         if self.reach.is_none() && !self.ended {
             self.look_again()?;
         }
@@ -675,7 +766,7 @@ impl Screen {
     /// Takes the events that arrived. An error of a request without an answer,
     /// such as the copy, is one of them.
     fn take_events(&mut self) -> Result<(), Box<dyn Error>> {
-        while let Some(event) = self.connection.poll_for_event()? {
+        while let Some((event, after)) = self.connection.poll_for_event_with_sequence()? {
             match event {
                 Event::Error(error) => return Err(format!("the X server: {error:?}").into()),
                 Event::RandrNotify(event) => {
@@ -691,23 +782,38 @@ impl Screen {
                     self.reach = None;
                     self.changed = true;
                 }
-                Event::XfixesCursorNotify(_) => {
+                Event::XfixesCursorNotify(event) => {
                     self.cursor = None;
-                    self.changed |= self.draws_pointer;
+                    if self.draws_pointer {
+                        self.change(event.timestamp, after < self.pointer_after);
+                    }
                 }
-                Event::XinputRawMotion(_) => self.changed |= self.draws_pointer,
-                Event::DamageNotify(_) => self.changed = true,
+                Event::XinputRawMotion(event) if self.draws_pointer => {
+                    self.change(event.time, after < self.pointer_after);
+                }
+                Event::DamageNotify(event) => {
+                    self.change(event.timestamp, after <= self.copied_after);
+                }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Notes a change of the screen that the server tells of.
+    fn change(&mut self, time: Timestamp, is_copied: bool) {
+        self.changed = true;
+        self.changes.note(time_of(time, now_us()), is_copied);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use x11rb::protocol::randr::{CrtcChange, OutputChange, NOTIFY_EVENT};
+    use x11rb::protocol::{
+        randr::{CrtcChange, OutputChange, NOTIFY_EVENT},
+        xproto::{ChangeGCAux, CreateGCAux, Gcontext, Rectangle},
+    };
 
     /// 3840x2160 at 60 Hz in the timing of CTA-861.
     fn mode() -> ModeInfo {
@@ -826,6 +932,142 @@ mod tests {
         change.connection = randr::Connection::DISCONNECTED;
         unplugged.u = change.into();
         assert!(shown().ended_by(&unplugged));
+    }
+
+    #[test]
+    fn the_time_of_an_event_survives_a_wrap_and_another_clock() {
+        // After 50 days, a little after the wrap.
+        let now_us = ((1 << 32) + 5) * 1_000 + 250;
+        assert_eq!(time_of(5, now_us), now_us);
+        assert_eq!(time_of(2, now_us), now_us - 3_000);
+        assert_eq!(time_of(u32::MAX, now_us), now_us - 6_000);
+        // A clock that is ahead of ours, and one that is far behind.
+        assert_eq!(time_of(6, now_us), now_us);
+        assert_eq!(time_of(1 << 31, now_us), now_us);
+    }
+
+    #[test]
+    fn each_change_goes_with_the_first_copy_that_shows_it() {
+        let mut changes = Changes::default();
+        changes.note(10, false);
+        changes.note(20, false);
+        changes.start_copy();
+        // Told only after the copy was asked for, and in it all the same.
+        changes.note(30, true);
+        changes.note(40, false);
+        assert_eq!(changes.copied_us.take(), Some(10));
+
+        // A snapshot between two pictures takes no change from the next one.
+        changes.start_copy();
+        changes.note(50, false);
+        changes.start_copy();
+        assert_eq!(changes.copied_us.take(), Some(40));
+
+        // A repeat, and a copy that the change was just in time for.
+        changes.start_copy();
+        assert_eq!(changes.copied_us.take(), None);
+        changes.start_copy();
+        changes.note(60, true);
+        assert_eq!(changes.copied_us.take(), Some(60));
+    }
+
+    /// Another program on a real server.
+    struct Program {
+        connection: RustConnection,
+        root: u32,
+        gc: Gcontext,
+        color: u32,
+    }
+
+    impl Program {
+        fn new(server: &str) -> Self {
+            let (connection, screen) = x11rb::connect(Some(server)).unwrap();
+            let root = connection.setup().roots[screen].root;
+            let gc = connection.generate_id().unwrap();
+            connection.create_gc(gc, root, &CreateGCAux::new()).unwrap();
+            Self {
+                connection,
+                root,
+                gc,
+                color: 0,
+            }
+        }
+
+        /// Draws on the screen, and gives the earliest and the latest moment of that.
+        fn draw(&mut self) -> std::ops::RangeInclusive<u64> {
+            self.color += 1;
+            let before = now_us();
+            let options = ChangeGCAux::new().foreground(self.color);
+            self.connection.change_gc(self.gc, &options).unwrap();
+            let part = Rectangle {
+                width: 64,
+                height: 64,
+                ..Rectangle::default()
+            };
+            self.connection
+                .poly_fill_rectangle(self.root, self.gc, &[part])
+                .unwrap();
+            self.connection.sync().unwrap();
+            // The server counts in whole milliseconds, on a clock of Linux that can be
+            // one behind.
+            before - 2_000..=now_us()
+        }
+
+        fn move_pointer(&self, x: i16) {
+            self.connection
+                .warp_pointer(x11rb::NONE, self.root, 0, 0, 0, 0, x, 5)
+                .unwrap();
+            self.connection.sync().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "draws on the X server that IPKVM_TEST_DISPLAY names"]
+    fn a_copy_has_the_time_of_the_change_that_it_shows() {
+        let server = &std::env::var("IPKVM_TEST_DISPLAY").unwrap();
+        let name = list_outputs(Some(server)).unwrap().outputs.remove(0).name;
+        let mut program = Program::new(server);
+        let opened = now_us();
+        let mut screen = Screen::open(Some(server), &name).unwrap().unwrap();
+        screen.follow_pointer();
+        let mut memory = Memory::new(&screen, screen.shown().size).unwrap();
+        let mut copy = |screen: &mut Screen| {
+            assert!(memory.copy(screen, true).unwrap());
+            screen.clear_redraw();
+            screen.take_change()
+        };
+        let pause = || thread::sleep(Duration::from_millis(30));
+        let first = copy(&mut screen).unwrap();
+        assert!((opened..=now_us()).contains(&first));
+
+        for round in 0..20 {
+            assert_eq!(copy(&mut screen), None);
+            // The wait leaves out the changes before its start, and the copy shows
+            // them all the same.
+            let drawn = program.draw();
+            pause();
+            program.draw();
+            let start = Instant::now() + Duration::from_millis(5);
+            assert!(!screen.change_between(start, start).unwrap());
+            assert!(drawn.contains(&copy(&mut screen).unwrap()));
+
+            // The change ends the wait, and the next ones have moments of their own.
+            for _ in 0..3 {
+                let drawn = program.draw();
+                pause();
+                let now = Instant::now();
+                assert!(screen.change_between(now, now).unwrap());
+                assert!(drawn.contains(&copy(&mut screen).unwrap()));
+            }
+
+            // A move is a change only while the pointer is drawn.
+            for is_drawn in [false, true] {
+                screen.set_draws_pointer(is_drawn);
+                copy(&mut screen);
+                program.move_pointer(10 * (round % 2) + i16::from(is_drawn));
+                assert_eq!(copy(&mut screen).is_some(), is_drawn);
+            }
+        }
     }
 
     #[test]

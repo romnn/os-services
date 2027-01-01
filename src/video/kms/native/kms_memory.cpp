@@ -403,7 +403,7 @@ int32_t kms_memory_read(void *handle, const uint8_t **pixels, KmsCursorFilter fi
     return grabbed == -ENODEV ? KMS_PULL_SCANOUT_CHANGED : KMS_PULL_GRAB_FAILED;
   int32_t pull = KMS_PULL_SCANOUT_CHANGED;
   if (int(frame.width) == capture.width && int(frame.height) == capture.height)
-    pull = self->picture.update(rows, filter.for_picture(0, self->read_cursor()))
+    pull = self->picture.update(rows, filter.for_picture(0, {}, self->read_cursor()))
                ? KMS_PULL_ENCODED : KMS_PULL_IDLE;
   capture.lib->frame_release(capture.ctx, &frame);
   *pixels = self->picture.data();

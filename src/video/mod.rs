@@ -21,6 +21,7 @@ pub mod openh264;
 pub mod pointer;
 #[cfg(not(target_os = "linux"))]
 pub mod ram;
+pub mod scene;
 pub mod schedule;
 pub mod snapshot;
 pub mod stream;

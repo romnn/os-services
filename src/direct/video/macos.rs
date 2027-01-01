@@ -11,9 +11,9 @@ use crate::direct::input::{self, Activity, Bounds};
 use crate::macos::screen_capture::{self, Frame, Refusal, ScreenCapture};
 use crate::protocol::VideoCodec;
 use crate::video::{
-    clock::now_us,
     display::{shown_fps, Display},
     fit_size,
+    scene::Scene,
 };
 use core_foundation::{
     base::{CFType, TCFType as _},
@@ -151,13 +151,15 @@ impl Capture for Screen<'_> {
             return Err(Failure::Changed("the display has another place".into()));
         }
         let frame = self.feed.last();
-        let shown_us = if is_new {
-            frame.and_then(|(frame, _)| frame.shown_us)
-        } else {
-            Some(now_us())
-        };
         let picture = frame.filter(|_| is_new || !self.encoder.keeps_picture());
-        let encoded = self.encoder.encode(picture, shown_us, keyframe, pictures);
+        let picture = picture.map(|(frame, pointer)| {
+            let scene = Scene {
+                changed_us: frame.shown_us,
+                pointer,
+            };
+            (frame, scene)
+        });
+        let encoded = self.encoder.encode(picture, keyframe, pictures);
         encoded.map_err(|err| {
             eprintln!("direct: {err:?}");
             self.feed.not_encoded(err, Instant::now())

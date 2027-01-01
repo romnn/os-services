@@ -311,8 +311,7 @@ impl Capture for Screen {
                 data: unit.data.to_vec(),
                 keyframe: unit.keyframe,
                 captured_us: unit.captured_us,
-                pointer: unit.pointer,
-                shown_us: Some(unit.captured_us),
+                scene: unit.scene,
             });
         });
         // Asked after the capture, since the screen can change hands at any time,

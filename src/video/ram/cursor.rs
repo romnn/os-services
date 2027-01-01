@@ -251,7 +251,8 @@ impl CursorCompositor {
     }
 
     /// Draws the pointer into `frame`, hands the frame to `callback`, and
-    /// restores it. The callback gets false only if drawing failed. A hidden
+    /// restores it. The callback gets false only if drawing failed, and then
+    /// whether the pointer differs from the one of the last call. A hidden
     /// pointer or one outside the picture stays hidden.
     /// Between due pictures only a pointer change needs a redraw.
     pub fn draw<R>(
@@ -261,7 +262,7 @@ impl CursorCompositor {
         origin: (i32, i32),
         display_size: (usize, usize),
         frame: &mut Image,
-        callback: impl FnOnce(&Image, bool) -> R,
+        callback: impl FnOnce(&Image, bool, bool) -> R,
     ) -> Option<R> {
         let state = Cursor::state(origin, display_size, layout);
         self.draw_state(state, due, layout, frame, callback)
@@ -273,9 +274,10 @@ impl CursorCompositor {
         due: bool,
         layout: Nv12Layout,
         frame: &mut Image,
-        callback: impl FnOnce(&Image, bool) -> R,
+        callback: impl FnOnce(&Image, bool, bool) -> R,
     ) -> Option<R> {
-        if !due && self.last_state == Some(state) {
+        let moved = self.last_state != Some(state);
+        if !due && !moved {
             return None;
         }
         let Image::Memory(bytes) = frame else {
@@ -288,7 +290,7 @@ impl CursorCompositor {
             Ok(()) => {
                 self.draw_error_logged = false;
                 self.last_state = Some(state);
-                let result = callback(frame, true);
+                let result = callback(frame, true, moved);
                 if let Image::Memory(bytes) = frame {
                     self.saved.restore(bytes, &layout);
                 }
@@ -300,7 +302,7 @@ impl CursorCompositor {
                     self.draw_error_logged = true;
                     eprintln!("cursor overlay skipped: {err}");
                 }
-                (due || erase).then(|| callback(frame, false))
+                (due || erase).then(|| callback(frame, false, erase))
             }
         }
     }
@@ -540,8 +542,9 @@ mod tests {
             shown: true,
             ..hidden
         };
-        let mut draw =
-            |state, due| cursor.draw_state(state, due, layout, &mut pixels, |_, pointer| pointer);
+        let mut draw = |state, due| {
+            cursor.draw_state(state, due, layout, &mut pixels, |_, pointer, _| pointer)
+        };
         assert_eq!(draw(hidden, true), Some(true));
         assert_eq!(draw(CursorState { x: -64, ..invalid }, true), Some(true));
         assert_eq!(draw(invalid, true), Some(false));
@@ -569,18 +572,20 @@ mod tests {
             ..arrow
         };
         let mut draw = |state, due| {
-            cursor.draw_state(state, due, layout, &mut pixels, |frame, pointer| {
+            cursor.draw_state(state, due, layout, &mut pixels, |frame, pointer, moved| {
                 let Image::Memory(frame) = frame else {
                     panic!("expected pixels in memory")
                 };
                 assert_eq!(frame.iter().any(|&byte| byte != 128), pointer);
-                pointer
+                (pointer, moved)
             })
         };
-        assert_eq!(draw(arrow, true), Some(true));
-        assert_eq!(draw(missing, false), Some(false));
+        assert_eq!(draw(arrow, true), Some((true, true)));
+        assert_eq!(draw(arrow, true), Some((true, false)));
+        assert_eq!(draw(missing, false), Some((false, true)));
+        assert_eq!(draw(missing, true), Some((false, false)));
         assert_eq!(draw(missing, false), None);
-        assert_eq!(draw(arrow, false), Some(true));
+        assert_eq!(draw(arrow, false), Some((true, true)));
     }
 
     /// The arrow and the text pointer that every Windows has.

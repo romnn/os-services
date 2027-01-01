@@ -593,8 +593,8 @@ void KmsCursor::open(KmsCapture &capture) {
   // libdrmtap has asked the kernel for all planes, their atomic properties and
   // the cursor's hotspot, without which virtual GPUs hide the cursor's plane.
   fd = capture.lib->drm_fd(capture.ctx);
-  if (!load_planes(capture.display)) {
-    fd = -1;
+  cursor_readable = load_planes(capture.display);
+  if (!cursor_readable) {
     LOG_ERROR("cursor plane properties unreadable; the cursor comes through "
              "libdrmtap on every frame");
   }
@@ -776,14 +776,16 @@ bool KmsCursor::same_planes(uint32_t desktop_fb) {
 }
 
 bool KmsCursor::same_desktop(uint32_t desktop_fb) {
-  if (fd < 0 || !crtc)
-    return false;
-  drmModeCrtc *screen = drmModeGetCrtc(fd, crtc);
+  return shown_desktop() == desktop_fb;
+}
+
+std::optional<uint32_t> KmsCursor::shown_desktop() {
+  drmModeCrtc *screen = fd < 0 || !crtc ? nullptr : drmModeGetCrtc(fd, crtc);
   if (!screen)
-    return false;
-  bool same = screen->buffer_id == desktop_fb;
+    return std::nullopt;
+  const uint32_t shown = screen->buffer_id;
   drmModeFreeCrtc(screen);
-  return same;
+  return shown;
 }
 
 void KmsCursor::watch(uint32_t desktop_fb) {
@@ -793,6 +795,7 @@ void KmsCursor::watch(uint32_t desktop_fb) {
     std::lock_guard<std::mutex> lock(watch_mutex);
     watched_fb = desktop_fb;
     flip_seen = false;
+    flip_us = 0;
   }
   watch_changed.notify_one();
 }
@@ -803,6 +806,21 @@ bool KmsCursor::flipped() {
   return flip_seen;
 }
 
+uint64_t KmsCursor::flipped_us() {
+  std::lock_guard<std::mutex> lock(watch_mutex);
+  return flip_us;
+}
+
+bool KmsCursor::differs(const drmtap_cursor_info &next) {
+  // The framebuffer is 0 while the planes do not tell it, which says nothing of the image.
+  const bool same_image = !image_fb || !pictured_fb || image_fb == pictured_fb;
+  const bool same = next.visible == pictured.visible && next.x == pictured.x &&
+                    next.y == pictured.y && same_image;
+  pictured = next;
+  pictured_fb = image_fb;
+  return !same;
+}
+
 void KmsCursor::run_watch() {
   std::unique_lock<std::mutex> lock(watch_mutex);
   while (!closing) {
@@ -810,7 +828,11 @@ void KmsCursor::run_watch() {
       watch_changed.wait(lock);
       continue;
     }
-    flip_seen = !same_desktop(watched_fb);
+    const auto shown = shown_desktop();
+    flip_seen = shown != watched_fb;
+    // Without an answer, the next grab comes early, but nobody saw a flip.
+    if (flip_seen && shown)
+      flip_us = micros(std::chrono::steady_clock::now());
     if (!flip_seen)
       watch_changed.wait_for(lock, PLANE_POLL);
   }
@@ -819,7 +841,7 @@ void KmsCursor::run_watch() {
 bool KmsCursor::same_cursor() {
   uint64_t fb;
   int32_t x, y;
-  return cursor_state(fb, x, y) && fb == image_fb &&
+  return cursor_readable && cursor_state(fb, x, y) && fb == image_fb &&
          (!fb || (x == image.x && y == image.y));
 }
 
@@ -844,7 +866,7 @@ int KmsCursor::read(const KmsCapture &capture, drmtap_cursor_info &out) {
   out = {};
   uint64_t fb = 0;
   int32_t x, y;
-  const bool tracked = fd >= 0 && cursor_state(fb, x, y);
+  const bool tracked = cursor_readable && cursor_state(fb, x, y);
   // A hidden cursor drops the kept image, so the next one shown is read
   // again even under the same framebuffer.
   if (tracked && !fb) {

@@ -365,7 +365,12 @@ Each picture carries information for the viewer. A KVM passes it on as part of t
 
 - **The reach of the mouse.** Linux spreads the KVM's absolute mouse over its whole desktop. When the video shows one of several displays, the sender names the positions of the mouse that reach this display. A viewer spreads its pointer over these positions only.
 - **Who draws the pointer.** A viewer draws its own pointer only while the picture on screen says the capture left it out. A hidden pointer or one on another display stays hidden. Without a message, the viewer leaves the pointer to the sender.
-- **The encode time.** It is the time from the moment that the screen showed the picture to the moment that the sender starts to write the access unit, with waiting, converting and encoding. Where the system does not tell when its screen shows pictures, it starts when the sender starts to read the screen. For a picture that is sent again, it starts when the sender found that the screen still shows it.
+- **The moment of the change.** It is when the screen showed the change that the picture shows, on a clock of the computer that only ever goes forward. While the screen stands still, each picture has the moment of the one before. A new change has another one. So a viewer can tell the repeats of a still screen from its changes. What the sender knows depends on the system:
+  - macOS and Windows tell when the screen showed a picture. Where Windows is captured through GDI, it is when the sender read the screen. A pointer that the sender draws counts as a change when it moves.
+  - Under X11, it is when the X server told of the first change that the picture shows. A change on another display of the same desktop counts too when the graphics card encodes.
+  - In a capture of the scanout, it is when the sender noticed that the display flipped or that the pointer in the picture moved. A desktop that draws into the buffer that it already shows counts as standing still. With NVIDIA's driver the sender notices no changes there, and each picture counts as one at the time of its capture.
+  - The first picture of a capture can show a screen that has stood still for long. It counts from the start of the capture.
+- **The encode time.** For the first picture that shows a change, it is the time from the moment of the change to the moment that the sender starts to write the access unit, with waiting, converting and encoding. For a picture of a screen that stands still, it starts when the sender found that the screen still shows it.
 - **The display choice.** On a direct connection a viewer can ask for a display with `guestDisplaySet`. The number of the choice identifies the pictures from the resulting capture, including its first picture.
 
 The fields form an SEI message of the type `user_data_unregistered` (5), directly before the first VCL NAL unit of the access unit. It is a NAL unit of type 6 in H.264, and of type 39 in H.265:
@@ -377,17 +382,28 @@ The fields form an SEI message of the type `user_data_unregistered` (5), directl
 | 18 | 2 | `last_x` | The rightmost position. It is less than `first_x` when no position reaches the display. |
 | 20 | 2 | `first_y` | The topmost position. |
 | 22 | 2 | `last_y` | The bottommost position. |
-| 24 | 2 | `encode_time` | In tenths of a millisecond. Without a choice, times saturate at 32767 and an unknown time ends the message before this field. With a choice, times saturate at 32766 and `0xffff` means unknown. |
-| 26 | 2 | `choice_high` | Upper 15 bits of the choice number, on a direct connection only. |
+| 24 | 2 | `encode_time` | In tenths of a millisecond. Times saturate at 32766, and `0xffff` means unknown. |
+| 26 | 2 | `choice_high` | Upper 15 bits of the choice number. All 30 bits are set when there is no choice, as always through a KVM. |
 | 28 | 2 | `choice_low` | Lower 15 bits of the choice number. |
+| 30 | 2 | `changed_high` | Bits 30 to 44 of the moment of the change, in microseconds. The message ends before this field when the moment is not known. |
+| 32 | 2 | `changed_middle` | Bits 15 to 29 of the moment. |
+| 34 | 2 | `changed_low` | Bits 0 to 14 of the moment. |
 
 - Each field after `uuid` is big-endian. Bit 15 is always set except in `first_x`. Even a zero `first_x` needs no emulation prevention because it follows `0x95` and the next byte is at least `0x80`. Older viewers mask off bit 15 of every field. Older senders and streams through a KVM always set it.
 - On a direct connection, `guestPointerSet` with `{"drawn":true}` asks to draw the pointer in the viewer. With `{"drawn":false}` it asks for the pointer in the picture, for example while a TV shares the video. Pictures already in flight keep their own bit. macOS, Windows, X11 and Wayland accept the call. The sign-in screen returns `METHOD_NOT_FOUND`. Under Wayland, a picture leaves out a separate cursor only when its plane matches a desktop theme image with an unambiguous hotspot. The shape comes beside the pictures, and the viewer keeps the last one until then.
-- The message applies to the picture of its access unit only. With the encode time it adds 34 bytes to a picture in H.264 and 35 in H.265. A choice adds four more bytes.
-- A viewer reads as many fields as the payload size of the message says, since later versions can add some at the end. Senders up to version 1.0.0 have none for `encode_time`, and add the message only when not all positions reach the display.
+- The message applies to the picture of its access unit only. It adds 44 bytes to a picture in H.264 and 45 in H.265, and 6 fewer without the moment of the change.
+- A viewer reads as many fields as the payload size of the message says, since later versions can add some at the end. Senders up to version 1.0.0 have none for `encode_time`, and add the message only when not all positions reach the display. Those up to version 1.1.0 have none for the moment of the change, and none for the choice when there is none. Without the choice, their times saturate at 32767 and an unknown time ends the message before `encode_time`.
 - The positions are 0 to 32767 on both axes when all of them reach the display, or when the sender does not know which ones do. On Linux, it names others under X11 and Wayland. Through a KVM, the ranges cannot describe a rotation or reflection of the Wayland scanout.
 - Windows and macOS spread the KVM's mouse over the main display only. So all positions reach the main display and its mirrors, and none reach another display. For another display, a viewer sends no pointer reports, and tells its user why. Viewers up to version 1.0.0 take the positions for all of them then.
 - When a viewer is connected directly to the computer, the positions tell the computer which picture a report of the mouse was made on. The pictures of one display name a quarter of all positions. When another display takes over, or a move, resize or turn changes where the pointer lands, the pictures from then on name the next quarter. A report with a position that the current pictures do not name moves and presses nothing. A button that it no longer holds is released. The viewer keeps its positions while it holds a button.
+
+#### When each packet of video is sent
+
+On a direct connection, the service can say in each RTP packet of its video when it sent it. With the moment of the change, a viewer learns how long a picture waited to be sent, which the encode time does not include.
+
+This is an RTP header extension with the URI `https://github.com/romnn/os-services#sent-at`. Its value has 6 bytes: the lower 48 bits of the time in microseconds, big-endian, on the clock of the moment of the change. The service reads the clock when it writes the packet, which is when the packet's turn in the send queue comes. A packet that is sent again has the time of that.
+
+The viewer asks for the extension in the video line of its offer, with an ID of its choice, and the service then has it in its answer and sends it. Other viewers never see it. Services up to version 1.1.0 leave it out of their answer. Nothing says so through a KVM, which writes the RTP packets itself.
 
 #### Media keys on a direct connection
 
@@ -403,7 +419,7 @@ When `videoInputState` or `getVideoState` reports `guestInput.mouse: true`, the 
 
 #### Display choice on a direct connection
 
-A viewer sends `guestDisplaySet` with `{"id":null,"choice":0}` to list the displays or `{"id":"…","choice":1}` to select one. The ID is opaque. Each new choice in the connection has a higher number, up to 2³⁰ − 1. Retrying a call with the same number has no further effect. A service that supports the call returns `true` on acceptance. Otherwise it returns `METHOD_NOT_FOUND`.
+A viewer sends `guestDisplaySet` with `{"id":null,"choice":0}` to list the displays or `{"id":"…","choice":1}` to select one. The ID is opaque. Each new choice in the connection has a higher number, up to 2³⁰ − 2. Retrying a call with the same number has no further effect. A service that supports the call returns `true` on acceptance. Otherwise it returns `METHOD_NOT_FOUND`.
 
 From then on, `videoInputState.guestDisplays` lists each display's `id`, `name`, pixel `width` and `height`. The display in the pictures has `shown` set. The requested display has `wanted` set while connected, even if its ID changed with its connector. A display that could not be captured has `failed` set until the next choice. This also applies when the Wayland compositor confirms that the mouse cannot be mapped to the chosen display.
 

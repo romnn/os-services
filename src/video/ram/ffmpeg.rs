@@ -49,8 +49,6 @@ pub struct Codec {
     raw: *mut RawEncoder,
     /// The NV12 layout that `encode` reads, where a picture does not bring its own.
     pub layout: Nv12Layout,
-    /// The time of the last picture; the encoders take no two with the same.
-    last_pts_ms: i64,
 }
 
 impl Codec {
@@ -90,11 +88,7 @@ impl Codec {
                 uv_stride: uv_stride as usize,
             }
         };
-        (!raw.is_null()).then(|| Self {
-            raw,
-            layout,
-            last_pts_ms: -1,
-        })
+        (!raw.is_null()).then(|| Self { raw, layout })
     }
 
     /// Some encoders open at a size they cannot encode. On Windows the
@@ -122,6 +116,8 @@ impl Codec {
     }
 
     /// Encodes one picture and returns the packets the encoder has ready.
+    /// Each picture needs a later time than the one before, and the first one a later
+    /// time than 0, which the blank picture has.
     pub fn encode(&mut self, picture: &Image, pts_ms: i64) -> Result<Vec<Packet>, i32> {
         extern "C" fn collect(context: *mut c_void, data: *const u8, size: c_int, pts_ms: i64) {
             let packets = unsafe { &mut *(context as *mut Vec<Packet>) };
@@ -140,14 +136,13 @@ impl Codec {
         };
         #[cfg(target_os = "macos")]
         let (pixels, texture) = (picture.as_ptr().cast(), std::ptr::null());
-        self.last_pts_ms = pts_ms.max(self.last_pts_ms + 1);
         let mut packets = Vec::new();
         let result = unsafe {
             ipkvm_encoder_encode(
                 self.raw,
                 pixels,
                 texture,
-                self.last_pts_ms,
+                pts_ms,
                 collect,
                 &mut packets as *mut Vec<Packet> as *mut c_void,
             )

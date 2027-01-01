@@ -26,7 +26,8 @@ pub use encoder::{forget_failures, has_h265, VideoEncoder};
 
 use super::{
     clock::now_us,
-    message::Reach,
+    message::{Marker, Reach},
+    scene::Scene,
     schedule::FrameRate,
     snapshot::{Picture, Snapshots},
     telemetry::{FrameSample, StageWindow},
@@ -58,9 +59,10 @@ pub struct FrameJob {
     /// changed since the last one.
     pub nv12: Option<OwnedImage>,
     pub capture_us: u64,
-    /// When the screen showed it, on the clock of `video::clock`, if that is
-    /// known. For a repeat, that is when it was found to show it still.
-    pub shown_us: Option<u64>,
+    /// When the pass ended, on the clock of `video::clock`.
+    pub found_us: u64,
+    /// `Scene::changed_us` of the frame.
+    pub changed_us: Option<u64>,
     pub capture_wait: Duration,
     pub convert: Duration,
     /// False when the frame repeats the last capture: with the pointer
@@ -77,7 +79,8 @@ impl FrameJob {
         Self {
             nv12: None,
             capture_us,
-            shown_us: Some(now_us()),
+            found_us: now_us(),
+            changed_us: None,
             capture_wait,
             convert: Duration::ZERO,
             fresh: false,
@@ -237,6 +240,7 @@ pub struct RamPipeline {
     /// When the newest frame goes, if it came too early for the frame rate.
     due: Option<Instant>,
     snapshots: Snapshots,
+    marker: Marker,
 }
 
 impl RamPipeline {
@@ -254,6 +258,7 @@ impl RamPipeline {
             newest: None,
             due: None,
             snapshots: Snapshots::new(),
+            marker: Marker::default(),
         }
     }
 
@@ -321,7 +326,11 @@ impl RamPipeline {
         let picture = job.nv12.as_ref();
         #[cfg(target_os = "macos")]
         let picture = job.nv12.as_deref();
-        let packets = match active.encode(picture, pts_ms) {
+        let scene = Scene {
+            changed_us: job.changed_us,
+            pointer: true,
+        };
+        let packets = match active.encode(picture.map(|picture| (picture, scene)), pts_ms) {
             Ok(packets) => packets,
             Err(err) => {
                 // The encoder failed, not the wire: video ends, the session
@@ -332,7 +341,9 @@ impl RamPipeline {
             }
         };
         let write_started = Instant::now();
-        let written = active.write(packets, wire, self.reach, job.capture_us, job.shown_us);
+        let (reach, marker) = (self.reach, &mut self.marker);
+        let (capture_us, found_us) = (job.capture_us, job.found_us);
+        let written = active.write(packets, wire, reach, capture_us, found_us, marker);
         let Ok((bytes, keyframe)) = written else {
             return;
         };

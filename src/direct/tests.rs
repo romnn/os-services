@@ -2,7 +2,7 @@
 //! control it do not run, so nothing of the computer is read or changed.
 
 use super::{microphone::Microphones, sound::Sounds, video::Stream, *};
-use crate::video::clock::now_us;
+use crate::video::{clock::now_us, scene::Scene};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use jetkvm_desktop_pairing::{
     service::PasswordRegistration,
@@ -36,6 +36,12 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// Where most viewers of the tests come, and an address in another network.
 const HERE: &str = "127.0.0.1";
 const OTHER: &str = "::1";
+
+/// What a picture shows whose capture does not know since when.
+const UNKNOWN: Scene = Scene {
+    changed_us: None,
+    pointer: true,
+};
 
 /// Ends the service when a test ends, also when it fails.
 struct End<'a>(&'a AtomicBool);
@@ -1956,42 +1962,60 @@ fn nothing_is_entered_while_another_user_has_the_screen() {
 }
 
 /// The whole message, as the viewer has it after RTP, in front of the picture as it
-/// was.
+/// was: with the time since the change for the first picture that shows it, and for
+/// its repeat with the same change and the time since that was found.
 #[test]
-fn a_viewer_learns_how_long_a_picture_took() {
+fn a_viewer_learns_when_a_picture_changed_and_how_long_it_took() {
     use crate::protocol::VideoCodec::{H264, H265};
-    const HEADS: [&str; 2] = ["0000000106051a", "000000014e01051a"];
+    const HEADS: [&str; 2] = ["00000001060524", "000000014e010524"];
     const UUID: &str = "6b1e0f5d52a74c399d842fc671e83a95";
+    const WAITED_US: u64 = 40_000;
     with_service(|service| {
         let mut client = Client::connect(service, &service.knows("laptop"));
         let capture = service.threads.streams.try_recv().unwrap();
         let slices = [&[0, 0, 0, 1, 0x65, 0x88][..], &[0, 0, 0, 1, 0x26, 1, 0xaf]];
         for ((codec, head), slice) in [H264, H265].into_iter().zip(HEADS).zip(slices) {
             let mut first = Some(began(codec, "office", None));
+            let changed_us = now_us() - WAITED_US;
             // The order stays the same while pictures from both sides of
             // a pointer change arrive.
             for (pointer, positions) in [(true, "8000bfff8000bfff"), (false, "0000bfff8000bfff")] {
-                let shown_us = now_us() - 40_000;
+                let captured_us = now_us();
                 let picture = video::Picture {
-                    pointer,
                     data: slice.to_vec(),
                     keyframe: true,
-                    captured_us: now_us(),
-                    shown_us: Some(shown_us),
+                    captured_us,
+                    scene: Scene {
+                        changed_us: Some(changed_us),
+                        pointer,
+                    },
                 };
+                let is_repeat = first.is_none();
                 let pictures = pictures(first.take(), 60, vec![picture]);
                 capture.output.send(Ok(pictures)).unwrap();
                 client.wait_until(|client| !client.pictures.is_empty());
 
                 let unit = client.pictures.remove(0);
                 let message = unit.strip_suffix(slice).expect("the picture as it was");
-                let (known, [high, low, 0x80]) = message.split_last_chunk().unwrap() else {
-                    panic!("{message:?}");
-                };
+                let (known, fields) = message.split_last_chunk::<13>().unwrap();
                 let known: String = known.iter().map(|byte| format!("{byte:02x}")).collect();
                 assert_eq!(known, format!("{head}{UUID}{positions}"));
-                let took_us = u64::from(u16::from_be_bytes([*high, *low]) & 0x7fff) * 100;
-                assert!((40_000..=now_us() - shown_us + 100).contains(&took_us));
+                let (fields, [0x80]) = fields.split_last_chunk().unwrap() else {
+                    panic!("{message:?}");
+                };
+                let fields = fields.chunks(2).map(|field| {
+                    let field = u16::from_be_bytes(field.try_into().unwrap());
+                    assert_eq!(field & 0x8000, 0x8000);
+                    u64::from(field & 0x7fff)
+                });
+                let fields: [u64; 6] = fields.collect::<Vec<_>>().try_into().unwrap();
+                let [took, choice_high, choice_low, high, middle, low] = fields;
+                assert_eq!([choice_high, choice_low], [0x7fff; 2]);
+                let lower = changed_us & ((1 << 45) - 1);
+                assert_eq!(high << 30 | middle << 15 | low, lower);
+                let start = if is_repeat { captured_us } else { changed_us };
+                let waited_us = captured_us - start;
+                assert!((waited_us..=now_us() - start + 100).contains(&(took * 100)));
             }
         }
     });
@@ -2144,11 +2168,10 @@ fn a_viewer_gets_the_cheapest_encryption_that_it_takes() {
             // It can read the picture too.
             let capture = service.threads.streams.try_recv().unwrap();
             let picture = video::Picture {
-                pointer: true,
                 data: vec![0, 0, 0, 1, 0x65, 0x88],
                 keyframe: true,
                 captured_us: now_us(),
-                shown_us: None,
+                scene: UNKNOWN,
             };
             let first = pictures(
                 Some(began(crate::protocol::VideoCodec::H264, "office", None)),
@@ -2346,7 +2369,7 @@ fn a_viewer_chooses_the_display_that_it_sees() {
                 .unwrap();
         };
         let choose = |client: &mut Client, id, params| client.call(id, "guestDisplaySet", &params);
-        let wrong = json!({"id": "studio", "choice": 1 << 30});
+        let wrong = json!({"id": "studio", "choice": (1 << 30) - 1});
         assert_eq!(choose(&mut client, 1, wrong)["error"]["code"], -32602);
         assert!(service.threads.displays.try_recv().is_err());
 
@@ -2411,11 +2434,10 @@ fn the_first_picture_and_those_after_it_answer_the_choice() {
             choose(&mut client, number + 1);
             for first in [Some(began), None] {
                 let picture = video::Picture {
-                    pointer: true,
                     data: slice.to_vec(),
                     keyframe: true,
                     captured_us: now_us(),
-                    shown_us: None,
+                    scene: UNKNOWN,
                 };
                 capture
                     .output

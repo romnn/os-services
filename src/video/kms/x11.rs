@@ -1,7 +1,7 @@
 //! The captures under X11: copies of the X screen (`video::x11`), encoded on the
 //! GPU that drew them, or on the CPU.
 
-use super::capture::{Backend, CallbackState, KmsFailure, PointerHistory, Pull};
+use super::capture::{Backend, CallbackState, KmsFailure, Pull};
 use super::pace::{Pace, REST_AFTER, REST_PERIOD};
 use super::refresh::DisplayWatch;
 use super::software::{Pixels, SoftwareEncoder};
@@ -14,10 +14,12 @@ use crate::video::{
     fit_size,
     message::Reach,
     openh264::{self, MOST_FPS},
+    scene::{Scene, Scenes},
     schedule::Slot,
     x11::{Cursor, Memory, Pixmap, Screen},
 };
 use std::{
+    cell::RefCell,
     error::Error,
     mem, ptr,
     time::{Duration, Instant},
@@ -135,8 +137,7 @@ struct X11Encoder {
     last_change: Option<Instant>,
     /// Strictly increasing timestamp of the last submitted frame.
     last_us: u64,
-    /// When the pointer changed hands, until those pictures come back.
-    pointers: PointerHistory,
+    scenes: RefCell<Scenes>,
 }
 
 impl X11Encoder {
@@ -170,7 +171,7 @@ impl X11Encoder {
             pace: Pace::new(framerate),
             last_change,
             last_us: 0,
-            pointers: PointerHistory::default(),
+            scenes: RefCell::default(),
         })
     }
 }
@@ -252,7 +253,13 @@ impl Capture for X11Encoder {
         self.last_us = captured_us;
         self.screen.clear_redraw();
         let pointer = self.screen.draws_pointer();
-        self.pointers.record(captured_us, pointer);
+        let seen_us = self.screen.take_change();
+        let scenes = self.scenes.get_mut();
+        let scene = Scene {
+            changed_us: seen_us.or(scenes.last().changed_us),
+            pointer,
+        };
+        scenes.record(captured_us, scene);
         let area = self.screen.shown().area;
         let cursor = pointer
             .then(|| self.screen.cursor((area.width, area.height)))
@@ -262,7 +269,7 @@ impl Capture for X11Encoder {
         let mut state = CallbackState {
             callback,
             reach,
-            pointers: &self.pointers,
+            scenes: &self.scenes,
         };
         self.encoder
             .encode(cursor.as_ref(), captured_us, force_idr, &mut state)
@@ -365,6 +372,10 @@ impl Pixels for Reads {
         (Pull::Encoded, self.last.pixels())
     }
 
+    fn take_change(&mut self) -> Option<u64> {
+        self.screen.take_change()
+    }
+
     fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
         snapshot(&mut self.memory, &mut self.screen, pointer)
     }
@@ -402,10 +413,26 @@ mod tests {
     use super::*;
     use crate::video::{display::CaptureTarget, x11::outputs};
 
-    /// One frame in memory, which needs no X server or GPU.
+    /// A screen of one color in memory, which needs no X server or GPU.
     struct Frame {
         draws_pointer: bool,
         pointer: bool,
+        pixels: Vec<u8>,
+        /// What the next read finds: another color and when that was seen.
+        next: Option<(u8, Option<u64>)>,
+        seen_us: Option<u64>,
+    }
+
+    impl Frame {
+        fn new() -> Self {
+            Self {
+                draws_pointer: true,
+                pointer: true,
+                pixels: vec![0; 320 * 240 * 4],
+                next: None,
+                seen_us: None,
+            }
+        }
     }
 
     impl Pixels for Frame {
@@ -430,8 +457,20 @@ mod tests {
         }
 
         fn read(&mut self) -> (Pull, &[u8]) {
+            let switched = self.pointer != self.draws_pointer;
             self.pointer = self.draws_pointer;
-            (Pull::Encoded, &[0; 320 * 240 * 4])
+            let next = self.next.take();
+            if let Some((color, seen_us)) = next {
+                self.pixels.fill(color);
+                self.seen_us = seen_us;
+            }
+            let changed = switched || next.is_some();
+            let pull = if changed { Pull::Encoded } else { Pull::Idle };
+            (pull, &self.pixels)
+        }
+
+        fn take_change(&mut self) -> Option<u64> {
+            self.seen_us.take()
         }
 
         fn snapshot(&mut self, _: bool) -> Option<Vec<u8>> {
@@ -441,21 +480,35 @@ mod tests {
 
     #[test]
     fn a_pointer_switch_updates_the_flag_even_on_identical_pixels() {
-        let frame = Frame {
-            draws_pointer: true,
-            pointer: true,
-        };
-        let mut encoder = SoftwareEncoder::new(frame, 60, 2000).unwrap();
-        let mut capture = |drawn| {
+        let mut encoder = SoftwareEncoder::new(Frame::new(), 60, 2000).unwrap();
+        for drawn in [false, true, false] {
             encoder.draw_pointer(drawn);
-            let mut seen = Vec::new();
-            let pull = encoder.next(true, Duration::ZERO, &mut |unit| seen.push(unit.pointer));
-            assert_eq!(pull, Pull::Encoded);
-            seen
+            assert_eq!(keyframe(&mut encoder).pointer, drawn);
+        }
+    }
+
+    /// The scene of a keyframe, which the encoder never declines.
+    fn keyframe<P: Pixels>(encoder: &mut SoftwareEncoder<P>) -> Scene {
+        let mut seen = Vec::new();
+        let pull = encoder.next(true, Duration::ZERO, &mut |unit| seen.push(unit.scene));
+        assert_eq!((pull, seen.len()), (Pull::Encoded, 1));
+        seen[0]
+    }
+
+    #[test]
+    fn only_a_picture_that_differs_has_a_moment_of_its_own() {
+        let mut encoder = SoftwareEncoder::new(Frame::new(), 60, 2000).unwrap();
+        let mut keyframe = |next| {
+            encoder.picture.next = next;
+            keyframe(&mut encoder).changed_us.unwrap()
         };
-        assert_eq!(capture(false), [false]);
-        assert_eq!(capture(true), [true]);
-        assert_eq!(capture(false), [false]);
+        assert_eq!(keyframe(Some((1, Some(7)))), 7);
+        // A keyframe of a still screen.
+        assert_eq!(keyframe(None), 7);
+        assert_eq!(keyframe(Some((2, Some(9)))), 9);
+        // Only the read noticed this change.
+        let before = now_us();
+        assert!(keyframe(Some((3, None))) >= before);
     }
 
     /// Ask for NVENC on an X server without it, as on a card without an
