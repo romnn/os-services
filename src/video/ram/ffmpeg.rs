@@ -51,7 +51,7 @@ pub struct Codec {
     raw: *mut RawEncoder,
     /// The NV12 layout that `encode` reads, where a picture does not bring its own.
     pub layout: Nv12Layout,
-    /// For the encoder whose references need it.
+    /// For H.265.
     #[cfg(target_os = "macos")]
     references: Option<References>,
 }
@@ -68,8 +68,7 @@ impl Codec {
         #[cfg(windows)]
         let videotoolbox_fast = false;
         #[cfg(target_os = "macos")]
-        let references =
-            (videotoolbox_fast && name == "hevc_videotoolbox").then(References::default);
+        let references = (name == "hevc_videotoolbox").then(References::default);
         let name = CString::new(name).ok()?;
         let (mut y_stride, mut uv_offset, mut uv_stride) = (0, 0, 0);
         let raw = unsafe {
@@ -149,7 +148,7 @@ impl Codec {
         };
         #[cfg(target_os = "macos")]
         let (pixels, texture) = (picture.as_ptr().cast(), std::ptr::null());
-        let mut packets = Vec::new();
+        let mut packets: Vec<Packet> = Vec::new();
         let result = unsafe {
             ipkvm_encoder_encode(
                 self.raw,
