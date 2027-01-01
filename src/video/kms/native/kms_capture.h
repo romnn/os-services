@@ -205,8 +205,6 @@ struct KmsCapture {
   uint64_t opened_modifier = 0;
   // Desktop framebuffer from the last successful grab, or 0 before it.
   uint32_t last_fb = 0;
-  // What was noticed for the next picture.
-  KmsChanges changes;
   std::chrono::steady_clock::time_point next_frame;
   // When the last framebuffer change ended a wait.
   std::chrono::steady_clock::time_point last_flip;
@@ -251,9 +249,8 @@ struct KmsCapture {
   // due anyway. With a slot, waits for it instead. False when there is
   // nothing to grab: nothing changed for `longest`, or the slot has no new
   // picture, or it comes sooner than the frame rate allows.
-  // With `forced`, a picture is due whether something changed or not.
   bool wait_for_frame(KmsCursor *cursor = nullptr,
-                      std::chrono::microseconds longest = {}, bool forced = false);
+                      std::chrono::microseconds longest = {});
   // Grabs the current scanout. Returns KMS_PULL_ENCODED with `frame` held,
   // or, with nothing held, the pull to report: KMS_PULL_SCANOUT_CHANGED for
   // a new display configuration and KMS_PULL_GRAB_FAILED for a failed grab.
@@ -280,12 +277,7 @@ struct KmsCapture {
   // How long the grab of an unchanged framebuffer waits.
   std::chrono::microseconds
   unchanged_wait(std::chrono::steady_clock::time_point now) const;
-  bool wait_for_slot(KmsCursor *cursor, bool forced);
-  // Notes a change since the last grab: a flip that the cursor's watch saw at
-  // `flipped`, or what the planes show `now`.
-  void note_change(KmsCursor &cursor,
-                   std::optional<std::chrono::steady_clock::time_point> flipped,
-                   std::chrono::steady_clock::time_point now);
+  bool wait_for_slot(KmsCursor *cursor);
 };
 
 // The hardware cursor of a capture, read cheaply. libdrmtap reads the cursor
@@ -326,14 +318,21 @@ class KmsCursor {
   // fast display the ID of the last grab can be on screen again, with a new
   // picture, by the end of an encode.
   void watch(uint32_t desktop_fb);
-  // Ends the watch, and tells when the display flipped during it, if it did.
-  std::optional<std::chrono::steady_clock::time_point> flipped();
+  // Ends the watch, and tells if the display flipped during it, or can have.
+  bool flipped();
+  // When the last watch saw the display flip, or 0 if it saw no flip.
+  uint64_t flipped_us();
+  // Whether the cursor just read, which a picture shows, differs from the one of the
+  // picture before.
+  bool differs(const drmtap_cursor_info &next);
 
  private:
   void run_watch();
   bool bound(uint64_t plane_crtc) const;
   bool load_planes(Crtc &display);
   bool same_cursor();
+  // The framebuffer on the display. None when the kernel does not tell.
+  std::optional<uint32_t> shown_desktop();
   // False on a query failure. A successful read with fb == 0 means hidden.
   bool cursor_state(uint64_t &fb, int32_t &x, int32_t &y);
   // The framebuffer, CRTC and position of `plane`.
@@ -346,12 +345,16 @@ class KmsCursor {
   std::condition_variable watch_changed;
   // The framebuffer under watch, or 0 for none.
   uint32_t watched_fb = 0;
-  std::optional<std::chrono::steady_clock::time_point> flip_seen;
+  bool flip_seen = false;
+  uint64_t flip_us = 0;
   bool closing = false;
 
   // Borrowed from the capture, which has to live longer: the thread reads it
-  // too. Without the plane queries it is -1.
+  // too.
   int fd = -1;
+  // Whether the planes tell of the cursor. The desktop's framebuffer is known
+  // without that.
+  bool cursor_readable = false;
   uint32_t crtc = 0;
   // Every cursor plane of the device; the one last bound to the CRTC first.
   std::vector<uint32_t> planes;
@@ -362,6 +365,9 @@ class KmsCursor {
   uint32_t image_rotation = 0;
   std::chrono::steady_clock::time_point image_at;
   drmtap_cursor_info image = {};
+  // The cursor of the last picture, for differs().
+  uint64_t pictured_fb = 0;
+  drmtap_cursor_info pictured = {};
   std::vector<uint32_t> pixels;
 };
 

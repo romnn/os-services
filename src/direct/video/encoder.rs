@@ -101,14 +101,14 @@ impl Encoder {
         if keyframe {
             self.encoder.request_keyframe();
         }
-        // Give each new submission a distinct timestamp, as FFmpeg does.
-        self.last_us = now_us().max(self.last_us + 1_000);
+        self.last_us = now_us();
         let pts_ms = self.last_us as i64 / 1_000;
         let encoded = self.encoder.encode(picture, pts_ms);
         // The next capture gets another encoder.
         let encoded = encoded.map_err(|error| Failure::Changed(error.to_string()));
         for packet in encoded? {
-            // A delayed packet has its own RTP timestamp.
+            // A delayed packet has its own RTP timestamp, and so has a picture that the
+            // encoder gave a later time than its own.
             let captured_us = if packet.pts_ms == pts_ms {
                 self.last_us
             } else {

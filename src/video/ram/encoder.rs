@@ -87,6 +87,8 @@ pub struct VideoEncoder {
     parameter_sets: Vec<u8>,
     /// What the pictures show that did not come back yet.
     scenes: Scenes,
+    /// The time of the last picture, or of the blank one.
+    last_pts_ms: i64,
     /// The picture that the CPU encodes, which it reads from memory.
     #[cfg(target_os = "macos")]
     nv12: Vec<u8>,
@@ -186,6 +188,7 @@ impl VideoEncoder {
             first: true,
             parameter_sets: Vec::new(),
             scenes: Scenes::default(),
+            last_pts_ms: 0,
             #[cfg(target_os = "macos")]
             nv12: Vec::new(),
             last_encode: Duration::ZERO,
@@ -264,6 +267,7 @@ impl VideoEncoder {
 
     /// Encodes a frame, or without one the last one again, which an encoder can
     /// decline.
+    /// Its packet has the time `pts_ms`, or a later one that no picture before had.
     /// After an error, the next one to open is another one.
     pub fn encode(
         &mut self,
@@ -271,6 +275,8 @@ impl VideoEncoder {
         pts_ms: i64,
     ) -> Result<Vec<Packet>, Box<dyn Error>> {
         let started = Instant::now();
+        let pts_ms = pts_ms.max(self.last_pts_ms + 1);
+        self.last_pts_ms = pts_ms;
         if let Some((_, scene)) = picture {
             self.scenes.record(pts_ms as u64, scene);
         }
@@ -427,6 +433,10 @@ mod tests {
         changed_us: Some(1),
         pointer: true,
     };
+    const CHANGED: Scene = Scene {
+        changed_us: Some(2),
+        ..SCENE
+    };
 
     /// The first hardware encoder of this computer for each codec.
     fn probed() -> Vec<(&'static str, VideoCodec)> {
@@ -478,38 +488,51 @@ mod tests {
         assert!(!encoder.first);
     }
 
+    fn on_the_cpu() -> VideoEncoder {
+        let quality = QualityTarget::default();
+        VideoEncoder::with(openh264::NAME, VideoCodec::H264, (320, 240), quality).unwrap()
+    }
+
+    /// The packet of a picture of this shade, or of the last one again. It is a
+    /// keyframe, as the encoder declines most other repeats.
+    fn encode_shade(encoder: &mut VideoEncoder, shade: Option<(u8, Scene)>, pts_ms: i64) -> Packet {
+        let length = encoder.nv12_layout().buffer_len();
+        let picture = shade.map(|(shade, scene)| {
+            let nv12 = vec![shade; length];
+            #[cfg(target_os = "macos")]
+            let picture = Image::new((320, 240), Some(&nv12)).unwrap();
+            #[cfg(windows)]
+            let picture = Image::Memory(nv12);
+            (picture, scene)
+        });
+        let picture = picture.as_ref().map(|(picture, scene)| (picture, *scene));
+        encoder.request_keyframe();
+        encoder.encode(picture, pts_ms).unwrap().pop().unwrap()
+    }
+
     #[test]
     fn a_repeat_keeps_its_scene_and_a_change_has_its_own() {
-        let size = (320, 240);
-        let quality = QualityTarget::default();
-        let mut encoder =
-            VideoEncoder::with(openh264::NAME, VideoCodec::H264, size, quality).unwrap();
-        let length = encoder.nv12_layout().buffer_len();
-        let changed = Scene {
-            changed_us: Some(2),
-            ..SCENE
-        };
+        let mut encoder = on_the_cpu();
         for (shade, scene, pts_ms) in [
             (Some(0), SCENE, 17),
             (None, SCENE, 34),
-            (Some(200), changed, 51),
-            (None, changed, 68),
+            (Some(200), CHANGED, 51),
+            (None, CHANGED, 68),
         ] {
-            let picture = shade.map(|shade| {
-                let nv12 = vec![shade; length];
-                #[cfg(target_os = "macos")]
-                let picture = Image::new(size, Some(&nv12)).unwrap();
-                #[cfg(windows)]
-                let picture = Image::Memory(nv12);
-                picture
-            });
-            let picture = picture.as_ref().map(|picture| (picture, scene));
-            // The encoder declines most repeats, but not for a keyframe.
-            encoder.request_keyframe();
-            let mut packets = encoder.encode(picture, pts_ms).unwrap();
-            let unit = encoder.unit(packets.pop().unwrap()).unwrap();
-            assert_eq!(unit.scene, scene, "{pts_ms}");
+            let shade = shade.map(|shade| (shade, scene));
+            let packet = encode_shade(&mut encoder, shade, pts_ms);
+            assert_eq!(encoder.unit(packet).unwrap().scene, scene, "{pts_ms}");
         }
+    }
+
+    #[test]
+    fn a_late_picture_keeps_its_scene_beside_one_of_the_same_time() {
+        let mut encoder = on_the_cpu();
+        let late = encode_shade(&mut encoder, Some((0, SCENE)), 17);
+        let next = encode_shade(&mut encoder, Some((200, CHANGED)), 17);
+        assert_eq!((late.pts_ms, next.pts_ms), (17, 18));
+        assert_eq!(encoder.unit(late).unwrap().scene, SCENE);
+        assert_eq!(encoder.unit(next).unwrap().scene, CHANGED);
     }
 
     /// Without a hardware encoder it is the one on the CPU.

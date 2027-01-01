@@ -17,7 +17,6 @@
 #include <cstring>
 #include <memory>
 #include <string>
-#include <utility>
 
 extern "C" {
 #include <drm_fourcc.h>
@@ -692,16 +691,22 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
     return KMS_PULL_RATE_REJECTED;
 
   self->stages.begin_frame();
-  if (!self->capture.wait_for_frame(&self->hw_cursor,
-                                    std::chrono::microseconds(longest_wait_us),
-                                    force_idr != 0))
+  if (!self->capture.wait_for_frame(force_idr ? nullptr : &self->hw_cursor,
+                                    std::chrono::microseconds(longest_wait_us)))
     return KMS_PULL_IDLE;
   self->stages.mark("pace");
   const uint64_t pts_us = micros(std::chrono::steady_clock::now());
   KmsFrame grabbed;
+  // The display can also flip to a new picture in the framebuffer grabbed before, so
+  // ask for a flip first. One after this gives the grab another framebuffer.
+  KmsChanges changes;
+  changes.desktop_us = self->hw_cursor.flipped_us();
+  const uint32_t before = self->capture.last_fb;
   int32_t pull = self->capture.grab(grabbed, KmsCapture::Formats::PackedRgb);
   if (pull != KMS_PULL_ENCODED)
     return pull;
+  if (!changes.desktop_us && self->capture.last_fb != before)
+    changes.desktop_us = pts_us;
   self->hw_cursor.watch(self->capture.last_fb);
   self->stages.mark("grab");
   const bool other_modifier = self->capture.other_modifier();
@@ -727,7 +732,8 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
   ret = self->hw_cursor.read(self->capture, cursor);
   self->stages.mark("cursor");
   if (ret >= 0) {
-    const KmsChanges changes = std::exchange(self->capture.changes, {});
+    if (self->hw_cursor.differs(cursor))
+      changes.cursor_us = pts_us;
     ret = self->cursor.compose(mapped ? self->vaapi_frame : nullptr, self->prime_frame,
                                self->composited_frame,
                                filter.for_picture(pts_us, changes, cursor));
