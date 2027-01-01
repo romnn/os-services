@@ -735,6 +735,8 @@ def kill_the_service():
         turn = (*speak(viewer), time.time())
         service.crash()
         try:
+            # It has said then whether it was late.
+            viewer.wait()
             heard(viewer, finish, [turn])
         finally:
             service = start_service()

@@ -63,7 +63,14 @@ async fn main() -> eyre::Result<()> {
     let mut speaking: Option<(Voice, JoinHandle<Duration>)> = None;
     loop {
         let line = tokio::select! {
-            () = session.closed() => eyre::bail!("the session ended"),
+            () = session.closed() => {
+                if let Some((voice, tone)) = speaking.take() {
+                    voice.end();
+                    // It may still have to say that it was late.
+                    tone.await?;
+                }
+                eyre::bail!("the session ended");
+            }
             problem = lost(speaking.as_ref().map(|(voice, _)| voice)) => {
                 println!("ended: {problem}");
                 speaking = None;
