@@ -16,6 +16,7 @@ than it needs. What this Mac cannot do is not tested, and the line says why.
 """
 
 import base64
+import functools
 import ipaddress
 import json
 import os
@@ -64,6 +65,10 @@ class NotTested(Exception):
     pass
 
 
+class NotMeasured(Failed):
+    """This Mac stood still for a moment, so what was measured says nothing of the service."""
+
+
 def until(what, look, right, limit=LIMIT):
     """Looks until it is right, and returns what it saw then."""
     deadline = time.monotonic() + limit
@@ -85,10 +90,10 @@ def run(*command, text=""):
 
 
 class Program:
-    """A program that runs beside the checks, the lines that it says, and when each of them came."""
+    """A program that runs beside the checks, and the lines that it says."""
 
     def __init__(self, name, *command):
-        self.name, self.lines, self.times = name, [], []
+        self.name, self.lines = name, []
         self.process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
         )
@@ -98,12 +103,11 @@ class Program:
     def read(self):
         with open(FOLDER / f"{self.name}.log", "a", buffering=1) as log:
             for line in self.process.stdout:
-                self.times.append(time.time())
                 log.write(line)
                 self.lines.append(line.rstrip("\n"))
 
     def says(self, pattern, since=0):
-        """Waits for a line with this pattern, from number `since` on, and returns when it came."""
+        """Waits for a line with this pattern, from number `since` on, and returns what matched."""
 
         def look():
             if self.process.poll() is not None:
@@ -116,7 +120,7 @@ class Program:
             look,
             lambda lines: any(re.search(pattern, line) for line in lines),
         )
-        return self.times[since + next(at for at, line in enumerate(lines) if re.search(pattern, line))]
+        return next(filter(None, (re.search(pattern, line) for line in lines)))
 
     def tell(self, line):
         self.process.stdin.write(line + "\n")
@@ -368,10 +372,6 @@ def listener():
             viewer.wait()
 
 
-def turn(viewer, state):
-    return viewer.command(state, f"^{state}$")
-
-
 def save(viewer):
     """Starts a fresh recording and returns the previous one."""
     file = FOLDER / "heard.raw"
@@ -540,27 +540,47 @@ def program_that_records():
             recorder.wait()
 
 
-def heard(finish, turns):
+def heard(viewer, finish, turns):
     time.sleep(2)
     _, parts = finish()
+    if late := [line for line in viewer.lines if line.startswith("late ")]:
+        raise NotMeasured(f"the viewer spoke too late: {late}")
     try:
         lines = microphone_tone.check(microphone_tone.Recording(parts), turns)
+    except microphone_tone.Unusable as stall:
+        raise NotMeasured(str(stall)) from stall
     except microphone_tone.Wrong as wrong:
         raise Failed(f"{wrong} (asked, on and off at {turns})") from wrong
     for line in lines:
         print(f"programs hear the viewer {line}", flush=True)
 
 
-def speak(viewer):
-    """Turns the microphone on for a while.
+def measured(listen):
+    """Listens once more where this Mac stood still."""
 
-    Returns when the viewer asked for that, when it learned that the microphone is on, which is from when on it
-    speaks, and the end of the while."""
+    @functools.wraps(listen)
+    def twice():
+        try:
+            listen()
+        except NotMeasured as stall:
+            print(f"once more, as {stall}", flush=True)
+            listen()
+
+    return twice
+
+
+def speak(viewer):
+    """Turns the microphone on for a while, and returns when the viewer asked for that and from when on it spoke."""
     asked = time.time()
-    on = turn(viewer, "on")
+    on = float(viewer.command("on", r"^on (\d+\.\d+)$")[1])
     print(f"the microphone was on after {1000 * (on - asked):.0f} ms", flush=True)
     time.sleep(6.5)
-    return asked, on, time.time()
+    return asked, on
+
+
+def fall_silent(viewer):
+    """Turns the microphone off, and returns up to when the viewer spoke."""
+    return float(viewer.command("off", r"^off (\d+\.\d+)$")[1])
 
 
 def microphones():
@@ -680,37 +700,39 @@ def measure_room(began, parts, joining, joined, leaving):
             raise Failed("the room was interrupted outside the viewer's session")
 
 
+@measured
 def hear_a_viewer_come_and_go():
     with speaker() as viewer, program_that_records() as finish:
         time.sleep(2)
         turns = []
         for _ in range(2):
-            turns.append(speak(viewer))
-            turn(viewer, "off")
+            turns.append((*speak(viewer), fall_silent(viewer)))
             time.sleep(2)
-        turns.append(speak(viewer))
+        turns.append((*speak(viewer), time.time()))
         # It is gone without a word.
         viewer.crash()
-        heard(finish, turns)
+        heard(viewer, finish, turns)
 
 
+@measured
 def hear_a_viewer():
     with speaker() as viewer, program_that_records() as finish:
         time.sleep(1)
-        spoke = speak(viewer)
-        turn(viewer, "off")
-        heard(finish, [spoke])
+        heard(viewer, finish, [(*speak(viewer), fall_silent(viewer))])
 
 
+@measured
 def kill_the_service():
     """What the viewer said is gone with the service."""
     global service
     with speaker() as viewer, program_that_records() as finish:
         time.sleep(1)
-        spoke = speak(viewer)
+        turn = (*speak(viewer), time.time())
         service.crash()
-        heard(finish, [spoke])
-    service = start_service()
+        try:
+            heard(viewer, finish, [turn])
+        finally:
+            service = start_service()
 
 
 def install_again():
