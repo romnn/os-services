@@ -1,0 +1,31 @@
+# A trial for #261, and never for main: what the encoder of a Mac says about the pictures that it refers to.
+name: Try the references
+on:
+  push:
+    branches: ['try/mac-references']
+permissions:
+  contents: read
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [macos-14, macos-15, macos-26]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 25
+    steps:
+      - run: brew install --quiet ffmpeg && ffmpeg -version | head -1 && sw_vers && sysctl -n machdep.cpu.brand_string
+      - run: |
+          for codec in hevc h264; do for fast in 0 1; do for refs in 0 1; do
+            echo "=== $codec low_latency_rate_control=$((1-fast)) max_ref_frames=$refs"
+            # As src/video/ram/encoder.c sets it: one picture at a time, no key frames by themselves.
+            ffmpeg -hide_banner -v error -f lavfi -i testsrc2=size=1920x1080:rate=60 -frames:v 2100 -pix_fmt nv12 \
+              -c:v ${codec}_videotoolbox -realtime 1 -prio_speed 1 -allow_sw 0 -low_latency_rate_control $((1-fast)) \
+              -max_ref_frames $refs -flags +low_delay -bf 0 -g 2147483647 -b:v 20M -y out.$codec || { echo "ENCODER FAILED"; continue; }
+            ffmpeg -v trace -i out.$codec -frames:v 2100 -c copy -bsf:v trace_headers -f null - 2> trace.txt || true
+            grep -E 'sps_max_dec_pic_buffering_minus1\[0\]|log2_max_pic_order|num_short_term_ref_pic_sets|max_num_ref_frames' trace.txt | sed 's/^\[[^]]*\] *//' | sort -u
+            echo "sets: $(sed -n '/num_short_term_ref_pic_sets/,/long_term_ref_pics_present_flag/p' trace.txt | grep -E 'num_negative_pics' | sed 's/.*= //' | head -8 | tr '\n' ' ')"
+            echo "pictures that use a set by its number: $(grep -cE 'short_term_ref_pic_set_sps_flag .*= 1' trace.txt)"
+            echo "pictures: $(ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 out.$codec)"
+            ffmpeg -v error -i out.$codec -f null - 2>&1 | head -3
+          done; done; done
