@@ -126,10 +126,25 @@ jobs:
         with:
           name: linux-x86_64
           path: dist
+      # Ubuntu's mirror stands still at times, for longer than the job may take, so only
+      # a new runner image asks it for QEMU.
+      - name: Get the version of the runner image
+        run: echo "RUNNER_IMAGE=$ImageVersion" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/qemu
+          key: qemu-${{ env.RUNNER_IMAGE }}
       - name: Install QEMU
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+          if [ ! -d ~/qemu ]; then
+            mkdir -p /tmp/qemu/partial
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends --download-only \
+              -o Dir::Cache::archives=/tmp/qemu qemu-system-x86 qemu-utils
+            mkdir ~/qemu
+            cp /tmp/qemu/*.deb ~/qemu/
+          fi
+          sudo dpkg --install ~/qemu/*.deb
           sudo chown "$USER" /dev/kvm
       - name: Run the session
         run: |
