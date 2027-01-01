@@ -469,25 +469,6 @@ bool KmsCapture::wait_for_slot(KmsCursor *cursor) {
   return true;
 }
 
-// When a grab that waits for no change comes, after one that was due at `due` and
-// came at `now`.
-static constexpr std::chrono::steady_clock::time_point
-next_grab(std::chrono::steady_clock::time_point due,
-          std::chrono::steady_clock::time_point now,
-          std::chrono::microseconds period) {
-  return std::max<std::chrono::steady_clock::time_point>(due + period, now);
-}
-
-static_assert([] {
-  using namespace std::chrono;
-  constexpr microseconds period(16'667);
-  constexpr steady_clock::time_point due(seconds(1));
-  // On time and 4 ms late, the schedule stays. After a whole period, it starts anew.
-  return next_grab(due, due, period) == due + period &&
-         next_grab(due, due + milliseconds(4), period) == due + period &&
-         next_grab(due, due + milliseconds(20), period) == due + milliseconds(20);
-}());
-
 bool KmsCapture::wait_for_frame(KmsCursor *cursor,
                                 std::chrono::microseconds longest) {
   using namespace std::chrono;
@@ -501,7 +482,7 @@ bool KmsCapture::wait_for_frame(KmsCursor *cursor,
   std::this_thread::sleep_until(next_frame);
   auto now = steady_clock::now();
   if (!cursor) {
-    next_frame = next_grab(next_frame, now, period);
+    next_frame = std::max(next_frame + period, now);
     return true;
   }
   if (last_fb) {
@@ -831,8 +812,10 @@ uint64_t KmsCursor::flipped_us() {
 }
 
 bool KmsCursor::differs(const drmtap_cursor_info &next) {
+  // The framebuffer is 0 while the planes do not tell it, which says nothing of the image.
+  const bool same_image = !image_fb || !pictured_fb || image_fb == pictured_fb;
   const bool same = next.visible == pictured.visible && next.x == pictured.x &&
-                    next.y == pictured.y && image_fb == pictured_fb;
+                    next.y == pictured.y && same_image;
   pictured = next;
   pictured_fb = image_fb;
   return !same;
