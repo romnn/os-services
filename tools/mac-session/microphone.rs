@@ -8,9 +8,9 @@
 //!
 //! Usage: `microphone <address>`
 //!
-//! The standard input says `on` or `off`.
+//! The standard input says `on` or `off`, or `vanish` to end the program without a word to the computer.
 //! It prints `ready`, then `on` with the time from which it speaks and `off` with the one up to which it
-//! spoke, both in seconds since 1970, or `refused` with the reason.
+//! spoke, also before it vanishes, both in seconds since 1970, or `refused` with the reason.
 //! It prints `late` with the milliseconds when this computer came to a part of the tone too late, as the
 //! client can leave such a part out, and `ended` with the reason when the computer ends it.
 
@@ -89,6 +89,10 @@ async fn main() -> eyre::Result<()> {
             Some("off") => {
                 microphone::switch(&session, false).await?;
                 println!("off {:.6}", until.as_secs_f64());
+            }
+            Some("vanish") => {
+                println!("off {:.6}", until.as_secs_f64());
+                std::process::exit(0);
             }
             Some(line) => eyre::bail!("no such line: {line}"),
         }

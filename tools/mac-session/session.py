@@ -583,6 +583,13 @@ def fall_silent(viewer):
     return float(viewer.command("off", r"^off (\d+\.\d+)$")[1])
 
 
+def vanish(viewer):
+    """Has the viewer end without a word to the service, and returns up to when it spoke."""
+    viewer.tell("vanish")
+    viewer.wait()
+    return float(viewer.lines[-1].removeprefix("off "))
+
+
 def microphones():
     """How often the Mac shows a sound device with the name of the viewer."""
     return run("system_profiler", "SPAudioDataType").count(" jetkvm-desktop:")
@@ -708,9 +715,7 @@ def hear_a_viewer_come_and_go():
         for _ in range(2):
             turns.append((*speak(viewer), fall_silent(viewer)))
             time.sleep(2)
-        turns.append((*speak(viewer), time.time()))
-        # It is gone without a word.
-        viewer.crash()
+        turns.append((*speak(viewer), vanish(viewer)))
         heard(viewer, finish, turns)
 
 

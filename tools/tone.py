@@ -54,11 +54,10 @@ class Recording:
         self.ends = list(accumulate(len(samples) // 2 for _, samples in parts))
         self.sounds = self.listen()
 
-    def unheard(self, begin, end):
-        """How long the recorder got no samples between these times."""
+    def unheard(self):
+        """How long the recorder got no samples between its parts."""
         begins = [self.time(sample) for sample in self.ends[:-1]]
-        gaps = zip(self.times, begins)
-        return sum(max(0, min(end, after) - max(begin, before)) for before, after in gaps)
+        return sum(max(0, begin - end) for end, begin in zip(self.times, begins))
 
     def time(self, sample):
         """Use the time of this part because the clock of a virtual device can drift."""
@@ -105,10 +104,9 @@ def check(recording, turns):
     """Raises unless programs heard the viewer while it had its microphone on, soon and whole, and silence
     otherwise. `turns` has the times at which it asked for the microphone, and from and up to which it spoke.
     Returns a line for each turn."""
-    until = turns[-1][2] + MOST_LATE + TAIL
-    if not recording.sounds or recording.sounds[-1].end <= until:
-        raise Wrong("the recording ended before the final silence check")
-    if (unheard := recording.unheard(turns[0][0], until)) > MOST_UNHEARD:
+    if not recording.sounds or recording.sounds[-1].end <= turns[-1][2] + MOST_LATE + TAIL:
+        raise Unusable("the recording ended before the final silence check")
+    if (unheard := recording.unheard()) > MOST_UNHEARD:
         raise Unusable(f"the recorder missed {1000 * unheard:.0f} ms")
     sounds = [sound for sound in recording.sounds if sound.kind != SILENCE]
     ends = [asked for asked, _, _ in turns[1:]] + [float("inf")]
