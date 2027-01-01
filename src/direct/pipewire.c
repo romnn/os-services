@@ -158,6 +158,12 @@ static int read_default(void *data, uint32_t subject, const char *key, const cha
     return 0;
 }
 
+static void release(void *proxy)
+{
+    if (proxy)
+        p_pw_proxy_destroy(proxy);
+}
+
 static void added(void *data, uint32_t n, uint32_t permissions __attribute__((unused)), const char *type,
                   uint32_t version __attribute__((unused)), const struct spa_dict *props)
 {
@@ -167,6 +173,8 @@ static void added(void *data, uint32_t n, uint32_t permissions __attribute__((un
     if (spa_streq(type, PW_TYPE_INTERFACE_Metadata) &&
         spa_streq(spa_dict_lookup(props, PW_KEY_METADATA_NAME), "default")) {
         static const struct pw_metadata_events events = { PW_VERSION_METADATA_EVENTS, .property = read_default };
+        // A session manager that starts again brings a new one.
+        release(a->metadata);
         a->metadata = pw_registry_bind(a->registry, n, type, PW_VERSION_METADATA, 0);
         if (a->metadata)
             pw_metadata_add_listener(a->metadata, &a->metadata_events, &events, a);
@@ -465,6 +473,8 @@ void ipkvm_audio_close(struct audio *a)
     }
     if (a->filter)
         p_pw_filter_destroy(a->filter);
+    release(a->metadata);
+    release(a->registry);
     if (a->core)
         p_pw_core_disconnect(a->core);
     if (a->context)

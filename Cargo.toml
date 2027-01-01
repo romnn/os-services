@@ -203,8 +203,9 @@ nusb = { path = "vendor/nusb" }
 # The fork of str0m needs the matching one of its DTLS crate.
 dimpl = { git = "https://github.com/romnn/dimpl", rev = "8527a98032b76c3ccc6f455bc5256162b44d32a0" }
 # OpenH264 after 2.7.0, whose threads can touch an encoder that is already gone
-# (cisco/openh264#4046).
-openh264-sys2 = { git = "https://github.com/romnn/openh264-rs", rev = "64dced82084cac9397fe1dbb414f4d1db641dca0" }
+# (cisco/openh264#4046), and a fix of our own: closing the last encoder could wait
+# for ever on macOS.
+openh264-sys2 = { git = "https://github.com/romnn/openh264-rs", rev = "95b03eb338752e8007c8a4bc0f4b3afac1435e57" }
 
 # Stretching a password goes over 64 MiB three times.
 [profile.dev.package.argon2]
