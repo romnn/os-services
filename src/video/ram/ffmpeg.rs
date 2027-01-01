@@ -1,6 +1,8 @@
 //! FFmpeg's hardware encoders on Windows and macOS (`encoder.c`).
 
 use super::Image;
+#[cfg(target_os = "macos")]
+use crate::video::annex_b::References;
 use crate::video::nv12::Nv12Layout;
 use std::error::Error;
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -49,6 +51,9 @@ pub struct Codec {
     raw: *mut RawEncoder,
     /// The NV12 layout that `encode` reads, where a picture does not bring its own.
     pub layout: Nv12Layout,
+    /// For the encoder whose references need it.
+    #[cfg(target_os = "macos")]
+    references: Option<References>,
 }
 
 impl Codec {
@@ -62,6 +67,9 @@ impl Codec {
     ) -> Option<Self> {
         #[cfg(windows)]
         let videotoolbox_fast = false;
+        #[cfg(target_os = "macos")]
+        let references =
+            (videotoolbox_fast && name == "hevc_videotoolbox").then(References::default);
         let name = CString::new(name).ok()?;
         let (mut y_stride, mut uv_offset, mut uv_stride) = (0, 0, 0);
         let raw = unsafe {
@@ -88,7 +96,12 @@ impl Codec {
                 uv_stride: uv_stride as usize,
             }
         };
-        (!raw.is_null()).then(|| Self { raw, layout })
+        (!raw.is_null()).then(|| Self {
+            raw,
+            layout,
+            #[cfg(target_os = "macos")]
+            references,
+        })
     }
 
     /// Some encoders open at a size they cannot encode. On Windows the
@@ -149,6 +162,12 @@ impl Codec {
         };
         if result < 0 {
             return Err(result);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(references) = &mut self.references {
+            for packet in &mut packets {
+                references.correct(&mut packet.data);
+            }
         }
         Ok(packets)
     }

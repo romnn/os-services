@@ -64,6 +64,43 @@ pub fn before_picture(codec: VideoCodec, data: &[u8]) -> Option<usize> {
     }
 }
 
+/// Corrects which pictures a Mac's H.265 pictures refer to, without low-latency rate
+/// control.
+///
+/// Each picture names the one before it, with which a decoder drops all others. Where
+/// the 11 bits of the picture number start again, VideoToolbox takes set 0 of the
+/// sequence's parameters instead, which names the four before, and no decoder can show
+/// that picture. Set 1 names only the one before.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Default)]
+pub struct References {
+    /// The last picture named the one before it, and no other.
+    only_one: bool,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl References {
+    /// Every picture of the encoder has to come through here, in order.
+    pub fn correct(&mut self, unit: &mut [u8]) {
+        const ONLY_THE_ONE_BEFORE: u8 = 0b0001_0111;
+        let Some(start) = before_picture(VideoCodec::H265, unit) else {
+            return;
+        };
+        let nal = start + if unit[start + 2] == 1 { 3 } else { 4 };
+        let Some([kind, _, slice, _, references, ..]) = unit.get_mut(nal..) else {
+            return;
+        };
+        // The first slice of a picture that refers to others. Before the references, its
+        // header has only the picture number, so they start with a byte.
+        let refers = nal_type(VideoCodec::H265, *kind) < 16 && *slice >> 3 == 0b11010;
+        // One bit for a set of the sequence, and two for which of the four.
+        if refers && self.only_one && *references >> 5 == 0b100 {
+            *references |= 0b001 << 5;
+        }
+        self.only_one = refers && *references == ONLY_THE_ONE_BEFORE;
+    }
+}
+
 pub fn extract_parameter_sets(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
     let mut output = Vec::new();
     for nal in annex_b_nals(data) {
@@ -127,6 +164,37 @@ mod tests {
         assert!(!unit_has_idr(VideoCodec::H264, &hevc));
         let hevc_cra = [0, 0, 0, 1, 0x2a, 1, 2];
         assert!(unit_has_idr(VideoCodec::H265, &hevc_cra));
+    }
+
+    /// The start of a picture of a Mac, with this number and these references.
+    fn picture(number: u16, references: u8) -> [u8; 10] {
+        let [high, low] = number.to_be_bytes();
+        [0, 0, 0, 1, 0x02, 1, 0xd0 | high, low, references, 0x5a]
+    }
+
+    #[test]
+    fn a_mac_refers_to_the_one_picture_that_is_left() {
+        let mut references = References::default();
+        let mut corrected = |mut unit: [u8; 10]| {
+            references.correct(&mut unit);
+            unit
+        };
+        // As in a recording of a Mac, where the numbers start again after 2047.
+        let before = picture(2047, 0x17);
+        assert_eq!(corrected(before), before);
+        assert_eq!(corrected(picture(0, 0x8c)), picture(0, 0xac));
+        let after = picture(1, 0x17);
+        assert_eq!(corrected(after), after);
+    }
+
+    #[test]
+    fn a_mac_that_keeps_four_pictures_may_refer_to_them() {
+        let mut references = References::default();
+        for number in [2046, 2047, 0, 1] {
+            let mut unit = picture(number, 0x8c);
+            references.correct(&mut unit);
+            assert_eq!(unit, picture(number, 0x8c));
+        }
     }
 
     #[test]

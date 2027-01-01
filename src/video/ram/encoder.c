@@ -75,12 +75,9 @@ static int set_vendor_options(AVCodecContext *c, const char *name, int low_power
                ? -1
                : 0;
   }
-  // VideoToolbox refers to the picture before alone, but in H.265 names four where the
-  // picture number starts again, every 2048 pictures, and a decoder has only the one.
   if (named(name, "videotoolbox"))
     return set(options, "realtime", "1") < 0 || set(options, "prio_speed", "1") < 0 ||
                    set(options, "allow_sw", "0") < 0 ||
-                   (c->codec_id == AV_CODEC_ID_HEVC && set(options, "max_ref_frames", "1") < 0) ||
                    (videotoolbox_fast && set(options, "low_latency_rate_control", "0") < 0)
                ? -1
                : 0;
