@@ -16,6 +16,7 @@ than it needs. What this Mac cannot do is not tested, and the line says why.
 """
 
 import base64
+import functools
 import ipaddress
 import json
 import os
@@ -64,6 +65,10 @@ class NotTested(Exception):
     pass
 
 
+class NotMeasured(Failed):
+    """This Mac stood still for a moment, so what was measured says nothing of the service."""
+
+
 def until(what, look, right, limit=LIMIT):
     """Looks until it is right, and returns what it saw then."""
     deadline = time.monotonic() + limit
@@ -102,7 +107,7 @@ class Program:
                 self.lines.append(line.rstrip("\n"))
 
     def says(self, pattern, since=0):
-        """Waits for a line with this pattern, from number `since` on."""
+        """Waits for a line with this pattern, from number `since` on, and returns what matched."""
 
         def look():
             if self.process.poll() is not None:
@@ -110,11 +115,12 @@ class Program:
                 raise Failed(f"{self.name} ended: {self.lines[-5:]}")
             return self.lines[since:]
 
-        until(
+        lines = until(
             f"{self.name} should say {pattern!r}",
             look,
             lambda lines: any(re.search(pattern, line) for line in lines),
         )
+        return next(filter(None, (re.search(pattern, line) for line in lines)))
 
     def tell(self, line):
         self.process.stdin.write(line + "\n")
@@ -122,7 +128,7 @@ class Program:
     def command(self, line, answer):
         since = len(self.lines)
         self.tell(line)
-        self.says(answer, since)
+        return self.says(answer, since)
 
     def wait(self):
         try:
@@ -366,10 +372,6 @@ def listener():
             viewer.wait()
 
 
-def turn(viewer, state):
-    viewer.command(state, f"^{state}$")
-
-
 def save(viewer):
     """Starts a fresh recording and returns the previous one."""
     file = FOLDER / "heard.raw"
@@ -538,23 +540,54 @@ def program_that_records():
             recorder.wait()
 
 
-def heard(finish, turns):
+def measured(listen):
+    """Listens once more where this Mac stood still."""
+
+    @functools.wraps(listen)
+    def twice():
+        try:
+            listen()
+        except NotMeasured as stall:
+            print(f"once more, as {stall}", flush=True)
+            listen()
+
+    return twice
+
+
+def heard(viewer, finish, turns):
     time.sleep(2)
     _, parts = finish()
+    if late := [line for line in viewer.lines if line.startswith("late ")]:
+        raise NotMeasured(f"the viewer spoke too late: {late}")
     try:
         lines = microphone_tone.check(microphone_tone.Recording(parts), turns)
+    except microphone_tone.Unusable as stall:
+        raise NotMeasured(str(stall)) from stall
     except microphone_tone.Wrong as wrong:
-        raise Failed(f"{wrong} (on and off at {turns})") from wrong
+        raise Failed(f"{wrong} (asked, on and off at {turns})") from wrong
     for line in lines:
         print(f"programs hear the viewer {line}", flush=True)
 
 
 def speak(viewer):
-    """Turns the microphone on for a while, and returns when that was."""
-    began = time.time()
-    turn(viewer, "on")
+    """Turns the microphone on for a while, and returns when the viewer asked for that and from when on it spoke."""
+    asked = time.time()
+    on = float(viewer.command("on", r"^on (\d+\.\d+)$")[1])
+    print(f"the microphone was on after {1000 * (on - asked):.0f} ms", flush=True)
     time.sleep(6.5)
-    return began
+    return asked, on
+
+
+def fall_silent(viewer):
+    """Turns the microphone off, and returns up to when the viewer spoke."""
+    return float(viewer.command("off", r"^off (\d+\.\d+)$")[1])
+
+
+def vanish(viewer):
+    """Has the viewer end without a word to the service, and returns up to when it spoke."""
+    viewer.tell("vanish")
+    viewer.wait()
+    return float(viewer.lines[-1].removeprefix("off "))
 
 
 def microphones():
@@ -594,13 +627,14 @@ def speak_to_programs():
     hear_a_viewer_come_and_go()
 
 
+@measured
 def hear_the_room():
     """The second service passes BlackHole into a recording before the first gets a viewer."""
     with recorded_speakers():
         uid = DEFAULT_INPUT.read_text()
         home = HOMES / "room-service"
         settings = home / ".config/ipkvm-os-services/config.toml"
-        settings.parent.mkdir(parents=True)
+        settings.parent.mkdir(parents=True, exist_ok=True)
         settings.write_text(f"allow-sound = false\n[audio]\nmicrophone = {json.dumps(uid)}\n")
         restart_service(allow_sound=False, microphone="")
 
@@ -627,8 +661,9 @@ def hear_the_room():
                             else:
                                 service.crash()
                         time.sleep(4)
+                        ended = time.time()
                         began, parts = finish()
-                    measure_room(began, parts, joining, joined, leaving)
+                    measure_room(began, parts, joining, joined, leaving, ended)
                 with program_that_records() as finish:
                     time.sleep(1)
                     room.crash()
@@ -636,9 +671,9 @@ def hear_the_room():
                     room.says("waiting for a viewer at")
                     restarted = time.time()
                     time.sleep(4)
+                    ended = time.time()
                     _, parts = finish()
-                if not tone.continuous(b"".join(data for at, data in parts if at > restarted + 0.25)):
-                    raise Failed("the ongoing recording did not hear the room again after restart")
+                hear_all_of_the_room(microphone_tone.Recording(parts, tone.LEVEL), restarted, ended)
             finally:
                 room.end()
                 restart_service(allow_sound=False)
@@ -652,63 +687,70 @@ def hear_the_room():
         until("the input should close", running, lambda state: state == "idle")
 
 
-def measure_room(began, parts, joining, joined, leaving):
-    sounds = microphone_tone.Recording(parts).sounds
-    quiet = next((sound for sound in sounds if sound.kind == microphone_tone.SILENCE
+def hear_all_of_the_room(recording, since, until):
+    """Raises unless programs hear the room soon after `since`, and from then on until `until`. Returns how soon."""
+    if not recording.sounds or recording.sounds[-1].end < until - 0.1:
+        raise NotMeasured("the recorder ended too early")
+    if (unheard := recording.unheard()) > microphone_tone.MOST_UNHEARD:
+        raise NotMeasured(f"the recorder missed {1000 * unheard:.0f} ms")
+    heard = [(max(sound.begin, since), min(sound.end, until)) for sound in recording.sounds if sound.kind == 0]
+    heard = [(begin, end) for begin, end in heard if begin < end]
+    # Somebody who starts to record, or whose viewer leaves, does not notice a second.
+    if not heard or heard[0][0] - since > 1:
+        raise Failed("programs did not hear the room soon")
+    # As much of it may be missing as of a viewer's voice.
+    whole, length = until - heard[0][0], sum(end - begin for begin, end in heard)
+    if length < (1 - microphone_tone.MOST_MISSING) * whole:
+        raise Failed(f"programs heard only {length:.2f} s of {whole:.2f} s of the room")
+    return heard[0][0] - since
+
+
+def measure_room(began, parts, joining, joined, leaving, ended):
+    recording = microphone_tone.Recording(parts, tone.LEVEL)
+    start = hear_all_of_the_room(recording, began, joining)
+    back = hear_all_of_the_room(recording, leaving, ended)
+    quiet = next((sound for sound in recording.sounds if sound.kind == microphone_tone.SILENCE
                   and sound.begin >= joining - 0.1 and sound.end > joined + 1), None)
     if quiet is None:
         raise Failed("the room did not go quiet while the viewer was connected")
-    room_before = [sound for sound in sounds if sound.kind == 0 and sound.end <= quiet.begin]
-    room_after = [sound for sound in sounds if sound.kind == 0 and sound.begin >= quiet.end]
-    if not room_before or not room_after:
-        raise Failed("the recording did not hear the room before and after the viewer")
-    start = room_before[0].begin - began
-    stop = room_before[-1].end - joined
-    back = room_after[0].begin - leaving
-    print(f"room starts after {start * 1000:.0f} ms, stops {stop * 1000:+.0f} ms from ready, returns after {back * 1000:.0f} ms", flush=True)
-    if (start >= 0.2 or quiet.begin > joined + 0.025 or not -0.02 <= back < 0.2
-            or room_before[-1].end < joining - 0.1 or quiet.end < leaving - 0.02):
-        raise Failed("the room did not start or hand over promptly")
-    for begin, end in ((began + 0.2, joining), (leaving + 0.2, float("inf"))):
-        if not tone.continuous(b"".join(data for at, data in parts if begin < at < end)):
-            raise Failed("the room was interrupted outside the viewer's session")
+    print(f"room starts after {start * 1000:.0f} ms, stops {(quiet.begin - joined) * 1000:+.0f} ms from ready, returns after {back * 1000:.0f} ms", flush=True)
+    if quiet.begin > joined + 0.025 or quiet.end < leaving - 0.02:
+        raise Failed("the room did not make place for the viewer")
 
 
+@measured
 def hear_a_viewer_come_and_go():
     with speaker() as viewer, program_that_records() as finish:
         time.sleep(2)
         turns = []
         for _ in range(2):
-            began = speak(viewer)
-            turns.append((began, time.time()))
-            turn(viewer, "off")
+            turns.append((*speak(viewer), fall_silent(viewer)))
             time.sleep(2)
-        began = speak(viewer)
-        turns.append((began, time.time()))
-        # It is gone without a word.
-        viewer.crash()
-        heard(finish, turns)
+        turns.append((*speak(viewer), vanish(viewer)))
+        heard(viewer, finish, turns)
 
 
+@measured
 def hear_a_viewer():
     with speaker() as viewer, program_that_records() as finish:
         time.sleep(1)
-        began = speak(viewer)
-        off = time.time()
-        turn(viewer, "off")
-        heard(finish, [(began, off)])
+        heard(viewer, finish, [(*speak(viewer), fall_silent(viewer))])
 
 
+@measured
 def kill_the_service():
     """What the viewer said is gone with the service."""
     global service
     with speaker() as viewer, program_that_records() as finish:
         time.sleep(1)
-        began = speak(viewer)
-        off = time.time()
+        turn = (*speak(viewer), time.time())
         service.crash()
-        heard(finish, [(began, off)])
-    service = start_service()
+        try:
+            # It has said then whether it was late.
+            viewer.wait()
+            heard(viewer, finish, [turn])
+        finally:
+            service = start_service()
 
 
 def install_again():

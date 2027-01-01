@@ -86,7 +86,7 @@ jobs:
       - name: Build the examples of the viewer's client
         working-directory: viewer
         run: |
-          cp ../tools/mac-session/watch.rs crates/jetkvm-desktop-client/examples/
+          cp ../tools/mac-session/{watch,microphone}.rs crates/jetkvm-desktop-client/examples/
           cargo +stable build --locked --package jetkvm-desktop-client --examples
 
       # It hands programs what plays on it. The sound without it is not tested, and

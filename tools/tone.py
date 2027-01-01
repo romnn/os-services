@@ -1,5 +1,4 @@
-"""Finds out from a recording of a microphone how programs hear the example `microphone` of the
-viewer's client. Its tone says by its pitch which second it is, by the clock of the computer: 1000 Hz in
+"""Finds out from a recording of a microphone how programs hear `mac-session/microphone.rs`. Its tone says by its pitch which second it is, by the clock of the computer: 1000 Hz in
 one that ends with 0, 1200 Hz in one that ends with 1, and so on up to 2800 Hz."""
 
 from array import array
@@ -22,10 +21,16 @@ MOST_CHANGE = 0.1
 TAIL = 0.1
 # The most of the voice that may be missing.
 MOST_MISSING = 0.05
+# The longest that the recorder may get no samples in all, in seconds. It is less than each limit above allows.
+MOST_UNHEARD = 0.05
 
 
 class Wrong(Exception):
     """What programs hear is not what the viewer said."""
+
+
+class Unusable(Exception):
+    """The recorder missed too much to say what programs hear."""
 
 
 @dataclass
@@ -41,26 +46,19 @@ class Sound:
 
 class Recording:
     """Each part has the time of its last sample in seconds since 1970 and the samples,
-    16 bits on one channel."""
+    16 bits on one channel. With a `level`, a tone is one only while its loudest samples are near that."""
 
-    def __init__(self, parts):
+    def __init__(self, parts, level=None):
+        self.level = level
         self.samples = array("h", b"".join(samples for _, samples in parts))
         self.times = [end for end, _ in parts]
         self.ends = list(accumulate(len(samples) // 2 for _, samples in parts))
         self.sounds = self.listen()
 
-    @classmethod
-    def from_pipe(cls, parts):
-        """A read tells us only the latest time its samples could have been recorded.
-        When the reader falls behind, several parts arrive at once.
-        Each must have ended by the start of the next, but can have ended earlier."""
-        recorded = []
-        end = float("inf")
-        for read, samples in reversed(parts):
-            end = min(read, end)
-            recorded.append((end, samples))
-            end -= len(samples) / (2 * RATE)
-        return cls(recorded[::-1])
+    def unheard(self):
+        """How long the recorder got no samples between its parts."""
+        begins = [self.time(sample) for sample in self.ends[:-1]]
+        return sum(max(0, begin - end) for end, begin in zip(self.times, begins))
 
     def time(self, sample):
         """Use the time of this part because the clock of a virtual device can drift."""
@@ -83,7 +81,10 @@ class Recording:
             pitch = (waves[at + LOOK] - waves[at]) * RATE // LOOK
             digit = (pitch - 900) // 200
             is_tone = 0 <= digit <= 9 and abs(pitch - 1_000 - 200 * digit) <= 50
-            return digit if is_tone and loud[at + LOOK] - loud[at] > 0.8 * LOOK else NOISE
+            if not is_tone or loud[at + LOOK] - loud[at] <= 0.8 * LOOK:
+                return NOISE
+            peak = max(map(abs, self.samples[at : at + LOOK]))
+            return digit if self.level is None or abs(peak - self.level) <= self.level / 4 else NOISE
 
         sounds = []
         # Each look identifies just the middle step. Its neighbours cover the rest.
@@ -105,16 +106,19 @@ def second_of(tone):
 
 def check(recording, turns):
     """Raises unless programs heard the viewer while it had its microphone on, soon and whole, and silence
-    otherwise. `turns` has the times at which it turned it on and off. Returns a line for each turn."""
-    if not recording.sounds or recording.sounds[-1].end <= turns[-1][1] + MOST_LATE + TAIL:
-        raise Wrong("the recording ended before the final silence check")
+    otherwise. `turns` has the times at which it asked for the microphone, and from and up to which it spoke.
+    Returns a line for each turn."""
+    if not recording.sounds or recording.sounds[-1].end <= turns[-1][2] + MOST_LATE + TAIL:
+        raise Unusable("the recording ended before the final silence check")
+    if (unheard := recording.unheard()) > MOST_UNHEARD:
+        raise Unusable(f"the recorder missed {1000 * unheard:.0f} ms")
     sounds = [sound for sound in recording.sounds if sound.kind != SILENCE]
-    ends = [on for on, _ in turns[1:]] + [float("inf")]
+    ends = [asked for asked, _, _ in turns[1:]] + [float("inf")]
     if early := [sound for sound in sounds if sound.begin < turns[0][0]]:
         raise Wrong(f"something was there before the viewer turned its microphone on: {early}")
     return [
-        check_turn([sound for sound in sounds if on <= sound.begin < end], on, off)
-        for (on, off), end in zip(turns, ends)
+        check_turn([sound for sound in sounds if asked <= sound.begin < end], on, off)
+        for (asked, on, off), end in zip(turns, ends)
     ]
 
 
