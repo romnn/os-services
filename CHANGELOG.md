@@ -4,6 +4,8 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 ## Unreleased
 
+## 1.1.3
+
 - **The picture of a Mac without a hardware encoder can no longer stop for good** when its encoder closes. It was a mistake in OpenH264 that nobody has met so far. ([#267](https://github.com/romnn/os-services/pull/267))
 - **The video of a Mac in H.265 no longer loses two pictures every 34 seconds** at 60 pictures a second, nor sends the large one that repaired it. ([#269](https://github.com/romnn/os-services/pull/269))
 
