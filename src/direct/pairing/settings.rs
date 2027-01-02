@@ -47,14 +47,14 @@ pub struct Settings {
 
 /// Settings under `[video]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub struct Video {
     pub direct: DirectVideo,
 }
 
 /// Optional limits for direct connections under `[video.direct]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub struct DirectVideo {
     #[serde(default, deserialize_with = "resolution")]
     pub resolution: Option<(usize, usize)>,
@@ -342,12 +342,16 @@ mod tests {
     #[test]
     fn a_key_of_a_newer_version_changes_nothing() {
         let text = format!(
-            "allow-terminal = true\nholograms = true\n\n[smell]\nstrength = 3\n\n[viewers]\nlaptop = \"{KEY}\"\n"
+            "allow-terminal = true\nholograms = true\n\n[smell]\nstrength = 3\n\n[video]\ndepth = 3\n\n[video.direct]\nbitrate = 50\ncodec = \"h267\"\n\n[viewers]\nlaptop = \"{KEY}\"\n"
         );
         let settings = Settings::parse(&text).unwrap();
         assert!(settings.allow_terminal);
         assert_eq!(settings.viewers[0].name.as_str(), "laptop");
-        assert_eq!(settings.unknown, ["holograms", "smell"]);
+        assert_eq!(settings.video.direct.bitrate, Some(50));
+        assert_eq!(
+            settings.unknown,
+            ["holograms", "smell", "video.depth", "video.direct.codec"]
+        );
     }
 
     /// As `Set-Content -Encoding UTF8` of Windows PowerShell writes it.
