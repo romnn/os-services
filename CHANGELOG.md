@@ -9,6 +9,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 - **With VA-API, a mouse pointer that cannot be read no longer ends the picture.** The picture goes on without it. ([#276](https://github.com/romnn/os-services/pull/276))
 - **On a Mac with a rotated display, its width and height are the right way round** in the list of displays and through a JetKVM. ([#276](https://github.com/romnn/os-services/pull/276))
 - **`--uninstall-service --serve` on a Mac also removes the service of the login window** if it is yours. It stayed there, as an administrator had to remove it by hand. ([#276](https://github.com/romnn/os-services/pull/276))
+- **After a long call, programs hear the first words of a viewer again** each time that it turns its microphone back on. It needs a viewer newer than 1.2.2. ([#277](https://github.com/romnn/os-services/pull/277))
 
 ## 1.1.3
 
