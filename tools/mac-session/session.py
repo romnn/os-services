@@ -559,6 +559,9 @@ def heard(viewer, finish, turns):
     _, parts = finish()
     if late := [line for line in viewer.lines if line.startswith("late ")]:
         raise NotMeasured(f"the viewer spoke too late: {late}")
+    parts, repeats = microphone_tone.without_repeats(parts)
+    if repeats:
+        print(f"macOS gave the recorder {repeats} samples a second time", flush=True)
     try:
         lines = microphone_tone.check(microphone_tone.Recording(parts), turns)
     except microphone_tone.Unusable as stall:

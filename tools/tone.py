@@ -21,6 +21,8 @@ MOST_CHANGE = 0.1
 TAIL = 0.1
 # The most of the voice that may be missing.
 MOST_MISSING = 0.05
+# The most samples in a row that can be the same as one second before by chance.
+BY_CHANCE = 8
 # The longest that the recorder may get no samples in all, in seconds. It is less than each limit above allows.
 MOST_UNHEARD = 0.05
 
@@ -42,6 +44,29 @@ class Sound:
     end: float
     steps: int
     peak: int
+
+
+def without_repeats(parts):
+    """Silences what macOS gave the recorder a second time, and returns the parts and how many samples that were.
+
+    On a loaded Mac, a part can begin with what the recorder got exactly one second before, up to where macOS had
+    filled it in time. The microphone cannot do that, as it fills a whole part or leaves all of it silent. What it
+    plays cannot look like that either, as the pitch changes with each second."""
+    samples = array("h", b"".join(samples for _, samples in parts))
+    repeats = 0
+    kept = []
+    begin = 0
+    for time, part in parts:
+        part = array("h", part)
+        # The first second has nothing before it.
+        before = samples[begin - RATE : begin - RATE + len(part)] if begin >= RATE else part
+        same = next((at for at, (a, b) in enumerate(zip(part, before)) if a != b), len(part))
+        if BY_CHANCE < same < len(part) and any(part[:same]):
+            part[:same] = array("h", bytes(2 * same))
+            repeats += same
+        kept.append((time, part.tobytes()))
+        begin += len(part)
+    return kept, repeats
 
 
 class Recording:
