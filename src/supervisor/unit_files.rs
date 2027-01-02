@@ -310,7 +310,7 @@ pub(super) const LOGIN_WINDOW_LABEL: &str = "com.jetkvm.os-services.sign-in";
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn login_window_plist(executable: &str, user: &str) -> String {
-    let (executable, user) = (xml_escape(executable), xml_escape(user));
+    let (executable, serves) = (xml_escape(executable), serves(user));
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -320,7 +320,7 @@ pub(super) fn login_window_plist(executable: &str, user: &str) -> String {
   <key>AssociatedBundleIdentifiers</key><string>{APP_IDENTIFIER}</string>
   <key>ProgramArguments</key><array>
     <string>{executable}</string><string>--serve</string>
-    <string>{BEFORE_SIGN_IN_FLAG}</string><string>{user}</string>
+    {serves}
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -330,6 +330,13 @@ pub(super) fn login_window_plist(executable: &str, user: &str) -> String {
 </plist>
 "#
     )
+}
+
+/// The arguments in a [`login_window_plist`] that name the user whose viewers it lets in.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn serves(user: &str) -> String {
+    let user = xml_escape(user);
+    format!("<string>{BEFORE_SIGN_IN_FLAG}</string><string>{user}</string>")
 }
 
 #[cfg(any(target_os = "macos", test))]

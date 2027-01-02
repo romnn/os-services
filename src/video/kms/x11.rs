@@ -96,7 +96,8 @@ pub(super) fn open(
 
 /// Opens the output, and gives the size of a stream of it.
 fn open_screen(output: &str, max: (usize, usize)) -> Result<(Screen, (usize, usize)), KmsFailure> {
-    let screen = made(Screen::open(None, output))?.ok_or(KmsFailure::NoScanout)?;
+    let mut screen = made(Screen::open(None, output))?.ok_or(KmsFailure::NoScanout)?;
+    screen.follow_pointer();
     let (width, height) = screen.shown().size;
     Ok((screen, fit_size((width as usize, height as usize), max)))
 }
@@ -155,7 +156,6 @@ impl X11Encoder {
                 if !made(pixmap.copy(&mut screen))? {
                     return Err(KmsFailure::NoScanout);
                 }
-                screen.follow_pointer();
                 (pixmap, Box::new(Vaapi::open(buffer, size, wanted)?))
             }
         };
@@ -302,8 +302,7 @@ struct Reads {
 
 impl Reads {
     fn open(output: &str, max_size: (usize, usize)) -> Result<Self, KmsFailure> {
-        let (mut screen, size) = open_screen(output, max_size)?;
-        screen.follow_pointer();
+        let (screen, size) = open_screen(output, max_size)?;
         let (memory, last) = made(Memory::pair(&screen, as_u32(size)))?;
         Ok(Self {
             screen,

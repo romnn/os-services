@@ -102,20 +102,20 @@ impl Display {
         self.0.to_string()
     }
 
-    /// The width of the current mode in pixels, which is twice its width
-    /// in points on a Retina mode.
+    /// The width in the desktop in pixels, which is twice that in points on a
+    /// Retina mode, and the height of the mode after a quarter turn.
     pub fn width(&self) -> usize {
-        let display = CGDisplay::new(self.0);
-        display
-            .display_mode()
-            .map_or(display.pixels_wide(), |mode| mode.pixel_width()) as usize
+        self.pixels(CGDisplay::new(self.0).bounds().size.width)
     }
 
     pub fn height(&self) -> usize {
-        let display = CGDisplay::new(self.0);
-        display
-            .display_mode()
-            .map_or(display.pixels_high(), |mode| mode.pixel_height()) as usize
+        self.pixels(CGDisplay::new(self.0).bounds().size.height)
+    }
+
+    fn pixels(&self, points: f64) -> usize {
+        let mode = CGDisplay::new(self.0).display_mode();
+        let scale = mode.map_or(1.0, |mode| mode.pixel_width() as f64 / mode.width() as f64);
+        (points * scale).round() as usize
     }
 
     pub fn refresh_hz(&self) -> u32 {

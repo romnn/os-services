@@ -225,7 +225,7 @@ impl Action {
                 Ok(Self::MacSignIn(mac_sign_in::Action::Install(user.into())))
             }
             #[cfg(target_os = "macos")]
-            ["--uninstall-mac-sign-in"] => Ok(Self::MacSignIn(mac_sign_in::Action::Uninstall)),
+            [mac_sign_in::REMOVE_FLAG] => Ok(Self::MacSignIn(mac_sign_in::Action::Uninstall)),
             #[cfg(target_os = "macos")]
             ["--install-microphone"] => Ok(Self::InstallMicrophone),
             #[cfg(target_os = "macos")]
@@ -963,6 +963,8 @@ mod platform {
     }
 
     pub fn uninstall_direct() -> Result<(), Box<dyn Error>> {
+        // First, as the password may be asked for in a terminal of the service itself.
+        super::mac_sign_in::remove_as_root()?;
         install_agent(Service::Direct, false)
     }
 

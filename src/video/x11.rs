@@ -682,7 +682,7 @@ impl Screen {
         }
         self.take_events()?;
         // Without DAMAGE, each copy can show a change.
-        // The pointer can also move without an event, and NVENC asks for none.
+        // The pointer can also move without an event, as not every X server tells of it.
         let moved = self.draws_pointer && self.pointer != before;
         if moved || self.damage.is_none() {
             self.changes.note(now_us(), true);
