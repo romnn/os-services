@@ -98,8 +98,8 @@ jobs:
           brew install --cask blackhole-2ch
           sudo killall coreaudiod
 
-      # No test runs beside the certificate of the releases, as in build.yml. This one is made in
-      # the same way (docs/development.md).
+      # The tests do not get the certificate of the releases. This one is made in the same way
+      # (docs/development.md).
       - name: Make a certificate that signs the driver of the microphone
         env:
           MACOS_CERTIFICATE_PASSWORD: once

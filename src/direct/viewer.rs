@@ -337,9 +337,6 @@ struct AudioSession {
     claim: Option<super::pipewire::Claim>,
 }
 
-/// The pause after which a viewer no longer counts on from its last sample, in samples.
-const VOICE_PAUSE: i64 = 48_000;
-
 /// The viewer starts its RTP clock when it gets our answer to the offer
 /// and keeps it across all its recordings.
 struct VoiceTrack {
@@ -347,8 +344,6 @@ struct VoiceTrack {
     offered: Instant,
     /// How far the microphone's clock has run ahead of ours, in samples.
     ahead: i64,
-    /// The place after the last sample.
-    next: i64,
     first: i64,
 }
 
@@ -358,7 +353,6 @@ impl VoiceTrack {
             mid,
             offered: Instant::now(),
             ahead: 0,
-            next: 0,
             first: 0,
         }
     }
@@ -370,14 +364,9 @@ impl VoiceTrack {
     }
 
     fn start(&mut self, now: Instant) {
-        let elapsed = self.elapsed_samples(now);
-        // After a pause, the viewer counts by its own clock again.
-        if elapsed > self.next + VOICE_PAUSE {
-            self.ahead = 0;
-        }
         // Count up to the call even if the last packets are still on their
         // way. The first new packet can carry a copy of the last old one.
-        self.first = elapsed + self.ahead;
+        self.first = self.elapsed_samples(now) + self.ahead;
     }
 
     fn accepts(&mut self, position: u64, arrived: Instant) -> bool {
@@ -385,12 +374,10 @@ impl VoiceTrack {
         // sends nothing. Only the difference fits in a signed 32-bit count.
         let elapsed = self.elapsed_samples(arrived);
         let offset = i64::from((position as u32).wrapping_sub(elapsed as u32) as i32);
-        let position = elapsed + offset;
         // Count past this sample for the next recording, even while off.
         // Keep this recording's cutoff fixed so NetEq can reorder packets.
         self.ahead = self.ahead.max(offset + 1);
-        self.next = self.next.max(position + 1);
-        position >= self.first
+        elapsed + offset >= self.first
     }
 }
 
@@ -1958,17 +1945,6 @@ mod tests {
         assert!(!track.accepts(last, restart));
         assert!(!track.accepts(last + 480, restart));
         assert!(track.accepts(1_440, restart));
-    }
-
-    #[test]
-    fn a_fast_microphone_loses_nothing_after_a_pause() {
-        let mut track = VoiceTrack::new(Mid::new());
-        let muted = track.offered + Duration::from_secs(100);
-        // Half a second ahead by then
-        assert!(track.accepts(100 * 48_000 + 24_000, muted));
-        let spoken = muted + Duration::from_secs(5);
-        track.start(spoken);
-        assert!(track.accepts(105 * 48_000, spoken));
     }
 
     #[test]

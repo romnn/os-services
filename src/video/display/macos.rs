@@ -103,7 +103,7 @@ impl Display {
     }
 
     /// The width in the desktop in pixels, which is twice that in points on a
-    /// Retina mode, and the height of the mode while the display is rotated.
+    /// Retina mode, and the height of the mode after a quarter turn.
     pub fn width(&self) -> usize {
         self.pixels(CGDisplay::new(self.0).bounds().size.width)
     }

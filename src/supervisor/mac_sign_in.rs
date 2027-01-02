@@ -1,6 +1,6 @@
 //! Registers the global launchd agent that serves the macOS login window.
 
-use super::unit_files::{login_window_plist, LOGIN_WINDOW_LABEL};
+use super::unit_files::{login_window_plist, serves, LOGIN_WINDOW_LABEL};
 use crate::direct::{self, pairing::Store};
 use std::{
     error::Error,
@@ -74,9 +74,10 @@ fn uninstall() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Has an administrator remove the agent, if there is one, who types a password for it.
+/// Has an administrator remove the agent if it serves this user, who types a password for it.
 pub fn remove_as_root() -> Result<(), Box<dyn Error>> {
-    if !agent().exists() {
+    let plist = fs::read_to_string(agent()).unwrap_or_default();
+    if !own_name().is_some_and(|user| plist.contains(&serves(&user))) {
         return Ok(());
     }
     let program = std::env::current_exe()?;
@@ -92,6 +93,12 @@ pub fn remove_as_root() -> Result<(), Box<dyn Error>> {
         program.display()
     )
     .into())
+}
+
+fn own_name() -> Option<String> {
+    // SAFETY: the account stays valid until the next lookup, and its name is copied before.
+    let name = unsafe { CStr::from_ptr(libc::getpwuid(libc::getuid()).as_ref()?.pw_name) };
+    name.to_str().ok().map(str::to_owned)
 }
 
 fn unless_missing(removed: io::Result<()>) -> io::Result<()> {

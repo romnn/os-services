@@ -963,8 +963,9 @@ mod platform {
     }
 
     pub fn uninstall_direct() -> Result<(), Box<dyn Error>> {
-        install_agent(Service::Direct, false)?;
-        super::mac_sign_in::remove_as_root()
+        // First, as the password may be asked for in a terminal of the service itself.
+        super::mac_sign_in::remove_as_root()?;
+        install_agent(Service::Direct, false)
     }
 
     /// Opening the app is for a KVM. But macOS opens it too, after it quit the
