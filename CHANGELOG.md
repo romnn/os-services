@@ -4,7 +4,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 ## Unreleased
 
-- **A setting of a newer version below `[video]` is ignored too,** and named in the log. It made the service ignore the whole file, so it let in no viewer from it and turned the sound off.
+- **A setting of a newer version below `[video]` is ignored too,** and named in the log. It made the service ignore the whole file, so it let in no viewer from it and turned the sound off. ([#275](https://github.com/romnn/os-services/pull/275))
 
 ## 1.1.3
 
