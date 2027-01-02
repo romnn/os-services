@@ -21,8 +21,6 @@ MOST_CHANGE = 0.1
 TAIL = 0.1
 # The most of the voice that may be missing.
 MOST_MISSING = 0.05
-# The most samples in a row that can be the same as one second before by chance.
-BY_CHANCE = 8
 # The longest that the recorder may get no samples in all, in seconds. It is less than each limit above allows.
 MOST_UNHEARD = 0.05
 
@@ -46,29 +44,6 @@ class Sound:
     peak: int
 
 
-def without_repeats(parts):
-    """Silences what macOS gave the recorder a second time, and returns the parts and how many samples that were.
-
-    On a loaded Mac, a part can begin with what the recorder got exactly one second before, up to where macOS had
-    filled it in time. The microphone cannot do that, as it fills a whole part or leaves all of it silent. What it
-    plays cannot look like that either, as the pitch changes with each second."""
-    samples = array("h", b"".join(samples for _, samples in parts))
-    repeats = 0
-    kept = []
-    begin = 0
-    for time, part in parts:
-        part = array("h", part)
-        # The first second has nothing before it.
-        before = samples[begin - RATE : begin - RATE + len(part)] if begin >= RATE else part
-        same = next((at for at, (a, b) in enumerate(zip(part, before)) if a != b), len(part))
-        if BY_CHANCE < same < len(part) and any(part[:same]):
-            part[:same] = array("h", bytes(2 * same))
-            repeats += same
-        kept.append((time, part.tobytes()))
-        begin += len(part)
-    return kept, repeats
-
-
 class Recording:
     """Each part has the time of its last sample in seconds since 1970 and the samples,
     16 bits on one channel. With a `level`, a tone is one only while its loudest samples are near that."""
@@ -84,6 +59,18 @@ class Recording:
         """How long the recorder got no samples between its parts."""
         begins = [self.time(sample) for sample in self.ends[:-1]]
         return sum(max(0, begin - end) for end, begin in zip(self.times, begins))
+
+    def repeats(self):
+        """Whether a part begins with what was there exactly one second before, and goes on with something else.
+
+        On a loaded Mac, macOS can hand out a part that it has not filled up in time, with the old samples in it."""
+        for begin, end in zip([0, *self.ends], self.ends):
+            part, before = self.samples[begin:end], self.samples[max(0, begin - RATE) : max(0, end - RATE)]
+            # Fewer samples can be the same by chance.
+            first = part[:32]
+            if any(first) and first == before[:32] and part != before:
+                return True
+        return False
 
     def time(self, sample):
         """Use the time of this part because the clock of a virtual device can drift."""
