@@ -342,7 +342,8 @@ struct AudioSession {
 struct VoiceTrack {
     mid: Mid,
     offered: Instant,
-    /// How far the microphone's clock has run ahead of ours, in samples.
+    /// How far the microphone's clock has run ahead of ours, in samples, for a
+    /// viewer that does not say where a recording begins.
     ahead: i64,
     first: i64,
 }
@@ -363,17 +364,25 @@ impl VoiceTrack {
             .numer() as i64
     }
 
-    fn start(&mut self, now: Instant) {
+    /// Begins a recording at the sample `from` of the viewer's clock.
+    fn start(&mut self, now: Instant, from: Option<u64>) {
+        let elapsed = self.elapsed_samples(now);
         // Count up to the call even if the last packets are still on their
         // way. The first new packet can carry a copy of the last old one.
-        self.first = self.elapsed_samples(now) + self.ahead;
+        let ahead = from.map_or(self.ahead, |from| Self::offset(from, elapsed));
+        self.first = elapsed + ahead;
+    }
+
+    /// How many samples `position` is after `elapsed`.
+    fn offset(position: u64, elapsed: i64) -> i64 {
+        // The 32-bit RTP clock wraps about once a day, even if the viewer
+        // sends nothing. Only the difference fits in a signed 32-bit count.
+        i64::from((position as u32).wrapping_sub(elapsed as u32) as i32)
     }
 
     fn accepts(&mut self, position: u64, arrived: Instant) -> bool {
-        // The 32-bit RTP clock wraps about once a day, even if the viewer
-        // sends nothing. Only the difference fits in a signed 32-bit count.
         let elapsed = self.elapsed_samples(arrived);
-        let offset = i64::from((position as u32).wrapping_sub(elapsed as u32) as i32);
+        let offset = Self::offset(position, elapsed);
         // Count past this sample for the next recording, even while off.
         // Keep this recording's cutoff fixed so NetEq can reorder packets.
         self.ahead = self.ahead.max(offset + 1);
@@ -1164,7 +1173,7 @@ impl<'a> Viewer<'a> {
         let on = params["enabled"].as_bool().ok_or(INVALID_PARAMS)?;
         if let Some(track) = &mut self.voice_track {
             if on {
-                track.start(Instant::now());
+                track.start(Instant::now(), params["from"].as_u64());
             }
         } else {
             return Err(if on {
@@ -1921,13 +1930,13 @@ mod tests {
         let restart = track.offered + Duration::from_secs(1);
         let before = restart - Duration::from_millis(10);
         let after = restart + Duration::from_millis(40);
-        track.start(track.offered);
+        track.start(track.offered, None);
         assert!(track.accepts(46_080, before));
 
         // One packet arrives while the microphone is off. Its successor
         // arrives only after it comes back on, ahead of the new voice.
         assert!(track.accepts(46_560, before));
-        track.start(restart);
+        track.start(restart, None);
         assert!(!track.accepts(47_040, after));
         assert!(track.accepts(48_960, after));
         assert!(!track.accepts(46_560, after));
@@ -1941,10 +1950,35 @@ mod tests {
         let before = track.offered + Duration::from_secs(last / 48_000);
         let restart = before + Duration::from_millis(20);
         assert!(track.accepts(last, before));
-        track.start(restart);
+        track.start(restart, None);
         assert!(!track.accepts(last, restart));
         assert!(!track.accepts(last + 480, restart));
         assert!(track.accepts(1_440, restart));
+    }
+
+    /// Neither the beginning of it is lost after a long recording by a fast
+    /// microphone, nor does the end of that one come along.
+    #[test]
+    fn a_recording_begins_where_the_viewer_says() {
+        for muted in [Duration::from_millis(200), Duration::from_secs(5)] {
+            let mut track = VoiceTrack::new(Mid::new());
+            let ended = track.offered + Duration::from_secs(100);
+            // Half a second ahead by then
+            let end = 100 * 48_000 + 24_000;
+            assert!(track.accepts(end, ended));
+            let restart = ended + muted;
+            let from = (track.elapsed_samples(restart) as u64).max(end + 480);
+            track.start(restart, Some(from));
+            assert!(!track.accepts(end, restart));
+            assert!(track.accepts(from, restart));
+        }
+        // Also around the wrap of the clock
+        let mut track = VoiceTrack::new(Mid::new());
+        let wrap = u64::from(u32::MAX) + 1;
+        let restart = track.offered + Duration::from_secs(wrap / 48_000);
+        track.start(restart, Some(wrap));
+        assert!(!track.accepts(wrap - 480, restart));
+        assert!(track.accepts(wrap + 480, restart));
     }
 
     #[test]

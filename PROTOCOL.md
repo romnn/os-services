@@ -973,6 +973,8 @@ The audio session starts with the direct connection for the directions the SDP c
 when the connection ends or nothing arrives from the viewer for four seconds, and starts again
 with the microphone off when the same connection is heard again. When silence ends an active
 microphone for a viewer that requested `notifyEnded`, the service sends `guestMicrophoneEnded`.
+`from` of `guestMicrophoneSet` is the RTP time at which the new recording begins at the earliest. The
+service leaves out what was recorded before. Without it, the service goes by when the call arrives.
 On macOS 15 or newer with permission to record system audio, the tap silences the speakers while
 the audio session lives; otherwise the speakers keep playing.
 On the desktop, a denied direction returns `{"enabled":false}` from its query, and error -32601
