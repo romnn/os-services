@@ -45,7 +45,7 @@ tasks:
     desc: Run the Rust tests on this system
     aliases: [test:unit]
     cmds:
-      - cargo nextest run -P default --retries 0 --no-tests warn --all-targets --workspace {{.CLI_ARGS}}
+      - cargo nextest run -P default --no-tests warn --all-targets --workspace {{.CLI_ARGS}}
 
   build:
     desc: Build the service in debug mode

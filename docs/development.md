@@ -69,7 +69,8 @@ The first run installs the missing Rust targets. The tests themselves still
 run on their own systems.
 
 Run `task --list` for the other development commands. `task test` runs the Rust
-tests with nextest. `task unused` needs a nightly Rust toolchain.
+tests with nextest, which tries a failed one twice more and lists it as flaky. Find the cause of a flaky test
+as for any other bug, in the test or in what it tests. `task unused` needs a nightly Rust toolchain.
 
 ## Build commands
 

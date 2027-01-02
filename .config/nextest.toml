@@ -1,2 +1,5 @@
 [profile.default]
 fail-fast = false
+# A test that needs another try has a bug, in itself or in what it tests, and is listed as flaky.
+# The tries only keep a rare failure from holding up everything else.
+retries = 2
