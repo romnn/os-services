@@ -38,18 +38,17 @@ impl Action {
 }
 
 fn install(user: &str) -> Result<(), Box<dyn Error>> {
-    Store::of_mac_home(&home(user)?)
-        .identity()
-        .map_err(|error| {
-            format!(
-                "{error}. Sign in as {user}, run ipkvm-os-services --install-service --serve and \
+    let Account { name, home } = Account::named(user)?;
+    Store::of_mac_home(&home).identity().map_err(|error| {
+        format!(
+            "{error}. Sign in as {user}, run ipkvm-os-services --install-service --serve and \
                  let a viewer in first"
-            )
-        })?;
+        )
+    })?;
     let (copy, executable) = copy_app()?;
     let executable = executable.to_str().ok_or("invalid app path")?;
     let plist = copy.path().join("agent.plist");
-    fs::write(&plist, login_window_plist(executable, user))?;
+    fs::write(&plist, login_window_plist(executable, &name))?;
     fs::rename(plist, agent())?;
     let copy = copy.keep();
     for other in fs::read_dir(COPIES)? {
@@ -141,7 +140,7 @@ fn serve(user: &str) -> Result<(), Box<dyn Error>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         metadata => metadata?,
     };
-    let store = Store::of_mac_home(&home(user)?);
+    let store = Store::of_mac_home(&Account::named(user)?.home);
     let served = crate::macos::run_with_event_loop(
         || {},
         move || {
@@ -170,20 +169,31 @@ fn require_root() -> Result<(), &'static str> {
     }
 }
 
-fn home(user: &str) -> Result<PathBuf, Box<dyn Error>> {
-    let name = CString::new(user)?;
-    // SAFETY: this command resolves the account on the main thread before any
-    // workers start, and copies the home before another lookup.
-    unsafe {
-        let account = libc::getpwnam(name.as_ptr())
-            .as_ref()
-            .filter(|account| account.pw_uid != 0 && !account.pw_dir.is_null())
-            .ok_or_else(|| format!("no user account named {user}"))?;
-        let home = CStr::from_ptr(account.pw_dir).to_bytes();
-        let home = Path::new(OsStr::from_bytes(home));
+struct Account {
+    /// Its own name, also when it was looked up by another one that leads to it.
+    name: String,
+    home: PathBuf,
+}
+
+impl Account {
+    fn named(user: &str) -> Result<Self, Box<dyn Error>> {
+        let name = CString::new(user)?;
+        // SAFETY: this command resolves the account on the main thread before any
+        // workers start, and copies what it needs before another lookup.
+        let (name, home) = unsafe {
+            let account = libc::getpwnam(name.as_ptr())
+                .as_ref()
+                .filter(|account| account.pw_uid != 0 && !account.pw_dir.is_null())
+                .ok_or_else(|| format!("no user account named {user}"))?;
+            (
+                CStr::from_ptr(account.pw_name).to_str()?.to_owned(),
+                CStr::from_ptr(account.pw_dir).to_bytes().to_vec(),
+            )
+        };
+        let home = Path::new(OsStr::from_bytes(&home)).to_owned();
         if !home.is_absolute() {
             return Err(format!("{user} has no absolute home directory").into());
         }
-        Ok(home.to_owned())
+        Ok(Self { name, home })
     }
 }

@@ -6,6 +6,7 @@ What this fork adds to [jetkvm/os-services](https://github.com/jetkvm/os-service
 
 - **A setting of a newer version below `[video]` is ignored too,** and named in the log. It made the service ignore the whole file, so it let in no viewer from it and turned the sound off. ([#275](https://github.com/romnn/os-services/pull/275))
 - **With NVENC under X11, the pointer moves as soon as the mouse does** where it comes with the picture, as through a JetKVM. Over a still desktop, it could wait for the next picture. ([#276](https://github.com/romnn/os-services/pull/276))
+- **With VA-API, a mouse pointer that cannot be read no longer ends the picture.** The picture goes on without it. ([#276](https://github.com/romnn/os-services/pull/276))
 - **On a Mac with a rotated display, its width and height are the right way round** in the list of displays and through a JetKVM. ([#276](https://github.com/romnn/os-services/pull/276))
 - **`--uninstall-service --serve` on a Mac also removes the service of the login window** if it is yours. It stayed there, as an administrator had to remove it by hand. ([#276](https://github.com/romnn/os-services/pull/276))
 
