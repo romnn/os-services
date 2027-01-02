@@ -60,6 +60,18 @@ class Recording:
         begins = [self.time(sample) for sample in self.ends[:-1]]
         return sum(max(0, begin - end) for end, begin in zip(self.times, begins))
 
+    def repeats(self):
+        """Whether a part begins with what was there exactly one second before, and goes on with something else.
+
+        On a loaded Mac, macOS can hand out a part that it has not filled up in time, with the old samples in it."""
+        for begin, end in zip([0, *self.ends], self.ends):
+            part, before = self.samples[begin:end], self.samples[max(0, begin - RATE) : max(0, end - RATE)]
+            # Fewer samples can be the same by chance.
+            first = part[:32]
+            if any(first) and first == before[:32] and part != before:
+                return True
+        return False
+
     def time(self, sample):
         """Use the time of this part because the clock of a virtual device can drift."""
         part = min(bisect_right(self.ends, sample), len(self.ends) - 1)

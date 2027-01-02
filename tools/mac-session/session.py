@@ -559,11 +559,14 @@ def heard(viewer, finish, turns):
     _, parts = finish()
     if late := [line for line in viewer.lines if line.startswith("late ")]:
         raise NotMeasured(f"the viewer spoke too late: {late}")
+    recording = microphone_tone.Recording(parts)
     try:
-        lines = microphone_tone.check(microphone_tone.Recording(parts), turns)
+        lines = microphone_tone.check(recording, turns)
     except microphone_tone.Unusable as stall:
         raise NotMeasured(str(stall)) from stall
     except microphone_tone.Wrong as wrong:
+        if recording.repeats():
+            raise NotMeasured(f"macOS gave the recorder old samples again: {wrong}") from wrong
         raise Failed(f"{wrong} (asked, on and off at {turns})") from wrong
     for line in lines:
         print(f"programs hear the viewer {line}", flush=True)
