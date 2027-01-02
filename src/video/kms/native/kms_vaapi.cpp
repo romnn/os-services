@@ -729,15 +729,15 @@ int32_t kms_vaapi_next(void *handle, KmsPacketCallback callback,
 
   self->stages.mark("map");
   drmtap_cursor_info cursor = {};
-  ret = self->hw_cursor.read(self->capture, cursor);
+  // A cursor that cannot be read leaves the picture without it.
+  if (self->hw_cursor.read(self->capture, cursor) < 0)
+    cursor = {};
   self->stages.mark("cursor");
-  if (ret >= 0) {
-    if (self->hw_cursor.differs(cursor))
-      changes.cursor_us = pts_us;
-    ret = self->cursor.compose(mapped ? self->vaapi_frame : nullptr, self->prime_frame,
-                               self->composited_frame,
-                               filter.for_picture(pts_us, changes, cursor));
-  }
+  if (self->hw_cursor.differs(cursor))
+    changes.cursor_us = pts_us;
+  ret = self->cursor.compose(mapped ? self->vaapi_frame : nullptr, self->prime_frame,
+                             self->composited_frame,
+                             filter.for_picture(pts_us, changes, cursor));
   av_frame_unref(self->prime_frame);
   av_frame_unref(self->vaapi_frame);
   if (ret < 0) {

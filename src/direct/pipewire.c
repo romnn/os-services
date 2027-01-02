@@ -357,6 +357,9 @@ static void exchange_block(struct audio *a, bool voice_ready)
 static void process(void *data, struct spa_io_position *position)
 {
     struct audio *a = data;
+    // Without a clock there is no time to fill, and the loop below would never end.
+    if (!position || !position->clock.rate.denom)
+        return;
     unsigned n = position->clock.duration, rate = position->clock.rate.denom;
     float *buffers[CHANNELS];
     for (int c = 0; c < CHANNELS; ++c)

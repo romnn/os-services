@@ -17,6 +17,8 @@ use tempfile::TempDir;
 /// password, and only root can replace one here.
 const COPIES: &str = "/Library/PrivilegedHelperTools/com.jetkvm.os-services.sign-in";
 
+pub const REMOVE_FLAG: &str = "--uninstall-mac-sign-in";
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Install(String),
@@ -70,6 +72,26 @@ fn uninstall() -> Result<(), Box<dyn Error>> {
     unless_missing(fs::remove_file(agent()))?;
     unless_missing(fs::remove_dir_all(COPIES))?;
     Ok(())
+}
+
+/// Has an administrator remove the agent, if there is one, who types a password for it.
+pub fn remove_as_root() -> Result<(), Box<dyn Error>> {
+    if !agent().exists() {
+        return Ok(());
+    }
+    let program = std::env::current_exe()?;
+    println!("removing the service of the login window, for which sudo can ask for a password");
+    let status = Command::new("/usr/bin/sudo")
+        .args([program.as_os_str(), OsStr::new(REMOVE_FLAG)])
+        .status()?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "the login window still has its service; run: sudo \"{}\" {REMOVE_FLAG}",
+        program.display()
+    )
+    .into())
 }
 
 fn unless_missing(removed: io::Result<()>) -> io::Result<()> {

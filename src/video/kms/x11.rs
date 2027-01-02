@@ -147,6 +147,7 @@ impl X11Encoder {
             Backend::Nvenc => {
                 let pixmap = made(Pixmap::new(&screen))?;
                 let encoder = Nvenc::open(&screen, &pixmap, size, wanted)?;
+                screen.follow_pointer();
                 (pixmap, Box::new(encoder))
             }
             Backend::Vaapi => {

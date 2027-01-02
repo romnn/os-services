@@ -98,25 +98,22 @@ jobs:
           brew install --cask blackhole-2ch
           sudo killall coreaudiod
 
-      # The code of a pull request does not get the one of the releases, as in
-      # build.yml. It gets one that is made in the same way (docs/development.md).
-      - name: Import a certificate that signs the driver of the microphone
+      # No test runs beside the certificate of the releases, as in build.yml. This one is made in
+      # the same way (docs/development.md).
+      - name: Make a certificate that signs the driver of the microphone
         env:
-          MACOS_CERTIFICATE: ${{ github.ref == 'refs/heads/main' && secrets.MACOS_CERTIFICATE || '' }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ github.ref == 'refs/heads/main' && secrets.MACOS_CERTIFICATE_PASSWORD || 'once' }}
+          MACOS_CERTIFICATE_PASSWORD: once
         run: |
-          if [ -z "$MACOS_CERTIFICATE" ]; then
-            cd "$(mktemp -d)"
-            printf '%s\n' '[req]' 'prompt = no' 'distinguished_name = name' 'x509_extensions = code_signing' \
-              '[name]' 'CN = One run of the Mac session' \
-              '[code_signing]' 'basicConstraints = critical,CA:false' \
-              'keyUsage = critical,digitalSignature' 'extendedKeyUsage = critical,codeSigning' > certificate.cnf
-            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config certificate.cnf -keyout key.pem -out certificate.pem
-            openssl pkcs12 -export -inkey key.pem -in certificate.pem -out certificate.p12 \
-              -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -passout "pass:$MACOS_CERTIFICATE_PASSWORD"
-            MACOS_CERTIFICATE=$(base64 < certificate.p12)
-            export MACOS_CERTIFICATE
-          fi
+          cd "$(mktemp -d)"
+          printf '%s\n' '[req]' 'prompt = no' 'distinguished_name = name' 'x509_extensions = code_signing' \
+            '[name]' 'CN = One run of the Mac session' \
+            '[code_signing]' 'basicConstraints = critical,CA:false' \
+            'keyUsage = critical,digitalSignature' 'extendedKeyUsage = critical,codeSigning' > certificate.cnf
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config certificate.cnf -keyout key.pem -out certificate.pem
+          openssl pkcs12 -export -inkey key.pem -in certificate.pem -out certificate.p12 \
+            -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -passout "pass:$MACOS_CERTIFICATE_PASSWORD"
+          MACOS_CERTIFICATE=$(base64 < certificate.p12)
+          export MACOS_CERTIFICATE
           "$GITHUB_WORKSPACE/packaging/macos/import-certificate.sh"
           identity=$(security find-identity -p codesigning "$RUNNER_TEMP/signing.keychain-db" | awk '$1 == "1)" { print $2; exit }')
           echo "SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"

@@ -225,7 +225,7 @@ impl Action {
                 Ok(Self::MacSignIn(mac_sign_in::Action::Install(user.into())))
             }
             #[cfg(target_os = "macos")]
-            ["--uninstall-mac-sign-in"] => Ok(Self::MacSignIn(mac_sign_in::Action::Uninstall)),
+            [mac_sign_in::REMOVE_FLAG] => Ok(Self::MacSignIn(mac_sign_in::Action::Uninstall)),
             #[cfg(target_os = "macos")]
             ["--install-microphone"] => Ok(Self::InstallMicrophone),
             #[cfg(target_os = "macos")]
@@ -963,7 +963,8 @@ mod platform {
     }
 
     pub fn uninstall_direct() -> Result<(), Box<dyn Error>> {
-        install_agent(Service::Direct, false)
+        install_agent(Service::Direct, false)?;
+        super::mac_sign_in::remove_as_root()
     }
 
     /// Opening the app is for a KVM. But macOS opens it too, after it quit the
